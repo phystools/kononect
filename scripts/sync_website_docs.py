@@ -43,6 +43,7 @@ def _rewrite_figures_and_links(md: str) -> str:
         "(STOCK_SDK_MIGRATION.md)": "(/kononect/guides/stock-sdk-migration/)",
         "(HARDWARE_AND_FIRMWARE_MAP.md)": "(/kononect/hardware/firmware-map/)",
         "(ARCHITECTURE_AUDIT_AND_OPTIMIZATION.md)": "(/kononect/guides/architecture-audit/)",
+        "(MULTIKONNECT_GUIDE.md)": "(/kononect/guides/multikonnect/)",
         "(ROADMAP_V3_MULTI_CAMERA.md)": "(/kononect/roadmap/multi-camera/)",
     }
     for k, v in link_map.items():
@@ -101,10 +102,16 @@ def main() -> None:
         "Complete PS1080A6, MT9M001, and MT9M114 register map, 69-word bulk_3072_v3 patch manifest, and verified silicon ceilings.",
     )
     sync_page(
+        DOCS / "MULTIKONNECT_GUIDE.md",
+        CONTENT / "guides" / "multikonnect.md",
+        "Multikonnect (Multi-Kinect & PS3 Eye)",
+        "Heterogeneous multi-camera 3D tracking fusing multiple Kinects (Model 1414 & 1473 in RGB-D / Depth-Only) with native 60-187 Hz WinUSB PlayStation 3 Eyes.",
+    )
+    sync_page(
         DOCS / "ROADMAP_V3_MULTI_CAMERA.md",
         CONTENT / "roadmap" / "multi-camera.md",
-        "v3.0 Roadmap: Multi-Kinect & PS3 Eye Fusion",
-        "Heterogeneous multi-camera 3D skeletal tracking combining multiple modded Kinects (RGB-D / Depth-only) with 75-187 Hz PlayStation 3 Eye RGB cameras.",
+        "v3.0 Multikonnect Status & Roadmap",
+        "What shipped in Kononect v3.0 (Model 1414 + Multikonnect + native PS3 Eye) and upcoming v3.1+ batched multi-view GPU milestones.",
     )
 
     # 3. Generate exact MITNC-1.0 License page from root LICENSE

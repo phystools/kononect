@@ -388,3 +388,38 @@ Because **Factory Bank A (`id=8`, `off=0x010000`, `CRC=0xEB35`)** and all boot p
   kononect-track --multi-skeleton --max-people 3 --hw-profile max
   ```
 - **Live HUD Hotkeys:** `[N]` cycle Optical Near Mode (`AUTO -> NEAR -> ULTRA-NEAR -> NORMAL`) | `[O]` toggle synthetic occlusion bar | `[S]` save snapshot to `captures/` | `[Q]` / `[ESC]` clean shutdown (ramps PLL safely back to `240 MHz`).
+
+---
+
+## Section 6: Xbox 360 Kinect Model `1414` (`PS1080 0x00202020`, `MT9M112`) Firmware & Patch Map
+
+Verified directly against pristine Xbox 360 Kinect Model `1414` SPI flash (`VID 0x045E, PID 0x02AE, bcdDevice=0x010b`):
+
+- **SoC / ASIC:** Original PrimeSense **`PS1080`** (`chip_id = 0x00202020`, Stock FW `5.1.4`, FPGA `0x010b`, 1 MiB SPI Flash)
+- **IR / Depth CMOS:** Aptina **`MT9M001`** (`I2C bus=0, slave=0x5D`) — identical to Model `1473` (supports `Reg 0x05=0`, Near Mode `ColStart=52/68`, `Depth16Z`, and Dynamic Depth ROI!)
+- **RGB CMOS:** Aptina **`MT9M112`** (`I2C bus=1, slave=0x48`, **8-bit paged register map `Page Reg 0xF0`**, **`Chip ID = 0x148C`**) — **NOT `MT9M114`!** `kinect_turbo_capture.py` auto-detects `0x148C` vs `0x2481` at startup so `MT9M114`-only MCU registers (`0x098E`/`0xC8xx`/`0xDC00`) are **never** written to a Model `1414`!
+- **Active Bank B `APPLICATION` (`id=28`, `off=0x060000`):** `62,526` words (`125,052 B`), **`CODE_BASE = w0x0734`** (`w[0]=0x0731`), Stock **`CRC = 0xF899`** → Kononect `bulk_3072_v3` **`CRC = 0x7F80`** (exact 69 patched words).
+- **Untouched Factory Bank A (`id=12`, `off=0x010000`):** `62,732` words (`125,464 B`, `CRC = 0x6DE5`, `attr=0x8000`) — **100% untouched factory fallback**.
+- **Verified Free Flash Gap for `DEBUG_PARAMS` (`type=16`):** `0x01F50C .. 0x030000` (`136,680 B` free) → `0x029000` is 100% conflict-free on both `1414` and `1473`!
+
+### 6.1 Verified 69-Word Model `1414` `bulk_3072_v3` Patch Manifest (`0xF899 → 0x7F80`)
+
+| Group | Model `1414` Word Index(es) | Stock → Patched | Purpose |
+|---|---|---|---|
+| **1. Alt0 ISO→BULK Pipes** | `w0x0610` | `0x064E → 0x0615` | Switch `alt_ifs[0].pipes` from ISO (`0x03C0`) to PrimeSense native BULK 512 B (`0x0200`) |
+| **2. DWC2 Fast BULK Routing** | `w0xC2FF, C3D7, C428, C564, C7BD, C7FA` | `cmpi #1 → #2` | Route `PIPE_BULK` (`type=2`) onto PS1080 fast ISR list & async DMA queue |
+| **3. `FAST_STARTER` (`PC=0x0659`)** | `w0x0DCA, 0DF4, 0D9E` | `A151→A15F`, `4803→0003`, `00CC→018D` | Skip ISO frame parity & missed-uFrame abort; issue full `3072 B` burst in 1 DMA |
+| **4. Zero-Wait BULK Kick Cave** | `w0x1266..1268` + `w0x0E6A..0E89` (`32w`) | Hook → `PC=0x0736`, return `PC=0x0B35`, kick `PC=0x0659` | `~4 µs` back-to-back BULK DMA re-kick right from ISR exit (replaces `125 µs` EOPF wait) |
+| **5. DWC2 TX FIFOs (`4 KB`/EP)** | `w0xC890` | `0xA342 → 0xA241` | Expand `DIEPTXF1` & `DIEPTXF2` from `512 B` to `4096 B` each |
+| **6. Non-Aliasing `2×4 KB` Rings** | `w0x5371, 53AD..53AE, 4CEA..4CED, 5393, 5395, 53CD, 53D6` | Depth `2`, ring `0x1FF0`, wrap `0x2000`, stride `0x1000` | Eliminate 13-bit hardware streamer SRAM aliasing across EP1 & EP2 |
+| **7. `3072 B` DMA & HW Packetizer** | `w0x4D1C..4D1D, 4D22..4D23, 5377/5380, 53B2/53B4, 4CB7..4CB8, 4CA5/4CAC` | `0x0780 / 0x06E0 → 0x0C00` | Bump EP1 & EP2 DMA submit & hardware packetizer burst sizes (`4CA5`/`4CAC` compiler-interleaved!) |
+
+---
+
+## Section 7: Sony PlayStation 3 Eye (`OV534` / `OV7720`) Native WinUSB RAW8 Bayer Driver
+
+Used in **Multikonnect v3.0** (`kononect/multikonnect/sources.py`, `PS3EyeNode`):
+
+- **USB Identity:** `VID 0x1415, PID 0x2000`, Bulk Video IN Endpoint **`0x81`** (`512 B` wMaxPacketSize, `2048 B` UVC payload chunks with 12-byte PTS/FID/EOF headers).
+- **Control & SCCB Protocol:** Vendor control `bmRequestType = 0x40` (write) / `0xC0` (read), `bRequest = 0x01`, `wIndex = reg`; OV534 SCCB bridge registers `0xF1=0x42` (OV7720 slave), `0xF2` (subaddr), `0xF3` (write), `0xF4` (read), `0xF5` (op `0x37`/`0x33`/`0xF9`), `0xF6` (status `0x00=OK`).
+- **RAW8 Processed Bayer Mode (`0x12=0x01` VGA / `0x41` QVGA, `GRBG` → `cv2.COLOR_BAYER_GR2RGB`):** Cuts USB payload in half (`307,200 B` VGA / `76,800 B` QVGA) vs. YUYV, enabling live verified **`70.4 FPS` VGA**, **`187.4 FPS` QVGA**, and **`241.4 Hz` simultaneous Multikonnect** (`Kinect 1473 + PS3 Eye`) on a single shared USB hub!

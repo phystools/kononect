@@ -1,6 +1,6 @@
 ---
 title: Kononect
-description: Hardware-Roofline 129 Hz Modded Xbox 360 Kinect 1473 SDK & Auto-Detected Multi-Vendor GPU 3D Mocap Engine
+description: Hardware-Roofline 129 Hz Modded Xbox 360 Kinect 1414 & 1473, Multikonnect Multi-Camera (PS3 Eye + Multi-Kinect), & Auto-Detected Multi-Vendor GPU 3D Mocap SDK
 ---
 
 <style>{`main .content-panel:first-of-type { display: none; }`}</style>
@@ -11,15 +11,15 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
   <img class="kononect-banner-logo kononect-fig-light" src="/kononect/assets/kononect-lockup-light.svg" alt="phystools | Kononect" />
   <img class="kononect-banner-logo kononect-fig-dark" src="/kononect/assets/kononect-lockup-dark.svg" alt="phystools | Kononect" />
   <p>
-    <strong>Hardware-roofline 129&nbsp;Hz modded Xbox 360 Kinect 1473 capture &amp; generalizable multi-vendor GPU 3D mocap SDK.</strong><br />
-    Decoupled <code>588–600&nbsp;MHz</code> PS1080A6 overclocking, bit-exact dual lossless compression (<code>Bayer8Z</code> + <code>Depth16Z</code>), live <code>17&nbsp;ms</code> dynamic Depth ROI, and auto-detected acceleration across <strong>NVIDIA TensorRT/CUDA</strong>, <strong>AMD Chrono-ROCm HIP Graphs</strong>, <strong>Windows DirectML (w/ iGPU offload)</strong>, <strong>Intel OpenVINO</strong>, and <strong>Apple CoreML</strong>.
+    <strong>Hardware-roofline 129&nbsp;Hz modded Xbox 360 Kinect <code>1414</code> &amp; <code>1473</code> capture, Multikonnect multi-camera (<code>241+&nbsp;Hz</code> Kinect + PS3 Eye), &amp; multi-vendor GPU 3D mocap SDK.</strong><br />
+    Decoupled <code>588–600&nbsp;MHz</code> PS1080 overclocking, bit-exact dual lossless compression (<code>Bayer8Z</code> + <code>Depth16Z</code>), live <code>17&nbsp;ms</code> dynamic Depth ROI, native <code>60–187&nbsp;Hz</code> WinUSB PlayStation 3 Eye fusion, and auto-detected acceleration across <strong>NVIDIA TensorRT/CUDA</strong>, <strong>AMD Chrono-ROCm HIP Graphs</strong>, <strong>Windows DirectML (w/ iGPU offload)</strong>, <strong>Intel OpenVINO</strong>, and <strong>Apple CoreML</strong>.
   </p>
   <div class="kononect-cta-row">
     <a class="kononect-btn kononect-btn--primary" href="/kononect/quickstart/">Quickstart (60s) &rarr;</a>
+    <a class="kononect-btn" href="/kononect/guides/multikonnect/">Multikonnect v3.0 (PS3 Eye + Multi-Kinect)</a>
     <a class="kononect-btn" href="/kononect/guides/stock-sdk-migration/">Convert from Stock SDK</a>
     <a class="kononect-btn" href="/kononect/benchmarks/">Benchmarks &amp; Roofline</a>
     <a class="kononect-btn" href="/kononect/reference/sdk/">Python SDK</a>
-    <a class="kononect-btn" href="/kononect/roadmap/multi-camera/">v3.0 Multi-Cam Roadmap</a>
     <a class="kononect-btn" href="https://github.com/phystools/kononectplugin">Amethyst Plugin &#8599;</a>
   </div>
 </div>
@@ -27,11 +27,11 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 ## Core Capabilities
 
 <CardGrid>
-  <Card title="129.2 Hz Full-VGA Silicon Roofline" icon="rocket">
-    Brick-proof Bank B USB 2.0 BULK (<code>bulk_3072_v3</code>) + decoupled <code>588–600 MHz</code> PLL + bit-exact <code>Bayer8Z</code> (<code>-24%</code>) &amp; <code>Depth16Z</code> (<code>-76%</code>) streams <strong><code>72.5 FPS</code> full-VGA RGB + <code>56.7 FPS</code> full-VGA 3D Depth = <code>129.2 Hz</code></strong> with hot-switchable <code>0.32–0.40 m</code> Optical Near Mode.
+  <Card title="Kinect 1414 & 1473 — 129.2 Hz Full-VGA" icon="rocket">
+    Brick-proof Bank B USB 2.0 BULK (<code>bulk_3072_v3</code>) for both <strong>Model <code>1414</code></strong> (<code>0xF899 → 0x7F80</code>, auto-detected <code>MT9M112</code>) and <strong>Model <code>1473</code></strong> (<code>0xC155 → 0x34A6</code>, <code>MT9M114</code>) streams up to <strong><code>129.2 Hz</code> full-VGA</strong> &amp; <strong><code>127–184+ Hz</code></strong> live <code>17 ms</code> Dynamic Depth ROI.
   </Card>
-  <Card title="Live 17 ms Zero-Blind-Spot Dynamic ROI" icon="magnifier">
-    Keeps full <code>640×480</code> RGB8Z running at <code>71 FPS</code> while tightening top-anchored hardware Depth ROI (<code>480 → 360 → 280 → 200</code> rows) in <strong><code>17.2 ms</code></strong> -> <strong><code>127–184+ Hz</code></strong> combined (up to <strong><code>325.5 Hz</code></strong> in fixed cropped profiles).
+  <Card title="Multikonnect — Multi-Kinect & 187 Hz PS3 Eye" icon="magnifier">
+    Fuse arbitrary mixtures of <code>RGB-D</code>, <code>Depth-Only</code>, and <code>RGB-Only</code> cameras — including native zero-driver WinUSB <strong>PlayStation 3 Eyes at <code>70.4 FPS</code> VGA / <code>187.4 FPS</code> QVGA</strong> (verified live at <strong><code>241.4 Hz</code></strong> alongside a Kinect on one shared USB hub!).
   </Card>
   <Card title="Auto-Detected Multi-Vendor Modern GPUs" icon="laptop">
     Live silicon probing selects <strong>TensorRT / CUDA Graphs</strong> (NVIDIA <code>sm_75..sm_120+</code>), <strong>Chrono-ROCm Wave32 HIP Graphs</strong> (AMD <code>gfx103x..gfx120x</code>, <strong><code>3.50 ms</code> / <code>8.01×</code> vs. DirectML</strong>), <strong>OpenVINO</strong> (Intel Arc), <strong>CoreML</strong> (Apple Silicon), plus automatic DXGI secondary iGPU segmentation offload.
@@ -101,6 +101,24 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 
     # 3. Launch headless 127-184 Hz -> 120.0 Hz Amethyst VR daemon:
     .\launch_amethyst.bat --dynamic-roi
+    ```
+  </TabItem>
+  <TabItem label="Multikonnect (Kinect + PS3 Eye)">
+    ```python
+    import kononect
+
+    nodes = [
+        kononect.KinectNode("kinect0", device_index=0, modality="rgbd", profile="ultra"),
+        kononect.PS3EyeNode("ps3eye0", device_index=0, width=320, height=240, fps=125),
+    ]
+    rig = kononect.MultikonnectRig(nodes, calibration="multikonnect_rig.json")
+
+    with rig, kononect.MultikonnectTracker(rig, quality="balanced", gpu="auto") as tracker:
+        amethyst = kononect.AmethystBridge()
+        while True:
+            skel = tracker.step()  # 241+ Hz raw sensor fusion -> 120 Hz Amethyst SHM!
+            if skel.active:
+                amethyst.publish(skel)
     ```
   </TabItem>
   <TabItem label="Any Camera (RealSense / Webcam)">

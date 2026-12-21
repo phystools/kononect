@@ -55,8 +55,129 @@ class Timeval(Structure):
     _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long)]
 
 
+class LibusbDeviceDescriptor(Structure):
+    _fields_ = [
+        ("bLength", c_uint8),
+        ("bDescriptorType", c_uint8),
+        ("bcdUSB", c_uint16),
+        ("bDeviceClass", c_uint8),
+        ("bDeviceSubClass", c_uint8),
+        ("bDeviceProtocol", c_uint8),
+        ("bMaxPacketSize0", c_uint8),
+        ("idVendor", c_uint16),
+        ("idProduct", c_uint16),
+        ("bcdDevice", c_uint16),
+        ("iManufacturer", c_uint8),
+        ("iProduct", c_uint8),
+        ("iSerialNumber", c_uint8),
+        ("bNumConfigurations", c_uint8),
+    ]
+
+
+def _setup_libusb_core_sigs(L: ctypes.CDLL) -> None:
+    L.libusb_init.argtypes = [POINTER(c_void_p)]
+    L.libusb_init.restype = c_int
+    L.libusb_exit.argtypes = [c_void_p]
+    L.libusb_get_device_list.argtypes = [c_void_p, POINTER(POINTER(c_void_p))]
+    L.libusb_get_device_list.restype = ctypes.c_ssize_t
+    L.libusb_free_device_list.argtypes = [POINTER(c_void_p), c_int]
+    L.libusb_get_device_descriptor.argtypes = [c_void_p, POINTER(LibusbDeviceDescriptor)]
+    L.libusb_get_device_descriptor.restype = c_int
+    L.libusb_get_bus_number.argtypes = [c_void_p]
+    L.libusb_get_bus_number.restype = c_uint8
+    L.libusb_get_device_address.argtypes = [c_void_p]
+    L.libusb_get_device_address.restype = c_uint8
+    L.libusb_open.argtypes = [c_void_p, POINTER(c_void_p)]
+    L.libusb_open.restype = c_int
+    L.libusb_get_string_descriptor_ascii.argtypes = [c_void_p, c_uint8, POINTER(c_ubyte), c_int]
+    L.libusb_get_string_descriptor_ascii.restype = c_int
+    L.libusb_open_device_with_vid_pid.argtypes = [c_void_p, c_uint16, c_uint16]
+    L.libusb_open_device_with_vid_pid.restype = c_void_p
+    L.libusb_close.argtypes = [c_void_p]
+    L.libusb_set_configuration.argtypes = [c_void_p, c_int]
+    L.libusb_set_configuration.restype = c_int
+    L.libusb_claim_interface.argtypes = [c_void_p, c_int]
+    L.libusb_claim_interface.restype = c_int
+    L.libusb_set_interface_alt_setting.argtypes = [c_void_p, c_int, c_int]
+    L.libusb_set_interface_alt_setting.restype = c_int
+    L.libusb_release_interface.argtypes = [c_void_p, c_int]
+    L.libusb_control_transfer.argtypes = [c_void_p, c_uint8, c_uint8, c_uint16, c_uint16, POINTER(c_ubyte), c_uint16, c_uint]
+    L.libusb_control_transfer.restype = c_int
+    L.libusb_alloc_transfer.argtypes = [c_int]
+    L.libusb_alloc_transfer.restype = POINTER(LibusbTransfer)
+    L.libusb_free_transfer.argtypes = [POINTER(LibusbTransfer)]
+    L.libusb_submit_transfer.argtypes = [POINTER(LibusbTransfer)]
+    L.libusb_submit_transfer.restype = c_int
+    L.libusb_cancel_transfer.argtypes = [POINTER(LibusbTransfer)]
+    L.libusb_cancel_transfer.restype = c_int
+    L.libusb_handle_events_timeout_completed.argtypes = [c_void_p, POINTER(Timeval), POINTER(c_int)]
+    L.libusb_handle_events_timeout_completed.restype = c_int
+
+
+def list_kinect_devices(pids: tuple[int, ...] = (0x02AE, 0x02BF)) -> list[dict[str, int | str]]:
+    """Enumerate all connected Kinect PS1080 USB cameras with deterministic (bus, address, serial) identifiers."""
+    dll_path = str(libusb_package.get_library_path())
+    lib = ctypes.CDLL(dll_path)
+    _setup_libusb_core_sigs(lib)
+    ctx = c_void_p()
+    if lib.libusb_init(ctypes.byref(ctx)) != 0:
+        return []
+    out: list[dict[str, int | str]] = []
+    dev_list = POINTER(c_void_p)()
+    try:
+        cnt = lib.libusb_get_device_list(ctx, ctypes.byref(dev_list))
+        for i in range(max(cnt, 0)):
+            d = dev_list[i]
+            if not d:
+                continue
+            desc = LibusbDeviceDescriptor()
+            if lib.libusb_get_device_descriptor(d, ctypes.byref(desc)) != 0:
+                continue
+            if desc.idVendor != VID or desc.idProduct not in pids:
+                continue
+            bus = int(lib.libusb_get_bus_number(d))
+            addr = int(lib.libusb_get_device_address(d))
+            serial = ""
+            if desc.iSerialNumber:
+                h = c_void_p()
+                if lib.libusb_open(d, ctypes.byref(h)) == 0 and h:
+                    try:
+                        sbuf = (c_ubyte * 128)()
+                        n = lib.libusb_get_string_descriptor_ascii(h, desc.iSerialNumber, sbuf, 128)
+                        if n > 0:
+                            serial = bytes(sbuf[:n]).decode("ascii", errors="ignore").strip()
+                    finally:
+                        lib.libusb_close(h)
+            out.append(
+                {
+                    "vid": int(desc.idVendor),
+                    "pid": int(desc.idProduct),
+                    "bcd_device": int(desc.bcdDevice),
+                    "bus": bus,
+                    "address": addr,
+                    "serial": serial,
+                }
+            )
+    finally:
+        if dev_list:
+            lib.libusb_free_device_list(dev_list, 1)
+        lib.libusb_exit(ctx)
+    out.sort(key=lambda item: (int(item["bus"]), int(item["address"])))
+    for idx, item in enumerate(out):
+        item["device_index"] = idx
+    return out
+
+
 class KinectIsoBench:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        device_index: int = 0,
+        bus: int | None = None,
+        address: int | None = None,
+        serial: str | None = None,
+        vid: int = VID,
+        pid: int | None = None,
+    ) -> None:
         dll_path = str(libusb_package.get_library_path())
         self.lib = ctypes.CDLL(dll_path)
         self._setup_sigs()
@@ -64,41 +185,119 @@ class KinectIsoBench:
         rc = self.lib.libusb_init(ctypes.byref(self.ctx))
         if rc != 0:
             raise RuntimeError(f"libusb_init failed: {rc}")
-        self.handle = self.lib.libusb_open_device_with_vid_pid(self.ctx, VID, PID)
+        self.bus = -1
+        self.address = -1
+        self.serial = ""
+        self.pid = PID if pid is None else int(pid)
+        self.handle = self._open_matching_device(
+            vid=vid,
+            pids=(self.pid,) if pid is not None else (0x02AE, 0x02BF),
+            device_index=device_index,
+            bus=bus,
+            address=address,
+            serial=serial,
+        )
         if not self.handle:
-            raise RuntimeError("Could not open 045e:02ae via libusb-1.0")
+            self.lib.libusb_exit(self.ctx)
+            self.ctx = None
+            raise RuntimeError(
+                f"Could not open Kinect USB device (index={device_index}, bus={bus}, addr={address}, serial={serial!r})"
+            )
         self.lib.libusb_set_configuration(self.handle, 1)
         rc = self.lib.libusb_claim_interface(self.handle, 0)
         if rc != 0:
+            self.lib.libusb_close(self.handle)
+            self.handle = None
+            self.lib.libusb_exit(self.ctx)
+            self.ctx = None
             raise RuntimeError(f"libusb_claim_interface(0) failed: {rc}")
         self.tag = 0
 
+    def _open_matching_device(
+        self,
+        vid: int,
+        pids: tuple[int, ...],
+        device_index: int,
+        bus: int | None,
+        address: int | None,
+        serial: str | None,
+    ) -> c_void_p | None:
+        dev_list = POINTER(c_void_p)()
+        cnt = self.lib.libusb_get_device_list(self.ctx, ctypes.byref(dev_list))
+        candidates: list[tuple[int, int, int, int, c_void_p]] = []
+        try:
+            for i in range(max(cnt, 0)):
+                d = dev_list[i]
+                if not d:
+                    continue
+                desc = LibusbDeviceDescriptor()
+                if self.lib.libusb_get_device_descriptor(d, ctypes.byref(desc)) != 0:
+                    continue
+                if desc.idVendor != vid or desc.idProduct not in pids:
+                    continue
+                b = int(self.lib.libusb_get_bus_number(d))
+                a = int(self.lib.libusb_get_device_address(d))
+                candidates.append((b, a, int(desc.idProduct), int(desc.iSerialNumber), d))
+            candidates.sort(key=lambda x: (x[0], x[1]))
+
+            if bus is not None or address is not None or serial is not None:
+                for b, a, p, iser, d in candidates:
+                    if bus is not None and b != bus:
+                        continue
+                    if address is not None and a != address:
+                        continue
+                    h = c_void_p()
+                    if self.lib.libusb_open(d, ctypes.byref(h)) != 0 or not h:
+                        continue
+                    s = ""
+                    if iser:
+                        sbuf = (c_ubyte * 128)()
+                        n = self.lib.libusb_get_string_descriptor_ascii(h, iser, sbuf, 128)
+                        if n > 0:
+                            s = bytes(sbuf[:n]).decode("ascii", errors="ignore").strip()
+                    if serial is not None and s != serial:
+                        self.lib.libusb_close(h)
+                        continue
+                    self.bus, self.address, self.pid, self.serial = b, a, p, s
+                    return h
+                return None
+
+            if 0 <= device_index < len(candidates):
+                b, a, p, iser, d = candidates[device_index]
+                h = c_void_p()
+                if self.lib.libusb_open(d, ctypes.byref(h)) == 0 and h:
+                    s = ""
+                    if iser:
+                        sbuf = (c_ubyte * 128)()
+                        n = self.lib.libusb_get_string_descriptor_ascii(h, iser, sbuf, 128)
+                        if n > 0:
+                            s = bytes(sbuf[:n]).decode("ascii", errors="ignore").strip()
+                    self.bus, self.address, self.pid, self.serial = b, a, p, s
+                    return h
+            return None
+        finally:
+            if dev_list:
+                self.lib.libusb_free_device_list(dev_list, 1)
+
     def _setup_sigs(self) -> None:
-        L = self.lib
-        L.libusb_init.argtypes = [POINTER(c_void_p)]
-        L.libusb_init.restype = c_int
-        L.libusb_exit.argtypes = [c_void_p]
-        L.libusb_open_device_with_vid_pid.argtypes = [c_void_p, c_uint16, c_uint16]
-        L.libusb_open_device_with_vid_pid.restype = c_void_p
-        L.libusb_close.argtypes = [c_void_p]
-        L.libusb_set_configuration.argtypes = [c_void_p, c_int]
-        L.libusb_set_configuration.restype = c_int
-        L.libusb_claim_interface.argtypes = [c_void_p, c_int]
-        L.libusb_claim_interface.restype = c_int
-        L.libusb_set_interface_alt_setting.argtypes = [c_void_p, c_int, c_int]
-        L.libusb_set_interface_alt_setting.restype = c_int
-        L.libusb_release_interface.argtypes = [c_void_p, c_int]
-        L.libusb_control_transfer.argtypes = [c_void_p, c_uint8, c_uint8, c_uint16, c_uint16, POINTER(c_ubyte), c_uint16, c_uint]
-        L.libusb_control_transfer.restype = c_int
-        L.libusb_alloc_transfer.argtypes = [c_int]
-        L.libusb_alloc_transfer.restype = POINTER(LibusbTransfer)
-        L.libusb_free_transfer.argtypes = [POINTER(LibusbTransfer)]
-        L.libusb_submit_transfer.argtypes = [POINTER(LibusbTransfer)]
-        L.libusb_submit_transfer.restype = c_int
-        L.libusb_cancel_transfer.argtypes = [POINTER(LibusbTransfer)]
-        L.libusb_cancel_transfer.restype = c_int
-        L.libusb_handle_events_timeout_completed.argtypes = [c_void_p, POINTER(Timeval), POINTER(c_int)]
-        L.libusb_handle_events_timeout_completed.restype = c_int
+        _setup_libusb_core_sigs(self.lib)
+
+    def get_version(self) -> dict[str, int | str]:
+        """Query PS1080 OPCODE 0x00 (GET_VERSION) to identify chip_id (0x00202020=1414 vs 0x00212020=1473)."""
+        err, raw = self.send_cmd(0x00)
+        if err != 0 or len(raw) < 12:
+            return {"err": err, "chip_id": 0, "model": "unknown"}
+        b0, b1 = raw[0], raw[1]
+        build, chip_id, fpga = struct.unpack_from("<HIH", raw, 2)
+        model = "1414" if chip_id == 0x00202020 else ("1473" if chip_id == 0x00212020 else "ps1080")
+        return {
+            "err": 0,
+            "fw": f"{b1}.{b0}.{build}",
+            "chip_id": chip_id,
+            "chip_id_hex": f"0x{chip_id:08x}",
+            "fpga": fpga,
+            "model": model,
+        }
 
     def set_alt(self, alt: int) -> None:
         rc = self.lib.libusb_set_interface_alt_setting(self.handle, 0, alt)

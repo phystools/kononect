@@ -1,8 +1,8 @@
 """Kononect Universal Kinect Firmware Grabber & Compatibility Checker (Strictly Read-Only).
 
 Supports ALL Xbox 360 Kinect / Kinect for Windows / PrimeSense PS1080 devices:
-  - Xbox 360 Kinect Model 1414 (original)
-  - Xbox 360 Kinect Model 1473 (PS1080A6, FW 5.1.4 -> supported out of the box!)
+  - Xbox 360 Kinect Model 1414 (PS1080 0x00202020, FW 5.1.4 -> supported out of the box!)
+  - Xbox 360 Kinect Model 1473 (PS1080A6 0x00212020, FW 5.1.4 -> supported out of the box!)
   - Kinect for Windows Model 1517 (PID 0x02BF)
   - Any alternate firmware revision or PrimeSense PS1000/PS1080 derivative
 
@@ -50,19 +50,47 @@ SUPPORTED_VIDS_PIDS: list[tuple[int, int, str]] = [
     (0x1D27, 0x0601, "PrimeSense PS1080 / Carmine 1.09"),
 ]
 
-# Known verified patch profiles (chip_id, bank_b_offset, bank_b_size_words, stock_crc -> profile)
+# Known verified patch profiles (chip_id, bank_b_offset, bank_b_size_words, crc -> profile)
 VERIFIED_PROFILES: dict[tuple[str, int, int, int], dict[str, Any]] = {
     ("0x00212020", 0x060000, 66064, 0xC155): {
         "name": "Xbox 360 Kinect Model 1473 (PS1080A6, FW 5.1.4 Stock)",
+        "model": "1473",
         "status": "SUPPORTED_STOCK",
         "patch_mode": "bulk_3072_v3",
+        "stock_crc": 0xC155,
+        "modded_crc": 0x34A6,
+        "bank_b_words": 66064,
         "notes": "100% supported! Run `kononect_flasher.py --install` to safely upgrade Bank B to bulk_3072_v3.",
     },
     ("0x00212020", 0x060000, 66064, 0x34A6): {
         "name": "Xbox 360 Kinect Model 1473 (Kononect bulk_3072_v3 Modded)",
+        "model": "1473",
         "status": "ALREADY_MODDED",
         "patch_mode": "bulk_3072_v3",
-        "notes": "Already running Kononect bulk_3072_v3 (Zero-Wait 3072B USB BULK, 121+ Hz ready)!",
+        "stock_crc": 0xC155,
+        "modded_crc": 0x34A6,
+        "bank_b_words": 66064,
+        "notes": "Already running Kononect bulk_3072_v3 (Zero-Wait 3072B USB BULK, 121-129 Hz ready)!",
+    },
+    ("0x00202020", 0x060000, 62526, 0xF899): {
+        "name": "Xbox 360 Kinect Model 1414 (PS1080, FW 5.1.4 Stock)",
+        "model": "1414",
+        "status": "SUPPORTED_STOCK",
+        "patch_mode": "bulk_3072_v3",
+        "stock_crc": 0xF899,
+        "modded_crc": 0x7F80,
+        "bank_b_words": 62526,
+        "notes": "100% supported! Run `kononect_flasher.py --install` to safely upgrade Bank B to bulk_3072_v3 (CRC 0x7F80).",
+    },
+    ("0x00202020", 0x060000, 62526, 0x7F80): {
+        "name": "Xbox 360 Kinect Model 1414 (Kononect bulk_3072_v3 Modded)",
+        "model": "1414",
+        "status": "ALREADY_MODDED",
+        "patch_mode": "bulk_3072_v3",
+        "stock_crc": 0xF899,
+        "modded_crc": 0x7F80,
+        "bank_b_words": 62526,
+        "notes": "Already running Kononect bulk_3072_v3 (Zero-Wait 3072B USB BULK, MT9M112 + MT9M001 ready)!",
     },
 }
 
@@ -193,11 +221,21 @@ def probe_windows_pnp_kinect() -> list[str]:
         return []
 
 
-def detect_kinect_usb() -> tuple[usb.core.Device | None, str]:
+def detect_all_kinect_usb() -> list[tuple[usb.core.Device, str]]:
+    found: list[tuple[usb.core.Device, str]] = []
     for vid, pid, desc in SUPPORTED_VIDS_PIDS:
-        dev = libusb_package.find(idVendor=vid, idProduct=pid)
-        if dev is not None:
-            return dev, desc
+        devs = libusb_package.find(find_all=True, idVendor=vid, idProduct=pid)
+        if devs is not None:
+            for d in devs:
+                found.append((d, desc))
+    found.sort(key=lambda item: (getattr(item[0], "bus", 0) or 0, getattr(item[0], "address", 0) or 0))
+    return found
+
+
+def detect_kinect_usb(device_index: int = 0) -> tuple[usb.core.Device | None, str]:
+    found = detect_all_kinect_usb()
+    if 0 <= device_index < len(found):
+        return found[device_index]
     return None, ""
 
 
@@ -239,13 +277,14 @@ def main() -> int:
     ap.add_argument("--skip-full-backup", action="store_true", help="Skip full 1 MiB SPI flash dump (only dump APPLICATION & metadata partitions)")
     ap.add_argument("--include-serial", action="store_true", help="Include raw USB/PS1080 serial string in support bundle (redacted by default)")
     ap.add_argument("--check-only", action="store_true", help="Only check hardware compatibility without dumping flash")
+    ap.add_argument("--device-index", type=int, default=0, help="Kinect index when multiple Kinects are connected (default: 0)")
     args = ap.parse_args()
 
     print("=" * 72)
     print("  KONONECT UNIVERSAL KINECT FIRMWARE GRABBER (100% READ-ONLY)")
     print("=" * 72)
 
-    dev, dev_desc = detect_kinect_usb()
+    dev, dev_desc = detect_kinect_usb(device_index=args.device_index)
     if dev is None:
         print("\n[!] No libusb-accessible Kinect camera found (VID 0x045E PID 0x02AE/02BF/02C2).")
         pnp = probe_windows_pnp_kinect()
@@ -318,8 +357,9 @@ def main() -> int:
         # 2. Optional read-only CMOS sensor ID probe (succeeds if DEBUG_PARAMS unlock is present)
         for cname, bus, slave, reg, rsz in [
             ("IR_MT9M001_ID", 0, 0x5D, 0x00, 1),
-            ("RGB_MT9M114_ID", 1, 0x48, 0x0000, 2),
-            ("RGB_MT9M112_ID", 1, 0x5D, 0x00, 1),
+            ("RGB_MT9M114_ID_0x48", 1, 0x48, 0x0000, 2),
+            ("RGB_MT9M112_ID_0x48", 1, 0x48, 0x00, 1),
+            ("RGB_MT9M112_ID_0x5D", 1, 0x5D, 0x00, 1),
         ]:
             # PS1080 OPCODE 0x0B = I2C_READ: bus(u16), slave(u16), reg_size(u16), reg_addr(u16), val_size(u16)
             res = try_cmd(client, cname, 0x0B, struct.pack("<HHHHH", bus, slave, rsz, reg, 2))

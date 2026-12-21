@@ -1,0 +1,296 @@
+"""Comprehensive unit tests for Model 1414 firmware support & Multikonnect v3.0 multi-camera fusion."""
+
+from __future__ import annotations
+
+import struct
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(ROOT / "firmware") not in sys.path:
+    sys.path.insert(0, str(ROOT / "firmware"))
+
+import kononect
+from kononect.multikonnect import (
+    CallbackCameraNode,
+    CameraExtrinsics,
+    CameraIntrinsics,
+    CameraModality,
+    MultikonnectRig,
+    MultikonnectSolver3D,
+    MultikonnectTracker,
+    RigCalibration,
+    calibrate_rgb_pair_essential,
+    calibrate_rig_from_world_anchors,
+    detect_bright_led_blob,
+)
+from firmware.grab_kinect_firmware import VERIFIED_PROFILES, classify_device, crc16_ps1080
+from firmware.kononect_flasher import (
+    BANK_B_1414_WORDS,
+    MODDED_1414_BANK_B_CRC,
+    STOCK_1414_BANK_B_CRC,
+    patch_stock_1414_to_bulk_3072_v3,
+)
+
+
+def _make_sample_coco17_world(shift_x: float = 0.0, shift_z: float = 2.0) -> np.ndarray:
+    """Realistic standing human COCO-17 skeleton in Kononect World coords (X right, Y up, Z forward, meters)."""
+    pts = np.array(
+        [
+            [0.00, 0.72, 0.00],   # 0 nose
+            [-0.03, 0.74, -0.02], # 1 l_eye
+            [0.03, 0.74, -0.02],  # 2 r_eye
+            [-0.07, 0.73, 0.02],  # 3 l_ear
+            [0.07, 0.73, 0.02],   # 4 r_ear
+            [-0.19, 0.50, 0.00],  # 5 l_shoulder
+            [0.19, 0.50, 0.00],   # 6 r_shoulder
+            [-0.31, 0.25, -0.08], # 7 l_elbow
+            [0.31, 0.25, -0.08],  # 8 r_elbow
+            [-0.25, 0.12, -0.28], # 9 l_wrist
+            [0.25, 0.12, -0.28],  # 10 r_wrist
+            [-0.11, 0.00, 0.00],  # 11 l_hip
+            [0.11, 0.00, 0.00],   # 12 r_hip
+            [-0.12, -0.42, -0.03],# 13 l_knee
+            [0.12, -0.42, -0.03], # 14 r_knee
+            [-0.12, -0.83, 0.01], # 15 l_ankle
+            [0.12, -0.83, 0.01],  # 16 r_ankle
+        ],
+        dtype=np.float64,
+    )
+    pts[:, 0] += shift_x
+    pts[:, 2] += shift_z
+    return pts
+
+
+def _make_depth_map_for_joints(
+    pts_w: np.ndarray,
+    intr: CameraIntrinsics,
+    ext: CameraExtrinsics,
+    patch_r: int = 8,
+    noise_m: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Render metric depth patches around each projected joint into a (H, W) float32 depth map."""
+    depth = np.zeros((intr.height, intr.width), dtype=np.float32)
+    uv, z = ext.project_world(pts_w, intr)
+    for k in range(pts_w.shape[0]):
+        if z[k] <= 0.3:
+            continue
+        u, v = int(round(uv[k, 0])), int(round(uv[k, 1]))
+        x0, x1 = max(0, u - patch_r), min(intr.width, u + patch_r + 1)
+        y0, y1 = max(0, v - patch_r), min(intr.height, v + patch_r + 1)
+        if x1 > x0 and y1 > y0:
+            dz = float(rng.normal(0.0, noise_m)) if (rng is not None and noise_m > 0) else 0.0
+            depth[y0:y1, x0:x1] = max(0.35, float(z[k]) + dz)
+    return depth
+
+
+def test_model_1414_classification_and_safety_guard() -> None:
+    """Model 1414 (0x00202020) stock & modded profiles classify cleanly and refuse corrupted blobs."""
+    assert ("0x00202020", 0x060000, BANK_B_1414_WORDS, STOCK_1414_BANK_B_CRC) in VERIFIED_PROFILES
+    assert ("0x00202020", 0x060000, BANK_B_1414_WORDS, MODDED_1414_BANK_B_CRC) in VERIFIED_PROFILES
+
+    ver = {"chip_id": "0x00202020", "chip_name": "PS1080", "version_swapped_major_minor": "5.1.4"}
+    files_stock = [
+        {"id": 12, "type": 6, "offset": 0x010000, "size_words": 62732, "crc": 0x6DE5},
+        {"id": 28, "type": 6, "offset": 0x060000, "size_words": 62526, "crc": 0xF899},
+    ]
+    c_stock = classify_device(ver, files_stock)
+    assert c_stock["status"] == "SUPPORTED_STOCK"
+    assert c_stock["model"] == "1414"
+    assert c_stock["modded_crc"] == 0x7F80
+
+    files_mod = [
+        {"id": 12, "type": 6, "offset": 0x010000, "size_words": 62732, "crc": 0x6DE5},
+        {"id": 28, "type": 6, "offset": 0x060000, "size_words": 62526, "crc": 0x7F80},
+    ]
+    c_mod = classify_device(ver, files_mod)
+    assert c_mod["status"] == "ALREADY_MODDED"
+    assert c_mod["model"] == "1414"
+
+    # Safety guard MUST refuse a random/wrong-CRC blob before touching any word
+    bad = b"\x00" * (BANK_B_1414_WORDS * 2)
+    try:
+        patch_stock_1414_to_bulk_3072_v3(bad)
+        raise AssertionError("Expected RuntimeError for invalid CRC blob")
+    except RuntimeError as exc:
+        assert "Refusing to patch 1414" in str(exc)
+
+
+def test_multikonnect_heterogeneous_rgbd_depth_ps3eye_fusion_and_outlier_rejection() -> None:
+    """1x Kinect RGB-D + 1x Kinect Depth-Only + 3x PS3 Eye RGB-Only with a severe +180px limb swap!"""
+    rng = np.random.default_rng(42)
+    gt = _make_sample_coco17_world(shift_x=0.1, shift_z=2.1)
+    center = np.array([0.0, 0.1, 2.0])
+
+    nodes = [
+        CallbackCameraNode("kinect_front", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.identity_kononect_world()),
+        CallbackCameraNode("kinect_side_d", CameraModality.DEPTH, CameraIntrinsics.kinect_depth_vga(), CameraExtrinsics.look_at((-1.6, 0.3, 1.6), center)),
+        CallbackCameraNode("ps3eye_left", CameraModality.RGB, CameraIntrinsics.ps3_eye_vga(True), CameraExtrinsics.look_at((-1.4, 0.4, 0.6), center)),
+        CallbackCameraNode("ps3eye_right", CameraModality.RGB, CameraIntrinsics.ps3_eye_vga(True), CameraExtrinsics.look_at((1.5, 0.3, 0.7), center)),
+        CallbackCameraNode("ps3eye_rear", CameraModality.RGB, CameraIntrinsics.ps3_eye_qvga(True), CameraExtrinsics.look_at((0.8, 0.5, 3.8), center)),
+    ]
+
+    obs_map = {}
+    poses_2d = {}
+    for n in nodes:
+        dep = _make_depth_map_for_joints(gt, n.intrinsics, n.extrinsics, noise_m=0.008, rng=rng) if n.modality != CameraModality.RGB else None
+        rgb = np.zeros((n.intrinsics.height, n.intrinsics.width, 3), dtype=np.uint8) if n.modality != CameraModality.DEPTH else None
+        obs = n.push(rgb_bgr=rgb, depth_m=dep, timestamp=10.0, depth_is_kinect_ir=False)
+        obs_map[n.cam_id] = obs
+        if n.modality != CameraModality.DEPTH:
+            uv, _ = n.extrinsics.project_world(gt, n.intrinsics)
+            noisy = uv + rng.normal(0.0, 1.2, size=uv.shape)
+            kpts = np.concatenate([noisy, np.full((17, 1), 0.92)], axis=1).astype(np.float32)
+            # Inject SEVERE occlusion / limb-swap corruption (+180 px!) into front Kinect's right wrist (joint 10)
+            if n.cam_id == "kinect_front":
+                kpts[10, 0] += 180.0
+                kpts[10, 1] -= 95.0
+            poses_2d[n.cam_id] = kpts
+
+    solver = MultikonnectSolver3D()
+    sol = solver.fuse(obs_map, poses_2d)
+    assert bool(np.all(sol.valid_mask))
+    err_mm = np.linalg.norm(sol.joints_world - gt, axis=1) * 1000.0
+    assert float(np.mean(err_mm)) < 10.0, f"Mean 3D error too high: {np.mean(err_mm):.2f} mm"
+    # Even the severely +180 px corrupted right wrist (joint 10) MUST be recovered accurately via Huber IRLS!
+    assert float(err_mm[10]) < 15.0, f"Corrupted joint 10 not rejected by Huber IRLS: {err_mm[10]:.2f} mm"
+    # Depth-only secondary Kinect must have incremented depth anchor support
+    assert int(np.sum(sol.n_depth_used >= 2)) >= 10
+
+
+def test_multikonnect_rgb_only_ps3eye_triangulation_no_kinect() -> None:
+    """Pure 3x PlayStation 3 Eye RGB-Only rig (ZERO Kinects!) triangulates exact metric 3D skeleton."""
+    gt = _make_sample_coco17_world(shift_x=-0.15, shift_z=2.0)
+    center = np.array([0.0, 0.0, 2.0])
+    nodes = [
+        CallbackCameraNode("ps3_0", CameraModality.RGB, CameraIntrinsics.ps3_eye_vga(True), CameraExtrinsics.look_at((-1.5, 0.4, 0.4), center)),
+        CallbackCameraNode("ps3_1", CameraModality.RGB, CameraIntrinsics.ps3_eye_vga(True), CameraExtrinsics.look_at((1.5, 0.4, 0.4), center)),
+        CallbackCameraNode("ps3_2", CameraModality.RGB, CameraIntrinsics.ps3_eye_qvga(True), CameraExtrinsics.look_at((0.0, 0.7, 3.8), center)),
+    ]
+    obs_map = {}
+    poses_2d = {}
+    for n in nodes:
+        obs_map[n.cam_id] = n.push(rgb_bgr=np.zeros((n.intrinsics.height, n.intrinsics.width, 3), dtype=np.uint8), timestamp=1.0)
+        uv, _ = n.extrinsics.project_world(gt, n.intrinsics)
+        poses_2d[n.cam_id] = np.concatenate([uv, np.full((17, 1), 0.95)], axis=1).astype(np.float32)
+
+    sol = MultikonnectSolver3D().fuse(obs_map, poses_2d)
+    assert bool(np.all(sol.valid_mask))
+    assert int(np.sum(sol.n_depth_used)) == 0
+    max_err_mm = float(np.max(np.linalg.norm(sol.joints_world - gt, axis=1)) * 1000.0)
+    assert max_err_mm < 2.5, f"Pure RGB-Only PS3 Eye max error too high: {max_err_mm:.2f} mm"
+
+
+def test_multikonnect_calibration_bundle_adjustment_and_persistence(tmp_path: Path) -> None:
+    """Verify solvePnPRansac + global LM bundle adjustment + Essential-matrix RGB calibration + JSON persistence."""
+    rng = np.random.default_rng(7)
+    # 50 3D world points across a 2m x 2m x 2m capture volume
+    pts_w = np.column_stack(
+        [
+            rng.uniform(-0.9, 0.9, size=50),
+            rng.uniform(-0.7, 0.9, size=50),
+            rng.uniform(1.3, 3.1, size=50),
+        ]
+    )
+    center = np.array([0.0, 0.1, 2.2])
+    gt_ext = {
+        "kinect0": CameraExtrinsics.identity_kononect_world(),
+        "ps3eye0": CameraExtrinsics.look_at((-1.4, 0.5, 0.8), center),
+        "ps3eye1": CameraExtrinsics.look_at((1.3, 0.4, 0.9), center),
+    }
+    intr = {
+        "kinect0": CameraIntrinsics.kinect_rgb_vga(),
+        "ps3eye0": CameraIntrinsics.ps3_eye_vga(True),
+        "ps3eye1": CameraIntrinsics.ps3_eye_qvga(True),
+    }
+    mods = {"kinect0": CameraModality.RGBD, "ps3eye0": CameraModality.RGB, "ps3eye1": CameraModality.RGB}
+
+    obs_2d = {}
+    idxs = np.arange(50, dtype=np.int32)
+    for cid in gt_ext:
+        uv, _ = gt_ext[cid].project_world(pts_w, intr[cid])
+        noisy = uv + rng.normal(0.0, 0.4, size=uv.shape)
+        # Add 2 strong outlier detections in secondary cameras to test RANSAC + Huber robustness
+        if cid != "kinect0":
+            noisy[3] += np.array([95.0, -70.0])
+            noisy[17] += np.array([-80.0, 65.0])
+        obs_2d[cid] = (idxs, noisy)
+
+    cal = calibrate_rig_from_world_anchors(
+        world_points=pts_w,
+        observations_2d=obs_2d,
+        intrinsics=intr,
+        modalities=mods,
+        reference_cam_id="kinect0",
+        scale_source="kinect_metric_depth",
+    )
+    for cid in ("ps3eye0", "ps3eye1"):
+        c_gt = gt_ext[cid].camera_center_world()
+        c_est = cal.cameras[cid].extrinsics.camera_center_world()
+        pos_err_mm = float(np.linalg.norm(c_gt - c_est) * 1000.0)
+        assert pos_err_mm < 15.0, f"{cid} calibrated center error too high: {pos_err_mm:.2f} mm"
+
+    # Verify save/load JSON roundtrip
+    cal_path = tmp_path / "multikonnect_rig.json"
+    cal.save(cal_path)
+    loaded = RigCalibration.load(cal_path)
+    assert set(loaded.cameras.keys()) == {"kinect0", "ps3eye0", "ps3eye1"}
+    assert np.allclose(
+        loaded.cameras["ps3eye0"].extrinsics.t_world_to_cam,
+        cal.cameras["ps3eye0"].extrinsics.t_world_to_cam,
+    )
+
+    # Verify Essential-matrix RGB-only pair calibration (zero Kinects!)
+    uv_a, _ = gt_ext["kinect0"].project_world(pts_w, intr["kinect0"])
+    uv_b, _ = gt_ext["ps3eye0"].project_world(pts_w, intr["ps3eye0"])
+    baseline = float(np.linalg.norm(gt_ext["ps3eye0"].camera_center_world() - gt_ext["kinect0"].camera_center_world()))
+    _, ext_b, inliers = calibrate_rgb_pair_essential(uv_a, uv_b, intr["kinect0"], intr["ps3eye0"], baseline_m=baseline)
+    assert int(np.sum(inliers)) >= 40
+    assert float(np.linalg.norm(ext_b.camera_center_world() - gt_ext["ps3eye0"].camera_center_world())) < 0.03
+
+
+def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
+    """End-to-end MultikonnectRig + MultikonnectTracker 120 Hz rollout + bright LED wand detector."""
+    # 1. Verify bright LED detector
+    img = np.zeros((480, 640, 3), dtype=np.uint8)
+    import cv2
+
+    cv2.circle(img, (213, 147), 6, (255, 255, 255), -1)
+    hit = detect_bright_led_blob(img)
+    assert hit is not None
+    assert abs(hit[0] - 213.0) < 1.0 and abs(hit[1] - 147.0) < 1.0
+
+    # 2. End-to-end MultikonnectTracker moving across 8 frames
+    center = np.array([0.0, 0.0, 2.0])
+    n0 = CallbackCameraNode("kinect0", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.identity_kononect_world())
+    n1 = CallbackCameraNode("ps3eye0", CameraModality.RGB, CameraIntrinsics.ps3_eye_vga(True), CameraExtrinsics.look_at((1.4, 0.3, 0.8), center))
+    rig = MultikonnectRig([n0, n1])
+
+    gt_now = [_make_sample_coco17_world(0.0, 2.0)]
+
+    def fake_pose(obs, _pred):
+        uv, _ = obs.extrinsics.project_world(gt_now[0], obs.intrinsics)
+        return np.concatenate([uv, np.full((17, 1), 0.94)], axis=1).astype(np.float32)
+
+    tracker = MultikonnectTracker(rig, pose_fn=fake_pose)
+    skel = None
+    for k in range(8):
+        ts = 100.0 + k * (1.0 / 60.0)
+        gt_now[0] = _make_sample_coco17_world(shift_x=0.02 * k, shift_z=2.0)
+        dep = _make_depth_map_for_joints(gt_now[0], n0.intrinsics, n0.extrinsics)
+        n0.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), depth_m=dep, timestamp=ts, depth_is_kinect_ir=False)
+        n1.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), timestamp=ts, depth_is_kinect_ir=False)
+        skel = tracker.step()
+
+    assert skel is not None and skel.active
+    assert skel.joints_3d.shape == (20, 3)
+    err_mm = float(np.mean(np.linalg.norm(skel.joints_3d[:17] - gt_now[0], axis=1)) * 1000.0)
+    assert err_mm < 20.0, f"End-to-end MultikonnectTracker error too high: {err_mm:.2f} mm"
+    roll = tracker.predict(100.0 + 7 * (1.0 / 60.0) + 0.008)
+    assert roll.active and roll.joints_3d.shape == (20, 3)
+    assert kononect.__version__ == "3.0.0"

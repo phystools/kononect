@@ -1,32 +1,30 @@
 ```text
  _______________________
 |  _  __ ___  _  _  ___ |
-| | |/ // _ \| \| |/ _ \|   K O N O N E C T   v 2 . 0
-| | ' <| (_) | .` | (_) |   Hardware-Roofline 129 Hz Kinect 1473 SDK
-| |_|\_\\___/|_|\_|\___/|   & Multi-Vendor Modern GPU 3D Mocap Engine
+| | |/ // _ \| \| |/ _ \|   K O N O N E C T   v 3 . 0   +   M U L T I K O N N E C T
+| | ' <| (_) | .` | (_) |   129 Hz Modded Kinect 1414/1473 · Multi-Cam & PS3 Eye
+| |_|\_\\___/|_|\_|\___/|   & Auto-Detected Multi-Vendor GPU 3D Mocap Engine
 |_______________________|   CUDA/TRT · ROCm/HIP · DirectML · OpenVINO · CoreML
 ```
 
-# Kononect
+# Kononect + Multikonnect v3.0
 
-**Hardware-Roofline Modded Xbox 360 Kinect 1473 Capture (`129.2 Hz` Full-VGA / `325.5 Hz` ROI) & Generalizable Auto-Detected Multi-Vendor GPU 3D Human Pose SDK**
+**Hardware-Roofline Modded Xbox 360 Kinect `1414` & `1473` Capture (`129.2 Hz` Full-VGA / `325.5 Hz` ROI), Multikonnect Multi-Kinect + PlayStation 3 Eye (`241+ Hz` Live Fusion), & Auto-Detected Multi-Vendor GPU 3D Human Pose SDK**
 
 [![Docs: Starlight](https://img.shields.io/badge/Docs-phystools.github.io%2Fkononect-4f46e5.svg)](https://phystools.github.io/kononect/)
-[![Release: v2.0.0](https://img.shields.io/badge/Release-v2.0.0-6366f1.svg)](https://github.com/phystools/kononect/releases)
-[![Backends: CUDA | TensorRT | ROCm | DirectML | OpenVINO | CoreML](https://img.shields.io/badge/Backends-CUDA%20%7C%20TRT%20%7C%20ROCm%20%7C%20DML%20%7C%20OpenVINO%20%7C%20CoreML-10b981.svg)](#multi-vendor-modern-gpu-architecture-matrix)
-[![Hardware: 129.2 Hz Full-VGA | 325.5 Hz ROI](https://img.shields.io/badge/Kinect%201473-129.2%20Hz%20Full--VGA%20%7C%20325.5%20Hz%20ROI-0ea5e9.svg)](#kinect-1473-hardware-silicon-profiles)
+[![Release: v3.0.0](https://img.shields.io/badge/Release-v3.0.0-6366f1.svg)](https://github.com/phystools/kononect/releases)
+[![Multikonnect: Multi-Kinect + PS3 Eye](https://img.shields.io/badge/Multikonnect-RGB--D%20%7C%20Depth%20%7C%20PS3%20Eye%20187Hz-ec4899.svg)](docs/MULTIKONNECT_GUIDE.md)
+[![Hardware: Kinect 1414 + 1473](https://img.shields.io/badge/Kinect%201414%20%2B%201473-129.2%20Hz%20Full--VGA%20%7C%20325.5%20Hz%20ROI-0ea5e9.svg)](#kinect-1473-hardware-silicon-profiles)
 [![Amethyst Plugin: kononectplugin](https://img.shields.io/badge/Amethyst%20VR-phystools%2Fkononectplugin-8b5cf6.svg)](https://github.com/phystools/kononectplugin)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 
-**Kononect** is a generalizable Python SDK, brick-proof firmware mod, and multi-vendor GPU 3D full-body tracking runtime engineered from first principles around silicon hardware rooflines — in the same systems-engineering tradition as [**`phystools/Chrono`**](https://github.com/phystools/Chrono). It pushes the 2010 PrimeSense `PS1080A6` Xbox 360 Kinect (`Model 1473`) to **2.15×–5.4× stock frame rates** via Zero-Wait USB 2.0 BULK (`bulk_3072_v3`), decoupled `588–600 MHz` PLL clocking, bit-exact dual hardware lossless compression (`Bayer8Z` + `Depth16Z`), and live `17 ms` dynamic hardware ROI — while its camera-agnostic `BodyTracker` SDK auto-detects and optimizes across **NVIDIA TensorRT / CUDA Graphs (`sm_75..sm_120+`)**, **AMD Chrono-ROCm Wave32 HIP Graphs (`gfx103x..gfx120x`)**, **Windows DirectML (with automatic heterogeneous dual-GPU iGPU offload)**, **Intel Arc / Core Ultra OpenVINO**, **Apple Silicon CoreML**, and **zero-spin CPU SIMD**.
+**Kononect** is a generalizable Python SDK, brick-proof firmware mod, and multi-vendor GPU 3D full-body tracking runtime engineered from first principles around silicon hardware rooflines — in the same systems-engineering tradition as [**`phystools/Chrono`**](https://github.com/phystools/Chrono). It supports **both Xbox 360 Kinect Model `1414` (`PS1080` + `MT9M112`) and Model `1473` (`PS1080A6` + `MT9M114`)** via Zero-Wait USB 2.0 BULK (`bulk_3072_v3`), decoupled `588–600 MHz` PLL clocking, bit-exact dual hardware lossless compression (`Bayer8Z` + `Depth16Z`), and live `17 ms` dynamic hardware ROI — and with **Multikonnect v3.0**, fuses arbitrary mixtures of **`RGB-D`**, **`Depth-Only`**, and **`RGB-Only`** cameras (including native WinUSB **PlayStation 3 Eyes up to `187.4 FPS`**!) across **NVIDIA TensorRT / CUDA Graphs**, **AMD Chrono-ROCm Wave32 HIP Graphs**, **Windows DirectML (with automatic secondary iGPU offload)**, **Intel OpenVINO**, **Apple CoreML**, and **zero-spin CPU SIMD**.
 
-> **Headline Verified Results (v2.0.0 — Primary-Source Live Hardware & 8,765-Frame Strict-Blind Benchmarks):**
-> - **`129.21 Hz` simultaneous full `640×480` RGB + 3D Depth (`worldrecord`, `600 MHz` PLL = `2.50×` stock):** **`72.52 FPS` full-VGA `Bayer8Z`** (`-24%` wire payload, `r2r=1.03` bit-exact) + **`56.69 FPS` full-VGA lossless `Depth16Z`** (`lost = 0`, `-76%` wire payload).
-> - **`126.93 Hz` everyday full-VGA (`extreme`, `588 MHz` PLL):** **`71.23 FPS` RGB8Z + `55.70 FPS` Depth16Z** (`84.6%` peak IR validity, `lost = 0` depth); **`121.40 Hz` literal zero-loss** (`max`, `588 MHz / rdiv=15`, `0` RGB drops & `0` Depth drops).
-> - **Live `17 ms` Zero-Blind-Spot Dynamic Depth ROI (`--dynamic-roi`):** Keeps full `640×480` RGB8Z (`71.1 FPS`) active on every frame while dynamically tightening hardware Depth ROI (`480 → 360 → 280 → 200` rows) in **`17.2 ms`** with zero USB reopen -> **`141–184+ Hz` combined** (`85.3–89.9%` valid depth), snapping back to `480` rows immediately when limbs approach the boundary. Cropped fixed profiles reach **`285.2 Hz`** (`turbo260`) and **`325.5 Hz`** (`turbo300`).
-> - **`8.01×` faster GPU pose inference (`Chrono-ROCm` Native Wave32 HIP Graph vs. DirectML on RX 6800S `gfx1032`):** `ViTPose++-Small` runs in **`3.50 ms` (`285.7 Hz`, `p95 = 3.73 ms`)** vs. `28.03 ms` (`35.7 Hz`) on DirectML; `ViTPose++-Base` runs in **`7.98 ms` (`125.4 Hz`)** vs. `12.82 ms` (`78.0 Hz`); `Bayer8Z` Numba `nogil` decoder runs in **`1.07 ms` (`932.7 FPS`)**.
-> - **Ultra-Low VR Gaming Overhead (`120.00 Hz` lock-free Amethyst SHM):** **`3.30%` CPU standby / `4.94%` active**, **`584 MB` RAM**, **`0%` standby / `~9.5%` idle / `~20%` active dGPU**, with **`0%` dGPU contention** for async `YOLO11-Seg` automatically offloaded to the detected secondary iGPU.
-> - **Mocap-Grade Strict-Blind Accuracy (`8,765` real Kinect frames, `KinectST-OccNet v7` + Two-Stage Top-3 Hungarian):** **`0.37 mm` quiet 3D jitter**, **`5.48–5.93 px` strict-blind mean reprojection**, **`-98.7%` L/R limb collapses** (`473 → 6`), **`-89.5%` to `-90.5%` background Z-spikes** (`191 → 18–20`), and **`-74.1%` severe body jumps**.
+> **Headline Verified Results (v3.0.0 — Primary-Source Live Hardware & 8,765-Frame Strict-Blind Benchmarks):**
+> - **Xbox 360 Kinect Model `1414` + `1473` Dual Firmware Support:** Verified 69-word brick-proof Bank B `bulk_3072_v3` patch for **Model `1473` (`0xC155 → 0x34A6`)** AND **Model `1414` (`0xF899 → 0x7F80`, `PS1080 0x00202020`, `62,526` words)** with automatic live `MT9M112` (`0x148C`) vs `MT9M114` (`0x2481`) RGB CMOS detection!
+> - **Multikonnect Live Hardware Multi-Camera (`RGB-D` + `Depth-Only` + `RGB-Only` / PS3 Eye):** Native zero-driver WinUSB `OV534`/`OV7720` RAW8 Bayer PS3 Eye capture verified live at **`70.4 FPS` VGA** and **`187.4 FPS` QVGA** — and **`241.4 Hz` simultaneous Multikonnect** (`60.9 FPS` Full-VGA Kinect Bayer8Z + `55.6 FPS` Full-VGA Depth16Z + `124.9 FPS` PS3 Eye, **`3.94 ms` max skew**, `0` depth drops) on a **single shared USB hub**! Huber IRLS rejects `+180 px` single-view limb swaps cleanly (`< 15 mm` 3D error).
+> - **`129.21 Hz` simultaneous full `640×480` RGB + 3D Depth (`worldrecord`, `600 MHz` PLL = `2.50×` stock):** **`72.52 FPS` full-VGA `Bayer8Z`** (`-24%` wire payload) + **`56.69 FPS` full-VGA lossless `Depth16Z`** (`lost = 0`, `-76%` wire payload); **`126.93 Hz`** (`extreme`, `588 MHz`); **`121.40 Hz`** literal `0`-drop (`max`); **`127–184+ Hz`** live `17 ms` Dynamic Depth ROI (`--dynamic-roi`); **`325.5 Hz`** cropped (`turbo300`).
+> - **`8.01×` faster GPU pose inference (`Chrono-ROCm` Native Wave32 HIP Graph vs. DirectML on RX 6800S `gfx1032`):** `ViTPose++-Small` runs in **`3.50 ms` (`285.7 Hz`, `p95 = 3.73 ms`)** vs. `28.03 ms` (`35.7 Hz`) on DirectML; **`4.94%` active CPU**, **`0%` dGPU contention** for iGPU-offloaded `YOLO11-Seg`, **`0.37 mm` quiet 3D jitter**, **`-98.7%` L/R collapses**.
 
 ---
 
@@ -103,10 +101,30 @@ with kononect.BodyTracker(quality="balanced", gpu="auto") as tracker:
     print(skel.joints_3d.shape, skel.torso_z, skel.states[:5])
 ```
 
-### 3. Built-In Hardware & GPU Roofline Benchmark CLI
+### 3. Multikonnect v3.0 — Multi-Kinect (`1414` + `1473`) & PlayStation 3 Eye (`RGB-D` + `Depth-Only` + `RGB-Only`)
+```python
+import kononect
+
+nodes = [
+    kononect.KinectNode("kinect0", device_index=0, modality="rgbd", profile="ultra"),
+    kononect.PS3EyeNode("ps3eye0", device_index=0, width=320, height=240, fps=125),
+    kononect.PS3EyeNode("ps3eye1", device_index=1, width=320, height=240, fps=125),
+]
+rig = kononect.MultikonnectRig(nodes, calibration="multikonnect_rig.json")
+
+with rig, kononect.MultikonnectTracker(rig, quality="balanced", gpu="auto") as tracker:
+    amethyst = kononect.AmethystBridge()
+    while True:
+        skel = tracker.step()  # Huber IRLS 360° occlusion-proof 3D skeleton!
+        if skel.active:
+            amethyst.publish(skel)
+```
+
+### 4. Built-In Hardware & GPU Roofline Benchmark CLI
 ```bash
 kononect-bench --iters 80                # Benchmark auto-detected GPU + Bayer8Z codec
-kononect-bench --live-kinect --profile extreme   # Include live Kinect 1473 silicon Hz test
+kononect-bench --live-kinect --profile extreme   # Include live Kinect silicon Hz test
+kononect-multikonnect --list             # Discover all connected Kinects (1414/1473) & PS3 Eyes
 ```
 
 ---
@@ -149,14 +167,17 @@ kononect-track --multi-skeleton --max-people 3
 
 ---
 
-## Firmware Safety, Rollback & Unsupported Models (`1414` / `1517`)
+## Firmware Safety, Rollback & Supported Models (`1414` + `1473`, Grabber for `1517`)
+
+Both **Xbox 360 Kinect Model `1414`** (`PS1080 0x00202020`, `0xF899 → 0x7F80`, `MT9M112`) and **Model `1473`** (`PS1080A6 0x00212020`, `0xC155 → 0x34A6`, `MT9M114`) are natively supported!
 
 ```powershell
-# Safe Bank B upgrade (mandatory 1 MiB full SPI flash backup saved to firmware_backups/ first!)
+# Safe Bank B upgrade (auto-detects 1414 vs 1473; mandatory 1 MiB backup saved first!)
 kononect-flash --install
 
 # Roll back to your device's pristine stock Bank B ISO firmware at any time:
-kononect-flash --restore firmware_backups\kinect_1473_stock_bankB_crcC155_*.bin
+kononect-flash --restore firmware_backups\kinect_1414_stock_bankB_crcF899_*.bin
+# (or kinect_1473_stock_bankB_crcC155_*.bin for Model 1473)
 ```
 
 > **Zero Copyrighted Binaries & Brick-Proof Design:** Kononect never redistributes Microsoft firmware. `kononect-flash` reads your own Kinect's Bank B (`CRC 0xC155`), writes a full 1 MiB local backup, applies our deterministic 69-word patch (`CRC 0x34A6`), verifies `FILE_TABLE` checksums, and leaves Factory Bank A (`0x010000`), bootloader, and unit-specific `REF_IMAGE` calibration 100% untouched.

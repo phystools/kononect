@@ -1,4 +1,4 @@
-"""Safe PS1080 flash management tool for Xbox 360 Kinect Model 1473 (FW 5.1.4).
+"""Safe PS1080 flash management tool for Xbox 360 Kinect Model 1414 & 1473 (FW 5.1.4).
 
 Hard safety guard: refuses to modify/delete critical bootloader/recovery partitions
 (FILE_TABLE=0, SCRATCH=1, BOOT_SECTOR=2, BOOT_MANAGER=3, CODE_DOWNLOADER=4, MONITOR=5).
@@ -20,14 +20,24 @@ PROTECTED_TYPES = {0, 1, 2, 3, 4, 5}
 CAMERA_PIDS = (0x02AE, 0x02BF)
 
 
-def open_client() -> tuple[object, PS1080Client]:
-    dev = None
+def list_ps1080_usb_devices() -> list[object]:
+    """Return all connected Microsoft Kinect camera USB devices in deterministic (bus, address) order."""
+    found: list[object] = []
     for pid in CAMERA_PIDS:
-        dev = libusb_package.find(idVendor=VID_MICROSOFT, idProduct=pid)
-        if dev is not None:
-            break
-    if dev is None:
+        devs = libusb_package.find(find_all=True, idVendor=VID_MICROSOFT, idProduct=pid)
+        if devs is not None:
+            found.extend(devs)
+    found.sort(key=lambda d: (getattr(d, "bus", 0) or 0, getattr(d, "address", 0) or 0))
+    return found
+
+
+def open_client(device_index: int = 0) -> tuple[object, PS1080Client]:
+    devs = list_ps1080_usb_devices()
+    if not devs:
         raise RuntimeError("Kinect camera (045e:02ae/02bf) not found")
+    if device_index < 0 or device_index >= len(devs):
+        raise RuntimeError(f"Requested Kinect --device-index {device_index}, but only {len(devs)} found")
+    dev = devs[device_index]
     try:
         dev.set_configuration()
     except Exception:

@@ -1,4 +1,4 @@
-"""High-Speed Modded Kinect 1473 Camera SDK (`kononect.camera`)."""
+"""High-Speed Modded Kinect 1414 / 1473 Camera SDK (`kononect.camera`)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from bench_stream import list_kinect_devices  # noqa: E402
 from kinect_turbo_capture import (  # noqa: E402
     FramePacket,
     KinectTurboCapture,
@@ -86,6 +87,12 @@ class KinectCamera:
         range_mode: RangeMode = "near",
         dynamic_roi: bool = False,
         flip_depth_x: bool = True,
+        device_index: int = 0,
+        bus: int | None = None,
+        address: int | None = None,
+        serial: str | None = None,
+        stream_rgb: bool = True,
+        stream_depth: bool = True,
     ) -> None:
         hp = HARDWARE_PROFILES[profile] if isinstance(profile, str) else profile
         self.profile = hp
@@ -105,7 +112,23 @@ class KinectCamera:
             depth_height=hp.depth_height,
             range_mode=range_mode,
             flip_depth_x=flip_depth_x,
+            device_index=device_index,
+            bus=bus,
+            address=address,
+            serial=serial,
+            stream_rgb=stream_rgb,
+            stream_depth=stream_depth,
         )
+
+    @property
+    def kinect_model(self) -> str:
+        """Detected Kinect model (`'1414'`, `'1473'`, or `'unknown'` before `start()`)."""
+        return self._cap.kinect_model
+
+    @property
+    def rgb_sensor(self) -> str:
+        """Detected RGB CMOS sensor (`'MT9M114'` on 1473, `'MT9M112'` on 1414)."""
+        return self._cap.rgb_sensor
 
     def start(self) -> None:
         self._cap.start()
@@ -159,4 +182,5 @@ __all__ = [
     "KinectCamera",
     "decode_bayer8z",
     "decode_depth16z_lut",
+    "list_kinect_devices",
 ]

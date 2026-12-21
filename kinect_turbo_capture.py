@@ -1,19 +1,9 @@
-"""Threaded Zero-Wait USB 2.0 Bulk RGB-D + Optical Near Mode + Lossless Depth16Z capture driver for modded Xbox 360 Kinect 1473.
+"""Threaded Zero-Wait USB 2.0 Bulk RGB-D + Optical Near Mode + Lossless Depth16Z/Bayer8Z capture driver for modded Xbox 360 Kinect 1414 & 1473.
 
-Requires our permanently flashed Bank B `bulk_3072_v3` firmware (CRC=0x34A6, exact 2x4 KB non-aliasing EP1/EP2 DMA rings) + DEBUG_PARAMS (id=31).
-Streams simultaneous 640x480 RGB (~61-62 FPS via MT9M114 VBlank overclock 0x300A=500) +
-640x480 Hardware Lossless Compressed 11-bit Depth (~57.2 FPS via PS1080 0x0012=1 Depth16Z + MT9M001 Reg 0x05=0 + CPU_DIV=5/IR_DIV=6)
-= ~118-119 Hz combined real full-VGA hardware frames/sec with ZERO packet loss!
-
-Optional High-Hz ROI Profiles (up to 260-308+ Hz combined!):
-  - `roi120`   : 640x480 RGB (~61 FPS) + 640x200 Depth (~119-123 FPS, ~89% valid)
-  - `turbo260` : 640x180 RGB (~119-128 FPS) + 640x160 Depth (~142 FPS, ~74% valid) = ~260 Hz full-640px-wide!
-  - `turbo300` : 320x180 RGB (~163 FPS @ rdiv=13) + 640x160 Depth (~146 FPS, ~70% valid) = ~308.5 Hz combined!
-
-Live hot-switchable Optical Near Mode (MT9M001 Reg 0x02 column shift + exposure/gain control):
-  - normal     : ColStart=20 (dCol= 0, d_shift=   0) -> ~0.75 m - 4.5 m
-  - near       : ColStart=52 (dCol=+32, d_shift=+128) -> ~0.40 m - 3.5 m (default!)
-  - ultra_near : ColStart=68 (dCol=+48, d_shift=+192) -> ~0.32 m - 1.8 m
+Requires Kononect Bank B `bulk_3072_v3` firmware (1473 CRC=0x34A6 or 1414 CRC=0x7F80) + DEBUG_PARAMS (type=16).
+Auto-detects connected Kinect revision (PS1080 1414 w/ Aptina MT9M112 ID=0x148C vs PS1080A6 1473 w/ MT9M114 ID=0x2481)
+and supports multi-Kinect USB device selection (`device_index`, `bus`, `address`, `serial`) plus independent
+`stream_rgb` / `stream_depth` switches for v3.0 heterogeneous multi-camera rigs (`RGB-D`, `Depth-Only`, `RGB-Only`).
 """
 
 from __future__ import annotations
@@ -37,6 +27,7 @@ from bench_stream import (
     TRANSFER_CB,
     KinectIsoBench,
     Timeval,
+    list_kinect_devices,
 )
 from overclock_ir_bench import read_ahb, write_ahb, write_mt9m001
 
@@ -342,6 +333,50 @@ def mt9m114_set_state(b: KinectIsoBench, next_state: int = 0x28, wait_s: float =
         time.sleep(0.01)
 
 
+def read_mt9m112(b: KinectIsoBench, reg8: int, page: int | None = None) -> int:
+    """Direct 8-bit register / 16-bit value I2C read from Model 1414 Aptina MT9M112 RGB CMOS (bus=1, slave=0x48, ID=0x148C)."""
+    if page is not None:
+        write_mt9m112(b, 0xF0, page)
+    err, rep = b.send_cmd(0x0B, struct.pack("<HHHH", 1, 0x48, 1, reg8 & 0xFF))
+    if err != 0 or len(rep) < 4:
+        return -1
+    hi, lo = struct.unpack_from("<HH", rep, 0)
+    return ((hi & 0xFF) << 8) | (lo & 0xFF)
+
+
+def write_mt9m112(b: KinectIsoBench, reg8: int, val16: int, page: int | None = None) -> int:
+    """Direct 8-bit register / 16-bit value I2C write to Model 1414 Aptina MT9M112 RGB CMOS (bus=1, slave=0x48)."""
+    if page is not None and (reg8 & 0xFF) != 0xF0:
+        b.send_cmd(0x0A, struct.pack("<HHHHH", 1, 0x48, 0xF0, (page >> 8) & 0xFF, page & 0xFF))
+    err, _ = b.send_cmd(
+        0x0A,
+        struct.pack("<HHHHH", 1, 0x48, reg8 & 0xFF, (val16 >> 8) & 0xFF, val16 & 0xFF),
+    )
+    return err
+
+
+def detect_rgb_cmos_sensor(b: KinectIsoBench) -> tuple[str, int]:
+    """Identify the onboard Kinect RGB CMOS sensor cleanly without corrupting MT9M112 registers.
+
+    Returns `("MT9M114", 0x2481)` for Model 1473, `("MT9M112", 0x148C)` for Model 1414, or `("UNKNOWN", -1)`.
+    """
+    try:
+        # 1. Check 16-bit addr 0x0000 read first (read-only I2C transaction) -> 0x2481 on MT9M114 (1473)
+        cid16 = read_mt9m114(b, 0x0000)
+        if cid16 == 0x2481:
+            return "MT9M114", cid16
+    except Exception:
+        pass
+    try:
+        # 2. Check 8-bit addr 0x00 read -> 0x148C on MT9M112 (1414)
+        cid8 = read_mt9m112(b, 0x00)
+        if cid8 == 0x148C:
+            return "MT9M112", cid8
+    except Exception:
+        pass
+    return "UNKNOWN", -1
+
+
 @dataclass
 class FramePacket:
     rgb_bgr: np.ndarray | None
@@ -381,6 +416,12 @@ class KinectTurboCapture:
         range_mode: RangeMode = "near",
         flip_depth_x: bool = True,
         bayer_code: int = cv2.COLOR_BAYER_GR2RGB,
+        device_index: int = 0,
+        bus: int | None = None,
+        address: int | None = None,
+        serial: str | None = None,
+        stream_rgb: bool = True,
+        stream_depth: bool = True,
     ) -> None:
         self.pll_mhz = pll_mhz
         self.cpu_div = cpu_div
@@ -391,13 +432,22 @@ class KinectTurboCapture:
         self.rgb_frame_lines = rgb_frame_lines
         self.rgb_width = 320 if int(rgb_width) <= 320 else 640
         self.rgb_height = max(160, min(480, int(rgb_height)))
-        self.rgb_compressed = bool(rgb_compressed) and (njit is not None) and (self.rgb_width == 640 and self.rgb_height == 480)
-        self.depth_compressed = depth_compressed and (njit is not None)
+        self.stream_rgb = bool(stream_rgb)
+        self.stream_depth = bool(stream_depth)
+        self.rgb_compressed = bool(rgb_compressed) and self.stream_rgb and (njit is not None) and (self.rgb_width == 640 and self.rgb_height == 480)
+        self.depth_compressed = bool(depth_compressed) and self.stream_depth and (njit is not None)
         self.depth_height = max(140, min(480, int(depth_height)))
         self._init_depth_height = self.depth_height
         self.range_mode: RangeMode = range_mode
         self.flip_depth_x = flip_depth_x
         self.bayer_code = bayer_code
+        self.device_index = int(device_index)
+        self.bus = bus
+        self.address = address
+        self.serial = serial
+        self.kinect_model: str = "unknown"
+        self.rgb_sensor: str = "UNKNOWN"
+        self.rgb_sensor_id: int = -1
 
         self._luts: dict[RangeMode, np.ndarray] = {
             m: build_disparity_to_meters_lut(int(cfg["d_shift"])) for m, cfg in RANGE_PRESETS.items()
@@ -505,13 +555,20 @@ class KinectTurboCapture:
             self._pending_depth_h = dh
 
     def start(self) -> None:
-        self._b = KinectIsoBench()
+        self._b = KinectIsoBench(
+            device_index=self.device_index,
+            bus=self.bus,
+            address=self.address,
+            serial=self.serial,
+        )
         b = self._b
+        ver_info = b.get_version()
+        self.kinect_model = str(ver_info.get("model", "unknown"))
         self._orig_pll = 0x00040013
         self._orig_cdiv = 4
         self._cur_n = read_ahb(b, 0x2A00141C) & 0xFFFF
         # If recovering from an ungraceful previous exit while still overclocked, safely ramp down to 240 MHz first
-        # so MT9M114 SET_STATE(0x28) and IR laser ignition ALWAYS happen at stock 24 MHz!
+        # so RGB CMOS phase lock and IR laser ignition ALWAYS happen at stock 24 MHz!
         if self._cur_n > 0x13:
             b.write_reg(0x0005, 0x0000)
             b.write_reg(0x0006, 0x0000)
@@ -524,29 +581,45 @@ class KinectTurboCapture:
             write_ahb(b, 0x2A001408, 5)
             write_ahb(b, 0x2A001400, 4)
 
-        # Start BOTH Depth & RGB at stock 240 MHz FIRST so IR laser ignites cleanly and MT9M114 SET_STATE locks at 24 MHz!
+        # Start requested Depth / RGB streams at stock 240 MHz FIRST so IR laser ignites cleanly and RGB CMOS locks at 24 MHz!
         b.write_reg(0x0005, 0x0000)
         b.write_reg(0x0006, 0x0000)
-        b.write_reg(0x0012, 0x0001 if self.depth_compressed else 0x0003)
-        b.write_reg(0x0013, 0x0001)  # 640x480 VGA
-        b.write_reg(0x0014, 0x001E)  # 30 Hz nominal
-        b.write_reg(0x0006, 0x0002)  # Depth ON
-        b.write_reg(0x000C, 0x0000)  # Bayer 8-bit wake FIRST (required after soft reset so MT9M114 phase locks!)
-        b.write_reg(0x000D, 0x0001)  # 640x480 VGA
-        b.write_reg(0x000E, 0x001E)  # 30 Hz nominal
-        b.write_reg(0x0005, 0x0001)  # RGB ON
+        if self.stream_depth:
+            b.write_reg(0x0012, 0x0001 if self.depth_compressed else 0x0003)
+            b.write_reg(0x0013, 0x0001)  # 640x480 VGA
+            b.write_reg(0x0014, 0x001E)  # 30 Hz nominal
+            b.write_reg(0x0006, 0x0002)  # Depth ON
+        if self.stream_rgb:
+            b.write_reg(0x000C, 0x0000)  # Bayer 8-bit wake FIRST (required after soft reset so RGB CMOS phase locks!)
+            b.write_reg(0x000D, 0x0001)  # 640x480 VGA
+            b.write_reg(0x000E, 0x001E)  # 30 Hz nominal
+            b.write_reg(0x0005, 0x0001)  # RGB ON
         time.sleep(0.14)
-        if self.rgb_compressed:
-            # Switch cleanly to PS1080 Hardware Lossless Bayer8Z (0x000C=1, -24% USB bandwidth -> 66-72.5 FPS full-VGA!)
-            b.write_reg(0x0005, 0x0000)
-            b.write_reg(0x000C, 0x0001)
-            b.write_reg(0x0005, 0x0001)
-            time.sleep(0.08)
 
-        # CRITICAL MT9M114 SILICON FIX (Prevents AE CIT > FLL Rolling-Shutter Permanent Blackout Latch!):
-        # Always commit cam_sensor_cfg_fll (0xC812) + matched Q8.8 min/max FPS (0xC88C/0xC88E) + 4x analog gain (0xC886)
-        # via SET_STATE(0x28) at stock 24 MHz BEFORE ramping PLL so the MT9M114 AE MCU NEVER sets 0x3012 >= 0x300A!
-        if self.rgb_height < 480 or self.rgb_width < 640 or self.rgb_frame_lines < 676:
+        # Auto-detect onboard RGB CMOS sensor: MT9M114 (Model 1473, ID 0x2481) vs MT9M112 (Model 1414, ID 0x148C)!
+        if self.stream_rgb:
+            self.rgb_sensor, self.rgb_sensor_id = detect_rgb_cmos_sensor(b)
+            if self.rgb_sensor == "UNKNOWN" and self.kinect_model == "1414":
+                self.rgb_sensor = "MT9M112"
+            elif self.rgb_sensor == "UNKNOWN" and self.kinect_model == "1473":
+                self.rgb_sensor = "MT9M114"
+            if self.rgb_sensor == "MT9M112" and (self.rgb_width < 640 or self.rgb_height < 480):
+                # MT9M112 (Model 1414) uses full 640x480 VGA streaming scaled by PS1080 PLL EXTCLK (no MT9M114 MCU ROI)
+                self.rgb_width = 640
+                self.rgb_height = 480
+            if self.rgb_compressed:
+                # Switch cleanly to PS1080 Hardware Lossless Bayer8Z (0x000C=1, -24% USB bandwidth!)
+                b.write_reg(0x0005, 0x0000)
+                b.write_reg(0x000C, 0x0001)
+                b.write_reg(0x0005, 0x0001)
+                time.sleep(0.08)
+
+        # CRITICAL MT9M114 SILICON FIX (Model 1473 ONLY — NEVER write MT9M114 MCU vars to Model 1414's MT9M112!):
+        # Always commit cam_sensor_cfg_fll (0xC812) + matched Q8.8 min/max FPS (0xC88C/0xC88E) + analog gain (0xC886)
+        # via SET_STATE(0x28) at stock 24 MHz BEFORE ramping PLL so MT9M114 AE MCU NEVER sets 0x3012 >= 0x300A!
+        if self.stream_rgb and self.rgb_sensor == "MT9M114" and (
+            self.rgb_height < 480 or self.rgb_width < 640 or self.rgb_frame_lines < 676
+        ):
             write_mt9m114(b, 0x098E, 0x0000)
             if self.rgb_height < 480 or self.rgb_width < 640:
                 write_mt9m114(b, 0xC834, 0x0331)  # Full-clock 2x2 Binning
@@ -569,7 +642,7 @@ class KinectTurboCapture:
                 fps_q88 = max(0x1E00, min(0x7800, int(round(fps_24_f * 256.0))))
             write_mt9m114(b, 0xC814, 1182)
             write_mt9m114(b, 0xC812, self.rgb_frame_lines)
-            write_mt9m114(b, 0xC886, 0x0580)  # 5.5x analog gain headroom -> shorter shutter, less fast-motion blur at 61-65 FPS!
+            write_mt9m114(b, 0xC886, 0x0580)  # 5.5x analog gain headroom -> shorter shutter, less fast-motion blur at 61-72 FPS!
             write_mt9m114(b, 0xC88C, fps_q88)
             write_mt9m114(b, 0xC88E, fps_q88)
             mt9m114_set_state(b, 0x28)
@@ -588,26 +661,27 @@ class KinectTurboCapture:
             for n in range(self._cur_n - 1, target_n - 1, -1):
                 self._set_pll(n)
 
-        # Program overclocked dividers + Near Mode MT9M001 (Reg 0x05=0 -> 57.25 FPS full VGA, or up to 146+ FPS ROI!) + MT9M114 VBlank trim!
+        # Program overclocked dividers + Near Mode MT9M001 (identical on BOTH Model 1414 & Model 1473!)
         write_ahb(b, 0x2A001400, self.cpu_div)
         write_ahb(b, 0x2A001404, self.rgb_div)
         write_ahb(b, 0x2A001408, self.ir_div)
-        write_mt9m001(b, 0x01, 36)  # Always ensure stock RowStart=36
-        write_mt9m001(b, 0x05, self.hblank)
-        write_mt9m001(b, 0x06, self.vblank)
-        if self.depth_height < 480:
-            time.sleep(0.06)  # Let PRIME_PROCESSOR lock 3 full-VGA frames at 504 MHz before shrinking ROI!
-            dep_h = self.depth_height
-            ir_h = dep_h * 2 + 16
-            write_mt9m001(b, 0x03, ir_h - 1)
-            write_ahb(b, 0x2A003804, (0x05FF << 16) | (ir_h + 11))
-            write_ahb(b, 0x2A003830, (dep_h << 16) | dep_h)
-            write_ahb(b, 0x2A0038B4, (dep_h - 1) << 16)
-            write_ahb(b, 0x2A0038B8, ((dep_h - 1) << 16) | 0x027F)
-            write_ahb(b, 0x2A0038C4, (ir_h + 11) << 16)
-            write_ahb(b, 0x2A0038E8, ((6 * dep_h) << 16) | 0x0032)
-            write_ahb(b, 0x2A003C20, ((8 * dep_h) << 16) | 0x0303)
-        self._apply_range_mode_hw(self.range_mode)
+        if self.stream_depth:
+            write_mt9m001(b, 0x01, 36)  # Always ensure stock RowStart=36
+            write_mt9m001(b, 0x05, self.hblank)
+            write_mt9m001(b, 0x06, self.vblank)
+            if self.depth_height < 480:
+                time.sleep(0.06)  # Let PRIME_PROCESSOR lock 3 full-VGA frames before shrinking ROI!
+                dep_h = self.depth_height
+                ir_h = dep_h * 2 + 16
+                write_mt9m001(b, 0x03, ir_h - 1)
+                write_ahb(b, 0x2A003804, (0x05FF << 16) | (ir_h + 11))
+                write_ahb(b, 0x2A003830, (dep_h << 16) | dep_h)
+                write_ahb(b, 0x2A0038B4, (dep_h - 1) << 16)
+                write_ahb(b, 0x2A0038B8, ((dep_h - 1) << 16) | 0x027F)
+                write_ahb(b, 0x2A0038C4, (ir_h + 11) << 16)
+                write_ahb(b, 0x2A0038E8, ((6 * dep_h) << 16) | 0x0032)
+                write_ahb(b, 0x2A003C20, ((8 * dep_h) << 16) | 0x0303)
+            self._apply_range_mode_hw(self.range_mode)
         # Note: MT9M114 0x300A/0x3012 are already locked inside MCU RAM via SET_STATE(0x28) above;
         # NEVER blindly overwrite 0x3012 after PLL ramp (or AE can push CIT >= FLL -> black frame latch!).
 
@@ -739,7 +813,12 @@ class KinectTurboCapture:
 
         cb_ref = TRANSFER_CB(on_transfer)
         xfers, bufs = [], []
-        for ep in (0x81, 0x82):
+        active_eps: list[int] = []
+        if self.stream_rgb:
+            active_eps.append(0x81)
+        if self.stream_depth:
+            active_eps.append(0x82)
+        for ep in active_eps:
             for _ in range(num_xfers_per_ep):
                 buf = (ctypes.c_ubyte * xfer_size)()
                 bufs.append(buf)
@@ -925,7 +1004,7 @@ class KinectTurboCapture:
                 write_ahb(b, 0x2A001404, 10)
                 write_ahb(b, 0x2A001408, 5)
                 write_ahb(b, 0x2A001400, self._orig_cdiv)
-                if self.rgb_height < 480 or self.rgb_width < 640:
+                if self.stream_rgb and self.rgb_sensor == "MT9M114" and (self.rgb_height < 480 or self.rgb_width < 640):
                     # Clean soft reboot so MT9M114 MCU RAM returns to pristine 640x480 factory state!
                     try:
                         b.send_cmd(0x06, struct.pack("<H", 4))

@@ -14,7 +14,7 @@ export default defineConfig({
     starlight({
       title: 'Kononect',
       description:
-        'Hardware-Roofline 129 Hz Modded Xbox 360 Kinect 1473 SDK & Auto-Detected Multi-Vendor GPU 3D Mocap Engine',
+        'Hardware-Roofline 129 Hz Modded Xbox 360 Kinect 1414/1473, Multikonnect Multi-Camera (PS3 Eye + Multi-Kinect), & Auto-Detected Multi-Vendor GPU 3D Mocap SDK',
       logo: {
         light: './src/assets/kononect-lockup-light.svg',
         dark: './src/assets/kononect-lockup-dark.svg',
@@ -66,10 +66,11 @@ export default defineConfig({
           label: 'Engineering Guides',
           collapsed: false,
           items: [
+            { label: 'Multikonnect (Multi-Kinect & PS3 Eye)', link: '/guides/multikonnect/' },
             { label: 'Advanced & Multi-GPU Guide', link: '/guides/advanced/' },
-            { label: 'Hardware & Firmware Map', link: '/hardware/firmware-map/' },
+            { label: 'Hardware & Firmware Map (1414 & 1473)', link: '/hardware/firmware-map/' },
             { label: 'Architecture Audit & Optimization', link: '/guides/architecture-audit/' },
-            { label: 'v3.0 Roadmap: Multi-Kinect & PS3 Eye', link: '/roadmap/multi-camera/' },
+            { label: 'v3.0 Status & v3.1+ Roadmap', link: '/roadmap/multi-camera/' },
           ],
         },
         {

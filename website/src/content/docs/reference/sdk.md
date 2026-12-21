@@ -1,6 +1,6 @@
 ---
 title: Python SDK & CLI Reference
-description: Complete API reference for phystools-kononect v2.0 Python classes, hardware profiles, stock SDK compatibility adapters, and CLI entry points.
+description: Complete API reference for phystools-kononect v3.0 Python classes, Multikonnect multi-camera & PS3 Eye APIs, hardware profiles, stock SDK compatibility adapters, and CLI entry points.
 ---
 
 ## Python Package (`import kononect`)
@@ -17,11 +17,12 @@ description: Complete API reference for phystools-kononect v2.0 Python classes, 
 
 ---
 
-### Modded Kinect 1473 Capture (`kononect.camera`)
+### Modded Kinect `1414` & `1473` Capture (`kononect.camera`)
 
 | Symbol | Signature / Methods | Description |
 |---|---|---|
-| `KinectCamera` | `(profile="extreme", range_mode="near", dynamic_roi=False, flip_depth_x=True)` | Context manager (`with KinectCamera() as cam:`) streaming Bulk RGB-D with automatic safe `240 MHz` PLL restore on exit. |
+| `KinectCamera` | `(profile="extreme", range_mode="near", dynamic_roi=False, flip_depth_x=True, device_index=0, bus=None, address=None, serial=None, stream_rgb=True, stream_depth=True)` | Context manager supporting both Model `1414` (`MT9M112`) and `1473` (`MT9M114`), multi-Kinect selection, independent RGB/Depth switches, and safe `240 MHz` PLL restore on exit. |
+| `list_kinect_devices` | `() -> list[dict]` | Enumerates all connected Kinects (`045E:02AE/02BF`) with deterministic `(bus, address, serial, device_index)`. |
 | `cam.stream` | `(wait_for="rgb", poll_s=0.001) -> Iterator[FramePacket]` | Yields fresh `FramePacket`s (`rgb_bgr`, `depth_m`, `depth_raw`, `rgb_fps`, `depth_fps`, `depth_roi_h`, `rgb_compressed`, `range_mode`, `dcol`). |
 | `cam.set_range_mode` | `(mode: "normal" \| "near" \| "ultra_near")` | Hot-switches hardware Optical Near Mode (`MT9M001 Reg 0x02`) live mid-stream. |
 | `cam.set_depth_roi_height` | `(dep_h: int)` | Queues a live **`17 ms`** top-anchored hardware Depth ROI switch (`200..480` rows) without restarting USB. |
@@ -51,13 +52,30 @@ description: Complete API reference for phystools-kononect v2.0 Python classes, 
 
 ---
 
+### Multikonnect Multi-Kinect & Multi-Camera Fusion (`kononect.multikonnect`)
+
+| Symbol | Signature / Methods | Description |
+|---|---|---|
+| `KinectNode` | `(cam_id, device_index=0, modality="rgbd"\|"depth"\|"rgb", profile="extreme", ...)` | Multi-device Kinect `1414`/`1473` node; `modality="depth"` disables EP1 RGB to save `> 60%` USB bandwidth. |
+| `PS3EyeNode` | `(cam_id, device_index=0, width=640\|320, height=480\|240, fps=60\|75\|125\|187, backend="auto"\|"libusb"\|"uvc")` | Native zero-driver WinUSB `OV534`/`OV7720` RAW8 Bayer capture (`70.4 FPS` VGA / `187.4 FPS` QVGA) + automatic OpenCV UVC/CL-Eye fallback. |
+| `UVCCameraNode` / `CallbackCameraNode` | `(cam_id, device_index=0, ...)` / `(cam_id, modality, intrinsics, ...)` | Standard USB webcam node or bring-your-own RGB-D/Depth/RGB frame provider. |
+| `MultikonnectRig` | `(nodes, calibration=None, max_skew_s=0.040)` | Lifecycle manager & exposure-midpoint soft synchronizer across heterogeneous cameras. |
+| `MultikonnectSolver3D` | `.fuse(observations, poses_2d, prior_joints_world=None) -> MultiViewJointSolution` | Robust Huber IRLS Plücker ray triangulation + metric depth anchors + `DEPTH_ONLY` 3D surface refinement & free-space check. |
+| `MultikonnectTracker` | `(rig, quality="auto", gpu="auto", ...)` -> `.step()` / `.predict()` | End-to-end multi-view GPU 3D tracker emitting 20-joint `Skeleton3DFrame` directly into Amethyst / VRChat OSC / UDP. |
+| `RigCalibration` | `.save(path)` / `.load(path)` / `calibrate_rig_from_world_anchors(...)` | Multi-camera `solvePnPRansac` + global Levenberg–Marquardt bundle adjustment + Essential-matrix RGB pair calibration. |
+| `discover_all_cameras` | `() -> dict` | Discovers all connected Kinects (`1414`/`1473`) and PlayStation 3 Eyes (`1415:2000`) in one call. |
+
+---
+
 ## CLI Entry Points
 
 Installed automatically via `pip install -e .`:
 
 | Command | Purpose | Common Flags |
 |---|---|---|
-| **`kononect-track`** | Live 120 Hz 3D tracker, viewer, or headless Amethyst daemon | `--amethyst`, `--quality auto\|balanced\|mocap\|eco`, `--hw-profile extreme\|worldrecord\|max\|ultra\|roi120\|turbo260\|turbo300\|safe`, `--dynamic-roi`, `--gpu auto\|chrono_rocm\|tensorrt\|cuda\|directml\|openvino\|coreml\|cpu`, `--multi-skeleton`, `--benchmark 10` |
+| **`kononect-track`** | Single-Kinect 120 Hz 3D tracker, viewer, or headless Amethyst daemon | `--amethyst`, `--quality auto\|balanced\|mocap\|eco`, `--hw-profile extreme\|worldrecord\|max\|ultra\|roi120\|turbo260\|turbo300\|safe`, `--dynamic-roi`, `--gpu auto`, `--multi-skeleton` |
+| **`kononect-multikonnect`** | **Multikonnect v3.0** heterogeneous multi-Kinect + PS3 Eye 120 Hz tracker | `--list`, `--cam kinect:0:rgbd:ultra`, `--cam kinect:1:depth`, `--cam ps3eye:0:320x240@125`, `--calibration multikonnect_rig.json`, `--amethyst`, `--osc host:port`, `--udp host:port` |
+| **`kononect-calibrate`** | Multi-camera extrinsic & metric-scale calibration (`multikonnect_rig.json`) | `--list`, `--cam ...`, `--mode wand\|checkerboard`, `--samples 60`, `--out multikonnect_rig.json` |
 | **`kononect-bench`** | Live GPU silicon & codec roofline benchmark | `--gpu auto`, `--iters 80`, `--live-kinect`, `--profile extreme` |
-| **`kononect-flash`** | Brick-proof Bank B `bulk_3072_v3` flasher & stock rollback | `--install`, `--restore <backup.bin>`, `--info` |
-| **`kononect-grab`** | 100% read-only Universal Firmware Grabber (`1414`/`1517`/other FW) | `--check-only`, `--model-label 1414`, `--out-dir firmware_dumps` |
+| **`kononect-flash`** | Brick-proof Bank B `bulk_3072_v3` flasher (`1414` + `1473`) & stock rollback | `--install`, `--restore <backup.bin>`, `--device-index 0` |
+| **`kononect-grab`** | 100% read-only Universal Firmware Grabber (`1517`/other FW) | `--check-only`, `--model-label 1517`, `--device-index 0`, `--out-dir firmware_dumps` |
