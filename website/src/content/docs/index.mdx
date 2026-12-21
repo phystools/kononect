@@ -1,0 +1,121 @@
+---
+title: Kononect
+description: Hardware-Roofline 129 Hz Modded Xbox 360 Kinect 1473 SDK & Auto-Detected Multi-Vendor GPU 3D Mocap Engine
+---
+
+<style>{`main .content-panel:first-of-type { display: none; }`}</style>
+
+import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<div class="kononect-hero-banner">
+  <img class="kononect-banner-logo kononect-fig-light" src="/kononect/assets/kononect-lockup-light.svg" alt="phystools | Kononect" />
+  <img class="kononect-banner-logo kononect-fig-dark" src="/kononect/assets/kononect-lockup-dark.svg" alt="phystools | Kononect" />
+  <p>
+    <strong>Hardware-roofline 129&nbsp;Hz modded Xbox 360 Kinect 1473 capture &amp; generalizable multi-vendor GPU 3D mocap SDK.</strong><br />
+    Decoupled <code>588–600&nbsp;MHz</code> PS1080A6 overclocking, bit-exact dual lossless compression (<code>Bayer8Z</code> + <code>Depth16Z</code>), live <code>17&nbsp;ms</code> dynamic Depth ROI, and auto-detected acceleration across <strong>NVIDIA TensorRT/CUDA</strong>, <strong>AMD Chrono-ROCm HIP Graphs</strong>, <strong>Windows DirectML (w/ iGPU offload)</strong>, <strong>Intel OpenVINO</strong>, and <strong>Apple CoreML</strong>.
+  </p>
+  <div class="kononect-cta-row">
+    <a class="kononect-btn kononect-btn--primary" href="/kononect/quickstart/">Quickstart (60s) &rarr;</a>
+    <a class="kononect-btn" href="/kononect/guides/stock-sdk-migration/">Convert from Stock SDK</a>
+    <a class="kononect-btn" href="/kononect/benchmarks/">Benchmarks &amp; Roofline</a>
+    <a class="kononect-btn" href="/kononect/reference/sdk/">Python SDK</a>
+    <a class="kononect-btn" href="/kononect/roadmap/multi-camera/">v3.0 Multi-Cam Roadmap</a>
+    <a class="kononect-btn" href="https://github.com/phystools/kononectplugin">Amethyst Plugin &#8599;</a>
+  </div>
+</div>
+
+## Core Capabilities
+
+<CardGrid>
+  <Card title="129.2 Hz Full-VGA Silicon Roofline" icon="rocket">
+    Brick-proof Bank B USB 2.0 BULK (<code>bulk_3072_v3</code>) + decoupled <code>588–600 MHz</code> PLL + bit-exact <code>Bayer8Z</code> (<code>-24%</code>) &amp; <code>Depth16Z</code> (<code>-76%</code>) streams <strong><code>72.5 FPS</code> full-VGA RGB + <code>56.7 FPS</code> full-VGA 3D Depth = <code>129.2 Hz</code></strong> with hot-switchable <code>0.32–0.40 m</code> Optical Near Mode.
+  </Card>
+  <Card title="Live 17 ms Zero-Blind-Spot Dynamic ROI" icon="magnifier">
+    Keeps full <code>640×480</code> RGB8Z running at <code>71 FPS</code> while tightening top-anchored hardware Depth ROI (<code>480 → 360 → 280 → 200</code> rows) in <strong><code>17.2 ms</code></strong> -> <strong><code>127–184+ Hz</code></strong> combined (up to <strong><code>325.5 Hz</code></strong> in fixed cropped profiles).
+  </Card>
+  <Card title="Auto-Detected Multi-Vendor Modern GPUs" icon="laptop">
+    Live silicon probing selects <strong>TensorRT / CUDA Graphs</strong> (NVIDIA <code>sm_75..sm_120+</code>), <strong>Chrono-ROCm Wave32 HIP Graphs</strong> (AMD <code>gfx103x..gfx120x</code>, <strong><code>3.50 ms</code> / <code>8.01×</code> vs. DirectML</strong>), <strong>OpenVINO</strong> (Intel Arc), <strong>CoreML</strong> (Apple Silicon), plus automatic DXGI secondary iGPU segmentation offload.
+  </Card>
+  <Card title="Mocap-Grade Severe-Occlusion 3D Tracking" icon="approve-check">
+    <code>DARK-Pose</code> sub-pixel peaks + Two-Stage Top-3 Hungarian disambiguation + 48-frame <code>KinectST-OccNet v7</code> deliver <strong><code>0.37 mm</code> quiet 3D jitter</strong>, <strong><code>-98.7%</code> L/R collapses</strong>, and <strong><code>-90.5%</code> background Z-spikes</strong> across <code>8,765</code> strict-blind real Kinect frames.
+  </Card>
+  <Card title="Drop-In Stock SDK Conversion" icon="puzzle">
+    1-line <code>kononect.compat</code> adapter replaces <code>libfreenect</code>, Microsoft Kinect SDK 1.8 (<code>NuiSkeletonFrame</code>), and OpenNI — while camera-agnostic <code>BodyTracker</code> also ingests RealSense, Azure Kinect, Orbbec, or plain webcams.
+  </Card>
+  <Card title="4.9% CPU Overhead & Pluggable Sinks" icon="setting">
+    Zero-spin host runtime (<code>4.94%</code> active / <code>3.30%</code> standby CPU, <code>584 MB</code> RAM, <code>0%</code> dGPU Seg) broadcasts <strong>120.0 Hz</strong> 6-DOF poses over lock-free <strong>Amethyst Shared Memory</strong>, <strong>VRChat OSC 1.0</strong>, or <strong>JSON UDP</strong>.
+  </Card>
+</CardGrid>
+
+## Verified Silicon & Multi-GPU Roofline
+
+<img class="kononect-fig-light" src="/kononect/figures/chart1_silicon_roofline.png" alt="Kononect v2.0 Xbox 360 Kinect 1473 Silicon Roofline" />
+<img class="kononect-fig-dark" src="/kononect/figures/chart1_silicon_roofline_dark.png" alt="Kononect v2.0 Xbox 360 Kinect 1473 Silicon Roofline" />
+
+<img class="kononect-fig-light" src="/kononect/figures/chart2_gpu_backends_and_overhead.png" alt="Kononect v2.0 Chrono-ROCm HIP Graph vs DirectML and Live VR Overhead" />
+<img class="kononect-fig-dark" src="/kononect/figures/chart2_gpu_backends_and_overhead_dark.png" alt="Kononect v2.0 Chrono-ROCm HIP Graph vs DirectML and Live VR Overhead" />
+
+:::tip[Headline Verified Measurements (v2.0.0 — Live Kinect 1473 & RX 6800S)]
+- **`129.21 Hz` full `640×480` RGB + Depth (`worldrecord`, `600 MHz` PLL):** `72.52 FPS` Bayer8Z + `56.69 FPS` Depth16Z (`lost = 0` depth); **`126.93 Hz`** (`extreme`, `588 MHz`, `84.6%` peak IR validity); **`121.40 Hz`** literal `0`-drop (`max`).
+- **`3.50 ms` (`285.7 Hz`) `ViTPose++-Small`** via Chrono-ROCm Wave32 HIP Graph — **`8.01×` faster** than ONNX DirectML (`28.03 ms`); **`7.98 ms` (`125.4 Hz`) `ViTPose++-Base`** (`1.61×` vs. DirectML); **`1.07 ms` (`932.7 FPS`)** `Bayer8Z` Numba `nogil` decode.
+- **`0.37 mm` quiet 3D jitter**, **`5.48–5.93 px` strict-blind reprojection**, **`-98.7%` L/R collapses**, and **`4.94%` host CPU** at `120.00 Hz` lock-free Amethyst SHM output.
+:::
+
+## 30-Second Quickstart
+
+<Tabs>
+  <TabItem label="Python SDK (Kinect 1473)">
+    ```python
+    import kononect
+
+    print(kononect.detect_gpu_profile().summary())
+
+    with kononect.KinectCamera(profile="extreme", range_mode="near", dynamic_roi=True) as cam:
+        with kononect.BodyTracker(quality="auto", gpu="auto") as tracker:
+            osc = kononect.OSCSkeletonSink(port=9000)
+            for pkt in cam.stream():
+                skel = tracker.step(pkt, camera=cam)
+                if skel.active:
+                    osc.publish(skel)
+    ```
+  </TabItem>
+  <TabItem label="1-Line libfreenect Drop-In">
+    ```python
+    # Replace `import freenect` -> jump from 30 Hz ISO to 126.9 Hz full-VGA!
+    from kononect import compat as freenect
+
+    try:
+        rgb, ts_rgb = freenect.sync_get_video()
+        depth_mm, ts_dep = freenect.sync_get_depth(format=freenect.DEPTH_MM)
+    finally:
+        freenect.sync_stop()
+    ```
+  </TabItem>
+  <TabItem label="Windows One-Click VR (Amethyst)">
+    ```powershell
+    # 1. Bind WinUSB to "Xbox NUI Camera" via Zadig (https://zadig.akeo.ie/)
+    # 2. Clone & run one-click installer (venv + FP16 models + Bank B flash + Amethyst plugin):
+    git clone https://github.com/phystools/kononect.git
+    cd kononect
+    .\install.bat
+
+    # 3. Launch headless 127-184 Hz -> 120.0 Hz Amethyst VR daemon:
+    .\launch_amethyst.bat --dynamic-roi
+    ```
+  </TabItem>
+  <TabItem label="Any Camera (RealSense / Webcam)">
+    ```python
+    import kononect
+
+    with kononect.BodyTracker(quality="balanced", gpu="auto") as tracker:
+        # Accepts ANY (H,W,3) uint8 BGR image + optional (H,W) float32 depth in meters
+        skel = tracker.process_rgbd(rgb_bgr, depth_m=depth_meters)
+        print(skel.joints_3d.shape, skel.torso_z, skel.states[:5])
+    ```
+  </TabItem>
+</Tabs>
+
+## Severe-Occlusion Fidelity
+
+<img class="kononect-fig-light" src="/kononect/figures/chart3_blind_occlusion_accuracy.png" alt="Kononect v2.0 Severe Occlusion Disambiguation and Strict-Blind Accuracy" />
+<img class="kononect-fig-dark" src="/kononect/figures/chart3_blind_occlusion_accuracy_dark.png" alt="Kononect v2.0 Severe Occlusion Disambiguation and Strict-Blind Accuracy" />

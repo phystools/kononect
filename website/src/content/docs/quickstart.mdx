@@ -1,0 +1,111 @@
+---
+title: Quickstart (60-Second Setup)
+description: Install Kononect v2.0, flash brick-proof Bank B Bulk firmware, verify your GPU roofline, and start 120-184 Hz 3D tracking in under a minute.
+---
+
+import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
+
+Get from a stock Xbox 360 Kinect (`Model 1473`) — or any generic RGB-D / webcam — to **127–184 Hz hardware capture** and **120.0 Hz auto-detected GPU 3D mocap** in four quick steps.
+
+---
+
+## Path A: Windows One-Click Setup (Amethyst VR & Desktop)
+
+<Steps>
+
+1. **Bind WinUSB to `Xbox NUI Camera` (one-time, 100% reversible)**
+   Plug in your Xbox 360 Kinect 1473 (with its 12 V power adapter), open [Zadig](https://zadig.akeo.ie/), click **Options → List All Devices**, select **`Xbox NUI Camera`** (`VID_045E&PID_02AE`), choose **`WinUSB`**, and click **Replace Driver**.
+
+2. **Run the One-Click Installer (`install.bat`)**
+   ```powershell
+   git clone https://github.com/phystools/kononect.git
+   cd kononect
+   .\install.bat
+   ```
+   `install.bat` creates `.venv`, installs `phystools-kononect` in editable mode, prints your auto-detected GPU silicon, downloads the verified FP16 ONNX models, verifies your Kinect firmware (offering safe 1-click Bank B `bulk_3072_v3` installation with a mandatory 1 MiB backup), and installs [**`phystools/kononectplugin`**](https://github.com/phystools/kononectplugin) into Amethyst.
+
+3. **Benchmark Your Live GPU & Hardware Roofline**
+   ```powershell
+   .\.venv\Scripts\kononect-bench.exe --iters 60 --live-kinect --profile extreme
+   ```
+   Confirms your detected GPU backend (`Chrono-ROCm`, `TensorRT`, `CUDA`, `DirectML`, `OpenVINO`, or `CoreML`), `ViTPose++` latency, `Bayer8Z` decode speed, and live `126.9 Hz` Kinect capture rate.
+
+4. **Launch Amethyst VR Daemon or Live 3D Viewer**
+   ```powershell
+   # Headless ultra-low-overhead 120.0 Hz Amethyst VR daemon (4.9% CPU, 0% dGPU Seg):
+   .\launch_amethyst.bat
+
+   # Same + live 17 ms Dynamic Depth ROI (127-184+ Hz auto-tightening!):
+   .\launch_amethyst.bat --dynamic-roi
+
+   # Live interactive 2D + 3D OpenCV HUD ([N] Near Mode, [O] Occlusion Test, [Q] Quit):
+   .\launch_viewer.bat
+   ```
+
+</Steps>
+
+:::note[Have a Kinect Model `1414`, `1517`, or Different Firmware Revision?]
+Double-click **`grab_firmware.bat`** (or run `kononect-grab --model-label 1414`). It is **100% read-only**, saves a private local backup, and writes a tiny privacy-redacted `.zip` bundle you can attach to a [GitHub Issue](https://github.com/phystools/kononect/issues/new) to add native Bank B support for your model.
+:::
+
+---
+
+## Path B: Python SDK Installation (Cross-Platform)
+
+<Tabs>
+  <TabItem label="Windows (AMD / Intel / NVIDIA)">
+    ```powershell
+    git clone https://github.com/phystools/kononect.git
+    cd kononect
+    python -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    pip install -e ".[directml]"
+    # NVIDIA GPUs can additionally install TensorRT/CUDA ORT:
+    # pip install onnxruntime-gpu
+    python download_models.py --preset balanced
+    ```
+  </TabItem>
+  <TabItem label="Linux (NVIDIA CUDA / AMD ROCm)">
+    ```bash
+    git clone https://github.com/phystools/kononect.git
+    cd kononect
+    python3 -m venv .venv && source .venv/bin/activate
+    pip install -e ".[cuda]"   # or onnxruntime-rocm for AMD Linux
+    python download_models.py --preset balanced
+    ```
+  </TabItem>
+  <TabItem label="macOS (Apple Silicon M1–M5+)">
+    ```bash
+    git clone https://github.com/phystools/kononect.git
+    cd kononect
+    python3 -m venv .venv && source .venv/bin/activate
+    pip install -e ".[coreml]"
+    python download_models.py --preset balanced
+    ```
+  </TabItem>
+</Tabs>
+
+### Minimal Python Example (Kinect 1473 → VRChat OSC / Custom Robotics)
+
+```python
+import kononect
+
+gpu = kononect.detect_gpu_profile()
+print(gpu.summary())
+
+with kononect.KinectCamera(profile="extreme", range_mode="near", dynamic_roi=True) as cam:
+    with kononect.BodyTracker(quality="auto", gpu="auto") as tracker:
+        osc = kononect.OSCSkeletonSink(port=9000)
+        for pkt in cam.stream():
+            skel = tracker.step(pkt, camera=cam)
+            if skel.active:
+                osc.publish(skel)
+```
+
+---
+
+## Next Steps
+
+- **Already have a legacy Kinect / OpenNI / `libfreenect` / RealSense codebase?** Jump to [**Convert from Stock SDK**](/kononect/guides/stock-sdk-migration/).
+- **Want plain-English explanations of `Bayer8Z`, `Depth16Z`, Optical Near Mode & `KinectST-OccNet v7`?** Read the [**Beginner's Guide**](/kononect/guides/beginner/).
+- **Integrating into C#/C++ or tuning custom GPU backends?** See the [**Advanced Engineering Guide**](/kononect/guides/advanced/) and [**Python SDK Reference**](/kononect/reference/sdk/).

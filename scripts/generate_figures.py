@@ -15,18 +15,18 @@ OUT.mkdir(parents=True, exist_ok=True)
 def _apply_theme(dark: bool) -> dict[str, str]:
     if dark:
         plt.rcParams.update({
-            "figure.facecolor": "#0d1117",
-            "axes.facecolor": "#161b22",
-            "axes.edgecolor": "#30363d",
-            "axes.labelcolor": "#e6edf3",
-            "xtick.color": "#c9d1d9",
-            "ytick.color": "#c9d1d9",
-            "text.color": "#e6edf3",
-            "grid.color": "#262c36",
-            "legend.facecolor": "#161b22",
-            "legend.edgecolor": "#30363d",
+            "figure.facecolor": "#181a20",
+            "axes.facecolor": "#20232b",
+            "axes.edgecolor": "#2c313d",
+            "axes.labelcolor": "#dce0e8",
+            "xtick.color": "#b4bccb",
+            "ytick.color": "#b4bccb",
+            "text.color": "#dce0e8",
+            "grid.color": "#282c38",
+            "legend.facecolor": "#20232b",
+            "legend.edgecolor": "#2c313d",
         })
-        return {"rgb": "#38bdf8", "dep": "#34d399", "hi": "#f472b6", "warn": "#fbbf24", "muted": "#6e7681", "accent": "#818cf8"}
+        return {"rgb": "#5ba4e5", "dep": "#4cc38a", "hi": "#e57eb8", "warn": "#eab354", "muted": "#6c7486", "accent": "#8f9ceb"}
     plt.rcParams.update({
         "figure.facecolor": "#ffffff",
         "axes.facecolor": "#f8fafc",

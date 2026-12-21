@@ -85,10 +85,38 @@ def test_osc_encoding() -> None:
     print("[PASS] test_osc_encoding")
 
 
+def test_stock_sdk_compat_nui_mapping() -> None:
+    from kononect.compat import NuiSkeletonPosition, NuiTrackingState, to_nui_skeleton_frame
+
+    pts = np.arange(60, dtype=np.float32).reshape(20, 3) * 0.01
+    skel = kononect.Skeleton3DFrame(
+        timestamp=12.345,
+        active=True,
+        joints_3d=pts,
+        joints_vel=np.zeros((20, 3), dtype=np.float32),
+        joints_2d=np.zeros((20, 2), dtype=np.float32),
+        confidence=np.ones(20, dtype=np.float32),
+        states=["OCCLUDED" if j == 15 else "VISIBLE" for j in range(20)],
+        occluded_time=np.zeros(20, dtype=np.float32),
+        uncertainty_m=np.full(20, 0.02, dtype=np.float32),
+        torso_z=1.8,
+        recommended_range="near",
+    )
+    nui = to_nui_skeleton_frame(skel)
+    assert nui.tracked is True
+    assert nui.positions_xyz.shape == (20, 3)
+    assert np.allclose(nui.positions_xyz[NuiSkeletonPosition.HIP_CENTER], pts[18])
+    assert np.allclose(nui.positions_xyz[NuiSkeletonPosition.HEAD], pts[0])
+    assert nui.tracking_states[NuiSkeletonPosition.ANKLE_LEFT] == NuiTrackingState.INFERRED
+    assert nui.tracking_states[NuiSkeletonPosition.HIP_CENTER] == NuiTrackingState.TRACKED
+    print("[PASS] test_stock_sdk_compat_nui_mapping")
+
+
 if __name__ == "__main__":
     test_gpu_profile_autodetect()
     test_bayer8z_exact_uyvy3ch_roundtrip()
     test_depth16z_exact_decode()
     test_hardware_profiles_safety_invariants()
     test_osc_encoding()
-    print("\nALL 5 KONONECT SDK & CODEC TESTS PASSED!")
+    test_stock_sdk_compat_nui_mapping()
+    print("\nALL 6 KONONECT SDK & CODEC TESTS PASSED!")

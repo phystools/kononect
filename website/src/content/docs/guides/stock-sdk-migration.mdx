@@ -1,0 +1,143 @@
+---
+title: Convert from Stock SDK
+description: Side-by-side migration guide & 1-line drop-in compatibility adapters from Microsoft Kinect SDK 1.8, libfreenect, OpenNI, Amethyst plugin_Kinect360, and RealSense/MediaPipe to Kononect v2.0.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Kononect v2.0 is designed for **painless, fully reversible migration** from every legacy Xbox 360 Kinect and RGB-D SDK — jumping immediately from `30 Hz` ISO (`0.80 m` min range, fragile CPU skeletons) to **`126.9–129.2 Hz` full-VGA (`184+ Hz` Dynamic ROI)**, **`0.32–0.40 m` Optical Near Mode**, and **120.0 Hz multi-vendor GPU mocap tracking**.
+
+---
+
+## 1. Driver & Firmware Transition (100% Reversible)
+
+| Step | Action | Rollback to Stock Microsoft SDK 1.8 |
+|---|---|---|
+| **USB Driver** | Bind **`WinUSB`** to `Xbox NUI Camera` (`VID_045E&PID_02AE`) via [Zadig](https://zadig.akeo.ie/) | Uninstall WinUSB device in Windows Device Manager & replug |
+| **Firmware** | Run `kononect-flash --install` (auto-backs up full 1 MiB SPI flash first; patches **Bank B `0x060000` only**) | Run `kononect-flash --restore firmware_backups\kinect_1473_stock_bankB_crcC155_*.bin` |
+| **Overclock** | Volatile AHB/I2C (`588–600 MHz` PLL) applied at stream start | Automatically ramps back to `240 MHz` on exit or power cycle |
+
+:::caution[Factory Bank A Is Never Modified]
+Kononect never touches Factory Bank A (`0x010000`), the PS1080 bootloader, or your unit's factory `REF_IMAGE` calibration. Even if power were lost mid-flash, the bootloader automatically falls back to pristine Factory Bank A.
+:::
+
+---
+
+## 2. Side-by-Side Code Conversion
+
+<Tabs>
+  <TabItem label="libfreenect (1-Line Drop-In)">
+    Replace **`import freenect`** with **`from kononect import compat as freenect`** to jump from `30 Hz` ISO to **`126.9 Hz` full-VGA `Bayer8Z + Depth16Z` + `0.40 m` Optical Near Mode** with zero downstream changes:
+
+    ```python
+    # BEFORE (Stock libfreenect — 30 Hz ISO, 0.80 m min range)
+    # import freenect
+    # rgb, ts = freenect.sync_get_video()
+    # dep, ts = freenect.sync_get_depth(format=freenect.DEPTH_MM)
+
+    # AFTER (Kononect v2.0 — 71.2 FPS RGB8Z + 55.7 FPS Depth16Z!)
+    from kononect import compat as freenect
+
+    try:
+        rgb, ts_rgb = freenect.sync_get_video()
+        dep_mm, ts_dep = freenect.sync_get_depth(format=freenect.DEPTH_MM)
+        # Or raw 11-bit hardware disparity:
+        dep_raw11, _ = freenect.sync_get_depth(format=freenect.DEPTH_11BIT)
+    finally:
+        freenect.sync_stop()  # Restores stock 240 MHz PLL cleanly
+    ```
+  </TabItem>
+  <TabItem label="Microsoft Kinect SDK 1.8">
+    Kononect shares Microsoft Kinect SDK 1.8's exact right-handed metric coordinate system (`+X` right, `+Y` up, `+Z` forward away from sensor, meters). Use **`to_nui_skeleton_frame(skel)`** for exact `NUI_SKELETON_POSITION_INDEX` (`0..19`) ordering and `NOT_TRACKED / INFERRED / TRACKED` states:
+
+    ```python
+    import kononect
+    from kononect.compat import NuiSkeletonPosition, to_nui_skeleton_frame
+
+    with kononect.KinectCamera(profile="extreme", range_mode="near") as cam:
+        with kononect.BodyTracker(quality="auto", gpu="auto") as tracker:
+            for pkt in cam.stream():
+                nui = to_nui_skeleton_frame(tracker.step(pkt, camera=cam))
+                if nui.tracked:
+                    hip = nui.positions_xyz[NuiSkeletonPosition.HIP_CENTER]
+                    l_foot = nui.positions_xyz[NuiSkeletonPosition.FOOT_LEFT]
+                    state = nui.tracking_states[NuiSkeletonPosition.FOOT_LEFT]
+                    print(f"Hip={hip.round(3)} | L-Foot={l_foot.round(3)} ({state.name})")
+    ```
+  </TabItem>
+  <TabItem label="OpenNI / SensorKinect">
+    Replace `xn::Context` + `ImageGenerator` + `DepthGenerator` with **`OpenNICompatContext`**:
+
+    ```python
+    from kononect.compat import OpenNICompatContext
+
+    with OpenNICompatContext(profile="extreme", range_mode="near", dynamic_roi=True) as ctx:
+        pkt = ctx.wait_and_update_all()
+        rgb = ctx.get_image_map()         # (480, 640, 3) uint8 RGB @ 71.2 FPS
+        depth_mm = ctx.get_depth_map_mm() # (480, 640) uint16 mm @ 55.7-115 FPS
+    ```
+  </TabItem>
+  <TabItem label="RealSense / Azure Kinect / Webcam">
+    Keep your existing sensor SDK and feed `(rgb_bgr, depth_m)` directly into Kononect's camera-agnostic multi-vendor GPU **`BodyTracker`**:
+
+    ```python
+    import pyrealsense2 as rs
+    import numpy as np
+    import kononect
+
+    pipe = rs.pipeline()
+    pipe.start()
+    align = rs.align(rs.stream.color)
+
+    with kononect.BodyTracker(quality="auto", gpu="auto") as tracker:
+        try:
+            while True:
+                frames = align.process(pipe.wait_for_frames())
+                rgb_bgr = np.asanyarray(frames.get_color_frame().get_data())
+                depth_m = np.asanyarray(frames.get_depth_frame().get_data()).astype(np.float32) * 0.001
+                skel = tracker.process_rgbd(rgb_bgr, depth_m=depth_m)
+                if skel.active:
+                    print(skel.joints_3d[18], skel.states[15], skel.states[16])
+        finally:
+            pipe.stop()
+    ```
+  </TabItem>
+</Tabs>
+
+---
+
+## 3. Microsoft Kinect SDK 1.8 → Kononect API & Joint Reference
+
+| Stock Microsoft Kinect SDK 1.8 | Kononect v2.0 Replacement | Key Gain |
+|---|---|---|
+| `INuiSensor::NuiInitialize(...)` | `kononect.KinectCamera(profile="extreme")` | `60 Hz → 126.9–129.2 Hz` full-VGA |
+| `NUI_IMAGE_STREAM_FLAG_ENABLE_NEAR_MODE` *(locked out on Xbox 360!)* | `range_mode="near"` (`0.40 m`) / `"ultra_near"` (`0.32 m`) | Hardware Optical Near Mode via `MT9M001 Reg 0x02` |
+| `NuiSkeletonGetNextFrame(...)` (`30 Hz` CPU RF) | `kononect.BodyTracker` → `to_nui_skeleton_frame(skel)` | `120.0 Hz` GPU `ViTPose++` + `KinectST-OccNet v7` |
+| `NuiImageGetColorPixelCoordinatesFromDepthPixel` | `rgb_to_depth_pixel(u, v, z_m, pkt.dcol)` | Exact stereo projection w/ Near Mode `dCol` compensation |
+| C# / Unity / Amethyst Consumer | `Local\Kinect1473AmethystV1` SHM / `OSCSkeletonSink` / `UDPSkeletonSink` | Lock-free `< 40 µs` 120.0 Hz IPC |
+
+### Exact 20-Joint Index Translation (`NUI 1.8` ↔ `Kononect`)
+
+| NUI 1.8 Index | `NuiSkeletonPosition` | Kononect Joint | Kononect Index |
+|---:|---|---|---:|
+| `0` | `HIP_CENTER` | `pelvis` | `18` |
+| `1` | `SPINE` | `spine` | `19` |
+| `2` | `SHOULDER_CENTER` | `neck` | `17` |
+| `3` | `HEAD` | `nose` / 5-point head | `0` |
+| `4 / 8` | `SHOULDER_LEFT / RIGHT` | `l_shoulder / r_shoulder` | `5 / 6` |
+| `5 / 9` | `ELBOW_LEFT / RIGHT` | `l_elbow / r_elbow` | `7 / 8` |
+| `6 / 10` | `WRIST_LEFT / RIGHT` | `l_wrist / r_wrist` | `9 / 10` |
+| `7 / 11` | `HAND_LEFT / RIGHT` | `l_hand / r_hand` (or wrist) | `extra[4/5]` / `9,10` |
+| `12 / 16` | `HIP_LEFT / RIGHT` | `l_hip / r_hip` | `11 / 12` |
+| `13 / 17` | `KNEE_LEFT / RIGHT` | `l_knee / r_knee` | `13 / 14` |
+| `14 / 18` | `ANKLE_LEFT / RIGHT` | `l_ankle / r_ankle` | `15 / 16` |
+| `15 / 19` | `FOOT_LEFT / RIGHT` | `l_toe / r_toe` (or ankle) | `extra[0/2]` / `15,16` |
+
+---
+
+## 4. Migrating from Stock Amethyst `plugin_Kinect360` / K2VR
+
+1. Open Amethyst → **Devices** and disable the legacy **`Kinect for Xbox 360`** (`plugin_Kinect360`) device.
+2. Run **`install.bat`** from `phystools/kononect` (automatically installs [**`phystools/kononectplugin`**](https://github.com/phystools/kononectplugin) into `Amethyst\Plugins\plugin_Kinect1473Turbo\`).
+3. Launch **`launch_amethyst.bat`** (or `kononect-track --amethyst --hw-profile extreme --dynamic-roi`), then select **`Kinect 360 Turbo (120Hz Chrono)`** in Amethyst.
+4. Set Amethyst's **Position Filtering** to **Off (`NoPositionTrackingFilter`)** or **Low** so you don't add 35–45 ms of redundant smoothing on top of Kononect's 120 Hz anisotropic `OneEuroAniso` + 6D Kalman pipeline!

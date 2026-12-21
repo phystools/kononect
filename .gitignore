@@ -6,6 +6,11 @@ models/*.onnx
 models/*.pt
 models/.cache/
 models/chrono_hsaco_cache/
+models/trt_cache/
+*.egg-info/
+website/node_modules/
+website/dist/
+website/.astro/
 firmware_backups/
 firmware_dumps/
 captures/

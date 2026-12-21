@@ -10,6 +10,7 @@ from __future__ import annotations
 
 __version__ = "2.0.0"
 
+from . import compat
 from .camera import HARDWARE_PROFILES, FramePacket, HardwareProfile, KinectCamera, decode_bayer8z, decode_depth16z_lut
 from .gpu_runtime import (
     AcceleratedORTSession,
@@ -27,6 +28,7 @@ from .tracker import BodyTracker, Pose2DResult, Skeleton3DFrame
 __all__ = [
     "__version__",
     "HARDWARE_PROFILES",
+    "compat",
     "AcceleratedORTSession",
     "AdapterInfo",
     "AmethystBridge",

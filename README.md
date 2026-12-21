@@ -11,11 +11,12 @@
 
 **Hardware-Roofline Modded Xbox 360 Kinect 1473 Capture (`129.2 Hz` Full-VGA / `325.5 Hz` ROI) & Generalizable Auto-Detected Multi-Vendor GPU 3D Human Pose SDK**
 
-[![Release: v2.0.0](https://img.shields.io/badge/Release-v2.0.0-4f46e5.svg)](https://github.com/phystools/kononect/releases)
+[![Docs: Starlight](https://img.shields.io/badge/Docs-phystools.github.io%2Fkononect-4f46e5.svg)](https://phystools.github.io/kononect/)
+[![Release: v2.0.0](https://img.shields.io/badge/Release-v2.0.0-6366f1.svg)](https://github.com/phystools/kononect/releases)
 [![Backends: CUDA | TensorRT | ROCm | DirectML | OpenVINO | CoreML](https://img.shields.io/badge/Backends-CUDA%20%7C%20TRT%20%7C%20ROCm%20%7C%20DML%20%7C%20OpenVINO%20%7C%20CoreML-10b981.svg)](#multi-vendor-modern-gpu-architecture-matrix)
 [![Hardware: 129.2 Hz Full-VGA | 325.5 Hz ROI](https://img.shields.io/badge/Kinect%201473-129.2%20Hz%20Full--VGA%20%7C%20325.5%20Hz%20ROI-0ea5e9.svg)](#kinect-1473-hardware-silicon-profiles)
 [![Amethyst Plugin: kononectplugin](https://img.shields.io/badge/Amethyst%20VR-phystools%2Fkononectplugin-8b5cf6.svg)](https://github.com/phystools/kononectplugin)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 
 **Kononect** is a generalizable Python SDK, brick-proof firmware mod, and multi-vendor GPU 3D full-body tracking runtime engineered from first principles around silicon hardware rooflines — in the same systems-engineering tradition as [**`phystools/Chrono`**](https://github.com/phystools/Chrono). It pushes the 2010 PrimeSense `PS1080A6` Xbox 360 Kinect (`Model 1473`) to **2.15×–5.4× stock frame rates** via Zero-Wait USB 2.0 BULK (`bulk_3072_v3`), decoupled `588–600 MHz` PLL clocking, bit-exact dual hardware lossless compression (`Bayer8Z` + `Depth16Z`), and live `17 ms` dynamic hardware ROI — while its camera-agnostic `BodyTracker` SDK auto-detects and optimizes across **NVIDIA TensorRT / CUDA Graphs (`sm_75..sm_120+`)**, **AMD Chrono-ROCm Wave32 HIP Graphs (`gfx103x..gfx120x`)**, **Windows DirectML (with automatic heterogeneous dual-GPU iGPU offload)**, **Intel Arc / Core Ultra OpenVINO**, **Apple Silicon CoreML**, and **zero-spin CPU SIMD**.
 
@@ -169,15 +170,18 @@ Double-click **`grab_firmware.bat`** (or run `kononect-grab --model-label 1414`)
 
 | Guide | Audience & Contents |
 |---|---|
+| [**Docs Website (GitHub Pages)**](https://phystools.github.io/kononect/) | Interactive Starlight docs portal with Quickstart, Stock SDK Migration, Roofline Charts & API Reference |
+| [**Convert from Stock SDK**](docs/STOCK_SDK_MIGRATION.md) | Side-by-side migration from Microsoft Kinect SDK 1.8, `libfreenect`, OpenNI, Amethyst `plugin_Kinect360`, and `pyrealsense2` (+ 1-line `kononect.compat` drop-in!) |
 | [**Beginner's Guide**](docs/BEGINNER_GUIDE.md) | Plain-English walkthrough of the Kinect hardware mod, `Bayer8Z`/`Depth16Z` compression, Dynamic ROI, 3D pose & occlusion tracking, Amethyst VR setup, and Python SDK tutorials |
 | [**Advanced Engineering & Porting Guide**](docs/ADVANCED_GUIDE.md) | PS1080A6 PLL/register clocking laws, bit-exact UYVY-stride `Bayer8Z` & `Depth16Z` codecs, live `17 ms` Dynamic ROI state machine, multi-vendor GPU tuning (`TensorRT`, `CUDA Graphs`, `Chrono-ROCm`, `OpenVINO`, `CoreML`, `DirectML`), and custom OSC/UDP/SHM consumers |
 | [**Benchmarks & Roofline Analysis**](docs/BENCHMARKS.md) | Complete primary-source silicon roofline, multi-vendor GPU latency & throughput, live VR compute overhead, and 8,765-frame strict-blind accuracy tables |
 | [**Architecture Audit & Optimization**](docs/ARCHITECTURE_AUDIT_AND_OPTIMIZATION.md) | End-to-end systems audit from USB 2.0 Bulk DMA rings through Numba `nogil` codecs, GPU inference graphs, DARK-Pose + Hungarian + `KinectST-OccNet v7`, and 120 Hz lock-free SHM |
 | [**Hardware & Firmware Register Map**](docs/HARDWARE_AND_FIRMWARE_MAP.md) | Complete PS1080A6 / `MT9M001` / `MT9M114` register map, 69-word `bulk_3072_v3` binary patch manifest, and verified silicon walls |
+| [**v3.0 Roadmap: Multi-Kinect & PS3 Eye**](docs/ROADMAP_V3_MULTI_CAMERA.md) | Planned heterogeneous multi-camera 3D tracking combining multiple Kinects (`RGB-D` / `Depth-Only`) with `75–187 Hz` PlayStation 3 Eye RGB cameras |
 | [**Companion Amethyst C# Plugin**](https://github.com/phystools/kononectplugin) | Native `net8.0-windows` Amethyst `ITrackingDevice` reading 20-joint 6-DOF poses at 120.0 Hz over lock-free Windows Shared Memory |
 
 ---
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+**MIT + NO CLAUDE License (`MITNC-1.0`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE).

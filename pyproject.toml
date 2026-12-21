@@ -7,7 +7,8 @@ name = "phystools-kononect"
 version = "2.0.0"
 description = "Kononect — 129 Hz Modded Kinect 1473 Hardware-Roofline RGB-D Capture & Auto-Detected Multi-Vendor GPU 3D Mocap SDK"
 readme = "README.md"
-license = { text = "MIT" }
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "phystools" }]
 keywords = [
@@ -43,9 +44,9 @@ cpu = ["onnxruntime>=1.18"]
 dev = ["pytest>=7.0", "matplotlib>=3.8"]
 
 [project.urls]
-Homepage = "https://github.com/phystools/kononect"
+Homepage = "https://phystools.github.io/kononect/"
 Repository = "https://github.com/phystools/kononect"
-Documentation = "https://github.com/phystools/kononect/tree/main/docs"
+Documentation = "https://phystools.github.io/kononect/"
 Issues = "https://github.com/phystools/kononect/issues"
 
 [project.scripts]
