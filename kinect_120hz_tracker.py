@@ -1,0 +1,1022 @@
+"""Real-Time 120 Hz GPU Occlusion-Aware 3D Skeleton Tracker for Modded Xbox 360 Kinect 1473.
+
+Architecture (3 decoupled real-time threads):
+  1. USB Bulk Thread (`KinectTurboCapture`):
+     Streams simultaneous 640x480 RGB (~42-45 FPS) + 640x480 Optical Near-Mode 11-bit Depth (~45-47 FPS)
+     over our permanently flashed Zero-Wait USB 2.0 Bulk `bulk_3072` firmware at 504 MHz PLL.
+  2. GPU Pose Thread (`DirectMLPoseEngine` on AMD Radeon RX 6800S):
+     Runs YOLO11n-Pose (~4.7 ms) + RTMPose-M SimCC (~2.3 ms) on every fresh RGB frame (~3 ms avg)
+     and fuses 2D keypoints + Near-Mode metric depth into the 3D tracker.
+  3. 120.0 Hz Fixed-Tick Physics/Kinematics & Telemetry Thread (`OcclusionAwareTracker3D`):
+     Steps continuous-time 9-state 3D Kalman + Torso-Plane Symmetry + Parent-Carried Rigid Bone
+     Occlusion Predictor + Adaptive One-Euro Filter at exact 120.0 Hz (8.33 ms tick), emitting
+     UDP/JSON packets and feeding the live 2D+3D OpenCV HUD!
+
+Controls in live viewer:
+  [N] Cycle Near Mode: AUTO -> NEAR (0.40m) -> ULTRA-NEAR (0.32m) -> NORMAL (0.75m)
+  [O] Toggle synthetic occlusion stress-test bar (blacks out RGB+Depth to test live occlusion prediction!)
+  [S] Save HUD screenshot to kinect_re/captures/
+  [Q] / [ESC] Clean shutdown (ramps PLL safely back to 240 MHz)
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import math
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from kinect_turbo_capture import (
+    RANGE_PRESETS,
+    FramePacket,
+    KinectTurboCapture,
+    RangeMode,
+    rgb_to_depth_pixel,
+)
+from occlusion_tracker_3d import (
+    BONES,
+    JOINT_NAMES,
+    NUM_JOINTS,
+    SKELETON_EDGES,
+    WHOLEBODY_EXT_NAMES,
+    WHOLEBODY_EXT_PARENTS,
+    MultiPersonTracker3D,
+    OcclusionAwareTracker3D,
+    Skeleton3DFrame,
+)
+
+MULTI_COLORS = [(70, 255, 110), (255, 200, 60), (255, 100, 240), (80, 220, 255), (140, 255, 210)]
+from pose_estimator_dml import BackboneType, DirectMLPoseEngine, Pose2DResult
+from amethyst_bridge import AmethystSharedMemoryBridge, DEFAULT_SHM_NAME
+from verify_rgbd_alignment import project_depth_to_rgb_overlay
+
+CAPS = Path(__file__).resolve().parent / "captures"
+CAPS.mkdir(exist_ok=True)
+
+
+def draw_dashed_line(img: np.ndarray, p1: tuple[int, int], p2: tuple[int, int], color: tuple[int, int, int], thickness: int = 2, dash: int = 7) -> None:
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    dist = float(np.hypot(dx, dy))
+    if dist < 1.0:
+        return
+    steps = max(1, int(dist // dash))
+    for i in range(0, steps, 2):
+        t0 = i / steps
+        t1 = min(1.0, (i + 1) / steps)
+        a = (int(round(p1[0] + dx * t0)), int(round(p1[1] + dy * t0)))
+        b = (int(round(p1[0] + dx * t1)), int(round(p1[1] + dy * t1)))
+        cv2.line(img, a, b, color, thickness, cv2.LINE_AA)
+
+
+def render_3d_panel(skel: Skeleton3DFrame, width: int = 360, height: int = 480) -> np.ndarray:
+    """Render dual 3D viewport: Top = Front (X-Y), Bottom = Top-Down (X-Z depth) with camera frustum."""
+    panel = np.full((height, width, 3), 18, dtype=np.uint8)
+    half_h = height // 2
+
+    # Divider & titles
+    cv2.line(panel, (0, half_h), (width, half_h), (60, 60, 70), 1)
+    cv2.putText(panel, "3D FRONT VIEW (X-Y meters)", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 210, 255), 1, cv2.LINE_AA)
+    cv2.putText(panel, "3D TOP-DOWN VIEW (X-Z depth)", (10, half_h + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 255, 210), 1, cv2.LINE_AA)
+
+    # Top-down camera frustum & range rings (0.4m Near, 0.8m Stock, 1.5m, 2.5m, 3.5m)
+    cam_pt = (width // 2, height - 18)
+    scale_xz = (half_h - 46) / 3.8
+    for r_m, col, lbl in [
+        (0.40, (0, 220, 255), "0.4m NEAR"),
+        (0.80, (90, 90, 110), "0.8m"),
+        (1.50, (55, 55, 65), "1.5m"),
+        (2.50, (55, 55, 65), "2.5m"),
+        (3.50, (55, 55, 65), "3.5m"),
+    ]:
+        rad = int(round(r_m * scale_xz))
+        cv2.ellipse(panel, cam_pt, (rad, rad), 0, 235, 305, col, 1, cv2.LINE_AA)
+        cv2.putText(panel, lbl, (cam_pt[0] + int(rad * 0.56), cam_pt[1] - int(rad * 0.80)), cv2.FONT_HERSHEY_SIMPLEX, 0.33, col, 1, cv2.LINE_AA)
+    cv2.circle(panel, cam_pt, 4, (255, 255, 255), -1)
+
+    if not skel.active:
+        cv2.putText(panel, "Searching for person...", (70, half_h // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (120, 120, 140), 1, cv2.LINE_AA)
+        return panel
+
+    pts = skel.joints_3d
+    # Center front view on torso spine/neck
+    center = pts[19] if np.linalg.norm(pts[19]) > 0.1 else np.mean(pts, axis=0)
+    scale_xy = 115.0  # pixels per meter
+
+    def to_front(p: np.ndarray) -> tuple[int, int]:
+        u = int(round(width * 0.5 + (p[0] - center[0]) * scale_xy))
+        v = int(round(half_h * 0.52 - (p[1] - center[1]) * scale_xy))
+        return u, v
+
+    def to_top(p: np.ndarray) -> tuple[int, int]:
+        u = int(round(cam_pt[0] + p[0] * scale_xz))
+        v = int(round(cam_pt[1] - p[2] * scale_xz))
+        return u, v
+
+    # Draw bones in both 3D projections
+    for a, b in SKELETON_EDGES:
+        occ = (skel.states[a] == "OCCLUDED") or (skel.states[b] == "OCCLUDED")
+        ray = (skel.states[a] == "RAY_SOLVED") or (skel.states[b] == "RAY_SOLVED")
+        col = (0, 140, 255) if occ else ((255, 230, 60) if ray else (80, 255, 120))
+        fa, fb = to_front(pts[a]), to_front(pts[b])
+        ta, tb = to_top(pts[a]), to_top(pts[b])
+        if occ:
+            draw_dashed_line(panel, fa, fb, col, 2, 6)
+            draw_dashed_line(panel, ta, tb, col, 2, 6)
+        else:
+            cv2.line(panel, fa, fb, col, 2, cv2.LINE_AA)
+            cv2.line(panel, ta, tb, col, 2, cv2.LINE_AA)
+
+    for j in range(NUM_JOINTS):
+        if j in (1, 2, 3, 4):  # declutter face eyes/ears in 3D inset
+            continue
+        st = skel.states[j]
+        col = (0, 120, 255) if st == "OCCLUDED" else ((255, 240, 80) if st == "RAY_SOLVED" else (80, 255, 130))
+        fp = to_front(pts[j])
+        tp = to_top(pts[j])
+        cv2.circle(panel, fp, 4 if st != "OCCLUDED" else 5, col, -1 if st != "OCCLUDED" else 1, cv2.LINE_AA)
+        cv2.circle(panel, tp, 3, col, -1, cv2.LINE_AA)
+
+    # Render SOTA Whole-Body feet (toes/heels) & hands + learned WHAM floor plane in 3D front view!
+    if skel.extra_3d is not None and skel.extra_conf is not None:
+        for k, par_j in enumerate(WHOLEBODY_EXT_PARENTS):
+            if skel.extra_conf[k] >= 0.30 and skel.states[par_j] != "OCCLUDED":
+                fp0 = to_front(pts[par_j])
+                fp1 = to_front(skel.extra_3d[k])
+                cv2.line(panel, fp0, fp1, (220, 255, 160), 1, cv2.LINE_AA)
+                cv2.circle(panel, fp1, 2, (230, 255, 180), -1, cv2.LINE_AA)
+    if skel.floor_y is not None:
+        fy_px = int(round(half_h * 0.52 - (skel.floor_y - center[1]) * scale_xy))
+        if 30 < fy_px < half_h - 24:
+            draw_dashed_line(panel, (12, fy_px), (width - 12, fy_px), (75, 95, 110), 1, 6)
+
+    tag_3d = " | ST-OccNet" if skel.st_occnet_active else ""
+    if skel.neural_aligned:
+        tag_3d += f"+3DSimCC({skel.z_scale:.2f})"
+    cv2.putText(
+        panel,
+        f"Torso Z: {skel.torso_z:.2f} m | {skel.recommended_range.upper()}{tag_3d}",
+        (10, half_h - 10),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.41,
+        (210, 230, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    return panel
+
+
+def render_hud(
+    pkt: FramePacket,
+    skel: Skeleton3DFrame,
+    pose: Pose2DResult | None,
+    stats: dict[str, Any],
+    range_policy: str,
+    occ_box: tuple[int, int, int, int] | None,
+) -> np.ndarray:
+    """Compose real-time 1640x480 HUD: RGB+Skeleton | Near-Mode Depth+Skeleton | 3D Front+Top Views."""
+    rgb = pkt.rgb_bgr.copy() if pkt.rgb_bgr is not None else np.zeros((480, 640, 3), dtype=np.uint8)
+    if pkt.depth_m is not None:
+        cfg = RANGE_PRESETS[pkt.range_mode]
+        z_lo, z_hi = float(cfg["z_min"]), float(cfg["z_max"])
+        valid = pkt.depth_m > 0.20
+        zn = np.clip((z_hi - pkt.depth_m) / max(z_hi - z_lo, 0.5), 0.0, 1.0)
+        z_u8 = (zn * 255).astype(np.uint8)
+        dep_vis = cv2.applyColorMap(z_u8, cv2.COLORMAP_TURBO)
+        dep_vis[~valid] = 16
+    else:
+        dep_vis = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    # Visualize active synthetic occlusion mask if enabled
+    if occ_box is not None:
+        ox1, oy1, ox2, oy2 = occ_box
+        cv2.rectangle(rgb, (ox1, oy1), (ox2, oy2), (25, 25, 35), -1)
+        cv2.rectangle(rgb, (ox1, oy1), (ox2, oy2), (0, 120, 255), 2)
+        cv2.putText(rgb, "OCCLUDER TEST", (ox1 + 8, oy1 + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2, cv2.LINE_AA)
+        cv2.rectangle(dep_vis, (ox1, oy1), (ox2, oy2), (20, 20, 28), -1)
+        cv2.rectangle(dep_vis, (ox1, oy1), (ox2, oy2), (0, 120, 255), 2)
+
+    # Draw 2D projected 120 Hz skeleton on BOTH RGB and aligned Depth!
+    if skel.active:
+        if pose is not None and pose.occluder_mask is not None and np.any(pose.occluder_mask):
+            cnts, _ = cv2.findContours(pose.occluder_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for c in cnts:
+                if cv2.contourArea(c) >= 35:
+                    cv2.drawContours(rgb, [c * 4], -1, (40, 60, 210), 1, cv2.LINE_AA)
+        if pose is not None and pose.bbox_xyxy is not None:
+            bx = pose.bbox_xyxy.astype(int)
+            cv2.rectangle(rgb, (bx[0], bx[1]), (bx[2], bx[3]), (70, 110, 80), 1)
+
+        pts2 = skel.joints_2d
+        for a, b in SKELETON_EDGES:
+            pa = (int(round(pts2[a, 0])), int(round(pts2[a, 1])))
+            pb = (int(round(pts2[b, 0])), int(round(pts2[b, 1])))
+            occ = (skel.states[a] == "OCCLUDED") or (skel.states[b] == "OCCLUDED")
+            ray = (skel.states[a] == "RAY_SOLVED") or (skel.states[b] == "RAY_SOLVED")
+            col = (0, 140, 255) if occ else ((255, 235, 60) if ray else (70, 255, 110))
+            if occ:
+                draw_dashed_line(rgb, pa, pb, col, 2, 8)
+            else:
+                cv2.line(rgb, pa, pb, col, 2, cv2.LINE_AA)
+
+            # Also project onto depth pane
+            da = rgb_to_depth_pixel(pts2[a, 0], pts2[a, 1], float(skel.joints_3d[a, 2]), pkt.dcol)
+            db = rgb_to_depth_pixel(pts2[b, 0], pts2[b, 1], float(skel.joints_3d[b, 2]), pkt.dcol)
+            pda, pdb = (int(round(da[0])), int(round(da[1]))), (int(round(db[0])), int(round(db[1])))
+            if occ:
+                draw_dashed_line(dep_vis, pda, pdb, col, 2, 8)
+            else:
+                cv2.line(dep_vis, pda, pdb, col, 2, cv2.LINE_AA)
+
+        for j in range(NUM_JOINTS):
+            px, py = int(round(pts2[j, 0])), int(round(pts2[j, 1]))
+            st = skel.states[j]
+            if st == "OCCLUDED":
+                # Draw amber hollow target + uncertainty halo proportional to Kalman std-dev
+                r_unc = int(np.clip(skel.uncertainty_m[j] * 140.0, 6, 26))
+                cv2.circle(rgb, (px, py), r_unc, (0, 120, 255), 1, cv2.LINE_AA)
+                cv2.circle(rgb, (px, py), 4, (0, 165, 255), -1, cv2.LINE_AA)
+            elif st == "RAY_SOLVED":
+                cv2.circle(rgb, (px, py), 4, (255, 240, 60), -1, cv2.LINE_AA)
+            else:
+                cv2.circle(rgb, (px, py), 4, (60, 255, 100), -1, cv2.LINE_AA)
+
+        # Draw whole-body feet (toes/heels) & hands from RTMW3D 133-keypoint head!
+        if skel.extra_2d is not None and skel.extra_conf is not None:
+            for k, par_j in enumerate(WHOLEBODY_EXT_PARENTS):
+                if skel.extra_conf[k] >= 0.30 and skel.states[par_j] != "OCCLUDED":
+                    p0 = (int(round(pts2[par_j, 0])), int(round(pts2[par_j, 1])))
+                    p1 = (int(round(skel.extra_2d[k, 0])), int(round(skel.extra_2d[k, 1])))
+                    cv2.line(rgb, p0, p1, (200, 255, 160), 1, cv2.LINE_AA)
+                    cv2.circle(rgb, p1, 3, (220, 255, 180), -1, cv2.LINE_AA)
+
+    # Telemetry header bar on RGB & Depth
+    n_vis = sum(1 for s in skel.states if s == "VISIBLE")
+    n_ray = sum(1 for s in skel.states if s == "RAY_SOLVED")
+    n_occ = sum(1 for s in skel.states if s == "OCCLUDED")
+    cv2.rectangle(rgb, (0, 0), (640, 48), (16, 18, 24), -1)
+    cv2.putText(
+        rgb,
+        f"TRACKER: {stats['out_hz']:5.1f} Hz | {stats.get('backend', 'RX6800S')}: {stats['gpu_ms']:4.1f}ms ({stats['pose_hz']:4.1f}Hz / S:{stats.get('sensor_hz', stats['pose_hz']):4.1f}Hz)",
+        (8, 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.41,
+        (90, 255, 150),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        rgb,
+        f"RGB: {pkt.rgb_fps:4.1f}fps | DEP: {pkt.depth_fps:4.1f}fps | VIS:{n_vis} RAY:{n_ray} PRED:{n_occ}",
+        (10, 39),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (220, 230, 245),
+        1,
+        cv2.LINE_AA,
+    )
+
+    cv2.rectangle(dep_vis, (0, 0), (640, 48), (16, 18, 24), -1)
+    cfg = RANGE_PRESETS[pkt.range_mode]
+    cv2.putText(
+        dep_vis,
+        f"OPTICAL NEAR MODE: {pkt.range_mode.upper()} ({range_policy}) | dCol=+{pkt.dcol} ({cfg['z_min']:.2f}-{cfg['z_max']:.1f}m)",
+        (10, 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (0, 220, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        dep_vis,
+        "[N] NearMode  [O] OcclusionTest  [S] Snapshot  [Q] Quit   GREEN=Obs CYAN=Ray AMBER=Pred",
+        (10, 39),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.38,
+        (190, 200, 215),
+        1,
+        cv2.LINE_AA,
+    )
+
+    panel3d = render_3d_panel(skel, width=360, height=480)
+    return np.hstack([rgb, dep_vis, panel3d])
+
+
+class Kinect120HzSystem:
+    """Orchestrates USB Bulk capture, RX 6800S DirectML inference, 120 Hz 3D tracker, and UDP stream."""
+
+    def __init__(
+        self,
+        range_mode: RangeMode = "near",
+        auto_near: bool = True,
+        target_hz: float = 120.0,
+        udp_port: int = 9000,
+        device_id: int = 0,
+        backbone: BackboneType = "vitpose-plus-base",
+        async_seg: bool = True,
+        seg_device_id: int = 1,
+        seg_use_gpu: bool = False,
+        seg_model: str = "auto",
+        gpu_sync_mode: str = "fast",
+        smart_st_gate: bool = True,
+        shm_name: str | None = DEFAULT_SHM_NAME,
+        multi_skeleton: bool = False,
+        max_people: int = 3,
+        use_chrono_gpu: bool = True,
+        hw_profile: str = "ultra",
+        max_pose_hz: float = 0.0,
+        min_gpu_gap_ms: float = 0.0,
+        adaptive_hz: bool = False,
+        idle_pose_hz: float = 30.0,
+    ) -> None:
+        # Eliminate OpenCV 16-thread active spin-wait barriers on tiny 640x480 Bayer/morph ops (-40% capture CPU!)
+        try:
+            cv2.setNumThreads(1)
+        except Exception:
+            pass
+        self.range_policy = "AUTO" if auto_near else range_mode.upper()
+        self.auto_near = auto_near
+        self.target_hz = target_hz
+        self.udp_port = int(udp_port)
+        self.udp_addr = ("127.0.0.1", self.udp_port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if self.udp_port > 0 else None
+        self.amethyst_bridge = AmethystSharedMemoryBridge(shm_name) if shm_name else None
+        self.async_seg = async_seg and (not multi_skeleton) and (seg_model.lower() != "off")
+        self.multi_skeleton = multi_skeleton
+        self.max_people = max_people
+        self.use_chrono_gpu = use_chrono_gpu
+        self.hw_profile = hw_profile
+        self.max_pose_hz = float(max_pose_hz)
+        self.min_pose_period_s = (1.0 / self.max_pose_hz) if self.max_pose_hz > 0.0 else 0.0
+        self.min_gpu_gap_s = max(0.0, float(min_gpu_gap_ms) * 0.001)
+        self.adaptive_hz = bool(adaptive_hz)
+        self.idle_pose_period_s = (1.0 / max(float(idle_pose_hz), 15.0)) if self.adaptive_hz else 0.0
+        self._motion_wake_until: float = 0.0
+        self._last_body_vis_ts: float = 0.0
+        self._prev_dep_thumb: np.ndarray | None = None
+        self._max_body_vel: float = 0.0
+        self._occ_body_cnt: int = 0
+
+        if hw_profile == "safe":
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=6, ir_div=7, rgb_div=15, hblank=90, vblank=8, rgb_frame_lines=676, depth_compressed=False, range_mode=range_mode)
+        elif hw_profile == "max":
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=13, hblank=0, vblank=4, rgb_frame_lines=500, depth_compressed=True, range_mode=range_mode)
+        elif hw_profile == "roi120":
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=500, depth_compressed=True, depth_height=200, range_mode=range_mode)
+        elif hw_profile == "turbo260":
+            # Verified 285.23 Hz full-640px-wide: 640x180 RGB (~137 FPS) + 640x160 lossless Depth (~148 FPS)!
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=196, rgb_width=640, rgb_height=180, depth_compressed=True, depth_height=160, range_mode=range_mode)
+        elif hw_profile == "turbo300":
+            # Verified 325.48 Hz combined: 320x180 RGB (~169 FPS @ rdiv=13) + 640x160 lossless Depth (~156 FPS)!
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=13, hblank=0, vblank=4, rgb_frame_lines=196, rgb_width=320, rgb_height=180, depth_compressed=True, depth_height=160, range_mode=range_mode)
+        else:  # "ultra" (default): zero-loss ~61-62 FPS RGB + ~57.2 FPS lossless 11-bit Depth (hb=0) = ~118-119 Hz full-VGA!
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=500, depth_compressed=True, range_mode=range_mode)
+        self.pose_engine = DirectMLPoseEngine(
+            device_id=device_id,
+            detect_interval=6,
+            backbone=backbone,
+            seg_device_id=(seg_device_id if self.async_seg else device_id),
+            use_chrono_gpu=use_chrono_gpu,
+            seg_use_gpu=seg_use_gpu,
+            seg_model=seg_model,
+            gpu_sync_mode=gpu_sync_mode,
+        )
+        self.tracker = OcclusionAwareTracker3D(
+            auto_near_mode=auto_near,
+            device_id=device_id,
+            use_chrono_gpu=use_chrono_gpu,
+            smart_st_gate=smart_st_gate,
+        )
+        self.multi_tracker = (
+            MultiPersonTracker3D(max_people=max_people, auto_near_mode=auto_near, device_id=device_id, use_chrono_gpu=use_chrono_gpu)
+            if multi_skeleton else None
+        )
+
+        self._stop = threading.Event()
+        self._state_lock = threading.Lock()
+        self._latest_pose: Pose2DResult | None = None
+        self._latest_skel: Skeleton3DFrame = self.tracker.predict_at_120hz(time.perf_counter())
+        self._latest_multi_skels: dict[int, Skeleton3DFrame] = {}
+
+        self.synthetic_occlusion = False
+        self._occ_box: tuple[int, int, int, int] | None = None
+
+        self._gpu_ms_ema = 10.0
+        self._gpu_ms_hist: list[float] = []
+        self._pose_ts: list[float] = []
+        self._sensor_ts: list[float] = []
+        self._depth_fast_updates = 0
+        self._out_ts: list[float] = []
+        self._out_dt_ms: list[float] = []
+        self._udp_packets = 0
+
+        self._seg_thread: threading.Thread | None = None
+        self._pose_thread: threading.Thread | None = None
+        self._tick_thread: threading.Thread | None = None
+
+    def _compute_occlusion_box(self, now: float) -> tuple[int, int, int, int] | None:
+        if not self.synthetic_occlusion:
+            return None
+        # Place occluder directly across the tracked person's right arm & right torso half!
+        with self._state_lock:
+            bbox = self._latest_pose.bbox_xyxy if self._latest_pose is not None else None
+        if bbox is not None:
+            x1, y1, x2, y2 = bbox
+            cx = 0.5 * (x1 + x2)
+            ox1 = int(np.clip(cx, 0, 600))
+            ox2 = int(np.clip(x2 + 25, ox1 + 40, 640))
+            oy1 = int(np.clip(y1 - 10, 0, 440))
+            oy2 = int(np.clip(y2 + 20, oy1 + 40, 480))
+            return (ox1, oy1, ox2, oy2)
+        # Fallback sweep bar across center
+        x = int(200 + 120 * np.sin(now * 1.5))
+        return (x, 80, x + 160, 460)
+
+    def _seg_worker(self) -> None:
+        """Adaptive low-overhead YOLO11-Seg thread (2.2-5.2 Hz on idle iGPU or 1.8-3.1 Hz on CPU)."""
+        last_rgb_seq = 0
+        last_seg_t = 0.0
+        lbl = self.pose_engine.seg_backend_label
+        is_cpu = lbl.startswith("CPU-Seg")
+        fast_period = 0.32 if is_cpu else 0.195
+        idle_period = 0.56 if is_cpu else 0.44
+        while not self._stop.is_set():
+            pkt = self.cap.get_latest()
+            now_s = time.perf_counter()
+            want_fast = (self.pose_engine._last_bbox is None) or (self._occ_body_cnt > 0) or (self._max_body_vel > 0.22)
+            seg_period = fast_period if want_fast else idle_period
+            if pkt.rgb_bgr is None or pkt.rgb_seq == last_rgb_seq or (now_s - last_seg_t < seg_period):
+                time.sleep(0.015)
+                continue
+            last_rgb_seq = pkt.rgb_seq
+            last_seg_t = now_s
+            try:
+                self.pose_engine.update_seg_async(pkt.rgb_bgr, depth_m=pkt.depth_m, dcol=pkt.dcol)
+            except Exception as e:
+                print(f"[!] AsyncSeg error ({e}); sleeping 50ms", flush=True)
+                time.sleep(0.05)
+
+    def _pose_worker(self) -> None:
+        last_rgb_seq = 0
+        last_depth_seq = 0
+        last_gpu_start = 0.0
+        last_gpu_end = 0.0
+        while not self._stop.is_set():
+            pkt = self.cap.get_latest()
+            t_now = time.perf_counter()
+
+            # Adaptive Motion-Wake Cadence (zero-lag Frame-1 wake via <0.04 ms 16x16 depth diff + KF velocity!):
+            # Full 65 Hz whenever moving/occluded; smoothly throttles to 30 Hz when truly still (~50% lower dGPU duty!).
+            eff_period = self.min_pose_period_s
+            if self.adaptive_hz and self.multi_tracker is None:
+                if pkt.depth_m is not None and pkt.depth_seq != last_depth_seq:
+                    thumb = pkt.depth_m[::16, ::16]
+                    if self._prev_dep_thumb is not None and thumb.shape == self._prev_dep_thumb.shape:
+                        valid_t = (thumb > 0.35) & (thumb < 3.6) & (self._prev_dep_thumb > 0.35) & (self._prev_dep_thumb < 3.6)
+                        if int(np.count_nonzero(valid_t & (np.abs(thumb - self._prev_dep_thumb) > 0.028))) >= 6:
+                            self._motion_wake_until = t_now + 0.30
+                    self._prev_dep_thumb = thumb.copy()
+                if (not self.tracker.active) or (self._occ_body_cnt >= 10 and (t_now - self._last_body_vis_ts) > 1.5):
+                    # Nobody tracked (or all limbs absent >1.5s): ultra-low-power 15 Hz standby (<65ms wake on walk-in!)
+                    eff_period = max(eff_period, 1.0 / 15.0)
+                elif t_now >= self._motion_wake_until and self._occ_body_cnt == 0 and self._max_body_vel < 0.055:
+                    eff_period = max(eff_period, self.idle_pose_period_s)
+
+            gpu_ready = (
+                not self.pose_engine.gpu_faulted
+                and (eff_period <= 0.0 or (t_now - last_gpu_start) >= eff_period)
+                and (self.min_gpu_gap_s <= 0.0 or (t_now - last_gpu_end) >= self.min_gpu_gap_s)
+            )
+            has_new_rgb = (pkt.rgb_bgr is not None and pkt.rgb_seq != last_rgb_seq and gpu_ready)
+            if not has_new_rgb:
+                # Inter-frame asynchronous 56-57 FPS Optical Near-Mode Depth fusion (~100-121 Hz combined, 0% GPU!)
+                if (
+                    self.multi_tracker is None
+                    and pkt.depth_m is not None
+                    and pkt.depth_seq != last_depth_seq
+                    and not self.synthetic_occlusion
+                ):
+                    last_depth_seq = pkt.depth_seq
+                    # Exact physical mid-exposure hardware timestamp (~8.7 ms prior to USB EOF at 57.3 FPS!)
+                    t_dep_phys = pkt.depth_ts - (0.5 / max(pkt.depth_fps, 30.0))
+                    with self._state_lock:
+                        om = self._latest_pose.occluder_mask if self._latest_pose is not None else None
+                        did_upd = self.tracker.ingest_depth_fast(pkt.depth_m, pkt.dcol, t_dep_phys, occluder_mask=om)
+                    if did_upd:
+                        self._depth_fast_updates += 1
+                        self._sensor_ts.append(time.perf_counter())
+                        if len(self._sensor_ts) > 120:
+                            del self._sensor_ts[:-120]
+                    continue
+                time.sleep(0.002)
+                continue
+            last_rgb_seq = pkt.rgb_seq
+            last_depth_seq = pkt.depth_seq
+            last_gpu_start = t_now
+
+            # Exact physical mid-exposure hardware timestamp (~8.1 ms prior to USB EOF at 61-65 FPS!)
+            # so 120 Hz critically-damped Kalman naturally eliminates exposure+USB readout latency!
+            now = pkt.rgb_ts - (0.5 / max(pkt.rgb_fps, 30.0))
+            occ_box = self._compute_occlusion_box(now)
+            self._occ_box = occ_box
+
+            rgb_in = pkt.rgb_bgr
+            dep_in = pkt.depth_m
+            if occ_box is not None:
+                ox1, oy1, ox2, oy2 = occ_box
+                rgb_in = rgb_in.copy()
+                rgb_in[oy1:oy2, ox1:ox2] = 0
+                if dep_in is not None:
+                    dep_in = dep_in.copy()
+                    dep_in[oy1:oy2, ox1:ox2] = 0.0
+
+            try:
+                if self.multi_tracker is not None:
+                    t0 = time.perf_counter()
+                    dets = self.pose_engine.infer_multi(rgb_in, depth_m=dep_in, dcol=pkt.dcol, max_people=self.max_people)
+                    infer_ms = (time.perf_counter() - t0) * 1000.0
+                    with self._state_lock:
+                        id_poses = self.multi_tracker.ingest_multi(dets, dep_in, pkt.dcol, now)
+                        self._latest_pose = next(iter(id_poses.values()), None)
+                else:
+                    with self._state_lock:
+                        pred_2d = self.tracker.get_predicted_coco17_2d()
+                        tz_cur = self.tracker.torso_z
+
+                    # When async seg thread is active (CPU-Seg by default), NEVER call det_sess from pose thread!
+                    pose = self.pose_engine.infer(
+                        rgb_in, predicted_kpts_2d=pred_2d, depth_m=dep_in, dcol=pkt.dcol, torso_z=tz_cur, skip_detect=self.async_seg
+                    )
+                    infer_ms = pose.infer_ms
+
+                    with self._state_lock:
+                        self.tracker.ingest_measurement(pose, dep_in, pkt.dcol, now)
+                        self._latest_pose = pose
+                        # Update lightweight motion/occlusion signals for adaptive pose & seg cadence
+                        occ_n = 0
+                        max_v = 0.0
+                        for j_m in range(5, 17):
+                            if self.tracker.states[j_m] != "VISIBLE":
+                                occ_n += 1
+                            kv = self.tracker.kfs[j_m].v
+                            vn = math.sqrt(float(kv[0]) * float(kv[0]) + float(kv[1]) * float(kv[1]) + float(kv[2]) * float(kv[2]))
+                            if vn > max_v:
+                                max_v = vn
+                        self._occ_body_cnt = occ_n
+                        self._max_body_vel = max_v
+                        if occ_n < 10:
+                            self._last_body_vis_ts = time.perf_counter()
+                        if self.tracker.active and ((0 < occ_n < 10) or max_v >= 0.055):
+                            self._motion_wake_until = time.perf_counter() + 0.30
+                        if self.auto_near and self.tracker.current_range != self.cap.range_mode:
+                            self.cap.set_range_mode(self.tracker.current_range)
+            except Exception as e:
+                print(f"[!] Pose worker GPU error ({e}); backing off 250ms to protect WDDM driver!", flush=True)
+                last_gpu_end = time.perf_counter()
+                time.sleep(0.25)
+                continue
+
+            t_done = time.perf_counter()
+            last_gpu_end = t_done
+            self._gpu_ms_ema = 0.85 * self._gpu_ms_ema + 0.15 * infer_ms
+            self._gpu_ms_hist.append(infer_ms)
+            if len(self._gpu_ms_hist) > 400:
+                del self._gpu_ms_hist[:-400]
+            self._pose_ts.append(t_done)
+            if len(self._pose_ts) > 60:
+                del self._pose_ts[:-60]
+            self._sensor_ts.append(t_done)
+            if len(self._sensor_ts) > 120:
+                del self._sensor_ts[:-120]
+            if self.min_gpu_gap_s > 0.0:
+                time.sleep(self.min_gpu_gap_s)
+
+    def _tick_120hz_worker(self) -> None:
+        # Request 1 ms Windows kernel timer resolution so time.sleep() releases the GIL with zero spin-wait!
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
+        period = 1.0 / self.target_hz
+        next_t = time.perf_counter()
+        prev_t = next_t
+        try:
+            while not self._stop.is_set():
+                now = time.perf_counter()
+                sleep_s = next_t - now
+                if sleep_s > 0.0005:
+                    time.sleep(sleep_s)
+                tick_t = time.perf_counter()
+                next_t += period
+                if tick_t - next_t > 0.05:
+                    next_t = tick_t + period
+
+                with self._state_lock:
+                    if self.multi_tracker is not None:
+                        m_skels = self.multi_tracker.predict_all_at_120hz(tick_t)
+                        self._latest_multi_skels = m_skels
+                        skel = next(iter(m_skels.values()), self._latest_skel)
+                        self._latest_skel = skel
+                    else:
+                        skel = self.tracker.predict_at_120hz(tick_t)
+                        self._latest_skel = skel
+
+                # Publish 120 Hz 6-DOF binary snapshot to Amethyst Shared Memory (<40 us, zero JSON/GC!)
+                if self.amethyst_bridge is not None:
+                    ots = self._out_ts
+                    out_hz_now = (len(ots) - 1) / (ots[-1] - ots[0]) if len(ots) >= 2 and ots[-1] > ots[0] else self.target_hz
+                    pts = self._pose_ts
+                    pose_hz_now = (len(pts) - 1) / (pts[-1] - pts[0]) if len(pts) >= 2 and pts[-1] > pts[0] else 0.0
+                    self.amethyst_bridge.publish(
+                        skel,
+                        rgb_fps=self.cap._rgb_fps,
+                        depth_fps=self.cap._depth_fps,
+                        pose_hz=pose_hz_now,
+                        out_hz=out_hz_now,
+                        gpu_ms=self._gpu_ms_ema,
+                        near_mode=(self.cap.range_mode != "normal"),
+                    )
+
+                # Emit compact UDP JSON packet at 120 Hz (skipped when --udp-port 0 / --amethyst for zero overhead!)
+                if skel.active and self.sock is not None:
+                    payload = {
+                        "ts": round(skel.timestamp, 5),
+                        "hz": round(self.get_stats()["out_hz"], 1),
+                        "range": self.cap.range_mode,
+                        "torso_z": round(skel.torso_z, 3),
+                        "joints": {
+                            JOINT_NAMES[j]: [
+                                round(float(skel.joints_3d[j, 0]), 4),
+                                round(float(skel.joints_3d[j, 1]), 4),
+                                round(float(skel.joints_3d[j, 2]), 4),
+                                skel.states[j][0],  # 'V', 'R', or 'O'
+                            ]
+                            for j in range(NUM_JOINTS)
+                        },
+                        "extremities": (
+                            {
+                                WHOLEBODY_EXT_NAMES[k]: [
+                                    round(float(skel.extra_3d[k, 0]), 4),
+                                    round(float(skel.extra_3d[k, 1]), 4),
+                                    round(float(skel.extra_3d[k, 2]), 4),
+                                ]
+                                for k in range(6)
+                                if skel.extra_conf is not None and skel.extra_conf[k] >= 0.30
+                            }
+                            if skel.extra_3d is not None
+                            else {}
+                        ),
+                    }
+                    if self.multi_tracker is not None:
+                        payload["people"] = [
+                            {
+                                "id": int(tid),
+                                "torso_z": round(msk.torso_z, 3),
+                                "joints": {
+                                    JOINT_NAMES[j]: [
+                                        round(float(msk.joints_3d[j, 0]), 4),
+                                        round(float(msk.joints_3d[j, 1]), 4),
+                                        round(float(msk.joints_3d[j, 2]), 4),
+                                        msk.states[j][0],
+                                    ]
+                                    for j in range(NUM_JOINTS)
+                                },
+                            }
+                            for tid, msk in m_skels.items()
+                        ]
+                    try:
+                        self.sock.sendto(json.dumps(payload, separators=(",", ":")).encode("ascii"), self.udp_addr)
+                        self._udp_packets += 1
+                    except OSError:
+                        pass
+
+                dt_ms = (tick_t - prev_t) * 1000.0
+                prev_t = tick_t
+                self._out_dt_ms.append(dt_ms)
+                if len(self._out_dt_ms) > 600:
+                    del self._out_dt_ms[:-600]
+                self._out_ts.append(tick_t)
+                if len(self._out_ts) > 120:
+                    del self._out_ts[:-120]
+        finally:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+    def get_stats(self) -> dict[str, Any]:
+        pts = self._pose_ts
+        pose_hz = (len(pts) - 1) / (pts[-1] - pts[0]) if len(pts) >= 2 and pts[-1] > pts[0] else 0.0
+        sts = self._sensor_ts
+        sensor_hz = (len(sts) - 1) / (sts[-1] - sts[0]) if len(sts) >= 2 and sts[-1] > sts[0] else pose_hz
+        ots = self._out_ts
+        out_hz = (len(ots) - 1) / (ots[-1] - ots[0]) if len(ots) >= 2 and ots[-1] > ots[0] else 0.0
+        return {
+            "gpu_ms": self._gpu_ms_ema,
+            "pose_hz": pose_hz,
+            "sensor_hz": sensor_hz,
+            "depth_fast_cnt": float(self._depth_fast_updates),
+            "out_hz": out_hz,
+            "udp_pkts": float(self._udp_packets),
+            "backend": self.pose_engine.backend_label,
+            "st_backend": self.tracker.st_backend_label,
+        }
+
+    def cycle_range_mode(self) -> None:
+        order = ["AUTO", "NEAR", "ULTRA_NEAR", "NORMAL"]
+        idx = (order.index(self.range_policy) + 1) % len(order) if self.range_policy in order else 0
+        nxt = order[idx]
+        self.range_policy = nxt
+        if nxt == "AUTO":
+            self.auto_near = True
+            self.tracker.auto_near_mode = True
+        else:
+            self.auto_near = False
+            self.tracker.auto_near_mode = False
+            self.cap.set_range_mode(nxt.lower())  # type: ignore[arg-type]
+
+    def start(self) -> None:
+        self.cap.start()
+        self._stop.clear()
+        if self.async_seg:
+            self._seg_thread = threading.Thread(target=self._seg_worker, name=f"Async-{self.pose_engine.seg_backend_label}", daemon=True)
+            self._seg_thread.start()
+        self._pose_thread = threading.Thread(target=self._pose_worker, name="RX6800S-Pose", daemon=True)
+        self._tick_thread = threading.Thread(target=self._tick_120hz_worker, name="Tracker-120Hz", daemon=True)
+        self._pose_thread.start()
+        self._tick_thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._seg_thread:
+            self._seg_thread.join(timeout=2.0)
+        if self._pose_thread:
+            self._pose_thread.join(timeout=2.0)
+        if self._tick_thread:
+            self._tick_thread.join(timeout=2.0)
+        self.cap.stop()
+        self.pose_engine.close()
+        if self.amethyst_bridge is not None:
+            self.amethyst_bridge.close()
+        if self.sock is not None:
+            self.sock.close()
+
+    def get_snapshot(self) -> tuple[FramePacket, Skeleton3DFrame, Pose2DResult | None, dict[str, Any]]:
+        pkt = self.cap.get_latest()
+        with self._state_lock:
+            skel = self._latest_skel
+            pose = self._latest_pose
+        return pkt, skel, pose, self.get_stats()
+
+
+def run_benchmark(sys_obj: Kinect120HzSystem, duration_s: float, save_snapshots: bool) -> None:
+    print(f"[*] Running live 120 Hz GPU Occlusion-Aware Tracker benchmark for {duration_s:.1f}s...", flush=True)
+    t0 = time.perf_counter()
+    saved_normal = False
+    saved_occ = False
+    saved_align = False
+
+    bone_err_normal: list[float] = []
+    bone_err_occ: list[float] = []
+    occ_pred_counts: list[int] = []
+    vis_counts: list[int] = []
+
+    while time.perf_counter() - t0 < duration_s:
+        elapsed = time.perf_counter() - t0
+        # Trigger synthetic occlusion test in the middle third of the benchmark!
+        in_occ = (duration_s * 0.45 <= elapsed <= duration_s * 0.78)
+        sys_obj.synthetic_occlusion = in_occ
+
+        pkt, skel, pose, st = sys_obj.get_snapshot()
+        if skel.active:
+            n_vis = sum(1 for s in skel.states if s == "VISIBLE")
+            n_occ = sum(1 for s in skel.states if s == "OCCLUDED")
+            vis_counts.append(n_vis)
+            if in_occ:
+                occ_pred_counts.append(n_occ)
+            # Check bone-length preservation error (mm) across all anatomical bones!
+            errs = []
+            for idx, (p, c, _) in enumerate(BONES[:15]):
+                d = float(np.linalg.norm(skel.joints_3d[c] - skel.joints_3d[p]))
+                errs.append(abs(d - float(sys_obj.tracker.bone_lengths[idx])) * 1000.0)
+            if in_occ:
+                bone_err_occ.append(float(np.mean(errs)))
+            else:
+                bone_err_normal.append(float(np.mean(errs)))
+
+        if save_snapshots and not saved_align and elapsed > 1.2 and pkt.rgb_bgr is not None and pkt.depth_m is not None:
+            ov = project_depth_to_rgb_overlay(pkt.rgb_bgr, pkt.depth_m, pkt.dcol, flip_depth_x=True)
+            cv2.imwrite(str(CAPS / "hud_live_rgbd_align.png"), ov)
+            saved_align = True
+
+        if save_snapshots and not saved_normal and elapsed > duration_s * 0.35 and pkt.rgb_bgr is not None:
+            hud = render_hud(pkt, skel, pose, st, sys_obj.range_policy, sys_obj._occ_box)
+            cv2.imwrite(str(CAPS / "hud_live_normal.png"), hud)
+            saved_normal = True
+
+        if save_snapshots and not saved_occ and in_occ and elapsed > duration_s * 0.62 and pkt.rgb_bgr is not None:
+            hud = render_hud(pkt, skel, pose, st, sys_obj.range_policy, sys_obj._occ_box)
+            cv2.imwrite(str(CAPS / "hud_live_occluded.png"), hud)
+            saved_occ = True
+
+        time.sleep(0.025)
+
+    sys_obj.synthetic_occlusion = False
+    pkt, skel, pose, st = sys_obj.get_snapshot()
+    gpu_arr = np.array(sys_obj._gpu_ms_hist, dtype=np.float32) if sys_obj._gpu_ms_hist else np.array([0.0])
+    dt_arr = np.array(sys_obj._out_dt_ms, dtype=np.float32) if sys_obj._out_dt_ms else np.array([0.0])
+    print("\n================ LIVE 120 Hz TRACKER BENCHMARK REPORT ================", flush=True)
+    print(f"  Hardware Capture : RGB = {pkt.rgb_fps:5.2f} FPS (lost={pkt.rgb_lost}) | NEAR-MODE Depth = {pkt.depth_fps:5.2f} FPS (lost={pkt.depth_lost})", flush=True)
+    print(f"  GPU Pose Engine  : {st['pose_hz']:5.2f} Hz (Sensor Fusion={st['sensor_hz']:5.2f} Hz, AsyncDepth={int(st['depth_fast_cnt'])}) | {st['backend']} + ST({st['st_backend']}): mean={gpu_arr.mean():.2f}ms  p50={np.median(gpu_arr):.2f}ms  p95={np.percentile(gpu_arr, 95):.2f}ms", flush=True)
+    print(f"  120 Hz Output    : {st['out_hz']:6.2f} Hz | tick dt: mean={dt_arr.mean():.3f}ms  std={dt_arr.std():.3f}ms | UDP pkts={int(st['udp_pkts'])}", flush=True)
+    print(f"  Active Track     : {skel.active} | Torso Z = {skel.torso_z:.2f} m | Range Mode = {pkt.range_mode.upper()} (dCol=+{pkt.dcol})", flush=True)
+    if sys_obj.multi_skeleton:
+        with sys_obj._state_lock:
+            n_m = len(sys_obj._latest_multi_skels)
+        print(f"  [EXP] Multi-Skel : {n_m} active tracks (max_people={sys_obj.max_people})", flush=True)
+    if bone_err_normal:
+        print(f"  Bone Rigidity    : Normal mean err = {np.mean(bone_err_normal):.1f} mm | During Synthetic Occlusion = {np.mean(bone_err_occ) if bone_err_occ else 0.0:.1f} mm", flush=True)
+    if occ_pred_counts:
+        print(f"  Occlusion Pred   : Avg predicted hidden joints during stress-test = {np.mean(occ_pred_counts):.1f} / 20", flush=True)
+    print("======================================================================", flush=True)
+
+
+def run_interactive(sys_obj: Kinect120HzSystem) -> None:
+    win = "Kinect 360 Modded 120Hz 3D Skeleton Tracker (RX 6800S + Optical Near Mode)"
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(win, 1440, 422)
+    snap_idx = 0
+    print("[*] Live HUD open! Hotkeys: [N] Near Mode | [O] Occlusion Test | [S] Snapshot | [Q/ESC] Quit", flush=True)
+    while True:
+        pkt, skel, pose, st = sys_obj.get_snapshot()
+        hud = render_hud(pkt, skel, pose, st, sys_obj.range_policy, sys_obj._occ_box)
+        if sys_obj.multi_skeleton:
+            with sys_obj._state_lock:
+                m_skels = dict(sys_obj._latest_multi_skels)
+            cv2.putText(hud, f"EXP MULTI-SKELETON: {len(m_skels)} tracked", (360, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 180, 80), 2, cv2.LINE_AA)
+            for tid, msk in m_skels.items():
+                col = MULTI_COLORS[tid % len(MULTI_COLORS)]
+                p2 = msk.joints_2d
+                for a, b in SKELETON_EDGES:
+                    cv2.line(hud, (int(p2[a, 0]), int(p2[a, 1])), (int(p2[b, 0]), int(p2[b, 1])), col, 2, cv2.LINE_AA)
+                nx, ny = int(p2[0, 0]), max(60, int(p2[0, 1]) - 18)
+                cv2.putText(hud, f"P{tid} ({msk.torso_z:.2f}m)", (nx - 24, ny), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 2, cv2.LINE_AA)
+        cv2.imshow(win, hud)
+        key = cv2.waitKey(8) & 0xFF
+        if key in (ord("q"), ord("Q"), 27):
+            break
+        elif key in (ord("n"), ord("N")):
+            sys_obj.cycle_range_mode()
+            print(f"[*] Range policy -> {sys_obj.range_policy} (HW={sys_obj.cap.range_mode})", flush=True)
+        elif key in (ord("o"), ord("O")):
+            sys_obj.synthetic_occlusion = not sys_obj.synthetic_occlusion
+            print(f"[*] Synthetic occlusion test -> {'ON' if sys_obj.synthetic_occlusion else 'OFF'}", flush=True)
+        elif key in (ord("s"), ord("S")):
+            snap_idx += 1
+            p = CAPS / f"live_hud_snap_{snap_idx:02d}.png"
+            cv2.imwrite(str(p), hud)
+            print(f"[+] Saved snapshot: {p}", flush=True)
+    cv2.destroyAllWindows()
+
+
+def run_headless(sys_obj: Kinect120HzSystem) -> None:
+    """Zero-GUI low-overhead daemon loop for Amethyst VR full-body tracking (Ctrl+C to stop cleanly)."""
+    shm_tag = sys_obj.amethyst_bridge.shm_name if sys_obj.amethyst_bridge is not None else "DISABLED"
+    print(
+        f"[*] Kinect 1473 Turbo Headless Amethyst Daemon running! "
+        f"SHM='{shm_tag}' | Backbone={sys_obj.pose_engine.backbone} ({sys_obj.pose_engine.backend_label}) | "
+        f"Profile={sys_obj.hw_profile} | Press Ctrl+C to stop cleanly.",
+        flush=True,
+    )
+    last_log = 0.0
+    try:
+        while True:
+            time.sleep(0.25)
+            now = time.perf_counter()
+            if now - last_log >= 5.0:
+                last_log = now
+                pkt, skel, _, st = sys_obj.get_snapshot()
+                n_vis = sum(1 for s in skel.states if s == "VISIBLE")
+                n_occ = sum(1 for s in skel.states if s == "OCCLUDED")
+                print(
+                    f"  [120Hz SHM] RGB={pkt.rgb_fps:5.1f}fps DEP={pkt.depth_fps:5.1f}fps | "
+                    f"Pose={st['pose_hz']:5.1f}Hz ({st['gpu_ms']:4.2f}ms) Fusion={st['sensor_hz']:5.1f}Hz | "
+                    f"Out={st['out_hz']:5.1f}Hz | Tracked={skel.active} (VIS={n_vis} OCC={n_occ} Z={skel.torso_z:.2f}m) | "
+                    f"ST-OccNet calls={sys_obj.tracker._st_infer_calls} skipped={sys_obj.tracker._st_skipped_calls}",
+                    flush=True,
+                )
+    except KeyboardInterrupt:
+        print("\n[*] Stopping Kinect 1473 Amethyst Daemon cleanly (ramping PLL -> 240 MHz)...", flush=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--amethyst", action="store_true", help="Ultra-low-overhead Amethyst VR preset (headless + adaptive motion-wake pose + iGPU YOLO-Seg + 120Hz lock-free SHM + zero JSON)")
+    ap.add_argument("--quality", choices=("balanced", "mocap", "eco"), default=None, help="Compute/accuracy preset: balanced (vitpose-plus-small 3.4ms + y11n-seg + adaptive-hz, ~10-16%% dGPU), mocap (vitpose-plus-base 7.9ms + y11s-seg + adaptive-hz), eco (vitpose-plus-small @ <=40Hz + adaptive-hz, ~6-10%% dGPU)")
+    ap.add_argument("--adaptive-hz", action="store_true", default=None, help="Enable motion-wake adaptive pose cadence (full 65Hz on motion/occlusion, 30Hz quiet idle -> ~50%% less dGPU)")
+    ap.add_argument("--no-adaptive-hz", action="store_true", help="Disable adaptive motion-wake cadence (always run full camera pose rate)")
+    ap.add_argument("--headless", action="store_true", help="Run without OpenCV GUI window for minimal CPU/GPU overhead")
+    ap.add_argument("--range-mode", choices=("near", "ultra_near", "normal"), default="near")
+    ap.add_argument("--no-auto-near", action="store_true")
+    ap.add_argument("--hz", type=float, default=120.0)
+    ap.add_argument("--udp-port", type=int, default=-1, help="UDP JSON port (default: 9000 normal, 0 in --amethyst mode; 0 disables JSON)")
+    ap.add_argument("--shm-name", type=str, default=DEFAULT_SHM_NAME, help="Windows Shared Memory name for Amethyst C# plugin (empty disables)")
+    ap.add_argument("--device-id", type=int, default=0, help="Primary GPU index (0=AMD Radeon RX 6800S)")
+    ap.add_argument("--backbone", choices=("vitpose-plus-base", "vitpose-plus-small", "vitpose-plus-large", "vitpose-base", "vitpose-small", "rtmw3d-l", "rtmw3d-x", "rtmpose-m"), default=None, help="SOTA pose backbone (default: vitpose-plus-small in --amethyst, vitpose-plus-base otherwise)")
+    ap.add_argument("--no-async-seg", action="store_true", help="Disable asynchronous YOLO-Seg offloading")
+    ap.add_argument("--no-chrono-gpu", action="store_true", help="Disable Chrono native RDNA2 ROCm/HIP Graph engine (use DirectML fallback)")
+    ap.add_argument("--hw-profile", choices=("ultra", "max", "roi120", "turbo260", "turbo300", "safe"), default=None, help="Kinect hardware profile: max (65+56 FPS = 121 Hz full-VGA, default in --amethyst), ultra (61+56 FPS), roi120 (61 FPS RGB + 120 FPS 640x200 depth), turbo260, turbo300, safe")
+    ap.add_argument("--max-pose-hz", type=float, default=0.0, help="Optional GPU pose cadence cap in Hz (default 0.0 = uncapped full camera rate; set e.g. 45 to cap VR dGPU budget)")
+    ap.add_argument("--min-gpu-gap-ms", type=float, default=0.0, help="Optional inter-launch GPU yield gap in ms (default 0.0)")
+    ap.add_argument("--gpu-sync", choices=("fast", "yield"), default=None, help="HIP stream sync mode: yield=low-CPU hipEventQuery sleep (default in --amethyst), fast=hipStreamSynchronize")
+    ap.add_argument("--seg-model", choices=("auto", "n", "s", "off"), default=None, help="YOLO segmentation model: n (yolo11n-seg 11.7MB), s (yolo11s-seg 40.6MB), off (zero-YOLO depth ROI)")
+    ap.add_argument("--seg-use-gpu", action="store_true", default=None, help="Run YOLO-Seg on DirectML GPU (Radeon 680M iGPU --seg-device-id 1 -> 0%% dGPU & <0.5%% CPU!)")
+    ap.add_argument("--seg-cpu", action="store_true", help="Force YOLO-Seg on CPU even in --amethyst mode")
+    ap.add_argument("--seg-device-id", type=int, default=1, help="DirectML GPU index for YOLO-Seg (1=Radeon 680M iGPU)")
+    ap.add_argument("--no-smart-st-gate", action="store_true", help="Run ST-OccNet v5 on every frame instead of smart occlusion/glitch gating")
+    ap.add_argument("--multi-skeleton", action="store_true", help="[EXPERIMENTAL] Enable multi-person 3D skeleton tracking")
+    ap.add_argument("--max-people", type=int, default=3, help="Max simultaneous people in --multi-skeleton mode")
+    ap.add_argument("--benchmark", type=float, default=0.0, help="Run headless benchmark for N seconds instead of opening GUI")
+    ap.add_argument("--save-snapshots", action="store_true")
+    args = ap.parse_args()
+
+    # Resolve --quality / --amethyst compute-optimal defaults without overriding explicit user flags:
+    #   balanced (default in --amethyst): vitpose-plus-small (3.4ms HIP Graph) + yolo11n-seg on idle iGPU + adaptive motion-wake!
+    #   mocap   (default interactive):    vitpose-plus-base  (7.9ms HIP Graph) + yolo11s-seg + adaptive motion-wake!
+    #   eco     (minimum VR overhead):    vitpose-plus-small + yolo11n-seg + 40 Hz cap + adaptive motion-wake (~6-10% dGPU)!
+    quality = args.quality if args.quality is not None else ("balanced" if args.amethyst else "mocap")
+    headless = args.headless or args.amethyst
+    if args.backbone is not None:
+        backbone = args.backbone
+    elif quality in ("balanced", "eco"):
+        backbone = "vitpose-plus-small"
+    else:
+        backbone = "vitpose-plus-base"
+    if args.seg_model is not None:
+        seg_model = args.seg_model
+    elif quality in ("balanced", "eco"):
+        seg_model = "n" if args.amethyst else "auto"
+    else:
+        seg_model = "s" if args.amethyst else "auto"
+    hw_profile = args.hw_profile if args.hw_profile is not None else ("max" if args.amethyst else "ultra")
+    max_pose_hz = args.max_pose_hz if args.max_pose_hz > 0.0 else (40.0 if quality == "eco" else 0.0)
+    if args.no_adaptive_hz:
+        adaptive_hz = False
+    elif args.adaptive_hz is not None:
+        adaptive_hz = bool(args.adaptive_hz)
+    else:
+        adaptive_hz = bool(args.amethyst or quality in ("balanced", "eco"))
+    if args.seg_cpu:
+        seg_use_gpu = False
+    elif args.seg_use_gpu is not None:
+        seg_use_gpu = bool(args.seg_use_gpu)
+    else:
+        seg_use_gpu = bool(args.amethyst)
+    gpu_sync = args.gpu_sync if args.gpu_sync is not None else ("yield" if args.amethyst else "fast")
+    udp_port = args.udp_port if args.udp_port >= 0 else (0 if args.amethyst else 9000)
+
+    sys_obj = Kinect120HzSystem(
+        range_mode=args.range_mode,
+        auto_near=not args.no_auto_near,
+        target_hz=args.hz,
+        udp_port=udp_port,
+        device_id=args.device_id,
+        backbone=backbone,
+        async_seg=not args.no_async_seg,
+        seg_device_id=args.seg_device_id,
+        seg_use_gpu=seg_use_gpu,
+        seg_model=seg_model,
+        gpu_sync_mode=gpu_sync,
+        smart_st_gate=not args.no_smart_st_gate,
+        shm_name=(args.shm_name if args.shm_name else None),
+        multi_skeleton=args.multi_skeleton,
+        max_people=args.max_people,
+        use_chrono_gpu=not args.no_chrono_gpu,
+        hw_profile=hw_profile,
+        max_pose_hz=max_pose_hz,
+        min_gpu_gap_ms=args.min_gpu_gap_ms,
+        adaptive_hz=adaptive_hz,
+    )
+    sys_obj.start()
+    try:
+        if args.benchmark > 0:
+            run_benchmark(sys_obj, args.benchmark, args.save_snapshots)
+        elif headless:
+            run_headless(sys_obj)
+        else:
+            run_interactive(sys_obj)
+    finally:
+        sys_obj.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

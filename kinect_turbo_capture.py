@@ -1,0 +1,801 @@
+"""Threaded Zero-Wait USB 2.0 Bulk RGB-D + Optical Near Mode + Lossless Depth16Z capture driver for modded Xbox 360 Kinect 1473.
+
+Requires our permanently flashed Bank B `bulk_3072_v3` firmware (CRC=0x34A6, exact 2x4 KB non-aliasing EP1/EP2 DMA rings) + DEBUG_PARAMS (id=31).
+Streams simultaneous 640x480 RGB (~61-62 FPS via MT9M114 VBlank overclock 0x300A=500) +
+640x480 Hardware Lossless Compressed 11-bit Depth (~57.2 FPS via PS1080 0x0012=1 Depth16Z + MT9M001 Reg 0x05=0 + CPU_DIV=5/IR_DIV=6)
+= ~118-119 Hz combined real full-VGA hardware frames/sec with ZERO packet loss!
+
+Optional High-Hz ROI Profiles (up to 260-308+ Hz combined!):
+  - `roi120`   : 640x480 RGB (~61 FPS) + 640x200 Depth (~119-123 FPS, ~89% valid)
+  - `turbo260` : 640x180 RGB (~119-128 FPS) + 640x160 Depth (~142 FPS, ~74% valid) = ~260 Hz full-640px-wide!
+  - `turbo300` : 320x180 RGB (~163 FPS @ rdiv=13) + 640x160 Depth (~146 FPS, ~70% valid) = ~308.5 Hz combined!
+
+Live hot-switchable Optical Near Mode (MT9M001 Reg 0x02 column shift + exposure/gain control):
+  - normal     : ColStart=20 (dCol= 0, d_shift=   0) -> ~0.75 m - 4.5 m
+  - near       : ColStart=52 (dCol=+32, d_shift=+128) -> ~0.40 m - 3.5 m (default!)
+  - ultra_near : ColStart=68 (dCol=+48, d_shift=+192) -> ~0.32 m - 1.8 m
+"""
+
+from __future__ import annotations
+
+import ctypes
+import struct
+import threading
+import time
+from dataclasses import dataclass
+from typing import Literal
+
+import cv2
+import numpy as np
+try:
+    from numba import njit
+except Exception:
+    njit = None  # type: ignore[assignment]
+
+from bench_stream import (
+    LIBUSB_TRANSFER_COMPLETED,
+    TRANSFER_CB,
+    KinectIsoBench,
+    Timeval,
+)
+from overclock_ir_bench import read_ahb, write_ahb, write_mt9m001
+
+LIBUSB_TRANSFER_TYPE_BULK = 2
+
+RangeMode = Literal["normal", "near", "ultra_near"]
+
+# Empirically verified exact optical Near Mode presets (d_hw = d_true + 4 * dCol)
+RANGE_PRESETS: dict[RangeMode, dict[str, int | float]] = {
+    "normal":     {"col_start": 20, "dcol":  0, "d_shift":   0, "exp": 0x03E8, "gain": 0x0064, "z_min": 0.65, "z_max": 5.0},
+    "near":       {"col_start": 52, "dcol": 32, "d_shift": 128, "exp": 0x0280, "gain": 0x0058, "z_min": 0.36, "z_max": 3.6},
+    "ultra_near": {"col_start": 68, "dcol": 48, "d_shift": 192, "exp": 0x0140, "gain": 0x0048, "z_min": 0.28, "z_max": 2.0},
+}
+
+# Empirically refined Xbox 360 Kinect (Model 1473) stereo intrinsics & extrinsics
+FX_IR, FY_IR, CX_IR, CY_IR = 594.2143, 591.0405, 339.3078, 242.7391
+FX_RGB, FY_RGB, CX_RGB, CY_RGB = 529.2151, 525.5639, 328.9427, 236.0
+# IR-camera -> RGB-camera baseline (meters): RGB lens sits ~2.5 cm to the left of IR lens
+T_IR_TO_RGB = np.array([0.0254, -0.0007, -0.0040], dtype=np.float32)
+
+
+def rgb_to_depth_pixel(
+    u_rgb: float, v_rgb: float, z_m: float, dcol: int, flip_depth_x: bool = True, w: int = 640
+) -> tuple[float, float]:
+    """Project an RGB pixel (u_rgb, v_rgb) at hypothesized depth z_m onto the live depth array (u_d, v_d)."""
+    z = max(float(z_m), 0.28)
+    u_r_unflip = (w - 1 - u_rgb) if flip_depth_x else u_rgb
+    x_rgb = (u_r_unflip - CX_RGB) * z / FX_RGB
+    y_rgb = (v_rgb - CY_RGB) * z / FY_RGB
+    # Transform RGB camera -> IR camera
+    x_ir = x_rgb - float(T_IR_TO_RGB[0])
+    y_ir = y_rgb - float(T_IR_TO_RGB[1])
+    z_ir = max(z - float(T_IR_TO_RGB[2]), 0.25)
+    u_ir = (x_ir * FX_IR / z_ir) + CX_IR
+    v_ir = (y_ir * FY_IR / z_ir) + CY_IR
+    # Account for Optical Near Mode MT9M001 column shift (+dcol raw cols = +0.5*dcol VGA px)
+    u_raw = u_ir - 0.5 * float(dcol)
+    u_d = (w - 1 - u_raw) if flip_depth_x else u_raw
+    return u_d, v_ir
+
+
+def rgb_pixel_to_3d(u_rgb: float, v_rgb: float, z_m: float) -> np.ndarray:
+    """Back-project an RGB pixel (u_rgb, v_rgb) at depth z_m into right-handed metric 3D (X right, Y up, Z forward)."""
+    x = (float(u_rgb) - CX_RGB) * z_m / FX_RGB
+    y = -(float(v_rgb) - CY_RGB) * z_m / FY_RGB  # Y up for intuitive 3D skeleton
+    return np.array([x, y, z_m], dtype=np.float32)
+
+
+def project_3d_to_rgb(pt_3d: np.ndarray) -> tuple[float, float]:
+    """Project a right-handed 3D point (X right, Y up, Z forward) back onto the 640x480 RGB image."""
+    z = max(float(pt_3d[2]), 0.20)
+    u = (float(pt_3d[0]) * FX_RGB / z) + CX_RGB
+    v = (-float(pt_3d[1]) * FY_RGB / z) + CY_RGB
+    return u, v
+
+
+def build_disparity_to_meters_lut(d_shift: int) -> np.ndarray:
+    """Build 2048-entry float32 LUT mapping raw 11-bit hardware disparity -> metric Z (meters), 0.0 if invalid."""
+    lut = np.zeros(2048, dtype=np.float32)
+    d_hw = np.arange(2047, dtype=np.float64)
+    d_true = d_hw - float(d_shift)
+    denom = -0.0030711016 * d_true + 3.3309495161
+    valid = (denom > 0.14) & (denom < 4.5) & (d_hw > 0) & (d_hw < 1125)
+    z = np.zeros_like(denom)
+    z[valid] = 1.0 / denom[valid]
+    valid &= (z >= 0.25) & (z <= 6.5)
+    lut[:2047] = np.where(valid, z, 0.0).astype(np.float32)
+    return lut
+
+
+def unpack_11bit_fast(raw: bytes) -> np.ndarray:
+    """Fast vectorized 11-bit little-endian depth unpacker -> (480, 640) uint16."""
+    b = np.frombuffer(raw[:422400], dtype=np.uint8).reshape(38400, 11).astype(np.uint16)
+    out = np.empty((38400, 8), dtype=np.uint16)
+    out[:, 0] = (b[:, 0] << 3) | (b[:, 1] >> 5)
+    out[:, 1] = ((b[:, 1] & 0x1F) << 6) | (b[:, 2] >> 2)
+    out[:, 2] = ((b[:, 2] & 0x03) << 9) | (b[:, 3] << 1) | (b[:, 4] >> 7)
+    out[:, 3] = ((b[:, 4] & 0x7F) << 4) | (b[:, 5] >> 4)
+    out[:, 4] = ((b[:, 5] & 0x0F) << 7) | (b[:, 6] >> 1)
+    out[:, 5] = ((b[:, 6] & 0x01) << 10) | (b[:, 7] << 2) | (b[:, 8] >> 6)
+    out[:, 6] = ((b[:, 8] & 0x3F) << 5) | (b[:, 9] >> 3)
+    out[:, 7] = ((b[:, 9] & 0x07) << 8) | b[:, 10]
+    return out.reshape(480, 640)
+
+
+def _decode_depth16z_impl(
+    buf: np.ndarray, lut: np.ndarray, flip_x: bool, out_raw: np.ndarray, out_m: np.ndarray
+) -> int:
+    """Bit-exact PS1080 Hardware Lossless 11-bit Depth16Z (0x0012=1) nibble decoder + fused X-flip & meter LUT!
+
+    Exact PS1080 nibble format (verified 307,200/307,200 px against raw 11-bit):
+      - 0x0..0xC : 4-bit signed delta (c - 6 in [-6..+6])
+      - 0xD      : EOF byte-alignment pad nibble (ignored)
+      - 0xE + n  : RLE repeat of last pixel (n + 1 times, 2..16)
+      - 0xF + n1 : if n1 < 8 -> 4-nibble raw 11-bit value; else -> 2-nibble big delta ((n1<<4|n2) - 0xC0)
+    """
+    n_nibs = np.int32(buf.shape[0] * 2)
+    i = np.int32(0)
+    r = np.int32(0)
+    col = np.int32(639) if flip_x else np.int32(0)
+    oi = np.int32(0)
+    last = np.int32(0)
+    while i < n_nibs and oi < 307200:
+        b = np.int32(buf[i >> 1])
+        c = (b >> 4) if ((i & 1) == 0) else (b & 0x0F)
+        i += 1
+        if c <= 0xC:
+            last = (last + c - np.int32(6)) & np.int32(0x7FF)
+            out_raw[r, col] = last
+            out_m[r, col] = lut[last]
+            oi += 1
+            if flip_x:
+                col -= 1
+                if col < 0:
+                    col = np.int32(639)
+                    r += 1
+            else:
+                col += 1
+                if col == 640:
+                    col = np.int32(0)
+                    r += 1
+        elif c == 0xE:
+            if i >= n_nibs:
+                break
+            b1 = np.int32(buf[i >> 1])
+            cnt = ((b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)) + np.int32(1)
+            i += 1
+            z_val = lut[last]
+            rem = np.int32(307200) - oi
+            if cnt > rem:
+                cnt = rem
+            oi += cnt
+            if flip_x:
+                while cnt > 0:
+                    out_raw[r, col] = last
+                    out_m[r, col] = z_val
+                    col -= 1
+                    if col < 0:
+                        col = np.int32(639)
+                        r += 1
+                    cnt -= 1
+            else:
+                while cnt > 0:
+                    out_raw[r, col] = last
+                    out_m[r, col] = z_val
+                    col += 1
+                    if col == 640:
+                        col = np.int32(0)
+                        r += 1
+                    cnt -= 1
+        elif c == 0xF:
+            if i >= n_nibs:
+                break
+            b1 = np.int32(buf[i >> 1])
+            n1 = (b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)
+            if n1 < 0x8:
+                if i + 4 > n_nibs:
+                    break
+                b2 = np.int32(buf[(i + 1) >> 1])
+                n2 = (b2 >> 4) if (((i + 1) & 1) == 0) else (b2 & 0x0F)
+                b3 = np.int32(buf[(i + 2) >> 1])
+                n3 = (b3 >> 4) if (((i + 2) & 1) == 0) else (b3 & 0x0F)
+                b4 = np.int32(buf[(i + 3) >> 1])
+                n4 = (b4 >> 4) if (((i + 3) & 1) == 0) else (b4 & 0x0F)
+                last = ((n1 << 12) | (n2 << 8) | (n3 << 4) | n4) & np.int32(0x7FF)
+                i += 4
+            else:
+                if i + 2 > n_nibs:
+                    break
+                b2 = np.int32(buf[(i + 1) >> 1])
+                n2 = (b2 >> 4) if (((i + 1) & 1) == 0) else (b2 & 0x0F)
+                last = (last + ((n1 << 4) | n2) - np.int32(0xC0)) & np.int32(0x7FF)
+                i += 2
+            out_raw[r, col] = last
+            out_m[r, col] = lut[last]
+            oi += 1
+            if flip_x:
+                col -= 1
+                if col < 0:
+                    col = np.int32(639)
+                    r += 1
+            else:
+                col += 1
+                if col == 640:
+                    col = np.int32(0)
+                    r += 1
+    return int(oi)
+
+
+decode_depth16z_lut = (
+    njit(nogil=True, cache=True)(_decode_depth16z_impl) if njit is not None else _decode_depth16z_impl
+)
+
+
+def write_mt9m114(b: KinectIsoBench, reg16: int, val16: int) -> int:
+    """Direct 16-bit I2C write to Aptina MT9M114 RGB CMOS sensor (bus=1, slave=0x48, ID=0x2481)."""
+    err, _ = b.send_cmd(
+        0x0A,
+        struct.pack("<HHHHHH", 1, 0x48, (reg16 >> 8) & 0xFF, reg16 & 0xFF, (val16 >> 8) & 0xFF, val16 & 0xFF),
+    )
+    return err
+
+
+def write_mt9m114_u8(b: KinectIsoBench, reg16: int, val8: int) -> int:
+    """Direct 8-bit I2C write to Aptina MT9M114 MCU variable (bus=1, slave=0x48)."""
+    err, _ = b.send_cmd(
+        0x0A,
+        struct.pack("<HHHHH", 1, 0x48, (reg16 >> 8) & 0xFF, reg16 & 0xFF, val8 & 0xFF),
+    )
+    return err
+
+
+def read_mt9m114(b: KinectIsoBench, reg16: int) -> int:
+    """Direct 16-bit I2C read from Aptina MT9M114 (bus=1, slave=0x48)."""
+    err, rep = b.send_cmd(0x0B, struct.pack("<HHHHH", 1, 0x48, 2, (reg16 >> 8) & 0xFF, reg16 & 0xFF))
+    if err != 0 or len(rep) < 4:
+        return -1
+    hi, lo = struct.unpack_from("<HH", rep, 0)
+    return ((hi & 0xFF) << 8) | (lo & 0xFF)
+
+
+def mt9m114_set_state(b: KinectIsoBench, next_state: int = 0x28, wait_s: float = 0.25) -> None:
+    """Commit MT9M114 MCU variable updates cleanly at stock 24 MHz EXTCLK via CHANGE_CONFIG (0x28)."""
+    write_mt9m114(b, 0x098E, 0x0000)
+    write_mt9m114_u8(b, 0xDC00, next_state)
+    write_mt9m114(b, 0x0080, 0x8002)
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < wait_s:
+        cmd = read_mt9m114(b, 0x0080)
+        if cmd >= 0 and (cmd & 0x0002) == 0:
+            break
+        time.sleep(0.01)
+
+
+@dataclass
+class FramePacket:
+    rgb_bgr: np.ndarray | None
+    rgb_ts: float
+    rgb_seq: int
+    depth_m: np.ndarray | None       # (480, 640) float32 meters (0.0 = invalid), aligned to camera left-right
+    depth_raw: np.ndarray | None     # (480, 640) uint16 raw 11-bit disparity
+    depth_ts: float
+    depth_seq: int
+    range_mode: RangeMode
+    dcol: int                        # current MT9M001 Reg 0x02 offset from 20
+    rgb_fps: float
+    depth_fps: float
+    rgb_lost: int
+    depth_lost: int
+
+
+class KinectTurboCapture:
+    """High-FPS (~61-62 Hz RGB + ~57.0 Hz Full-VGA Lossless Depth = ~118-119 Hz!) simultaneous capture over bulk_3072_v3."""
+
+    def __init__(
+        self,
+        pll_mhz: int = 504,
+        cpu_div: int = 5,
+        ir_div: int = 6,
+        rgb_div: int = 14,
+        hblank: int = 0,
+        vblank: int = 4,
+        rgb_frame_lines: int = 500,
+        rgb_width: int = 640,
+        rgb_height: int = 480,
+        depth_compressed: bool = True,
+        depth_height: int = 480,
+        range_mode: RangeMode = "near",
+        flip_depth_x: bool = True,
+        bayer_code: int = cv2.COLOR_BAYER_GR2RGB,
+    ) -> None:
+        self.pll_mhz = pll_mhz
+        self.cpu_div = cpu_div
+        self.ir_div = ir_div
+        self.rgb_div = rgb_div
+        self.hblank = hblank
+        self.vblank = vblank
+        self.rgb_frame_lines = rgb_frame_lines
+        self.rgb_width = 320 if int(rgb_width) <= 320 else 640
+        self.rgb_height = max(160, min(480, int(rgb_height)))
+        self.depth_compressed = depth_compressed and (njit is not None)
+        self.depth_height = max(140, min(480, int(depth_height)))
+        self.range_mode: RangeMode = range_mode
+        self.flip_depth_x = flip_depth_x
+        self.bayer_code = bayer_code
+
+        self._luts: dict[RangeMode, np.ndarray] = {
+            m: build_disparity_to_meters_lut(int(cfg["d_shift"])) for m, cfg in RANGE_PRESETS.items()
+        }
+        if self.depth_compressed:
+            # Warmup cached Numba native decoder before USB streaming starts
+            _d_in = np.array([0xF0, 0x42, 0x36], dtype=np.uint8)
+            _r_out = np.empty((480, 640), dtype=np.uint16)
+            _m_out = np.empty((480, 640), dtype=np.float32)
+            decode_depth16z_lut(_d_in, self._luts[range_mode], flip_depth_x, _r_out, _m_out)
+
+        self._b: KinectIsoBench | None = None
+        self._orig_pll = 0x00040013
+        self._orig_cdiv = 4
+        self._cur_n = 0x13
+
+        self._lock = threading.Lock()
+        self._cmd_lock = threading.Lock()
+        self._decode_cond = threading.Condition()
+        self._pending_rgb: tuple[bytes, float, float, int] | None = None
+        self._pending_depth: tuple[bytes, float, float, int] | None = None
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._decode_thread: threading.Thread | None = None
+
+        self._rgb_bgr: np.ndarray | None = None
+        self._rgb_ts: float = 0.0
+        self._rgb_seq: int = 0
+        self._depth_m: np.ndarray | None = None
+        self._depth_raw: np.ndarray | None = None
+        self._depth_ts: float = 0.0
+        self._depth_seq: int = 0
+        self._rgb_fps: float = 0.0
+        self._depth_fps: float = 0.0
+        self._rgb_lost: int = 0
+        self._depth_lost: int = 0
+        self._pending_mode: RangeMode | None = None
+
+        # Pre-allocated 4-slot ping-pong rings -> eliminates ~130 MB/s per-frame NumPy heap allocation & GC churn!
+        self._ring_n = 4
+        self._rgb_ring = [np.zeros((480, 640, 3), dtype=np.uint8) for _ in range(self._ring_n)]
+        self._rgb_ring_idx = 0
+        self._dep_raw_ring = [np.zeros((480, 640), dtype=np.uint16) for _ in range(self._ring_n)]
+        self._dep_m_ring = [np.zeros((480, 640), dtype=np.float32) for _ in range(self._ring_n)]
+        self._dep_ring_idx = 0
+
+    def _set_pll(self, n: int) -> None:
+        assert self._b is not None
+        write_ahb(self._b, 0x2A00141C, 0x00040000 | n)
+        time.sleep(0.015)
+        self._cur_n = n
+
+    def _apply_range_mode_hw(self, mode: RangeMode) -> None:
+        assert self._b is not None
+        cfg = RANGE_PRESETS[mode]
+        with self._cmd_lock:
+            write_mt9m001(self._b, 0x02, int(cfg["col_start"]))
+            exp_val = int(cfg["exp"])
+            gain_val = int(cfg["gain"])
+            if self.depth_height < 480:
+                ir_h = self.depth_height * 2 + 16
+                exp_val = min(exp_val, ir_h - 8)
+                gain_val = max(gain_val, 0x0064)
+            write_mt9m001(self._b, 0x09, exp_val)
+            write_mt9m001(self._b, 0x35, gain_val)
+        self.range_mode = mode
+
+    def set_range_mode(self, mode: RangeMode) -> None:
+        """Hot-switch hardware Optical Near Mode live without interrupting USB streaming."""
+        if mode != self.range_mode:
+            self._pending_mode = mode
+
+    def start(self) -> None:
+        self._b = KinectIsoBench()
+        b = self._b
+        self._orig_pll = 0x00040013
+        self._orig_cdiv = 4
+        self._cur_n = read_ahb(b, 0x2A00141C) & 0xFFFF
+        # If recovering from an ungraceful previous exit while still overclocked, safely ramp down to 240 MHz first
+        # so MT9M114 SET_STATE(0x28) and IR laser ignition ALWAYS happen at stock 24 MHz!
+        if self._cur_n > 0x13:
+            b.write_reg(0x0005, 0x0000)
+            b.write_reg(0x0006, 0x0000)
+            write_ahb(b, 0x2A001404, 15)
+            write_ahb(b, 0x2A001408, 8)
+            write_ahb(b, 0x2A001400, 6)
+            for n in range(self._cur_n - 1, 0x12, -1):
+                self._set_pll(n)
+            write_ahb(b, 0x2A001404, 10)
+            write_ahb(b, 0x2A001408, 5)
+            write_ahb(b, 0x2A001400, 4)
+
+        # Start BOTH Depth & RGB at stock 240 MHz FIRST so IR laser ignites cleanly and MT9M114 SET_STATE locks at 24 MHz!
+        b.write_reg(0x0005, 0x0000)
+        b.write_reg(0x0006, 0x0000)
+        b.write_reg(0x0012, 0x0001 if self.depth_compressed else 0x0003)
+        b.write_reg(0x0013, 0x0001)  # 640x480 VGA
+        b.write_reg(0x0014, 0x001E)  # 30 Hz nominal
+        b.write_reg(0x0006, 0x0002)  # Depth ON
+        b.write_reg(0x000C, 0x0000)  # Bayer 8-bit
+        b.write_reg(0x000D, 0x0001)  # 640x480 VGA
+        b.write_reg(0x000E, 0x001E)  # 30 Hz nominal
+        b.write_reg(0x0005, 0x0001)  # RGB ON
+        time.sleep(0.12)
+
+        # CRITICAL MT9M114 SILICON FIX (Prevents AE CIT > FLL Rolling-Shutter Permanent Blackout Latch!):
+        # Always commit cam_sensor_cfg_fll (0xC812) + matched Q8.8 min/max FPS (0xC88C/0xC88E) + 4x analog gain (0xC886)
+        # via SET_STATE(0x28) at stock 24 MHz BEFORE ramping PLL so the MT9M114 AE MCU NEVER sets 0x3012 >= 0x300A!
+        if self.rgb_height < 480 or self.rgb_width < 640 or self.rgb_frame_lines < 676:
+            write_mt9m114(b, 0x098E, 0x0000)
+            if self.rgb_height < 480 or self.rgb_width < 640:
+                write_mt9m114(b, 0xC834, 0x0331)  # Full-clock 2x2 Binning
+                write_mt9m114(b, 0xC800, 0)
+                write_mt9m114(b, 0xC804, self.rgb_height * 2 + 13)
+                if self.rgb_width == 320:
+                    write_mt9m114(b, 0xC802, 320)
+                    write_mt9m114(b, 0xC806, 320 + 653)
+                else:
+                    write_mt9m114(b, 0xC802, 0)
+                    write_mt9m114(b, 0xC806, 0x050D)
+                write_mt9m114(b, 0xC858, self.rgb_width)
+                write_mt9m114(b, 0xC85A, self.rgb_height)
+                write_mt9m114(b, 0xC868, self.rgb_width)
+                write_mt9m114(b, 0xC86A, self.rgb_height)
+                fps_q88 = 0x7800  # Positive +120 FPS max (NEVER >= 0x8000!)
+            else:
+                # Full-VGA VBlank trim (e.g. 500 lines -> 40.6 fps @ 24MHz = 60.9 fps @ 36MHz)
+                fps_24_f = 24_000_000.0 / float(max(self.rgb_frame_lines, 490) * 1182)
+                fps_q88 = max(0x1E00, min(0x7800, int(round(fps_24_f * 256.0))))
+            write_mt9m114(b, 0xC814, 1182)
+            write_mt9m114(b, 0xC812, self.rgb_frame_lines)
+            write_mt9m114(b, 0xC886, 0x0580)  # 5.5x analog gain headroom -> shorter shutter, less fast-motion blur at 61-65 FPS!
+            write_mt9m114(b, 0xC88C, fps_q88)
+            write_mt9m114(b, 0xC88E, fps_q88)
+            mt9m114_set_state(b, 0x28)
+            time.sleep(0.08)
+
+        # SAFE PLL RAMP: pre-set conservative IR_DIV=8 & RGB_DIV=15 & CPU_DIV>=6 so IR_CLK NEVER exceeds AHB_CLK during ramp!
+        target_n = (self.pll_mhz // 12) - 1
+        safe_ramp_cdiv = max(self.cpu_div, 6)
+        write_ahb(b, 0x2A001400, safe_ramp_cdiv)
+        write_ahb(b, 0x2A001408, 8)
+        write_ahb(b, 0x2A001404, 15)
+        if target_n > self._cur_n:
+            for n in range(self._cur_n + 1, target_n + 1):
+                self._set_pll(n)
+        elif target_n < self._cur_n:
+            for n in range(self._cur_n - 1, target_n - 1, -1):
+                self._set_pll(n)
+
+        # Program overclocked dividers + Near Mode MT9M001 (Reg 0x05=0 -> 57.25 FPS full VGA, or up to 146+ FPS ROI!) + MT9M114 VBlank trim!
+        write_ahb(b, 0x2A001400, self.cpu_div)
+        write_ahb(b, 0x2A001404, self.rgb_div)
+        write_ahb(b, 0x2A001408, self.ir_div)
+        write_mt9m001(b, 0x01, 36)  # Always ensure stock RowStart=36
+        write_mt9m001(b, 0x05, self.hblank)
+        write_mt9m001(b, 0x06, self.vblank)
+        if self.depth_height < 480:
+            time.sleep(0.06)  # Let PRIME_PROCESSOR lock 3 full-VGA frames at 504 MHz before shrinking ROI!
+            dep_h = self.depth_height
+            ir_h = dep_h * 2 + 16
+            write_mt9m001(b, 0x03, ir_h - 1)
+            write_ahb(b, 0x2A003804, (0x05FF << 16) | (ir_h + 11))
+            write_ahb(b, 0x2A003830, (dep_h << 16) | dep_h)
+            write_ahb(b, 0x2A0038B4, (dep_h - 1) << 16)
+            write_ahb(b, 0x2A0038B8, ((dep_h - 1) << 16) | 0x027F)
+            write_ahb(b, 0x2A0038C4, (ir_h + 11) << 16)
+            write_ahb(b, 0x2A0038E8, ((6 * dep_h) << 16) | 0x0032)
+            write_ahb(b, 0x2A003C20, ((8 * dep_h) << 16) | 0x0303)
+        self._apply_range_mode_hw(self.range_mode)
+        # Note: MT9M114 0x300A/0x3012 are already locked inside MCU RAM via SET_STATE(0x28) above;
+        # NEVER blindly overwrite 0x3012 after PLL ramp (or AE can push CIT >= FLL -> black frame latch!).
+
+        self._stop_evt.clear()
+        self._decode_thread = threading.Thread(target=self._decode_loop, name="KinectTurboDecode", daemon=True)
+        self._decode_thread.start()
+        self._thread = threading.Thread(target=self._capture_loop, name="KinectTurboBulk", daemon=True)
+        self._thread.start()
+
+    def _capture_loop(self) -> None:
+        assert self._b is not None
+        b = self._b
+        # 61440 B = 20 x 3072 B: EOF short packet (1212 B RGB) completes URB immediately with zero extra frame latency,
+        # while halving WinUSB IRQ overhead and keeping 983 KB posted per EP for literal 0-loss stability!
+        xfer_size = 61440
+        num_xfers_per_ep = 16
+
+        ep_state = {
+            0x81: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": [], "magic_hi": 0x80},
+            0x82: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": [], "magic_hi": 0x70},
+        }
+        active = [0]
+        stopping = [False]
+
+        def on_transfer(xp) -> None:
+            x = xp.contents
+            now = time.perf_counter()
+            ep = x.endpoint
+            st = ep_state[ep]
+            raw = None
+            al = 0
+            if x.status == LIBUSB_TRANSFER_COMPLETED and x.actual_length > 0:
+                al = x.actual_length
+                raw = ctypes.string_at(ctypes.addressof(x.buffer.contents), al)
+
+            # Re-submit URB to xHCI immediately before packet parsing so the host queue never starves!
+            if not stopping[0]:
+                if b.lib.libusb_submit_transfer(xp) != 0:
+                    active[0] -= 1
+            else:
+                active[0] -= 1
+
+            if raw is None:
+                return
+
+            st["xfers"] += 1
+            if st["carry"]:
+                buf_in = bytes(st["carry"]) + raw
+                st["carry"].clear()
+            else:
+                buf_in = raw
+            al = len(buf_in)
+            mv_in = memoryview(buf_in)
+            off = 0
+            mhi = st["magic_hi"]
+            while off + 12 <= al:
+                if (
+                    buf_in[off] == 0x52
+                    and buf_in[off + 1] == 0x42
+                    and (buf_in[off + 3] & 0xF0) == mhi
+                    and (buf_in[off + 3] & 0x0F) in (1, 2, 5)
+                ):
+                    plen = (buf_in[off + 6] << 8) | buf_in[off + 7]
+                    if plen < 12 or plen > 3072:
+                        off += 2
+                        continue
+                    if off + plen > al:
+                        # Packet cleanly spans across Bulk URB boundary (e.g. 512B-aligned Depth16Z EOF) -> carry tail!
+                        st["carry"].extend(mv_in[off:])
+                        break
+                    seq = buf_in[off + 5]
+                    fl = buf_in[off + 3]
+                    if st["last_seq"] >= 0 and st["xfers"] > 4 and ((st["last_seq"] + 1) & 0xFF) != seq:
+                        st["lost"] += (seq - st["last_seq"] - 1) & 0xFF
+                    st["last_seq"] = seq
+                    sub = fl & 0x0F
+                    payload = mv_in[off + 12 : off + plen]
+                    if sub == 1:
+                        if ep == 0x82 and self.depth_height < 480 and st["in_f"] and len(st["cur"]) >= 1000:
+                            buf = bytes(st["cur"])
+                            win: list[float] = st["ts_win"]
+                            win.append(now)
+                            if len(win) > 30:
+                                del win[:-30]
+                            fps = (len(win) - 1) / (win[-1] - win[0]) if len(win) >= 2 and win[-1] > win[0] else 0.0
+                            with self._decode_cond:
+                                self._pending_depth = (buf, now, fps, st["lost"])
+                                self._decode_cond.notify()
+                        elif ep == 0x81 and (self.rgb_height < 480 or self.rgb_width < 640) and st["in_f"] and len(st["cur"]) >= (self.rgb_width * self.rgb_height // 2):
+                            buf = bytes(st["cur"])
+                            win_r: list[float] = st["ts_win"]
+                            win_r.append(now)
+                            if len(win_r) > 30:
+                                del win_r[:-30]
+                            fps_r = (len(win_r) - 1) / (win_r[-1] - win_r[0]) if len(win_r) >= 2 and win_r[-1] > win_r[0] else 0.0
+                            with self._decode_cond:
+                                self._pending_rgb = (buf, now, fps_r, st["lost"])
+                                self._decode_cond.notify()
+                        cur_b = st["cur"]
+                        cur_b.clear()
+                        cur_b.extend(payload)
+                        st["in_f"] = True
+                    elif sub == 2 and st["in_f"]:
+                        st["cur"].extend(payload)
+                    elif sub == 5 and st["in_f"]:
+                        st["cur"].extend(payload)
+                        st["in_f"] = False
+                        buf = bytes(st["cur"])
+                        win: list[float] = st["ts_win"]
+                        win.append(now)
+                        if len(win) > 30:
+                            del win[:-30]
+                        fps = (len(win) - 1) / (win[-1] - win[0]) if len(win) >= 2 and win[-1] > win[0] else 0.0
+                        with self._decode_cond:
+                            if ep == 0x81:
+                                self._pending_rgb = (buf, now, fps, st["lost"])
+                            else:
+                                self._pending_depth = (buf, now, fps, st["lost"])
+                            self._decode_cond.notify()
+                    off += plen
+                else:
+                    nxt = buf_in.find(b"RB", off + 1)
+                    if nxt < 0:
+                        off = al
+                        break
+                    off = nxt
+            if off < al and not st["carry"]:
+                st["carry"].extend(mv_in[off:])
+
+        cb_ref = TRANSFER_CB(on_transfer)
+        xfers, bufs = [], []
+        for ep in (0x81, 0x82):
+            for _ in range(num_xfers_per_ep):
+                buf = (ctypes.c_ubyte * xfer_size)()
+                bufs.append(buf)
+                xp = b.lib.libusb_alloc_transfer(0)
+                x = xp.contents
+                x.dev_handle = b.handle
+                x.endpoint = ep
+                x.type = LIBUSB_TRANSFER_TYPE_BULK
+                x.timeout = 1000
+                x.buffer = buf
+                x.length = xfer_size
+                x.num_iso_packets = 0
+                x.callback = cb_ref
+                if b.lib.libusb_submit_transfer(xp) == 0:
+                    active[0] += 1
+                xfers.append(xp)
+
+        tv = Timeval(0, 10000)
+        while not self._stop_evt.is_set():
+            b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+            # Apply queued Near Mode hot-switch safely on the libusb thread
+            pm = self._pending_mode
+            if pm is not None:
+                self._pending_mode = None
+                try:
+                    self._apply_range_mode_hw(pm)
+                except Exception:
+                    pass
+
+        stopping[0] = True
+        for xp in xfers:
+            b.lib.libusb_cancel_transfer(xp)
+        td = time.perf_counter()
+        while active[0] > 0 and time.perf_counter() - td < 1.0:
+            b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+        for xp in xfers:
+            b.lib.libusb_free_transfer(xp)
+
+    def _decode_loop(self) -> None:
+        """Off-USB-thread Bayer demosaic + nogil Numba Depth16Z decoder so libusb never stalls."""
+        while not self._stop_evt.is_set():
+            with self._decode_cond:
+                while not self._stop_evt.is_set() and self._pending_rgb is None and self._pending_depth is None:
+                    self._decode_cond.wait(timeout=0.02)
+                rgb_job = self._pending_rgb
+                dep_job = self._pending_depth
+                self._pending_rgb = None
+                self._pending_depth = None
+
+            if rgb_job is not None:
+                buf, ts, fps, lost = rgb_job
+                rw, rh = self.rgb_width, self.rgb_height
+                if rw == 640 and rh == 480:
+                    if len(buf) >= 307200:
+                        bayer = np.frombuffer(buf, dtype=np.uint8, count=307200).reshape(480, 640)
+                        ri = self._rgb_ring_idx
+                        self._rgb_ring_idx = (ri + 1) % self._ring_n
+                        bgr = self._rgb_ring[ri]
+                        cv2.cvtColor(bayer, self.bayer_code, dst=bgr)
+                        with self._lock:
+                            self._rgb_bgr = bgr
+                            self._rgb_ts = ts
+                            self._rgb_seq += 1
+                            self._rgb_fps = fps
+                            self._rgb_lost = lost
+                else:
+                    got_h = min(rh, len(buf) // rw)
+                    if got_h >= rh // 2:
+                        bayer = np.frombuffer(buf, dtype=np.uint8, count=got_h * rw).reshape(got_h, rw)
+                        ri = self._rgb_ring_idx
+                        self._rgb_ring_idx = (ri + 1) % self._ring_n
+                        canvas = self._rgb_ring[ri]
+                        x0 = (640 - rw) // 2
+                        cv2.cvtColor(bayer, self.bayer_code, dst=canvas[:got_h, x0 : x0 + rw])
+                        with self._lock:
+                            self._rgb_bgr = canvas
+                            self._rgb_ts = ts
+                            self._rgb_seq += 1
+                            self._rgb_fps = fps
+                            self._rgb_lost = lost
+
+            if dep_job is not None:
+                buf, ts, fps, lost = dep_job
+                lut = self._luts[self.range_mode]
+                raw11 = None
+                z_m = None
+                if self.depth_compressed:
+                    min_b = 16000 if self.depth_height >= 480 else 1000
+                    if len(buf) >= min_b:
+                        di = self._dep_ring_idx
+                        raw11 = self._dep_raw_ring[di]
+                        z_m = self._dep_m_ring[di]
+                        n_px = decode_depth16z_lut(np.frombuffer(buf, dtype=np.uint8), lut, self.flip_depth_x, raw11, z_m)
+                        min_px = 307200 if self.depth_height >= 480 else (self.depth_height * 640 // 2)
+                        if n_px < min_px:
+                            raw11 = None
+                            z_m = None
+                        else:
+                            self._dep_ring_idx = (di + 1) % self._ring_n
+                else:
+                    if len(buf) >= 422400:
+                        raw11 = unpack_11bit_fast(buf)
+                        if self.flip_depth_x:
+                            raw11 = raw11[:, ::-1]
+                        z_m = lut[raw11]
+                if raw11 is not None and z_m is not None:
+                    with self._lock:
+                        self._depth_raw = raw11
+                        self._depth_m = z_m
+                        self._depth_ts = ts
+                        self._depth_seq += 1
+                        self._depth_fps = fps
+                        self._depth_lost = lost
+
+    def get_latest(self) -> FramePacket:
+        with self._lock:
+            mode = self.range_mode
+            return FramePacket(
+                rgb_bgr=self._rgb_bgr,
+                rgb_ts=self._rgb_ts,
+                rgb_seq=self._rgb_seq,
+                depth_m=self._depth_m,
+                depth_raw=self._depth_raw,
+                depth_ts=self._depth_ts,
+                depth_seq=self._depth_seq,
+                range_mode=mode,
+                dcol=int(RANGE_PRESETS[mode]["dcol"]),
+                rgb_fps=self._rgb_fps,
+                depth_fps=self._depth_fps,
+                rgb_lost=self._rgb_lost,
+                depth_lost=self._depth_lost,
+            )
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        with self._decode_cond:
+            self._decode_cond.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=2.5)
+            self._thread = None
+        if self._decode_thread is not None:
+            self._decode_thread.join(timeout=2.0)
+            self._decode_thread = None
+        if self._b is not None:
+            b = self._b
+            try:
+                b.write_reg(0x0005, 0x0000)
+                b.write_reg(0x0006, 0x0000)
+                write_ahb(b, 0x2A001404, 15)
+                write_ahb(b, 0x2A001408, 8)
+                write_ahb(b, 0x2A001400, 6)
+                # Ramp PLL safely down to stock 240 MHz
+                target_n = self._orig_pll & 0xFFFF
+                if self._cur_n > target_n:
+                    for n in range(self._cur_n - 1, target_n - 1, -1):
+                        self._set_pll(n)
+                write_ahb(b, 0x2A001404, 10)
+                write_ahb(b, 0x2A001408, 5)
+                write_ahb(b, 0x2A001400, self._orig_cdiv)
+                if self.rgb_height < 480 or self.rgb_width < 640:
+                    # Clean soft reboot so MT9M114 MCU RAM returns to pristine 640x480 factory state!
+                    try:
+                        b.send_cmd(0x06, struct.pack("<H", 4))
+                    except Exception:
+                        pass
+            finally:
+                b.close()
+                self._b = None
+
+    def __enter__(self) -> "KinectTurboCapture":
+        self.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.stop()

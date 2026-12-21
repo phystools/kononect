@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+models/*.onnx
+models/*.pt
+models/.cache/
+models/chrono_hsaco_cache/
+firmware_backups/
+firmware_dumps/
+captures/
+recordings/
+*.bin
+*.mp4
+*.jsonl
+*.log
+*.zip

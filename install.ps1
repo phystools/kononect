@@ -1,0 +1,143 @@
+﻿param(
+    [ValidateSet("balanced", "mocap", "all")]
+    [string]$Preset = "balanced",
+    [switch]$SkipModels,
+    [switch]$SkipFirmware,
+    [switch]$SkipPlugin
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$VenvDir = Join-Path $Root ".venv"
+$VenvPy = Join-Path $VenvDir "Scripts\python.exe"
+$PluginZipUrl = "https://github.com/phystools/kononectplugin/releases/download/v1.0.0/plugin_Kinect1473Turbo-v1.0.0-win-x64.zip"
+
+Write-Host "========================================================================" -ForegroundColor Cyan
+Write-Host "  KONONECT — One-Click Installer (121 Hz Modded Kinect -> 120 Hz FBT)" -ForegroundColor Cyan
+Write-Host "  https://github.com/phystools/kononect" -ForegroundColor DarkCyan
+Write-Host "========================================================================" -ForegroundColor Cyan
+
+# 1. Locate Python 3.10 - 3.12
+function Find-Python {
+    foreach ($cand in @(
+        @("py", "-3.12"),
+        @("py", "-3.11"),
+        @("py", "-3.10"),
+        @("python", "")
+    )) {
+        try {
+            $cmd = $cand[0]
+            $arg = $cand[1]
+            if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { continue }
+            $ver = if ($arg) { & $cmd $arg -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null } else { & $cmd -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null }
+            if ($ver -match "^3\.(10|11|12|13)$") {
+                return $cand
+            }
+        } catch {}
+    }
+    return $null
+}
+
+$PyCmd = Find-Python
+if ($null -eq $PyCmd) {
+    Write-Host "[!] Python 3.10 - 3.12 was not found on PATH." -ForegroundColor Red
+    Write-Host "    Install Python 3.12 cleanly via winget and re-run install.bat:" -ForegroundColor Yellow
+    Write-Host "      winget install -e --id Python.Python.3.12" -ForegroundColor White
+    exit 1
+}
+Write-Host "[1/5] Using Python ($($PyCmd -join ' '))" -ForegroundColor Green
+
+# 2. Create virtual environment & install runtime dependencies
+if (-not (Test-Path $VenvPy)) {
+    Write-Host "[2/5] Creating isolated Python virtual environment (.venv)..." -ForegroundColor Cyan
+    if ($PyCmd[1]) { & $PyCmd[0] $PyCmd[1] -m venv $VenvDir } else { & $PyCmd[0] -m venv $VenvDir }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create .venv" }
+} else {
+    Write-Host "[2/5] Existing .venv detected -> upgrading dependencies..." -ForegroundColor Green
+}
+
+& $VenvPy -m pip install --upgrade pip --quiet
+& $VenvPy -m pip install -r (Join-Path $Root "requirements.txt")
+if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+
+# 3. Download verified FP16 ONNX tracking models from GitHub Releases
+if (-not $SkipModels) {
+    Write-Host ""
+    Write-Host "[3/5] Downloading verified FP16 ONNX tracking models (preset: $Preset)..." -ForegroundColor Cyan
+    & $VenvPy (Join-Path $Root "download_models.py") --preset $Preset --models-dir (Join-Path $Root "models")
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[!] Model download returned an error — you can re-run: .venv\Scripts\python.exe download_models.py --preset $Preset" -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "[3/5] Skipping model download (-SkipModels)" -ForegroundColor Yellow
+}
+
+# 4. Kinect Hardware & Firmware Compatibility Check (+ Optional Safe Bank B Flash OR Unsupported Model Grabber!)
+if (-not $SkipFirmware) {
+    Write-Host ""
+    Write-Host "[4/5] Checking connected Kinect hardware, WinUSB driver & firmware status..." -ForegroundColor Cyan
+    & $VenvPy (Join-Path $Root "firmware\grab_kinect_firmware.py") --check-only
+    $fwCode = $LASTEXITCODE
+    if ($fwCode -eq 1) {
+        Write-Host ""
+        Write-Host "[*] Kinect not yet accessible over WinUSB (or not plugged in)." -ForegroundColor Yellow
+        $openZadig = Read-Host "    Open Zadig website (https://zadig.akeo.ie/) to bind WinUSB to 'Xbox NUI Camera'? [y/N]"
+        if ($openZadig.Trim().ToLower() -eq "y") { Start-Process "https://zadig.akeo.ie/" }
+    } elseif ($fwCode -eq 2) {
+        Write-Host ""
+        Write-Host "[!] Unsupported Kinect model / firmware revision detected!" -ForegroundColor Yellow
+        $grab = Read-Host "    Run the read-only Universal Firmware Grabber now to generate a support bundle for GitHub? [Y/n]"
+        if ($grab.Trim().ToLower() -ne "n") {
+            $mdl = Read-Host "    Enter 4-digit model number on bottom of your Kinect (e.g. 1414, 1517, or Enter to skip)"
+            if ($mdl.Trim() -ne "") {
+                & $VenvPy (Join-Path $Root "firmware\grab_kinect_firmware.py") --out-dir (Join-Path $Root "firmware_dumps") --model-label $mdl.Trim()
+            } else {
+                & $VenvPy (Join-Path $Root "firmware\grab_kinect_firmware.py") --out-dir (Join-Path $Root "firmware_dumps")
+            }
+        }
+    } elseif ($fwCode -eq 0) {
+        Write-Host ""
+        $doFlash = Read-Host "[?] If your Kinect 1473 is still on stock ISO firmware, upgrade Bank B to 121 Hz bulk_3072_v3 now (with automatic 1 MiB backup)? [y/N]"
+        if ($doFlash.Trim().ToLower() -eq "y") {
+            & $VenvPy (Join-Path $Root "firmware\kononect_flasher.py") --install --backup-dir (Join-Path $Root "firmware_backups")
+        }
+    }
+} else {
+    Write-Host "[4/5] Skipping firmware check (-SkipFirmware)" -ForegroundColor Yellow
+}
+
+# 5. Optional One-Click Amethyst Plugin Install (phystools/kononectplugin)
+if (-not $SkipPlugin) {
+    Write-Host ""
+    Write-Host "[5/5] Checking for Amethyst installation..." -ForegroundColor Cyan
+    $AmethystPlugins = $null
+    foreach ($cand in @(
+        (Join-Path $env:LOCALAPPDATA "Amethyst\Plugins"),
+        (Join-Path $env:ProgramFiles "Amethyst\Plugins")
+    )) {
+        if (Test-Path $cand) { $AmethystPlugins = $cand; break }
+    }
+    if ($null -ne $AmethystPlugins) {
+        $instPlug = Read-Host "    Found Amethyst at '$AmethystPlugins'. Install plugin_Kinect1473Turbo now? [Y/n]"
+        if ($instPlug.Trim().ToLower() -ne "n") {
+            $Target = Join-Path $AmethystPlugins "plugin_Kinect1473Turbo"
+            New-Item -ItemType Directory -Path $Target -Force | Out-Null
+            $TmpZip = Join-Path $env:TEMP "plugin_Kinect1473Turbo-v1.0.0-win-x64.zip"
+            Invoke-WebRequest -Uri $PluginZipUrl -OutFile $TmpZip -UseBasicParsing
+            Expand-Archive -Path $TmpZip -DestinationPath $Target -Force
+            Remove-Item $TmpZip -Force -ErrorAction SilentlyContinue
+            Write-Host "    [+] Installed plugin_Kinect1473Turbo into $Target!" -ForegroundColor Green
+        }
+    } else {
+        Write-Host "    [*] Amethyst not detected in default location — you can install the plugin anytime from:" -ForegroundColor DarkGray
+        Write-Host "        https://github.com/phystools/kononectplugin" -ForegroundColor White
+    }
+}
+
+Write-Host ""
+Write-Host "========================================================================" -ForegroundColor Green
+Write-Host "  KONONECT INSTALLATION COMPLETE!" -ForegroundColor Green
+Write-Host "  - Double-click launch_amethyst.bat  -> Ultra-low-overhead 120 Hz VR FBT daemon" -ForegroundColor White
+Write-Host "  - Double-click launch_viewer.bat    -> Live 120 Hz 2D+3D Mocap Visualizer" -ForegroundColor White
+Write-Host "  - Double-click grab_firmware.bat    -> Dump unsupported Kinect models for GitHub support" -ForegroundColor White
+Write-Host "========================================================================" -ForegroundColor Green
