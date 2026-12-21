@@ -111,8 +111,8 @@ def main() -> None:
     sync_page(
         DOCS / "CONTRIBUTE_DATA.md",
         CONTENT / "contribute.md",
-        "Help Train Our Model (Submit a 60s Clip)",
-        "Download the 1-click KononectRecorder.exe standalone recorder to capture privacy-safe training data and send the link via catbox.moe, Google Drive, or MediaFire to resonite on Discord.",
+        "Raw Recorder, Live Previewer & Help Train",
+        "All-in-one KononectRecorder-Windows-x64.exe supporting Stock or Modded Kinect 1414/1473 (zero webcam or flash needed), live RGB+Depth previewer, saved .zip clip player, and community dataset submission to resonite on Discord.",
     )
     sync_page(
         DOCS / "ROADMAP_V3_MULTI_CAMERA.md",

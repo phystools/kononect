@@ -511,4 +511,74 @@ def test_community_dataset_recorder_kdepz_lossless_and_zip_verify(tmp_path: Path
     assert nc.cam_id == "netcam2" and nc.source == "rtsp://192.168.1.50:8080/h264"
 
 
+def test_stock_iso_usb_descriptor_parser_and_preview_player(tmp_path: Path) -> None:
+    """Verify Stock ISO vs Modded BULK USB config descriptor parsing, depth preview rendering, & .zip playback!"""
+    from bench_stream import parse_usb_config_ep_transport
+    from kononect.recorder import (
+        KononectBundlePlayer,
+        KononectDatasetRecorder,
+        compose_camera_panel,
+        render_depth_colormap,
+    )
+
+    # 1) Stock Microsoft Kinect 1414/1473 Alt0 ISO descriptor: EP 0x81 & 0x82 ISO wMaxPacketSize=0x0BC0 (2x960=1920 B)
+    stock_cfg = bytes(
+        [
+            9, 2, 32, 0, 1, 1, 0, 0x80, 250,          # Config descriptor
+            9, 4, 0, 0, 2, 0xFF, 0, 0, 0,             # Interface 0, AltSetting 0
+            7, 5, 0x81, 0x05, 0xC0, 0x0B, 1,          # EP 0x81 ISO 2x960 = 1920 B
+            7, 5, 0x82, 0x05, 0xC0, 0x0B, 1,          # EP 0x82 ISO 2x960 = 1920 B
+        ]
+    )
+    tr_stock = parse_usb_config_ep_transport(stock_cfg)
+    assert tr_stock[0x81] == ("iso", 1920) and tr_stock[0x82] == ("iso", 1920)
+
+    # 2) Modded bulk_3072_v3 Alt0 BULK descriptor: EP 0x81 & 0x82 BULK 512 B
+    mod_cfg = bytes(
+        [
+            9, 2, 32, 0, 1, 1, 0, 0x80, 250,
+            9, 4, 0, 0, 2, 0xFF, 0, 0, 0,
+            7, 5, 0x81, 0x02, 0x00, 0x02, 0,          # EP 0x81 BULK 512 B
+            7, 5, 0x82, 0x02, 0x00, 0x02, 0,          # EP 0x82 BULK 512 B
+        ]
+    )
+    tr_mod = parse_usb_config_ep_transport(mod_cfg)
+    assert tr_mod[0x81] == ("bulk", 512) and tr_mod[0x82] == ("bulk", 512)
+
+    # 3) Live depth colormap + split/overlay/rgb/depth panel composer (including depth-only & no-webcam!)
+    rgb = np.full((480, 640, 3), 110, dtype=np.uint8)
+    dep = np.full((480, 640), 1.85, dtype=np.float32)
+    dep[0:40, :] = 0.0
+    vis_d = render_depth_colormap(dep)
+    assert vis_d.shape == (480, 640, 3) and vis_d.dtype == np.uint8
+    assert compose_camera_panel("kinect0", rgb, dep, view_mode="split").shape == (360, 960, 3)
+    assert compose_camera_panel("kinect0", rgb, dep, view_mode="overlay").shape == (360, 480, 3)
+    assert compose_camera_panel("kinect0", None, dep, view_mode="split").shape == (360, 480, 3)
+
+    # 4) Raw unblurred RGB + lossless 16-bit depth recording -> KononectBundlePlayer seek & bit-exact depth playback!
+    n0 = CallbackCameraNode("kinect0", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.identity_kononect_world())
+    rig = MultikonnectRig([n0])
+    rec = KononectDatasetRecorder(tmp_path / "raw_clip", [n0], privacy="none", contributor="friend_1414")
+    gt_depths = []
+    for k in range(5):
+        dm = np.full((480, 640), 1.20 + 0.15 * k, dtype=np.float32)
+        dm[:20, :20] = 0.0
+        gt_depths.append(dm)
+        n0.push(rgb_bgr=np.full((480, 640, 3), 40 * (k + 1), dtype=np.uint8), depth_m=dm, timestamp=10.0 + 0.033 * k)
+        mv = rig.grab_sync()
+        assert mv is not None
+        rec.write_frame(mv)
+    zpath = rec.finalize_bundle(tmp_path / "raw_clip.zip")
+
+    with KononectBundlePlayer(zpath) as player:
+        assert player.num_frames == 5 and player.privacy_mode == "none" and player.cam_ids == ["kinect0"]
+        for fi in (0, 4, 2):
+            meta, cams = player.read_frame(fi)
+            assert int(meta["frame"]) == fi
+            fr_rgb, fr_dep = cams["kinect0"]
+            assert fr_rgb is not None and fr_rgb.shape == (480, 640, 3)
+            assert fr_dep is not None and np.allclose(fr_dep, gt_depths[fi], atol=1e-3)
+
+
+
 

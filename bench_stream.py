@@ -114,6 +114,33 @@ def _setup_libusb_core_sigs(L: ctypes.CDLL) -> None:
     L.libusb_handle_events_timeout_completed.restype = c_int
 
 
+def parse_usb_config_ep_transport(raw_desc: bytes) -> dict[int, tuple[str, int]]:
+    """Parse standard USB 2.0 Configuration Descriptor bytes -> `{ep_addr: ('iso'|'bulk', max_pkt_bytes)}` for Alt0."""
+    out: dict[int, tuple[str, int]] = {}
+    n = len(raw_desc)
+    off = 0
+    cur_alt = 0
+    while off + 2 <= n:
+        blen = raw_desc[off]
+        btype = raw_desc[off + 1]
+        if blen < 2 or off + blen > n:
+            break
+        if btype == 4 and blen >= 9:  # Interface Descriptor
+            cur_alt = int(raw_desc[off + 3])
+        elif btype == 5 and blen >= 7 and cur_alt == 0:  # Endpoint Descriptor on AltSetting 0
+            ep_addr = int(raw_desc[off + 2])
+            xfer_type = int(raw_desc[off + 3]) & 0x03
+            raw_mps = int(raw_desc[off + 4]) | (int(raw_desc[off + 5]) << 8)
+            base_mps = raw_mps & 0x07FF
+            mult = ((raw_mps >> 11) & 0x03) + 1
+            if xfer_type == 1:
+                out[ep_addr] = ("iso", base_mps * mult)
+            elif xfer_type == 2:
+                out[ep_addr] = ("bulk", base_mps)
+        off += blen
+    return out
+
+
 def list_kinect_devices(pids: tuple[int, ...] = (0x02AE, 0x02BF)) -> list[dict[str, int | str]]:
     """Enumerate all connected Kinect PS1080 USB cameras with deterministic (bus, address, serial) identifiers."""
     dll_path = str(libusb_package.get_library_path())
@@ -281,6 +308,16 @@ class KinectIsoBench:
 
     def _setup_sigs(self) -> None:
         _setup_libusb_core_sigs(self.lib)
+
+    def get_endpoint_transports(self) -> dict[int, tuple[str, int]]:
+        """Read standard USB GET_DESCRIPTOR(CONFIG, 0) to auto-detect Stock ISO (`1920 B`) vs Modded BULK (`512 B`)."""
+        if not getattr(self, "handle", None):
+            return {}
+        buf = (c_ubyte * 256)()
+        rc = self.lib.libusb_control_transfer(self.handle, 0x80, 0x06, 0x0200, 0x0000, buf, 256, 1000)
+        if rc < 9:
+            return {}
+        return parse_usb_config_ep_transport(bytes(buf[:rc]))
 
     def get_version(self) -> dict[str, int | str]:
         """Query PS1080 OPCODE 0x00 (GET_VERSION) to identify chip_id (0x00202020=1414 vs 0x00212020=1473)."""

@@ -1,67 +1,68 @@
-# Help Train Our Model (Community Data Contribution)
+# Raw Data Recorder, Live Previewer & Community Data Contribution
 
-Kononect's occlusion-proof 3D tracking models (`KinectST-OccNet`, multi-view biomechanical priors, and foot/micro-emotion solvers) get dramatically better with diverse real-world rooms, body types, lighting, chairs/furniture occlusions, and multi-camera angles.
+**`KononectRecorder-Windows-x64.exe`** is a zero-install, all-in-one **raw RGB-D data recorder, live RGB + metric depth previewer, and saved `.zip` clip player** — **no Python install, no webcam, and no firmware flashing required!**
 
-You can help make Kononect match optical mocap suits in **under 2 minutes** — **no Python install or terminal needed!**
+It works right out of the box with:
+- **Untouched Stock Xbox 360 Kinect `1414` & `1473`** (`30 FPS` raw RGB + `30 FPS` raw 11-bit metric depth over stock USB ISO — just bind **`WinUSB`** to `Xbox NUI Camera` via [Zadig](https://zadig.akeo.ie/), zero flashing needed!)
+- **Modded Kononect `bulk_3072_v3` Kinect `1414` & `1473`** (automatically detected via USB descriptor — streams up to `60–72+ FPS`!)
+- **PlayStation 3 Eyes (`60–187 Hz`)** and **any USB / laptop webcam** *(completely optional — a single Kinect works standalone with zero webcams connected!)*
 
 ---
 
-## 1. Download & Double-Click the Standalone Recorder (Zero Install!)
+## 1. Download & Double-Click the Standalone Recorder + Previewer (Zero Install!)
 
 > **Download Single-File Executable:** **[KononectRecorder-Windows-x64.exe (Latest Release)](https://github.com/phystools/kononect/releases/latest)**
 
-1. **Double-click `KononectRecorder-Windows-x64.exe`** — it automatically detects every connected **Xbox 360 Kinect (`1414`/`1473`)**, **PlayStation 3 Eye**, and **USB/Laptop Webcam**!
-2. Pick your **Privacy Mode** (`Blur Faces` is checked by default!).
-3. Click **`Start Guided Recording`** and follow the 60-second on-screen prompts.
-4. When finished, click **`Open Folder (.zip)`** — your clip is automatically compressed **8–12× losslessly** (`~100–140 MB` `.zip` instead of `1.1+ GB`) and SHA-256 verified!
+1. **Double-click `KononectRecorder-Windows-x64.exe`** — it auto-scans every connected **Xbox 360 Kinect (`1414`/`1473`, Stock ISO or Modded BULK)**, **PlayStation 3 Eye**, and optional **USB webcam**.
+2. Choose **Kinect Mode: `auto`** *(default — automatically uses Stock 30 Hz ISO on un-modded Kinects and 60+ Hz BULK on modded Kinects!)* and pick your **Raw Data / Privacy Mode**:
+   - **`Blur Faces`** *(default for community uploads — blurs faces before saving while keeping body & lossless 16-bit depth crisp)*
+   - **`Full Raw Data (none)`** *(unblurred RGB + bit-exact lossless 16-bit metric depth `.kdepz` — ideal for raw capture, micro-expressions, and local inspection)*
+   - **`Depth Only (depth-and-pose)`** *(zero RGB video — 16-bit depth + timestamps only)*
+3. Use any of the three built-in modes:
+   - **`Live Camera Previewer`:** Real-time side-by-side **RGB + Colorized Metric Depth** (with live valid-depth %, center-crosshair distance in meters, transport badge `STOCK ISO` / `MODDED BULK`, mirror toggle, snapshots, and **`[R]` instant raw recording**!).
+   - **`Start Guided Recording`:** 60-second guided choreography recording -> automatically compresses depth **8–12× losslessly** (`~100–140 MB` `.zip` instead of `1.1+ GB`) and SHA-256 verifies every file!
+   - **`Preview Saved Clip (.zip)`:** Opens any recorded `kononect_clip_*.zip` to scrub and inspect **RGB + Colorized Lossless 16-bit Depth** side-by-side with live mouse-hover meter readouts (`Z = 1.842 m`)!
 
-### Prefer CLI? (`kononect-record`)
-If you already have the Python SDK installed, you can also run `kononect-record` directly:
+### Built-In Live Previewer & Clip Player Hotkeys
 
-### Single Xbox 360 Kinect (`1414` or `1473`)
+| Mode | Hotkey | Action |
+|---|---|---|
+| **Live Previewer (`--preview`)** | **`[R]`** | Start / Stop **Raw Data Recording** straight into a verified `.zip` bundle |
+| **Live Previewer (`--preview`)** | **`[D]`** | Cycle view: `Side-by-Side (RGB + Depth)` → `Depth Overlay` → `RGB Only` → `Depth Only` |
+| **Live Previewer (`--preview`)** | **`[C]`** / **`[M]`** | Cycle depth colormap (`TURBO` / `INFERNO` / `BONE`) / Toggle horizontal mirror |
+| **Live Previewer (`--preview`)** | **`[S]`** / **`[Q]`** | Save RGB `.png` + raw 16-bit depth `.png` snapshot / Quit cleanly |
+| **Clip Player (`--play clip.zip`)** | **`[SPACE]`** / **`[A]` `[D]`** | Pause / Resume, or step 1 frame backward / forward |
+| **Clip Player (`--play clip.zip`)** | **`[J]` `[L]`** / **`[1]` `[2]` `[3]`** | Jump `±1 s` / Switch playback speed (`0.5×`, `1×`, `2×`) |
+| **Clip Player (`--play clip.zip`)** | **Mouse Hover** / **`[V]`** / **`[C]`** | Inspect exact metric depth (`Z` in meters) under cursor / Switch view / Colormap |
+
+### Prefer CLI? (`kononect-record` or `KononectRecorder-Windows-x64.exe`)
 ```powershell
-kononect-record `
-  --cam kinect:0:rgbd:ultra `
-  --guided `
-  --privacy blur-face `
-  --duration 60 `
-  --contributor "your_discord_name"
-```
+# 1. Open Live RGB + Depth Previewer (works with Stock or Modded Kinect — no webcam needed!):
+kononect-record --preview --privacy none
 
-### Multikonnect Rig (Kinect + PlayStation 3 Eye or Any USB Webcam!)
-```powershell
-# Kinect + PlayStation 3 Eye:
-kononect-record `
-  --cam kinect:0:rgbd:ultra `
-  --cam ps3eye:0:640x480@50 `
-  --calibration multikonnect_rig.json `
-  --guided `
-  --privacy blur-face `
-  --duration 60
+# 2. Preview & scrub any recorded .zip clip with live depth-meter hover readout:
+kononect-record --play kononect_clip_20261221_140000.zip
 
-# Kinect + ANY USB/Laptop Webcam:
-kononect-record `
-  --cam kinect:0:rgbd:ultra `
-  --cam webcam:0:640x480@30 `
-  --calibration multikonnect_rig.json `
-  --guided `
-  --privacy blur-face `
-  --duration 60
+# 3. Record a 60s raw RGB + lossless 16-bit depth clip from a single Kinect (Stock or Modded):
+kononect-record --cam kinect:0:rgbd:auto --guided --privacy none --duration 60
+
+# 4. Multikonnect multi-camera recording (Kinect + PlayStation 3 Eye or USB Webcam):
+kononect-record --cam kinect:0:rgbd:auto --cam ps3eye:0:640x480@50 --calibration multikonnect_rig.json --guided --privacy blur-face
 ```
 
 > **Want to see all connected cameras first?** Run `kononect-record --list` to list every connected Kinect (`1414`/`1473`), PlayStation 3 Eye, and USB webcam automatically!
 
 ---
 
-## 2. Privacy Modes (`--privacy`)
+## 2. Privacy & Raw Data Modes (`--privacy`)
 
-Choose the comfort level that works best for you before recording:
+Choose the mode that best fits what you are recording:
 
 | Flag | What Gets Saved | Best For |
 |---|---|---|
-| `--privacy blur-face` *(Default)* | Blurs detected faces on every RGB frame **before** writing to disk; keeps body, hands, feet, and lossless 16-bit depth intact | Most contributors — great for training 2D/3D pose + severe occlusion recovery |
-| `--privacy depth-and-pose` | **ZERO RGB video saved!** Only lossless 16-bit metric depth (`.kdepz`), timestamps, and calibration | Maximum privacy — completely anonymous silhouette/depth training |
-| `--privacy none` | Unblurred RGB + lossless 16-bit metric depth | Contributors comfortable sharing full video (especially helpful for head/micro-expression tracking!) |
+| `--privacy blur-face` *(Default)* | Blurs detected faces on every RGB frame **before** writing to disk; keeps body, hands, feet, and lossless 16-bit depth intact | Community dataset submissions — great for 2D/3D pose + severe occlusion training |
+| `--privacy none` *(Full Raw Data)* | Unblurred RGB + bit-exact lossless 16-bit metric depth (`.kdepz`) + exact timestamps | Raw data recording, local previewing, and head/micro-expression training |
+| `--privacy depth-and-pose` | **ZERO RGB video saved!** Only lossless 16-bit metric depth (`.kdepz`), timestamps, and calibration | Maximum privacy — completely anonymous depth/silhouette training |
 
 ---
 
@@ -78,15 +79,15 @@ When `--guided` is enabled, the live HUD prompts you step-by-step through the ex
 
 ---
 
-## 4. Verify & Send Your Clip to `resonite` on Discord
+## 4. Verify, Preview & Send Your Clip to `resonite` on Discord
 
-`kononect-record` automatically verifies your `.zip` bundle on finish (you can re-check anytime via `kononect-record --verify kononect_clip_*.zip`).
+`kononect-record` automatically verifies your `.zip` bundle on finish (you can re-check anytime via `kononect-record --verify kononect_clip_*.zip`, or click **`Preview Clip`** to inspect every frame first!).
 
 1. **Upload the `.zip` file** to your preferred file host:
    - **[catbox.moe](https://catbox.moe/)** *(fast, free, no account needed up to 200 MB!)*
    - **[Google Drive](https://drive.google.com/)** *(set link sharing to "Anyone with the link")*
    - **[MediaFire](https://www.mediafire.com/)** *(fast free upload & direct link)*
    - *(Or any other reliable online file-sharing website!)*
-2. **Send the download link on Discord to username `resonite` (`@resonite`)** (include your camera setup if you'd like, e.g., *"Kinect 1473 + PS3 Eye 60s guided clip"* or *"Kinect 1414 + Logitech C920"*!).
+2. **Send the download link on Discord to username `resonite` (`@resonite`)** (include your camera setup if you'd like, e.g., *"Stock Kinect 1414 60s raw clip"* or *"Kinect 1473 + PS3 Eye 60s guided clip"*!).
 
 Every single submitted clip directly helps us eliminate occlusion glitches, L/R limb swaps, and foot drift across real bedrooms and VR setups — thank you for helping build open, mocap-grade full-body tracking!

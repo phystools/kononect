@@ -66,7 +66,12 @@ from .multikonnect import (
 from .recorder import (
     KdepzReader,
     KdepzWriter,
+    KononectBundlePlayer,
     KononectDatasetRecorder,
+    compose_camera_panel,
+    preview_dataset_bundle,
+    render_depth_colormap,
+    run_live_preview,
     verify_dataset_bundle,
 )
 
@@ -92,6 +97,7 @@ __all__ = [
     "KdepzWriter",
     "KinectCamera",
     "KinectNode",
+    "KononectBundlePlayer",
     "KononectDatasetRecorder",
     "MultiKinectSyncCoordinator",
     "MultikonnectRig",
@@ -109,6 +115,7 @@ __all__ = [
     "analyze_kinect_ir_overlap",
     "benchmark_gpu",
     "build_ort_providers",
+    "compose_camera_panel",
     "create_optimized_ort_session",
     "decode_bayer8z",
     "decode_depth16z_lut",
@@ -118,5 +125,8 @@ __all__ = [
     "list_kinect_devices",
     "list_ps3_eye_devices",
     "list_uvc_cameras",
+    "preview_dataset_bundle",
+    "render_depth_colormap",
+    "run_live_preview",
     "verify_dataset_bundle",
 ]

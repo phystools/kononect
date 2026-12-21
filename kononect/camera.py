@@ -75,6 +75,14 @@ HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         "safe", 504, 6, 7, 15, 90, 8, 676, 640, 480, False, False, 480,
         "42 FPS Raw RGB + 45 FPS Raw 11-bit Depth = 87 Hz conservative",
     ),
+    "stock": HardwareProfile(
+        "stock", 240, 4, 5, 10, 90, 74, 676, 640, 480, False, False, 480,
+        "30.0 FPS Raw RGB + 30.0 FPS Raw 11-bit Depth = 60 Hz Stock Un-Modded ISO (zero firmware mod!)",
+    ),
+    "auto": HardwareProfile(
+        "auto", 504, 5, 6, 14, 0, 4, 500, 640, 480, True, True, 480,
+        "Auto-detects Modded BULK (117 Hz ultra) vs Stock Un-Modded ISO (60 Hz stock) seamlessly!",
+    ),
 }
 
 
@@ -129,6 +137,16 @@ class KinectCamera:
     def rgb_sensor(self) -> str:
         """Detected RGB CMOS sensor (`'MT9M114'` on 1473, `'MT9M112'` on 1414)."""
         return self._cap.rgb_sensor
+
+    @property
+    def transport(self) -> str:
+        """Detected USB transport (`'iso'` on stock firmware vs `'bulk'` on modded `bulk_3072_v3`)."""
+        return self._cap.transport
+
+    @property
+    def stock_mode(self) -> bool:
+        """True if running safely in 240 MHz stock-compatible mode (zero AHB/PLL writes)."""
+        return self._cap.stock_mode
 
     def start(self) -> None:
         self._cap.start()

@@ -125,6 +125,18 @@ class KinectNode(CameraNode):
     def stop(self) -> None:
         self.camera.stop()
 
+    @property
+    def kinect_model(self) -> str:
+        return self.camera.kinect_model
+
+    @property
+    def transport(self) -> str:
+        return self.camera.transport
+
+    @property
+    def stock_mode(self) -> bool:
+        return self.camera.stock_mode
+
     def set_range_mode(self, mode: RangeMode) -> None:
         self.camera.set_range_mode(mode)
 
@@ -912,28 +924,41 @@ def list_uvc_cameras(max_index: int = 6) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     sys_name = platform.system()
     api = cv2.CAP_DSHOW if sys_name == "Windows" else (cv2.CAP_V4L2 if sys_name == "Linux" else cv2.CAP_ANY)
-    for idx in range(max_index):
-        cap = cv2.VideoCapture(idx, api)
-        try:
-            if not cap.isOpened():
-                continue
-            ok, frame = cap.read()
-            if not ok or frame is None or frame.size == 0:
-                continue
-            h, w = frame.shape[:2]
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-            found.append(
-                {
-                    "device_index": idx,
-                    "width": int(w),
-                    "height": int(h),
-                    "fps": round(fps, 1) if fps > 1.0 else 30.0,
-                    "backend": "dshow" if sys_name == "Windows" else ("v4l2" if sys_name == "Linux" else "opencv"),
-                    "spec": f"webcam:{idx}:{w}x{h}@{int(round(fps)) if fps > 1.0 else 30}",
-                }
-            )
-        finally:
-            cap.release()
+    prev_lvl = None
+    try:
+        prev_lvl = cv2.utils.logging.getLogLevel()
+        cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_SILENT)
+    except Exception:
+        prev_lvl = None
+    try:
+        for idx in range(max_index):
+            cap = cv2.VideoCapture(idx, api)
+            try:
+                if not cap.isOpened():
+                    continue
+                ok, frame = cap.read()
+                if not ok or frame is None or frame.size == 0:
+                    continue
+                h, w = frame.shape[:2]
+                fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+                found.append(
+                    {
+                        "device_index": idx,
+                        "width": int(w),
+                        "height": int(h),
+                        "fps": round(fps, 1) if fps > 1.0 else 30.0,
+                        "backend": "dshow" if sys_name == "Windows" else ("v4l2" if sys_name == "Linux" else "opencv"),
+                        "spec": f"webcam:{idx}:{w}x{h}@{int(round(fps)) if fps > 1.0 else 30}",
+                    }
+                )
+            finally:
+                cap.release()
+    finally:
+        if prev_lvl is not None:
+            try:
+                cv2.utils.logging.setLogLevel(prev_lvl)
+            except Exception:
+                pass
     return found
 
 

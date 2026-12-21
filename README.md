@@ -190,15 +190,15 @@ Double-click **`grab_firmware.bat`** (or run `kononect-grab --model-label 1414`)
 
 ---
 
-## Help Train Our Model (1-Click Community Recorder)
+## Raw Data Recorder, Live Previewer & Help Train Our Model
 
-Help make Kononect's occlusion-proof 3D body & foot tracking even stronger across real rooms and avatars:
+Record raw RGB-D data, preview live RGB + colorized metric depth, scrub saved `.zip` clips, or submit a 60s clip to help train Kononect's next skeleton model — **zero Python install, zero webcam, and zero firmware flashing required**:
 
-1. **Download & double-click [`KononectRecorder-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest)** — zero Python install needed! Works with **Kinect `1414`/`1473`**, **PlayStation 3 Eyes**, and **any USB/laptop webcam**, with **face blur enabled by default** and **8–12× lossless compressed depth (`.kdepz`)**.
-2. Follow the **60-second guided prompts** -> auto-bundles a compact `~100 MB` SHA-256 verified `.zip`.
-3. **Upload the `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)** and **send the link to `resonite` (`@resonite`) on Discord**!
+1. **Download & double-click [`KononectRecorder-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest)** — works out of the box with **untouched Stock Xbox 360 Kinects (`1414`/`1473` ISO 30 Hz)** AND **Modded `bulk_3072_v3` Kinects (`60–72+ Hz`)**, plus PlayStation 3 Eyes and optional USB webcams!
+2. Includes a built-in **Live Camera Previewer (`--preview`)** (side-by-side RGB + colorized depth, mirror toggle, instant 16-bit snapshots, `[R]` instant raw record), **Saved Clip Player (`--play clip.zip`)** (frame scrubber + mouse-hover metric depth readout), and **8–12× lossless `.kdepz` depth compression** with selectable `blur-face` / `none` (full raw) / `depth-and-pose` modes.
+3. Want to contribute training data? **Upload your `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)** and **send the link to `resonite` (`@resonite`) on Discord**!
 
-See [docs/CONTRIBUTE_DATA.md](docs/CONTRIBUTE_DATA.md) for privacy modes (`blur-face` / `depth-and-pose` / `none`) and CLI usage (`kononect-record`).
+See [docs/CONTRIBUTE_DATA.md](docs/CONTRIBUTE_DATA.md) for live previewer/player hotkeys, raw/privacy modes, and CLI usage (`kononect-record`).
 
 ---
 

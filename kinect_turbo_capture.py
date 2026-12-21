@@ -24,8 +24,10 @@ except Exception:
 
 from bench_stream import (
     LIBUSB_TRANSFER_COMPLETED,
+    LIBUSB_TRANSFER_TYPE_ISOCHRONOUS,
     TRANSFER_CB,
     KinectIsoBench,
+    LibusbIsoPacketDesc,
     Timeval,
     list_kinect_devices,
 )
@@ -448,6 +450,10 @@ class KinectTurboCapture:
         self.kinect_model: str = "unknown"
         self.rgb_sensor: str = "UNKNOWN"
         self.rgb_sensor_id: int = -1
+        self.transport: str = "bulk"
+        self.debug_unlocked: bool = False
+        self.stock_mode: bool = False
+        self.ep_max_pkt: dict[int, int] = {0x81: 1920, 0x82: 1920}
 
         self._luts: dict[RangeMode, np.ndarray] = {
             m: build_disparity_to_meters_lut(int(cfg["d_shift"])) for m, cfg in RANGE_PRESETS.items()
@@ -659,10 +665,37 @@ class KinectTurboCapture:
         self.kinect_model = str(ver_info.get("model", "unknown"))
         self._orig_pll = 0x00040013
         self._orig_cdiv = 4
-        self._cur_n = read_ahb(b, 0x2A00141C) & 0xFFFF
+
+        # Auto-detect Stock Microsoft ISO firmware vs Modded Kononect `bulk_3072_v3` BULK firmware!
+        ep_info = b.get_endpoint_transports()
+        t81, m81 = ep_info.get(0x81, ("bulk", 512))
+        t82, m82 = ep_info.get(0x82, (t81, m81))
+        self.transport = "iso" if (t81 == "iso" or t82 == "iso") else "bulk"
+        self.ep_max_pkt = {0x81: int(m81), 0x82: int(m82)}
+
+        # Probe DEBUG_PARAMS unlock safely (stock untouched Kinects reject AHB read without crashing!)
+        try:
+            self._cur_n = read_ahb(b, 0x2A00141C) & 0xFFFF
+            self.debug_unlocked = True
+        except Exception:
+            self._cur_n = 0x13
+            self.debug_unlocked = False
+
+        # Fall back cleanly to Stock 30 Hz ISO / 240 MHz mode whenever hardware is stock ISO, locked, or 240 MHz!
+        self.stock_mode = (self.transport == "iso") or (not self.debug_unlocked) or (self.pll_mhz <= 240)
+        if self.stock_mode:
+            self.range_mode = "normal"
+            self.depth_height = 480
+            self.rgb_width = 640
+            self.rgb_height = 480
+            if self.transport == "iso" or njit is None:
+                # Raw Bayer8 (9.2 MB/s) + Raw 11-bit (12.7 MB/s) fits stock ISO budget & decodes in <2 ms w/o Numba!
+                self.rgb_compressed = False
+                self.depth_compressed = False
+
         # If recovering from an ungraceful previous exit while still overclocked, safely ramp down to 240 MHz first
         # so RGB CMOS phase lock and IR laser ignition ALWAYS happen at stock 24 MHz!
-        if self._cur_n > 0x13:
+        if self.debug_unlocked and self._cur_n > 0x13:
             b.write_reg(0x0005, 0x0000)
             b.write_reg(0x0006, 0x0000)
             write_ahb(b, 0x2A001404, 15)
@@ -691,98 +724,268 @@ class KinectTurboCapture:
 
         # Auto-detect onboard RGB CMOS sensor: MT9M114 (Model 1473, ID 0x2481) vs MT9M112 (Model 1414, ID 0x148C)!
         if self.stream_rgb:
-            self.rgb_sensor, self.rgb_sensor_id = detect_rgb_cmos_sensor(b)
+            if self.debug_unlocked:
+                self.rgb_sensor, self.rgb_sensor_id = detect_rgb_cmos_sensor(b)
             if self.rgb_sensor == "UNKNOWN" and self.kinect_model == "1414":
                 self.rgb_sensor = "MT9M112"
             elif self.rgb_sensor == "UNKNOWN" and self.kinect_model == "1473":
                 self.rgb_sensor = "MT9M114"
             if self.rgb_sensor == "MT9M112" and (self.rgb_width < 640 or self.rgb_height < 480):
-                # MT9M112 (Model 1414) uses full 640x480 VGA streaming scaled by PS1080 PLL EXTCLK (no MT9M114 MCU ROI)
                 self.rgb_width = 640
                 self.rgb_height = 480
             if self.rgb_compressed:
-                # Switch cleanly to PS1080 Hardware Lossless Bayer8Z (0x000C=1, -24% USB bandwidth!)
                 b.write_reg(0x0005, 0x0000)
                 b.write_reg(0x000C, 0x0001)
                 b.write_reg(0x0005, 0x0001)
                 time.sleep(0.08)
 
-        # CRITICAL MT9M114 SILICON FIX (Model 1473 ONLY — NEVER write MT9M114 MCU vars to Model 1414's MT9M112!):
-        # Always commit cam_sensor_cfg_fll (0xC812) + matched Q8.8 min/max FPS (0xC88C/0xC88E) + analog gain (0xC886)
-        # via SET_STATE(0x28) at stock 24 MHz BEFORE ramping PLL so MT9M114 AE MCU NEVER sets 0x3012 >= 0x300A!
-        if self.stream_rgb and self.rgb_sensor == "MT9M114" and (
-            self.rgb_height < 480 or self.rgb_width < 640 or self.rgb_frame_lines < 676
-        ):
-            write_mt9m114(b, 0x098E, 0x0000)
-            if self.rgb_height < 480 or self.rgb_width < 640:
-                write_mt9m114(b, 0xC834, 0x0331)  # Full-clock 2x2 Binning
-                write_mt9m114(b, 0xC800, 0)
-                write_mt9m114(b, 0xC804, self.rgb_height * 2 + 13)
-                if self.rgb_width == 320:
-                    write_mt9m114(b, 0xC802, 320)
-                    write_mt9m114(b, 0xC806, 320 + 653)
+        # Overclock / MT9M114 VBlank / MT9M001 Near Mode — ONLY on debug-unlocked non-stock modded Kinects!
+        if self.debug_unlocked and not self.stock_mode:
+            if self.stream_rgb and self.rgb_sensor == "MT9M114" and (
+                self.rgb_height < 480 or self.rgb_width < 640 or self.rgb_frame_lines < 676
+            ):
+                write_mt9m114(b, 0x098E, 0x0000)
+                if self.rgb_height < 480 or self.rgb_width < 640:
+                    write_mt9m114(b, 0xC834, 0x0331)
+                    write_mt9m114(b, 0xC800, 0)
+                    write_mt9m114(b, 0xC804, self.rgb_height * 2 + 13)
+                    if self.rgb_width == 320:
+                        write_mt9m114(b, 0xC802, 320)
+                        write_mt9m114(b, 0xC806, 320 + 653)
+                    else:
+                        write_mt9m114(b, 0xC802, 0)
+                        write_mt9m114(b, 0xC806, 0x050D)
+                    write_mt9m114(b, 0xC858, self.rgb_width)
+                    write_mt9m114(b, 0xC85A, self.rgb_height)
+                    write_mt9m114(b, 0xC868, self.rgb_width)
+                    write_mt9m114(b, 0xC86A, self.rgb_height)
+                    fps_q88 = 0x7800
                 else:
-                    write_mt9m114(b, 0xC802, 0)
-                    write_mt9m114(b, 0xC806, 0x050D)
-                write_mt9m114(b, 0xC858, self.rgb_width)
-                write_mt9m114(b, 0xC85A, self.rgb_height)
-                write_mt9m114(b, 0xC868, self.rgb_width)
-                write_mt9m114(b, 0xC86A, self.rgb_height)
-                fps_q88 = 0x7800  # Positive +120 FPS max (NEVER >= 0x8000!)
-            else:
-                # Full-VGA VBlank trim (e.g. 500 lines -> 40.6 fps @ 24MHz = 60.9 fps @ 36MHz)
-                fps_24_f = 24_000_000.0 / float(max(self.rgb_frame_lines, 490) * 1182)
-                fps_q88 = max(0x1E00, min(0x7800, int(round(fps_24_f * 256.0))))
-            write_mt9m114(b, 0xC814, 1182)
-            write_mt9m114(b, 0xC812, self.rgb_frame_lines)
-            write_mt9m114(b, 0xC886, 0x0580)  # 5.5x analog gain headroom -> shorter shutter, less fast-motion blur at 61-72 FPS!
-            write_mt9m114(b, 0xC88C, fps_q88)
-            write_mt9m114(b, 0xC88E, fps_q88)
-            mt9m114_set_state(b, 0x28)
-            time.sleep(0.08)
+                    fps_24_f = 24_000_000.0 / float(max(self.rgb_frame_lines, 490) * 1182)
+                    fps_q88 = max(0x1E00, min(0x7800, int(round(fps_24_f * 256.0))))
+                write_mt9m114(b, 0xC814, 1182)
+                write_mt9m114(b, 0xC812, self.rgb_frame_lines)
+                write_mt9m114(b, 0xC886, 0x0580)
+                write_mt9m114(b, 0xC88C, fps_q88)
+                write_mt9m114(b, 0xC88E, fps_q88)
+                mt9m114_set_state(b, 0x28)
+                time.sleep(0.08)
 
-        # SAFE PLL RAMP: pre-set conservative IR_DIV=8 & RGB_DIV=15 & CPU_DIV>=6 so IR_CLK NEVER exceeds AHB_CLK during ramp!
-        target_n = (self.pll_mhz // 12) - 1
-        safe_ramp_cdiv = max(self.cpu_div, 6)
-        write_ahb(b, 0x2A001400, safe_ramp_cdiv)
-        write_ahb(b, 0x2A001408, 8)
-        write_ahb(b, 0x2A001404, 15)
-        if target_n > self._cur_n:
-            for n in range(self._cur_n + 1, target_n + 1):
-                self._set_pll(n)
-        elif target_n < self._cur_n:
-            for n in range(self._cur_n - 1, target_n - 1, -1):
-                self._set_pll(n)
+            target_n = (self.pll_mhz // 12) - 1
+            safe_ramp_cdiv = max(self.cpu_div, 6)
+            write_ahb(b, 0x2A001400, safe_ramp_cdiv)
+            write_ahb(b, 0x2A001408, 8)
+            write_ahb(b, 0x2A001404, 15)
+            if target_n > self._cur_n:
+                for n in range(self._cur_n + 1, target_n + 1):
+                    self._set_pll(n)
+            elif target_n < self._cur_n:
+                for n in range(self._cur_n - 1, target_n - 1, -1):
+                    self._set_pll(n)
 
-        # Program overclocked dividers + Near Mode MT9M001 (identical on BOTH Model 1414 & Model 1473!)
-        write_ahb(b, 0x2A001400, self.cpu_div)
-        write_ahb(b, 0x2A001404, self.rgb_div)
-        write_ahb(b, 0x2A001408, self.ir_div)
-        if self.stream_depth:
-            write_mt9m001(b, 0x01, 36)  # Always ensure stock RowStart=36
-            write_mt9m001(b, 0x05, self.hblank)
-            write_mt9m001(b, 0x06, self.vblank)
-            if self.depth_height < 480:
-                time.sleep(0.06)  # Let PRIME_PROCESSOR lock 3 full-VGA frames before shrinking ROI!
-                dep_h = self.depth_height
-                ir_h = dep_h * 2 + 16
-                write_mt9m001(b, 0x03, ir_h - 1)
-                write_ahb(b, 0x2A003804, (0x05FF << 16) | (ir_h + 11))
-                write_ahb(b, 0x2A003830, (dep_h << 16) | dep_h)
-                write_ahb(b, 0x2A0038B4, (dep_h - 1) << 16)
-                write_ahb(b, 0x2A0038B8, ((dep_h - 1) << 16) | 0x027F)
-                write_ahb(b, 0x2A0038C4, (ir_h + 11) << 16)
-                write_ahb(b, 0x2A0038E8, ((6 * dep_h) << 16) | 0x0032)
-                write_ahb(b, 0x2A003C20, ((8 * dep_h) << 16) | 0x0303)
-            self._apply_range_mode_hw(self.range_mode)
-        # Note: MT9M114 0x300A/0x3012 are already locked inside MCU RAM via SET_STATE(0x28) above;
-        # NEVER blindly overwrite 0x3012 after PLL ramp (or AE can push CIT >= FLL -> black frame latch!).
+            write_ahb(b, 0x2A001400, self.cpu_div)
+            write_ahb(b, 0x2A001404, self.rgb_div)
+            write_ahb(b, 0x2A001408, self.ir_div)
+            if self.stream_depth:
+                write_mt9m001(b, 0x01, 36)
+                write_mt9m001(b, 0x05, self.hblank)
+                write_mt9m001(b, 0x06, self.vblank)
+                if self.depth_height < 480:
+                    time.sleep(0.06)
+                    dep_h = self.depth_height
+                    ir_h = dep_h * 2 + 16
+                    write_mt9m001(b, 0x03, ir_h - 1)
+                    write_ahb(b, 0x2A003804, (0x05FF << 16) | (ir_h + 11))
+                    write_ahb(b, 0x2A003830, (dep_h << 16) | dep_h)
+                    write_ahb(b, 0x2A0038B4, (dep_h - 1) << 16)
+                    write_ahb(b, 0x2A0038B8, ((dep_h - 1) << 16) | 0x027F)
+                    write_ahb(b, 0x2A0038C4, (ir_h + 11) << 16)
+                    write_ahb(b, 0x2A0038E8, ((6 * dep_h) << 16) | 0x0032)
+                    write_ahb(b, 0x2A003C20, ((8 * dep_h) << 16) | 0x0303)
+                self._apply_range_mode_hw(self.range_mode)
 
         self._stop_evt.clear()
         self._decode_thread = threading.Thread(target=self._decode_loop, name="KinectTurboDecode", daemon=True)
         self._decode_thread.start()
-        self._thread = threading.Thread(target=self._capture_loop, name="KinectTurboBulk", daemon=True)
+        cap_target = self._capture_loop_iso if self.transport == "iso" else self._capture_loop
+        cap_name = "KinectStockIso" if self.transport == "iso" else "KinectTurboBulk"
+        self._thread = threading.Thread(target=cap_target, name=cap_name, daemon=True)
         self._thread.start()
+
+    def _feed_rb_bytes(self, ep: int, st: dict, raw: bytes, now: float, is_iso_packet: bool = False) -> None:
+        """Assemble PS1080 `RB` framing (`0x81/0x82/0x85` RGB, `0x71/0x72/0x75` Depth) from BULK or ISO transfers."""
+        st["xfers"] += 1
+        if is_iso_packet:
+            st["carry"].clear()
+            buf_in = raw
+        elif st["carry"]:
+            buf_in = bytes(st["carry"]) + raw
+            st["carry"].clear()
+        else:
+            buf_in = raw
+        al = len(buf_in)
+        mv_in = memoryview(buf_in)
+        off = 0
+        mhi = st["magic_hi"]
+        while off + 12 <= al:
+            if (
+                buf_in[off] == 0x52
+                and buf_in[off + 1] == 0x42
+                and (buf_in[off + 3] & 0xF0) == mhi
+                and (buf_in[off + 3] & 0x0F) in (1, 2, 5)
+            ):
+                plen = (buf_in[off + 6] << 8) | buf_in[off + 7]
+                if plen < 12 or plen > 3072:
+                    off += 2
+                    continue
+                if off + plen > al:
+                    if not is_iso_packet:
+                        st["carry"].extend(mv_in[off:])
+                    break
+                seq = buf_in[off + 5]
+                fl = buf_in[off + 3]
+                if st["last_seq"] >= 0 and st["xfers"] > 4 and ((st["last_seq"] + 1) & 0xFF) != seq:
+                    st["lost"] += (seq - st["last_seq"] - 1) & 0xFF
+                st["last_seq"] = seq
+                sub = fl & 0x0F
+                payload = mv_in[off + 12 : off + plen]
+                if sub == 1:
+                    if ep == 0x82 and self.depth_height < 480 and st["in_f"] and len(st["cur"]) >= 1000:
+                        buf = bytes(st["cur"])
+                        win: list[float] = st["ts_win"]
+                        win.append(now)
+                        if len(win) > 30:
+                            del win[:-30]
+                        fps = (len(win) - 1) / (win[-1] - win[0]) if len(win) >= 2 and win[-1] > win[0] else 0.0
+                        with self._decode_cond:
+                            self._pending_depth = (buf, now, fps, st["lost"])
+                            self._decode_cond.notify()
+                    elif ep == 0x81 and (self.rgb_height < 480 or self.rgb_width < 640) and st["in_f"] and len(st["cur"]) >= (self.rgb_width * self.rgb_height // 2):
+                        buf = bytes(st["cur"])
+                        win_r: list[float] = st["ts_win"]
+                        win_r.append(now)
+                        if len(win_r) > 30:
+                            del win_r[:-30]
+                        fps_r = (len(win_r) - 1) / (win_r[-1] - win_r[0]) if len(win_r) >= 2 and win_r[-1] > win_r[0] else 0.0
+                        with self._decode_cond:
+                            self._pending_rgb = (buf, now, fps_r, st["lost"])
+                            self._decode_cond.notify()
+                    cur_b = st["cur"]
+                    cur_b.clear()
+                    cur_b.extend(payload)
+                    st["in_f"] = True
+                elif sub == 2 and st["in_f"]:
+                    st["cur"].extend(payload)
+                elif sub == 5 and st["in_f"]:
+                    st["cur"].extend(payload)
+                    st["in_f"] = False
+                    buf = bytes(st["cur"])
+                    win_e: list[float] = st["ts_win"]
+                    win_e.append(now)
+                    if len(win_e) > 30:
+                        del win_e[:-30]
+                    fps_e = (len(win_e) - 1) / (win_e[-1] - win_e[0]) if len(win_e) >= 2 and win_e[-1] > win_e[0] else 0.0
+                    with self._decode_cond:
+                        if ep == 0x81:
+                            self._pending_rgb = (buf, now, fps_e, st["lost"])
+                        else:
+                            self._pending_depth = (buf, now, fps_e, st["lost"])
+                        self._decode_cond.notify()
+                off += plen
+            else:
+                nxt = buf_in.find(b"RB", off + 1)
+                if nxt < 0:
+                    off = al
+                    break
+                off = nxt
+        if not is_iso_packet and off < al and not st["carry"]:
+            st["carry"].extend(mv_in[off:])
+
+    def _capture_loop_iso(self) -> None:
+        """Async USB 2.0 Isochronous capture loop for 100% untouched stock Microsoft Kinect 1414 & 1473 firmware!"""
+        assert self._b is not None
+        b = self._b
+        pkts_per_xfer = 16  # 2 ms (exact multiple of 8 microframes required by Windows WinUSB ISO!)
+        num_xfers_per_ep = 16
+
+        ep_state = {
+            0x81: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": [], "magic_hi": 0x80},
+            0x82: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": [], "magic_hi": 0x70},
+        }
+        active = [0]
+        stopping = [False]
+
+        def on_transfer(xp) -> None:
+            x = xp.contents
+            now = time.perf_counter()
+            ep = x.endpoint
+            st = ep_state[ep]
+            pkt_sz = self.ep_max_pkt.get(ep, 1920)
+            pkts_out: list[bytes] = []
+            if x.status == LIBUSB_TRANSFER_COMPLETED:
+                descs = ctypes.cast(
+                    ctypes.addressof(x.iso_packet_desc),
+                    ctypes.POINTER(LibusbIsoPacketDesc * x.num_iso_packets),
+                ).contents
+                buf_addr = ctypes.addressof(x.buffer.contents)
+                for i in range(x.num_iso_packets):
+                    alen = descs[i].actual_length
+                    if descs[i].status == 0 and alen >= 12:
+                        pkts_out.append(ctypes.string_at(buf_addr + i * pkt_sz, alen))
+
+            if not stopping[0]:
+                if b.lib.libusb_submit_transfer(xp) != 0:
+                    active[0] -= 1
+            else:
+                active[0] -= 1
+
+            for pbytes in pkts_out:
+                self._feed_rb_bytes(ep, st, pbytes, now, is_iso_packet=True)
+
+        cb_ref = TRANSFER_CB(on_transfer)
+        xfers, bufs = [], []
+        active_eps: list[int] = []
+        if self.stream_rgb:
+            active_eps.append(0x81)
+        if self.stream_depth:
+            active_eps.append(0x82)
+        for ep in active_eps:
+            pkt_sz = max(512, int(self.ep_max_pkt.get(ep, 1920)))
+            for _ in range(num_xfers_per_ep):
+                buf = (ctypes.c_ubyte * (pkt_sz * pkts_per_xfer))()
+                bufs.append(buf)
+                xp = b.lib.libusb_alloc_transfer(pkts_per_xfer)
+                x = xp.contents
+                x.dev_handle = b.handle
+                x.endpoint = ep
+                x.type = LIBUSB_TRANSFER_TYPE_ISOCHRONOUS
+                x.timeout = 1000
+                x.buffer = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
+                x.length = pkt_sz * pkts_per_xfer
+                x.num_iso_packets = pkts_per_xfer
+                x.callback = cb_ref
+                descs = ctypes.cast(
+                    ctypes.addressof(x.iso_packet_desc),
+                    ctypes.POINTER(LibusbIsoPacketDesc * pkts_per_xfer),
+                ).contents
+                for i in range(pkts_per_xfer):
+                    descs[i].length = pkt_sz
+                if b.lib.libusb_submit_transfer(xp) == 0:
+                    active[0] += 1
+                xfers.append(xp)
+
+        tv = Timeval(0, 10000)
+        while not self._stop_evt.is_set() and active[0] > 0:
+            b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+
+        stopping[0] = True
+        for xp in xfers:
+            b.lib.libusb_cancel_transfer(xp)
+        td = time.perf_counter()
+        while active[0] > 0 and time.perf_counter() - td < 1.0:
+            b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+        for xp in xfers:
+            b.lib.libusb_free_transfer(xp)
 
     def _capture_loop(self) -> None:
         assert self._b is not None
@@ -805,10 +1008,8 @@ class KinectTurboCapture:
             ep = x.endpoint
             st = ep_state[ep]
             raw = None
-            al = 0
             if x.status == LIBUSB_TRANSFER_COMPLETED and x.actual_length > 0:
-                al = x.actual_length
-                raw = ctypes.string_at(ctypes.addressof(x.buffer.contents), al)
+                raw = ctypes.string_at(ctypes.addressof(x.buffer.contents), x.actual_length)
 
             # Re-submit URB to xHCI immediately before packet parsing so the host queue never starves!
             if not stopping[0]:
@@ -817,92 +1018,8 @@ class KinectTurboCapture:
             else:
                 active[0] -= 1
 
-            if raw is None:
-                return
-
-            st["xfers"] += 1
-            if st["carry"]:
-                buf_in = bytes(st["carry"]) + raw
-                st["carry"].clear()
-            else:
-                buf_in = raw
-            al = len(buf_in)
-            mv_in = memoryview(buf_in)
-            off = 0
-            mhi = st["magic_hi"]
-            while off + 12 <= al:
-                if (
-                    buf_in[off] == 0x52
-                    and buf_in[off + 1] == 0x42
-                    and (buf_in[off + 3] & 0xF0) == mhi
-                    and (buf_in[off + 3] & 0x0F) in (1, 2, 5)
-                ):
-                    plen = (buf_in[off + 6] << 8) | buf_in[off + 7]
-                    if plen < 12 or plen > 3072:
-                        off += 2
-                        continue
-                    if off + plen > al:
-                        # Packet cleanly spans across Bulk URB boundary (e.g. 512B-aligned Depth16Z EOF) -> carry tail!
-                        st["carry"].extend(mv_in[off:])
-                        break
-                    seq = buf_in[off + 5]
-                    fl = buf_in[off + 3]
-                    if st["last_seq"] >= 0 and st["xfers"] > 4 and ((st["last_seq"] + 1) & 0xFF) != seq:
-                        st["lost"] += (seq - st["last_seq"] - 1) & 0xFF
-                    st["last_seq"] = seq
-                    sub = fl & 0x0F
-                    payload = mv_in[off + 12 : off + plen]
-                    if sub == 1:
-                        if ep == 0x82 and self.depth_height < 480 and st["in_f"] and len(st["cur"]) >= 1000:
-                            buf = bytes(st["cur"])
-                            win: list[float] = st["ts_win"]
-                            win.append(now)
-                            if len(win) > 30:
-                                del win[:-30]
-                            fps = (len(win) - 1) / (win[-1] - win[0]) if len(win) >= 2 and win[-1] > win[0] else 0.0
-                            with self._decode_cond:
-                                self._pending_depth = (buf, now, fps, st["lost"])
-                                self._decode_cond.notify()
-                        elif ep == 0x81 and (self.rgb_height < 480 or self.rgb_width < 640) and st["in_f"] and len(st["cur"]) >= (self.rgb_width * self.rgb_height // 2):
-                            buf = bytes(st["cur"])
-                            win_r: list[float] = st["ts_win"]
-                            win_r.append(now)
-                            if len(win_r) > 30:
-                                del win_r[:-30]
-                            fps_r = (len(win_r) - 1) / (win_r[-1] - win_r[0]) if len(win_r) >= 2 and win_r[-1] > win_r[0] else 0.0
-                            with self._decode_cond:
-                                self._pending_rgb = (buf, now, fps_r, st["lost"])
-                                self._decode_cond.notify()
-                        cur_b = st["cur"]
-                        cur_b.clear()
-                        cur_b.extend(payload)
-                        st["in_f"] = True
-                    elif sub == 2 and st["in_f"]:
-                        st["cur"].extend(payload)
-                    elif sub == 5 and st["in_f"]:
-                        st["cur"].extend(payload)
-                        st["in_f"] = False
-                        buf = bytes(st["cur"])
-                        win: list[float] = st["ts_win"]
-                        win.append(now)
-                        if len(win) > 30:
-                            del win[:-30]
-                        fps = (len(win) - 1) / (win[-1] - win[0]) if len(win) >= 2 and win[-1] > win[0] else 0.0
-                        with self._decode_cond:
-                            if ep == 0x81:
-                                self._pending_rgb = (buf, now, fps, st["lost"])
-                            else:
-                                self._pending_depth = (buf, now, fps, st["lost"])
-                            self._decode_cond.notify()
-                    off += plen
-                else:
-                    nxt = buf_in.find(b"RB", off + 1)
-                    if nxt < 0:
-                        off = al
-                        break
-                    off = nxt
-            if off < al and not st["carry"]:
-                st["carry"].extend(mv_in[off:])
+            if raw is not None:
+                self._feed_rb_bytes(ep, st, raw, now, is_iso_packet=False)
 
         cb_ref = TRANSFER_CB(on_transfer)
         xfers, bufs = [], []
@@ -1091,23 +1208,24 @@ class KinectTurboCapture:
                 b.write_reg(0x0005, 0x0000)
                 b.write_reg(0x0006, 0x0000)
                 b.write_reg(0x000C, 0x0000)
-                write_ahb(b, 0x2A001404, 15)
-                write_ahb(b, 0x2A001408, 8)
-                write_ahb(b, 0x2A001400, 6)
-                # Ramp PLL safely down to stock 240 MHz
-                target_n = self._orig_pll & 0xFFFF
-                if self._cur_n > target_n:
-                    for n in range(self._cur_n - 1, target_n - 1, -1):
-                        self._set_pll(n)
-                write_ahb(b, 0x2A001404, 10)
-                write_ahb(b, 0x2A001408, 5)
-                write_ahb(b, 0x2A001400, self._orig_cdiv)
-                if self.stream_rgb and self.rgb_sensor == "MT9M114" and (self.rgb_height < 480 or self.rgb_width < 640):
-                    # Clean soft reboot so MT9M114 MCU RAM returns to pristine 640x480 factory state!
-                    try:
-                        b.send_cmd(0x06, struct.pack("<H", 4))
-                    except Exception:
-                        pass
+                if self.debug_unlocked and not self.stock_mode:
+                    write_ahb(b, 0x2A001404, 15)
+                    write_ahb(b, 0x2A001408, 8)
+                    write_ahb(b, 0x2A001400, 6)
+                    # Ramp PLL safely down to stock 240 MHz
+                    target_n = self._orig_pll & 0xFFFF
+                    if self._cur_n > target_n:
+                        for n in range(self._cur_n - 1, target_n - 1, -1):
+                            self._set_pll(n)
+                    write_ahb(b, 0x2A001404, 10)
+                    write_ahb(b, 0x2A001408, 5)
+                    write_ahb(b, 0x2A001400, self._orig_cdiv)
+                    if self.stream_rgb and self.rgb_sensor == "MT9M114" and (self.rgb_height < 480 or self.rgb_width < 640):
+                        # Clean soft reboot so MT9M114 MCU RAM returns to pristine 640x480 factory state!
+                        try:
+                            b.send_cmd(0x06, struct.pack("<H", 4))
+                        except Exception:
+                            pass
             finally:
                 b.close()
                 self._b = None
