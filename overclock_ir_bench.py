@@ -14,7 +14,10 @@ from ctypes import POINTER, c_ubyte
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore[assignment]
 
 from bench_stream import (
     LIBUSB_TRANSFER_COMPLETED,

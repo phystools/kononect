@@ -112,7 +112,7 @@ def main() -> None:
         DOCS / "CONTRIBUTE_DATA.md",
         CONTENT / "contribute.md",
         "Help Train Our Model (Submit a 60s Clip)",
-        "Download the 1-click KononectRecorder.exe standalone recorder to capture privacy-safe training data and share it via catbox.moe, Google Drive, or MediaFire on Resonite Discord.",
+        "Download the 1-click KononectRecorder.exe standalone recorder to capture privacy-safe training data and send the link via catbox.moe, Google Drive, or MediaFire to resonite on Discord.",
     )
     sync_page(
         DOCS / "ROADMAP_V3_MULTI_CAMERA.md",

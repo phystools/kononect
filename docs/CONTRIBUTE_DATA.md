@@ -78,7 +78,7 @@ When `--guided` is enabled, the live HUD prompts you step-by-step through the ex
 
 ---
 
-## 4. Verify & Share Your Clip on Resonite Discord
+## 4. Verify & Send Your Clip to `resonite` on Discord
 
 `kononect-record` automatically verifies your `.zip` bundle on finish (you can re-check anytime via `kononect-record --verify kononect_clip_*.zip`).
 
@@ -87,6 +87,6 @@ When `--guided` is enabled, the live HUD prompts you step-by-step through the ex
    - **[Google Drive](https://drive.google.com/)** *(set link sharing to "Anyone with the link")*
    - **[MediaFire](https://www.mediafire.com/)** *(fast free upload & direct link)*
    - *(Or any other reliable online file-sharing website!)*
-2. **Post the download link in the Resonite Discord** (mention your camera setup, e.g., *"Kinect 1473 + PS3 Eye 60s guided clip"* or *"Kinect 1414 + Logitech C920"*!).
+2. **Send the download link on Discord to username `resonite` (`@resonite`)** (include your camera setup if you'd like, e.g., *"Kinect 1473 + PS3 Eye 60s guided clip"* or *"Kinect 1414 + Logitech C920"*!).
 
 Every single submitted clip directly helps us eliminate occlusion glitches, L/R limb swaps, and foot drift across real bedrooms and VR setups — thank you for helping build open, mocap-grade full-body tracking!

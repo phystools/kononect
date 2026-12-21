@@ -194,7 +194,7 @@ Help make Kononect's occlusion-proof 3D body & foot tracking even stronger acros
 
 1. **Download & double-click [`KononectRecorder-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest)** — zero Python install needed! Works with **Kinect `1414`/`1473`**, **PlayStation 3 Eyes**, and **any USB/laptop webcam**, with **face blur enabled by default** and **8–12× lossless compressed depth (`.kdepz`)**.
 2. Follow the **60-second guided prompts** -> auto-bundles a compact `~100 MB` SHA-256 verified `.zip`.
-3. **Upload the `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)** and **post the link in the Resonite Discord**!
+3. **Upload the `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)** and **send the link to `resonite` (`@resonite`) on Discord**!
 
 See [docs/CONTRIBUTE_DATA.md](docs/CONTRIBUTE_DATA.md) for privacy modes (`blur-face` / `depth-and-pose` / `none`) and CLI usage (`kononect-record`).
 
@@ -205,7 +205,7 @@ See [docs/CONTRIBUTE_DATA.md](docs/CONTRIBUTE_DATA.md) for privacy modes (`blur-
 | Guide | Audience & Contents |
 |---|---|
 | [**Docs Website (GitHub Pages)**](https://phystools.github.io/kononect/) | Interactive Starlight docs portal with Quickstart, Help Train CTA, Stock SDK Migration, Roofline Charts & API Reference |
-| [**Help Train Our Model (Submit a 60s Clip)**](docs/CONTRIBUTE_DATA.md) | 1-click standalone `KononectRecorder.exe` download, privacy modes, and sharing via catbox.moe / Google Drive / MediaFire on Resonite Discord |
+| [**Help Train Our Model (Submit a 60s Clip)**](docs/CONTRIBUTE_DATA.md) | 1-click standalone `KononectRecorder.exe` download, privacy modes, and sending links via catbox.moe / Google Drive / MediaFire to `resonite` on Discord |
 | [**Multikonnect (Multi-Kinect, PS3 Eye & Webcams)**](docs/MULTIKONNECT_GUIDE.md) | Heterogeneous multi-camera fusion, universal webcam/IP-cam support, multi-Kinect 830 nm IR interference sync (`--kinect-sync`), Biomechanical Sanity Checker, and v3.2 60s benchmarks |
 | [**Convert from Stock SDK**](docs/STOCK_SDK_MIGRATION.md) | Side-by-side migration from Microsoft Kinect SDK 1.8, `libfreenect`, OpenNI, Amethyst `plugin_Kinect360`, and `pyrealsense2` (+ 1-line `kononect.compat` drop-in!) |
 | [**Beginner's Guide**](docs/BEGINNER_GUIDE.md) | Plain-English walkthrough of the Kinect hardware mod, `Bayer8Z`/`Depth16Z` compression, Dynamic ROI, 3D pose & occlusion tracking, Amethyst VR setup, and Python SDK tutorials |

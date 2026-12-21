@@ -73,6 +73,7 @@ def main() -> int:
         "sklearn",
         "numba",
         "llvmlite",
+        "PIL",
         "PIL.ImageTk",
         "pytest",
         "IPython",

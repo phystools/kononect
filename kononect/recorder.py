@@ -639,7 +639,7 @@ def _run_recording_session(
     print(f"    Size: {ver['size_mb']:.2f} MB | Frames: {ver['frames']} | Privacy: {ver['privacy_mode']} | Skew: {ver['median_skew_ms']} ms")
     print("    To help train Kononect's next skeleton model:")
     print("      1. Upload this .zip to Google Drive, MediaFire, or https://catbox.moe")
-    print("      2. Post the link in the Resonite Discord!")
+    print("      2. Send the download link to Discord user 'resonite' (@resonite)!")
     print("=" * 72)
     return 0
 
@@ -674,7 +674,7 @@ def launch_recorder_gui() -> int:
     ttk.Label(frm, text="phystools | Kononect Dataset Recorder", style="Header.TLabel").pack(anchor="w")
     ttk.Label(
         frm,
-        text="Record a compact, privacy-safe 60s clip and share it on Resonite Discord to help train better tracking!",
+        text="Record a compact, privacy-safe 60s clip and DM the link to 'resonite' on Discord to help train better tracking!",
         style="Sub.TLabel",
         wraplength=570,
     ).pack(anchor="w", pady=(2, 12))
@@ -809,7 +809,7 @@ def launch_recorder_gui() -> int:
             dlg,
             text=f"{out_zip.name}  ({ver['size_mb']:.1f} MB | {ver['frames']} frames | privacy={ver['privacy_mode']})\n\n"
                  "1. Upload the .zip to catbox.moe, Google Drive, or MediaFire\n"
-                 "2. Post the link in the Resonite Discord — thank you!",
+                 "2. Send the link on Discord to user 'resonite' (@resonite) — thank you!",
             bg="#131720", fg="#e6edf3", justify="center", font=("Segoe UI", 9),
         ).pack(pady=(2, 12))
         b_row = tk.Frame(dlg, bg="#131720")
