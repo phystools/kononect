@@ -58,6 +58,7 @@ export default defineConfig({
           items: [
             { label: 'Overview', link: '/' },
             { label: 'Quickstart (60s Setup)', link: '/quickstart/' },
+            { label: 'Help Train Our Model (Submit Data)', link: '/contribute/' },
             { label: 'Convert from Stock SDK', link: '/guides/stock-sdk-migration/' },
             { label: "Beginner's Guide & Tutorial", link: '/guides/beginner/' },
           ],

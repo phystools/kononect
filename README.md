@@ -12,8 +12,9 @@
 **Hardware-Roofline Modded Xbox 360 Kinect `1414` & `1473` Capture (`129.2 Hz` Full-VGA / `325.5 Hz` ROI), Multikonnect Multi-Kinect + PlayStation 3 Eye (`241+ Hz` Live Fusion), & Auto-Detected Multi-Vendor GPU 3D Human Pose SDK**
 
 [![Docs: Starlight](https://img.shields.io/badge/Docs-phystools.github.io%2Fkononect-4f46e5.svg)](https://phystools.github.io/kononect/)
-[![Release: v3.0.0](https://img.shields.io/badge/Release-v3.0.0-6366f1.svg)](https://github.com/phystools/kononect/releases)
-[![Multikonnect: Multi-Kinect + PS3 Eye](https://img.shields.io/badge/Multikonnect-RGB--D%20%7C%20Depth%20%7C%20PS3%20Eye%20187Hz-ec4899.svg)](docs/MULTIKONNECT_GUIDE.md)
+[![Release: v3.1.0](https://img.shields.io/badge/Release-v3.1.0-6366f1.svg)](https://github.com/phystools/kononect/releases)
+[![Help Train Our Model: KononectRecorder.exe](https://img.shields.io/badge/Help%20Train-KononectRecorder.exe-2ea043.svg)](docs/CONTRIBUTE_DATA.md)
+[![Multikonnect: Multi-Kinect + PS3 Eye + Webcams](https://img.shields.io/badge/Multikonnect-RGB--D%20%7C%20Depth%20%7C%20PS3%20Eye%20%7C%20Webcam-ec4899.svg)](docs/MULTIKONNECT_GUIDE.md)
 [![Hardware: Kinect 1414 + 1473](https://img.shields.io/badge/Kinect%201414%20%2B%201473-129.2%20Hz%20Full--VGA%20%7C%20325.5%20Hz%20ROI-0ea5e9.svg)](#kinect-1473-hardware-silicon-profiles)
 [![Amethyst Plugin: kononectplugin](https://img.shields.io/badge/Amethyst%20VR-phystools%2Fkononectplugin-8b5cf6.svg)](https://github.com/phystools/kononectplugin)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
@@ -187,11 +188,25 @@ Double-click **`grab_firmware.bat`** (or run `kononect-grab --model-label 1414`)
 
 ---
 
+## Help Train Our Model (1-Click Community Recorder)
+
+Help make Kononect's occlusion-proof 3D body & foot tracking even stronger across real rooms and avatars:
+
+1. **Download & double-click [`KononectRecorder-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest)** — zero Python install needed! Works with **Kinect `1414`/`1473`**, **PlayStation 3 Eyes**, and **any USB/laptop webcam**, with **face blur enabled by default** and **8–12× lossless compressed depth (`.kdepz`)**.
+2. Follow the **60-second guided prompts** -> auto-bundles a compact `~100 MB` SHA-256 verified `.zip`.
+3. **Upload the `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)** and **post the link in the Resonite Discord**!
+
+See [docs/CONTRIBUTE_DATA.md](docs/CONTRIBUTE_DATA.md) for privacy modes (`blur-face` / `depth-and-pose` / `none`) and CLI usage (`kononect-record`).
+
+---
+
 ## Documentation Suite
 
 | Guide | Audience & Contents |
 |---|---|
-| [**Docs Website (GitHub Pages)**](https://phystools.github.io/kononect/) | Interactive Starlight docs portal with Quickstart, Stock SDK Migration, Roofline Charts & API Reference |
+| [**Docs Website (GitHub Pages)**](https://phystools.github.io/kononect/) | Interactive Starlight docs portal with Quickstart, Help Train CTA, Stock SDK Migration, Roofline Charts & API Reference |
+| [**Help Train Our Model (Submit a 60s Clip)**](docs/CONTRIBUTE_DATA.md) | 1-click standalone `KononectRecorder.exe` download, privacy modes, and sharing via catbox.moe / Google Drive / MediaFire on Resonite Discord |
+| [**Multikonnect (Multi-Kinect, PS3 Eye & Webcams)**](docs/MULTIKONNECT_GUIDE.md) | Heterogeneous multi-camera fusion, universal webcam/IP-cam support, multi-Kinect 830 nm IR interference sync (`--kinect-sync`), Biomechanical Sanity Checker, and v3.2 60s benchmarks |
 | [**Convert from Stock SDK**](docs/STOCK_SDK_MIGRATION.md) | Side-by-side migration from Microsoft Kinect SDK 1.8, `libfreenect`, OpenNI, Amethyst `plugin_Kinect360`, and `pyrealsense2` (+ 1-line `kononect.compat` drop-in!) |
 | [**Beginner's Guide**](docs/BEGINNER_GUIDE.md) | Plain-English walkthrough of the Kinect hardware mod, `Bayer8Z`/`Depth16Z` compression, Dynamic ROI, 3D pose & occlusion tracking, Amethyst VR setup, and Python SDK tutorials |
 | [**Advanced Engineering & Porting Guide**](docs/ADVANCED_GUIDE.md) | PS1080A6 PLL/register clocking laws, bit-exact UYVY-stride `Bayer8Z` & `Depth16Z` codecs, live `17 ms` Dynamic ROI state machine, multi-vendor GPU tuning (`TensorRT`, `CUDA Graphs`, `Chrono-ROCm`, `OpenVINO`, `CoreML`, `DirectML`), and custom OSC/UDP/SHM consumers |

@@ -294,7 +294,7 @@ def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
     assert err_mm < 20.0, f"End-to-end MultikonnectTracker error too high: {err_mm:.2f} mm"
     roll = tracker.predict(100.0 + 7 * (1.0 / 60.0) + 0.008)
     assert roll.active and roll.joints_3d.shape == (20, 3)
-    assert kononect.__version__ == "3.0.0"
+    assert kononect.__version__ == "3.1.0"
 
 
 def test_auto_recalibrator_recovers_from_physical_camera_bump(tmp_path: Path) -> None:
@@ -373,5 +373,142 @@ def test_multikonnect_tracks_feet_from_ps3eye_even_when_hidden_from_kinect() -> 
     assert skel.extra_3d is not None and skel.extra_conf is not None
     assert float(skel.extra_conf[0]) > 0.35 and float(skel.extra_conf[2]) > 0.35
     assert float(np.linalg.norm(skel.extra_3d[0] - skel.joints_3d[15])) > 0.10
+
+
+def test_biomechanical_sanity_checker_rejects_backward_knee_and_repairs() -> None:
+    """BiomechanicalSanityChecker flags impossible backward-bending knees & teleports and repairs them with 2-bone IK!"""
+    from kononect.multikonnect import BiomechanicalSanityChecker
+    from kononect.multikonnect.rig import _coco17_to_kononect20
+    from occlusion_tracker_3d import BONES
+
+    gt17 = _make_sample_coco17_world(0.0, 2.0)
+    # In Kononect World (facing camera = -Z): l_hip(11) is on +X, r_hip(12) on -X for unmirrored camera
+    gt17[[5, 7, 9, 11, 13, 15], 0] *= -1.0
+    gt17[[6, 8, 10, 12, 14, 16], 0] *= -1.0
+    j20, c20, v20 = _coco17_to_kononect20(gt17.astype(np.float32), np.ones(17, dtype=np.float32), np.ones(17, dtype=bool))
+    checker = BiomechanicalSanityChecker()
+    bones = np.array([b[2] for b in BONES], dtype=np.float32)
+
+    rep_ok = checker.check_pose(j20, c20, v20, learned_bones=bones)
+    assert rep_ok.is_plausible, f"Healthy standing pose flagged implausible: {rep_ok.violations}"
+
+    # Inject IMPOSSIBLE backward-bending left knee (+0.26 m toward +Z behind leg!) + wrist teleport
+    bad = j20.copy()
+    bad[13, 2] += 0.26
+    bad[9] += np.array([1.2, 0.8, 0.0], dtype=np.float32)
+    rep_bad = checker.check_pose(bad, c20, v20, prev_joints_20=j20, dt=0.033, learned_bones=bones)
+    assert not rep_bad.is_plausible
+    assert any("knee_backward" in v for v in rep_bad.violations), f"Expected backward knee violation, got {rep_bad.violations}"
+    assert not rep_bad.joint_ok[13] and not rep_bad.joint_ok[9]
+
+    repaired, _ = checker.repair_pose(bad, c20, v20, learned_bones=bones, prev_joints_20=j20, dt=0.033)
+    # Repaired knee must no longer protrude backward behind hip->ankle chord!
+    assert float(repaired[13, 2]) < float(bad[13, 2]) - 0.10
+    # Repaired wrist must be pulled back close to physiological velocity envelope
+    assert float(np.linalg.norm(repaired[9] - j20[9])) < 0.60
+
+
+def test_epipolar_lr_swap_disambiguation_and_depth_bleed_rejection() -> None:
+    """MultikonnectSolver3D fixes single-camera L/R wrist swaps and rejects +1.4 m wall/chair depth bleed!"""
+    gt = _make_sample_coco17_world(0.0, 2.0)
+    center = np.array([0.0, 0.0, 2.0])
+    n0 = CallbackCameraNode("kinect0", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.identity_kononect_world())
+    n1 = CallbackCameraNode("ps3eye0", CameraModality.RGB, CameraIntrinsics.ps3_eye_vga(True), CameraExtrinsics.look_at((1.5, 0.6, 1.0), center))
+
+    dep = _make_depth_map_for_joints(gt, n0.intrinsics, n0.extrinsics)
+    # Corrupt Kinect depth on right wrist (joint 10) with +1.4 m background wall bleed!
+    uv_w, _ = n0.extrinsics.project_world(gt[10], n0.intrinsics)
+    dep[max(0, int(uv_w[1]) - 10) : int(uv_w[1]) + 11, max(0, int(uv_w[0]) - 10) : int(uv_w[0]) + 11] = 3.45
+
+    obs0 = n0.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), depth_m=dep, timestamp=1.0, depth_is_kinect_ir=False)
+    obs1 = n1.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), timestamp=1.0)
+    uv0, _ = n0.extrinsics.project_world(gt, n0.intrinsics)
+    uv1, _ = n1.extrinsics.project_world(gt, n1.intrinsics)
+    k0 = np.concatenate([uv0, np.full((17, 1), 0.92)], axis=1).astype(np.float32)
+    k1 = np.concatenate([uv1, np.full((17, 1), 0.92)], axis=1).astype(np.float32)
+    # Inject a complete L/R wrist swap in ps3eye0!
+    k1[[9, 10]] = k1[[10, 9]]
+
+    sol = MultikonnectSolver3D().fuse({"kinect0": obs0, "ps3eye0": obs1}, {"kinect0": k0, "ps3eye0": k1}, prior_joints_world=gt)
+    assert sol.swaps_fixed >= 1, "Expected solver to catch and un-swap ps3eye0 L/R wrists"
+    err_l_mm = float(np.linalg.norm(sol.joints_world[9] - gt[9]) * 1000.0)
+    err_r_mm = float(np.linalg.norm(sol.joints_world[10] - gt[10]) * 1000.0)
+    assert err_l_mm < 15.0 and err_r_mm < 15.0, f"Swap/depth-bleed recovery failed: L={err_l_mm:.1f}mm R={err_r_mm:.1f}mm"
+
+
+def test_multi_kinect_ir_overlap_and_interference_detector() -> None:
+    """analyze_kinect_ir_overlap detects frontal cross-talk risk vs safe opposite placement, and hole detector works!"""
+    from kononect.multikonnect import analyze_kinect_ir_overlap, estimate_ir_interference_score
+    from kononect.multikonnect.types import RigCameraEntry
+
+    center = np.array([0.0, 0.0, 2.0])
+    cal_frontal = RigCalibration(
+        cameras={
+            "kinect0": RigCameraEntry("kinect0", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.identity_kononect_world()),
+            "kinect1": RigCameraEntry("kinect1", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.look_at((0.8, 0.0, 0.1), center)),
+        }
+    )
+    reps_f = analyze_kinect_ir_overlap(cal_frontal)
+    assert len(reps_f) == 1 and reps_f[0].risk == "HIGH"
+
+    cal_opp = RigCalibration(
+        cameras={
+            "kinect0": RigCameraEntry("kinect0", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.identity_kononect_world()),
+            "kinect1": RigCameraEntry("kinect1", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.look_at((0.0, 0.0, 4.0), center)),
+        }
+    )
+    reps_o = analyze_kinect_ir_overlap(cal_opp)
+    assert len(reps_o) == 1 and reps_o[0].risk == "LOW" and reps_o[0].viewing_angle_deg >= 170.0
+
+    clean_d = np.full((480, 640), 1.8, dtype=np.float32)
+    noisy_d = clean_d.copy()
+    noisy_d[::2, :] = 0.0  # 50% speckle cross-talk holes
+    assert estimate_ir_interference_score(clean_d) < 0.05
+    assert estimate_ir_interference_score(noisy_d) > 0.60
+
+
+def test_community_dataset_recorder_kdepz_lossless_and_zip_verify(tmp_path: Path) -> None:
+    """Verify bit-exact lossless .kdepz depth compression (>6x ratio), privacy modes, and SHA-256 zip verification!"""
+    from kononect.multikonnect.cli import _parse_camera_spec
+    from kononect.recorder import (
+        KononectDatasetRecorder,
+        decode_depth16_kdepz_frame,
+        encode_depth16_kdepz_frame,
+        verify_dataset_bundle,
+    )
+
+    # 1) Bit-exact lossless .kdepz roundtrip on realistic gradient + hole depth frame
+    yy, xx = np.mgrid[0:480, 0:640]
+    dep_mm = (1200 + (xx // 3) + (yy // 4)).astype(np.uint16)
+    dep_mm[100:140, 200:260] = 0
+    comp = encode_depth16_kdepz_frame(dep_mm)
+    dec = decode_depth16_kdepz_frame(comp, 640, 480)
+    assert np.array_equal(dec, dep_mm), "kdepz depth roundtrip was not bit-exact!"
+    ratio = (dep_mm.size * 2) / len(comp)
+    assert ratio > 6.0, f"Expected >6x lossless compression, got {ratio:.1f}x"
+
+    # 2) Full recorder -> zip -> SHA-256 verify roundtrip
+    n0 = CallbackCameraNode("kinect0", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.identity_kononect_world())
+    rig = MultikonnectRig([n0])
+    rec = KononectDatasetRecorder(tmp_path / "clip", [n0], privacy="blur-face", contributor="test_user")
+    for k in range(4):
+        n0.push(
+            rgb_bgr=np.full((480, 640, 3), 120 + k, dtype=np.uint8),
+            depth_m=dep_mm.astype(np.float32) * 0.001,
+            timestamp=10.0 + 0.033 * k,
+        )
+        mv = rig.grab_sync()
+        assert mv is not None
+        rec.write_frame(mv)
+    zpath = rec.finalize_bundle(tmp_path / "clip.zip")
+    ver = verify_dataset_bundle(zpath)
+    assert ver["valid"] is True and ver["frames"] == 4 and ver["privacy_mode"] == "blur-face"
+
+    # 3) Universal webcam & RTSP CLI camera spec parsing
+    wc = _parse_camera_spec("webcam:1:1280x720@60:flip:fov78", 0)
+    assert wc.cam_id == "webcam1" and wc.width == 1280 and wc.height == 720 and wc.fps == 60 and wc.flip_x is True
+    nc = _parse_camera_spec("rtsp://192.168.1.50:8080/h264", 2)
+    assert nc.cam_id == "netcam2" and nc.source == "rtsp://192.168.1.50:8080/h264"
+
 
 

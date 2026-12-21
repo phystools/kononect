@@ -770,35 +770,171 @@ class PS3EyeNode(CameraNode):
         self.active_backend = "stopped"
 
 
-class UVCCameraNode(PS3EyeNode):
-    """Generic USB / UVC webcam node (`RGB_ONLY`, any resolution & FPS)."""
+class UVCCameraNode(CameraNode):
+    """Universal webcam / capture card / IP camera node (`RGB_ONLY`, ANY resolution, FPS, USB webcam, or RTSP/HTTP URL!).
+
+    Automatically negotiates low-latency `MJPG` compression on USB webcams (unlocking full 30-60+ FPS instead of
+    slow uncompressed YUY2), queries actual negotiated `(width, height)` to keep pinhole intrinsics pixel-exact,
+    and falls back cleanly across DirectShow / Media Foundation (Windows), V4L2 (Linux), and AVFoundation (macOS).
+    """
 
     def __init__(
         self,
-        cam_id: str = "uvc0",
-        device_index: int = 0,
+        cam_id: str = "webcam0",
+        device_index: int | str = 0,
         width: int = 640,
         height: int = 480,
         fps: int = 60,
-        hfov_deg: float = 65.0,
+        hfov_deg: float = 68.0,
+        fourcc: str = "MJPG",
+        flip_x: bool = False,
         intrinsics: CameraIntrinsics | None = None,
         extrinsics: CameraExtrinsics | None = None,
     ) -> None:
         intr = intrinsics if intrinsics is not None else CameraIntrinsics.default_pinhole(width, height, hfov_deg=hfov_deg)
-        super().__init__(
-            cam_id=cam_id,
-            device_index=device_index,
-            width=width,
-            height=height,
-            fps=fps,
-            backend="uvc",
-            auto_exposure=True,
-            intrinsics=intr,
-            extrinsics=extrinsics,
-        )
+        super().__init__(cam_id=cam_id, modality=CameraModality.RGB, intrinsics=intr, extrinsics=extrinsics, label=f"Webcam({cam_id})")
+        self.source: int | str = device_index
         self.width = int(width)
         self.height = int(height)
-        self.label = f"UVC({cam_id})"
+        self.fps = int(fps)
+        self.hfov_deg = float(hfov_deg)
+        self.fourcc = str(fourcc)
+        self.flip_x = bool(flip_x)
+        self._explicit_intr = intrinsics is not None
+        self._cap: cv2.VideoCapture | None = None
+        self._lock = threading.Lock()
+        self._latest: CameraObservation | None = None
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._seq = 0
+        self._fps_ema = float(fps)
+        self._last_ts = 0.0
+        self.active_backend = "none"
+
+    def _open_capture(self) -> cv2.VideoCapture:
+        if isinstance(self.source, str):
+            cap = cv2.VideoCapture(self.source)
+            if cap.isOpened():
+                self.active_backend = "stream_url"
+                return cap
+            raise RuntimeError(f"Could not open network/file video stream '{self.source}'")
+
+        idx = int(self.source)
+        sys_name = platform.system()
+        if sys_name == "Windows":
+            apis = [(cv2.CAP_DSHOW, "dshow"), (cv2.CAP_MSMF, "msmf"), (cv2.CAP_ANY, "any")]
+        elif sys_name == "Linux":
+            apis = [(cv2.CAP_V4L2, "v4l2"), (cv2.CAP_ANY, "any")]
+        elif sys_name == "Darwin":
+            apis = [(cv2.CAP_AVFOUNDATION, "avfoundation"), (cv2.CAP_ANY, "any")]
+        else:
+            apis = [(cv2.CAP_ANY, "any")]
+
+        for api_flag, name in apis:
+            cap = cv2.VideoCapture(idx, api_flag)
+            if cap.isOpened():
+                if self.fourcc and len(self.fourcc) == 4:
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.fourcc))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+                cap.set(cv2.CAP_PROP_FPS, self.fps)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.size > 0:
+                    real_h, real_w = frame.shape[:2]
+                    if real_w != self.width or real_h != self.height:
+                        self.width, self.height = int(real_w), int(real_h)
+                        if self._explicit_intr:
+                            self.intrinsics = self.intrinsics.scaled(self.width, self.height)
+                        else:
+                            self.intrinsics = CameraIntrinsics.default_pinhole(self.width, self.height, hfov_deg=self.hfov_deg)
+                    self.active_backend = f"uvc_{name}"
+                    return cap
+                cap.release()
+        raise RuntimeError(f"Could not open webcam / UVC device index={idx} via any OpenCV backend")
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        self._cap = self._open_capture()
+        self._thread = threading.Thread(target=self._run_loop, name=f"Webcam-{self.cam_id}", daemon=True)
+        self._thread.start()
+
+    def _run_loop(self) -> None:
+        assert self._cap is not None
+        while not self._stop_evt.is_set():
+            ok, frame = self._cap.read()
+            if not ok or frame is None:
+                time.sleep(0.002)
+                continue
+            now = time.perf_counter()
+            if self.flip_x:
+                frame = cv2.flip(frame, 1)
+            if self._last_ts > 0:
+                dt = max(now - self._last_ts, 1e-4)
+                inst_fps = min(240.0, 1.0 / dt)
+                self._fps_ema = 0.85 * self._fps_ema + 0.15 * inst_fps
+            self._last_ts = now
+            self._seq += 1
+            exp_s = 0.5 / max(self._fps_ema, 15.0)
+            obs = CameraObservation(
+                cam_id=self.cam_id,
+                modality=CameraModality.RGB,
+                timestamp=now - exp_s,
+                intrinsics=self.intrinsics,
+                extrinsics=self.extrinsics,
+                rgb_bgr=frame,
+                fps=self._fps_ema,
+                seq=self._seq,
+                exposure_s=exp_s,
+            )
+            with self._lock:
+                self._latest = obs
+
+    def get_latest(self) -> CameraObservation | None:
+        with self._lock:
+            return self._latest
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
+        self.active_backend = "stopped"
+
+
+def list_uvc_cameras(max_index: int = 6) -> list[dict[str, Any]]:
+    """Probe connected standard USB webcams / laptop webcams / capture cards (indices `0..max_index-1`)."""
+    found: list[dict[str, Any]] = []
+    sys_name = platform.system()
+    api = cv2.CAP_DSHOW if sys_name == "Windows" else (cv2.CAP_V4L2 if sys_name == "Linux" else cv2.CAP_ANY)
+    for idx in range(max_index):
+        cap = cv2.VideoCapture(idx, api)
+        try:
+            if not cap.isOpened():
+                continue
+            ok, frame = cap.read()
+            if not ok or frame is None or frame.size == 0:
+                continue
+            h, w = frame.shape[:2]
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            found.append(
+                {
+                    "device_index": idx,
+                    "width": int(w),
+                    "height": int(h),
+                    "fps": round(fps, 1) if fps > 1.0 else 30.0,
+                    "backend": "dshow" if sys_name == "Windows" else ("v4l2" if sys_name == "Linux" else "opencv"),
+                    "spec": f"webcam:{idx}:{w}x{h}@{int(round(fps)) if fps > 1.0 else 30}",
+                }
+            )
+        finally:
+            cap.release()
+    return found
 
 
 class CallbackCameraNode(CameraNode):
@@ -859,9 +995,10 @@ class CallbackCameraNode(CameraNode):
         return self._latest
 
 
-def discover_all_cameras() -> dict[str, list[dict[str, Any]]]:
-    """Discover all connected Xbox 360 Kinects (`1414`/`1473`) and PlayStation 3 Eyes (`1415:2000`)."""
+def discover_all_cameras(probe_webcams: bool = True) -> dict[str, list[dict[str, Any]]]:
+    """Discover all connected Xbox 360 Kinects (`1414`/`1473`), PlayStation 3 Eyes (`1415:2000`), & USB webcams."""
     return {
         "kinects": list_kinect_devices(),
         "ps3_eyes": list_ps3_eye_devices(),
+        "webcams": list_uvc_cameras() if probe_webcams else [],
     }

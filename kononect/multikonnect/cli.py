@@ -19,6 +19,7 @@ from .calibration import (
     detect_bright_led_blob,
     detect_chessboard_corners,
 )
+from .kinect_sync import KinectSyncMode, MultiKinectSyncCoordinator
 from .rig import MultikonnectRig, MultikonnectTracker
 from .solver import _sample_kinect_rgbd_3d_cam
 from .sources import (
@@ -45,7 +46,13 @@ def _parse_camera_spec(spec: str, idx: int) -> CameraNode:
       - `ps3eye:0` or `ps3eye:0:640x480@50` or `ps3eye:1:320x240@125:libusb`
       - `uvc:0` or `uvc:0:640x480@60`
     """
-    parts = [p.strip() for p in spec.split(":")]
+    spec_s = spec.strip()
+    low_s = spec_s.lower()
+    if low_s.startswith(("rtsp://", "http://", "https://", "url:")):
+        url = spec_s[4:] if low_s.startswith("url:") else spec_s
+        return UVCCameraNode(cam_id=f"netcam{idx}", device_index=url, width=640, height=480, fps=30)
+
+    parts = [p.strip() for p in spec_s.split(":")]
     kind = parts[0].lower()
     dev_idx = int(parts[1]) if len(parts) > 1 and parts[1] else idx
 
@@ -77,8 +84,10 @@ def _parse_camera_spec(spec: str, idx: int) -> CameraNode:
             auto_exposure=True,
         )
 
-    if kind == "uvc":
+    if kind in ("uvc", "webcam", "cam"):
         w, h, fps = 640, 480, 60
+        hfov = 68.0
+        flip_x = False
         if len(parts) > 2 and parts[2]:
             res_fps = parts[2].lower()
             if "@" in res_fps:
@@ -89,9 +98,29 @@ def _parse_camera_spec(spec: str, idx: int) -> CameraNode:
             if "x" in res_s:
                 ws, hs = res_s.split("x", 1)
                 w, h = int(ws), int(hs)
-        return UVCCameraNode(cam_id=f"uvc{dev_idx}", device_index=dev_idx, width=w, height=h, fps=fps)
+        for extra in parts[3:]:
+            ex = extra.lower()
+            if ex in ("flip", "mirror"):
+                flip_x = True
+            elif ex.startswith("fov"):
+                hfov = float(ex[3:])
+        return UVCCameraNode(
+            cam_id=f"webcam{dev_idx}" if kind != "uvc" else f"uvc{dev_idx}",
+            device_index=dev_idx,
+            width=w,
+            height=h,
+            fps=fps,
+            hfov_deg=hfov,
+            flip_x=flip_x,
+        )
 
-    raise ValueError(f"Unknown camera spec '{spec}' (expected kinect:..., ps3eye:..., or uvc:...)")
+    if kind in ("rtsp", "http", "https", "url"):
+        url = spec[4:] if kind == "url" and spec.lower().startswith("url:") else spec
+        return UVCCameraNode(cam_id=f"netcam{idx}", device_index=url, width=640, height=480, fps=30)
+
+    raise ValueError(
+        f"Unknown camera spec '{spec}' (expected kinect:..., ps3eye:..., webcam:..., uvc:..., or rtsp:// / http://)"
+    )
 
 
 def _draw_coco17(img: np.ndarray, kpts: np.ndarray, intr: CameraIntrinsics, color: tuple[int, int, int]) -> None:
@@ -490,6 +519,12 @@ def main_multikonnect() -> int:
     ap.add_argument("--gpu", default="auto", help="GPU backend override (auto|cuda|tensorrt|chrono_rocm|dml|openvino|coreml|cpu)")
     ap.add_argument("--viewer", action="store_true", help="Show live multi-camera + top-down 3D OpenCV HUD")
     ap.add_argument("--no-auto-recalibrate", action="store_true", help="Disable automatic background camera-bump recalibration")
+    ap.add_argument(
+        "--kinect-sync",
+        choices=("auto", "none", "opposite", "rgb_only_secondary", "tdm", "shake_n_sense"),
+        default="auto",
+        help="Multi-Kinect 830nm IR structured-light anti-interference sync mode (default: auto)",
+    )
     ap.add_argument("--amethyst", action="store_true", help="Stream 120 Hz fused skeleton into Amethyst shared memory")
     ap.add_argument("--osc", type=str, default=None, help="Stream VRChat OSC trackers to host:port (e.g. 127.0.0.1:9000)")
     ap.add_argument("--udp", type=str, default=None, help="Stream JSON UDP skeleton to host:port (e.g. 127.0.0.1:9999)")
@@ -508,6 +543,11 @@ def main_multikonnect() -> int:
 
     nodes = [_parse_camera_spec(spec, i) for i, spec in enumerate(args.cam)]
     rig = MultikonnectRig(nodes, calibration=str(args.calibration) if args.calibration else None)
+    kinect_sync = MultiKinectSyncCoordinator(
+        kinect_nodes=[n for n in nodes if isinstance(n, KinectNode)],
+        mode=args.kinect_sync,  # type: ignore[arg-type]
+        calibration=rig.calibration,
+    )
     sinks: list[Any] = []
     if args.amethyst:
         sinks.append(AmethystBridge())
@@ -547,6 +587,7 @@ def main_multikonnect() -> int:
         # If no saved calibration file existed yet, arm background auto-calibration immediately on startup!
         if rig.calibration is None and len(nodes) >= 2 and not args.no_auto_recalibrate:
             tracker.trigger_recalibrate()
+        kinect_sync.start()
         # Dedicated 120.0 Hz zero-GPU predictive publisher thread for buttery Amethyst/OSC/UDP output!
         def pub_loop() -> None:
             period = 1.0 / 120.0
@@ -562,7 +603,9 @@ def main_multikonnect() -> int:
                 elif rem > 0.0:
                     time.sleep(0.0)
                     continue
-                t_next = max(now + period, t_next + period)
+                t_next += period
+                if now - t_next > period * 2.0:
+                    t_next = now + period
                 skel_120 = tracker.predict(now)
                 for s in sinks:
                     if hasattr(s, "publish"):
@@ -673,6 +716,7 @@ def main_multikonnect() -> int:
         except KeyboardInterrupt:
             print("\n[*] Multikonnect stopped cleanly.")
         finally:
+            kinect_sync.stop()
             stop_evt.set()
             if pub_thr is not None:
                 pub_thr.join(timeout=1.5)

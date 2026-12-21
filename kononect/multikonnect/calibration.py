@@ -294,3 +294,71 @@ def calibrate_rgb_pair_essential(
     )
     inliers = (mask2.reshape(-1) > 0) if mask2 is not None else np.ones(p0.shape[0], dtype=bool)
     return ext0, ext1, inliers
+
+
+def calibrate_cam_essential_metric(
+    ref_uv: np.ndarray,
+    sec_uv: np.ndarray,
+    ref_z_m: np.ndarray,
+    ref_intr: CameraIntrinsics,
+    ref_ext: CameraExtrinsics,
+    sec_intr: CameraIntrinsics,
+) -> tuple[CameraExtrinsics, float, float, float]:
+    """Hybrid 2D-2D Essential Matrix + Metric Depth Scale calibration (immune to surface-depth bias & wall bleed!).
+
+    Recovers exact relative `(R, t_hat)` from 2D-to-2D epipolar geometry (`~1-3 px` precision), then locks
+    the single scalar metric baseline from the robust median of reference camera metric depth `ref_z_m`.
+
+    Returns `(sec_extrinsics_world, z_mad_m, reproj_med_px, inlier_frac)`.
+    """
+    p0 = np.asarray(ref_uv, dtype=np.float64).reshape(-1, 2)
+    p1 = np.asarray(sec_uv, dtype=np.float64).reshape(-1, 2)
+    z0 = np.asarray(ref_z_m, dtype=np.float64).reshape(-1)
+    if p0.shape[0] < 10:
+        raise ValueError(f"Need >= 10 correspondences for hybrid Essential+Metric calibration, got {p0.shape[0]}")
+
+    u0 = cv2.undistortPoints(p0.reshape(-1, 1, 2), ref_intr.k_matrix(), ref_intr.dist_coeffs).reshape(-1, 2)
+    u1 = cv2.undistortPoints(p1.reshape(-1, 1, 2), sec_intr.k_matrix(), sec_intr.dist_coeffs).reshape(-1, 2)
+    I3 = np.eye(3, dtype=np.float64)
+    E, mask = cv2.findEssentialMat(u0, u1, I3, method=cv2.RANSAC, prob=0.999, threshold=0.008)
+    if E is None or E.shape[0] < 3:
+        raise RuntimeError("findEssentialMat failed")
+    E = E[:3, :3]
+    _, R_01, t_01, mask2 = cv2.recoverPose(E, u0, u1, I3, mask=mask)
+    inl = (mask2.reshape(-1) > 0) if mask2 is not None else np.ones(p0.shape[0], dtype=bool)
+    if int(np.sum(inl)) < 8:
+        raise RuntimeError("Insufficient Essential-matrix inliers")
+
+    t_unit = t_01.reshape(3)
+    t_norm = float(np.linalg.norm(t_unit))
+    if t_norm < 1e-8:
+        raise RuntimeError("Degenerate zero translation in recoverPose")
+    t_unit = t_unit / t_norm
+
+    P0 = np.hstack([I3, np.zeros((3, 1), dtype=np.float64)])
+    P1 = np.hstack([R_01, t_unit[:, None]])
+    Xh = cv2.triangulatePoints(P0, P1, u0[inl].T, u1[inl].T)
+    X_cam0 = (Xh[:3] / np.where(np.abs(Xh[3]) > 1e-8, Xh[3], 1e-8)).T
+    good = (X_cam0[:, 2] > 0.05) & (X_cam0[:, 2] < 20.0) & (z0[inl] > 0.30) & (z0[inl] < 5.5)
+    if int(np.sum(good)) < 6:
+        raise RuntimeError("Insufficient positive-depth triangulated points for metric scale lock")
+
+    scale = float(np.median(z0[inl][good] / X_cam0[good, 2]))
+    if not (0.10 <= scale <= 12.0):
+        raise RuntimeError(f"Unphysical calibrated baseline scale={scale:.2f}m")
+
+    t_scaled = t_unit * scale
+    R_w2c = R_01 @ ref_ext.R_world_to_cam
+    t_w2c = R_01 @ ref_ext.t_world_to_cam + t_scaled
+    sec_ext = CameraExtrinsics(R_world_to_cam=R_w2c, t_world_to_cam=t_w2c)
+
+    # Evaluate metric Z agreement (MAD) + 3D-to-2D projection error on ALL points
+    X_m = X_cam0[good] * scale
+    z_mad_m = float(np.median(np.abs(X_m[:, 2] - z0[inl][good])))
+    pts_cam0_all = np.column_stack([u0[:, 0] * z0, u0[:, 1] * z0, z0])
+    pts_w_all = ref_ext.cam_to_world(pts_cam0_all)
+    pr_all, pz_all = sec_ext.project_world(pts_w_all, sec_intr)
+    errs_all = np.where(pz_all > 0.15, np.linalg.norm(pr_all - p1, axis=1), 999.0)
+    reproj_med = float(np.median(errs_all))
+    inlier_frac = float(np.mean(errs_all <= 24.0))
+    return sec_ext, z_mad_m, reproj_med, inlier_frac

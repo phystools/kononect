@@ -44,6 +44,7 @@ def _rewrite_figures_and_links(md: str) -> str:
         "(HARDWARE_AND_FIRMWARE_MAP.md)": "(/kononect/hardware/firmware-map/)",
         "(ARCHITECTURE_AUDIT_AND_OPTIMIZATION.md)": "(/kononect/guides/architecture-audit/)",
         "(MULTIKONNECT_GUIDE.md)": "(/kononect/guides/multikonnect/)",
+        "(CONTRIBUTE_DATA.md)": "(/kononect/contribute/)",
         "(ROADMAP_V3_MULTI_CAMERA.md)": "(/kononect/roadmap/multi-camera/)",
     }
     for k, v in link_map.items():
@@ -104,8 +105,14 @@ def main() -> None:
     sync_page(
         DOCS / "MULTIKONNECT_GUIDE.md",
         CONTENT / "guides" / "multikonnect.md",
-        "Multikonnect (Multi-Kinect & PS3 Eye)",
-        "Heterogeneous multi-camera 3D tracking fusing multiple Kinects (Model 1414 & 1473 in RGB-D / Depth-Only) with native 60-187 Hz WinUSB PlayStation 3 Eyes.",
+        "Multikonnect (Multi-Kinect, PS3 Eye & Webcams)",
+        "Heterogeneous multi-camera 3D tracking fusing Kinects (1414/1473 with IR anti-interference sync), 60-187 Hz PlayStation 3 Eyes, and any USB/network webcam.",
+    )
+    sync_page(
+        DOCS / "CONTRIBUTE_DATA.md",
+        CONTENT / "contribute.md",
+        "Help Train Our Model (Submit a 60s Clip)",
+        "Download the 1-click KononectRecorder.exe standalone recorder to capture privacy-safe training data and share it via catbox.moe, Google Drive, or MediaFire on Resonite Discord.",
     )
     sync_page(
         DOCS / "ROADMAP_V3_MULTI_CAMERA.md",

@@ -1,16 +1,17 @@
-"""Kononect — Hardware-Overclocked RGB-D, Multikonnect v3.0 Multi-Camera, & Multi-Vendor GPU 3D Mocap SDK.
+"""Kononect — Hardware-Roofline 129 Hz Modded Xbox 360 Kinect 1414/1473, Multikonnect Multi-Camera, & Multi-Vendor GPU 3D Mocap SDK.
 
 Supports both Xbox 360 Kinect Model 1414 (PS1080 + MT9M112) and Model 1473 (PS1080A6 + MT9M114)
 up to 129.2 Hz full-VGA (600 MHz PLL + lossless Bayer8Z + Depth16Z) and 190-325 Hz dynamic/cropped ROI,
-plus **Multikonnect v3.0** heterogeneous multi-Kinect + multi-camera (RGB-D, Depth-Only, and RGB-Only
-including PlayStation 3 Eyes at 60-187 Hz) 3D fusion with auto-detected multi-vendor GPU acceleration.
+plus **Multikonnect v3** heterogeneous multi-Kinect + multi-camera (RGB-D, Depth-Only, and RGB-Only
+including PlayStation 3 Eyes at 60-187 Hz and ANY USB/network webcam) 3D fusion with biomechanical
+sanity checking, multi-Kinect IR sync, and `kononect-record` community dataset capture.
 """
 
 from __future__ import annotations
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
-from . import compat, multikonnect
+from . import multikonnect
 from .camera import (
     HARDWARE_PROFILES,
     FramePacket,
@@ -20,34 +21,53 @@ from .camera import (
     decode_depth16z_lut,
     list_kinect_devices,
 )
-from .gpu_runtime import (
-    AcceleratedORTSession,
-    AdapterInfo,
-    GpuProfile,
-    benchmark_gpu,
-    build_ort_providers,
-    create_optimized_ort_session,
-    detect_gpu_profile,
-    enumerate_dxgi_adapters,
-)
+try:
+    from . import compat
+    from .gpu_runtime import (
+        AcceleratedORTSession,
+        AdapterInfo,
+        GpuProfile,
+        benchmark_gpu,
+        build_ort_providers,
+        create_optimized_ort_session,
+        detect_gpu_profile,
+        enumerate_dxgi_adapters,
+    )
+    from .sinks import AmethystBridge, OSCSkeletonSink, UDPSkeletonSink
+    from .tracker import BodyTracker, Pose2DResult, Skeleton3DFrame
+except ImportError:  # Lightweight standalone KononectRecorder.exe excludes ONNX/GPU tracker stack
+    compat = None  # type: ignore[assignment]
+    AcceleratedORTSession = AdapterInfo = GpuProfile = None  # type: ignore[assignment,misc]
+    benchmark_gpu = build_ort_providers = create_optimized_ort_session = detect_gpu_profile = enumerate_dxgi_adapters = None  # type: ignore[assignment]
+    AmethystBridge = OSCSkeletonSink = UDPSkeletonSink = None  # type: ignore[assignment,misc]
+    BodyTracker = Pose2DResult = Skeleton3DFrame = None  # type: ignore[assignment,misc]
 from .multikonnect import (
     AutoRecalibrator,
+    BiomechanicalSanityChecker,
     CameraExtrinsics,
     CameraHealthStatus,
     CameraIntrinsics,
     CameraModality,
     KinectNode,
+    MultiKinectSyncCoordinator,
     MultikonnectRig,
     MultikonnectSolver3D,
     MultikonnectTracker,
     PS3EyeNode,
+    PoseSanityReport,
     RigCalibration,
     UVCCameraNode,
+    analyze_kinect_ir_overlap,
     discover_all_cameras,
     list_ps3_eye_devices,
+    list_uvc_cameras,
 )
-from .sinks import AmethystBridge, OSCSkeletonSink, UDPSkeletonSink
-from .tracker import BodyTracker, Pose2DResult, Skeleton3DFrame
+from .recorder import (
+    KdepzReader,
+    KdepzWriter,
+    KononectDatasetRecorder,
+    verify_dataset_bundle,
+)
 
 __all__ = [
     "__version__",
@@ -58,6 +78,7 @@ __all__ = [
     "AdapterInfo",
     "AmethystBridge",
     "AutoRecalibrator",
+    "BiomechanicalSanityChecker",
     "BodyTracker",
     "CameraExtrinsics",
     "CameraHealthStatus",
@@ -66,18 +87,24 @@ __all__ = [
     "FramePacket",
     "GpuProfile",
     "HardwareProfile",
+    "KdepzReader",
+    "KdepzWriter",
     "KinectCamera",
     "KinectNode",
+    "KononectDatasetRecorder",
+    "MultiKinectSyncCoordinator",
     "MultikonnectRig",
     "MultikonnectSolver3D",
     "MultikonnectTracker",
     "OSCSkeletonSink",
     "PS3EyeNode",
     "Pose2DResult",
+    "PoseSanityReport",
     "RigCalibration",
     "Skeleton3DFrame",
     "UDPSkeletonSink",
     "UVCCameraNode",
+    "analyze_kinect_ir_overlap",
     "benchmark_gpu",
     "build_ort_providers",
     "create_optimized_ort_session",
@@ -88,4 +115,6 @@ __all__ = [
     "enumerate_dxgi_adapters",
     "list_kinect_devices",
     "list_ps3_eye_devices",
+    "list_uvc_cameras",
+    "verify_dataset_bundle",
 ]

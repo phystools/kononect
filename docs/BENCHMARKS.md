@@ -80,3 +80,21 @@ Evaluated on **8,765 strictly unseen real Xbox 360 Kinect 1473 RGB-D frames** ac
 | **60s Chair Occlusion Stress** (`t≥35s`, 1,104 fr) | `mocap` (`base`) | **`5.48 px`** (**`9.8 px`**) | `0.60 mm` (`2.66 mm`) | — | **`0`** | **`2`** |
 | **60s Chair Occlusion Stress** (`t≥35s`, 1,104 fr) | `balanced` (`small`) | `5.94 px` (`12.1 px`) | `0.62 mm` (`2.50 mm`) | — | **`0`** | **`1`** |
 | **Extreme Crawl / Floor / Kicks** (`t≥50s`, 1,814 fr) | `mocap` (`base`) | `7.57 px` (`16.7 px`) | `0.86 mm` (`5.11 mm`) | `83` (**-77.8%**) | **`3`** | **`3`** |
+
+---
+
+## 4. Multikonnect v3.2 Dual-Camera 60-Second Stress-Test (Kinect 1473 + PS3 Eye)
+
+Evaluated **end-to-end un-cached** across `1,780` real synchronized frames (`60.0 s`, `0` dropped frames, `0.1–7.0 ms` inter-camera skew) covering walking, `360°` spins, floor crouching, chair occlusions, and high kicks. Secondary camera calibration was solved **strictly causally** from the first `10 s` (`0–10 s` walk) via Hybrid Essential-Matrix + Metric Depth Scale (`AutoRecalibrator`), leaving `10–60 s` completely blind:
+
+| Metric (`1,780` Real Frames, Un-Cached) | Baseline v3.0 | **Multikonnect v3.2** | Improvement |
+|---|---:|---:|---|
+| **Fusion Step Latency / Rate** | `31.4 ms` (`31.8 Hz`, p95 `50.3 ms`) | **`21.1 ms` (`47.4 Hz`, p95 `26.6 ms`)** | **`+49%` faster (`-47%` p95 spike)** |
+| **Secondary (`ps3eye0`) Median Reproj** | `16.01 px` | **`11.39 px`** (`9.7 px` Occlusion) | **`-28.9%`** (`-36%` Occlusion) |
+| **3D Foot Reproj (`ps3eye0`)** | `9.45 px` | **`8.31 px`** | **`-12.1%`** |
+| **3D Bone Rigidity (All 19 Bones)** | `32.9 mm` (`p95 94.9 mm`) | **`16.1 mm`** (`p95 49.9 mm`) | **`-51.1%` (2.0× more rigid)** |
+| **3D Shin Rigidity (Knees → Ankles)** | `36.6 mm` (`p95 90.9 mm`) | **`22.8 mm`** (`p95 52.7 mm`) | **`-37.7%`** |
+| **Background Z-Spikes (`> 80 cm`)** | `64` | **`0`** | **`-100.0%`** |
+| **Bilateral L/R Collapses** | `262` | **`105`** (`261` swaps fixed) | **`-59.9%`** |
+| **3D Teleport Jumps (`> 20 cm`)** | `1,067` | **`621`** (`Fast: 67 → 13`) | **`-41.8%`** (`-81%` Fast) |
+| **False Camera-Bump Triggers** | — | **`0`** (`LOCKED` 100%) | **Zero false triggers** |

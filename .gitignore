@@ -22,3 +22,8 @@ recordings/
 *.zip
 multikonnect_rig.json
 *_rig.json
+dist/
+build_recorder/
+*.exe
+*.kdepz
+*.avi

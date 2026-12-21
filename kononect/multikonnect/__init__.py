@@ -9,15 +9,32 @@ Supports arbitrary combinations of:
 
 from __future__ import annotations
 
+try:
+    from .biomechanics import BiomechanicalSanityChecker, PoseSanityReport, estimate_body_forward
+    from .rig import MultikonnectRig, MultikonnectTracker
+except ImportError:  # Lightweight standalone recorder bundle excludes ML runtime
+    BiomechanicalSanityChecker = None  # type: ignore[assignment,misc]
+    PoseSanityReport = None  # type: ignore[assignment,misc]
+    estimate_body_forward = None  # type: ignore[assignment]
+    MultikonnectRig = None  # type: ignore[assignment,misc]
+    MultikonnectTracker = None  # type: ignore[assignment,misc]
+
 from .calibration import (
     bundle_adjust_rig_poses,
+    calibrate_cam_essential_metric,
     calibrate_rgb_pair_essential,
     calibrate_rig_from_world_anchors,
     detect_bright_led_blob,
     detect_chessboard_corners,
 )
+from .kinect_sync import (
+    KinectOverlapReport,
+    KinectSyncMode,
+    MultiKinectSyncCoordinator,
+    analyze_kinect_ir_overlap,
+    estimate_ir_interference_score,
+)
 from .recalibrator import AutoRecalibrator, CameraHealthStatus
-from .rig import MultikonnectRig, MultikonnectTracker
 from .solver import MultikonnectSolver3D, MultiViewJointSolution
 from .sources import (
     CallbackCameraNode,
@@ -27,6 +44,7 @@ from .sources import (
     UVCCameraNode,
     discover_all_cameras,
     list_ps3_eye_devices,
+    list_uvc_cameras,
 )
 from .types import (
     CameraExtrinsics,
@@ -40,6 +58,7 @@ from .types import (
 
 __all__ = [
     "AutoRecalibrator",
+    "BiomechanicalSanityChecker",
     "CallbackCameraNode",
     "CameraExtrinsics",
     "CameraHealthStatus",
@@ -48,20 +67,29 @@ __all__ = [
     "CameraNode",
     "CameraObservation",
     "KinectNode",
+    "KinectOverlapReport",
+    "KinectSyncMode",
+    "MultiKinectSyncCoordinator",
     "MultiViewFrame",
     "MultiViewJointSolution",
     "MultikonnectRig",
     "MultikonnectSolver3D",
     "MultikonnectTracker",
     "PS3EyeNode",
+    "PoseSanityReport",
     "RigCalibration",
     "RigCameraEntry",
     "UVCCameraNode",
+    "analyze_kinect_ir_overlap",
     "bundle_adjust_rig_poses",
+    "calibrate_cam_essential_metric",
     "calibrate_rgb_pair_essential",
     "calibrate_rig_from_world_anchors",
     "detect_bright_led_blob",
     "detect_chessboard_corners",
     "discover_all_cameras",
+    "estimate_body_forward",
+    "estimate_ir_interference_score",
     "list_ps3_eye_devices",
+    "list_uvc_cameras",
 ]

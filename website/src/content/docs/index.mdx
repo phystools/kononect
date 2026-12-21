@@ -16,7 +16,8 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
   </p>
   <div class="kononect-cta-row">
     <a class="kononect-btn kononect-btn--primary" href="/kononect/quickstart/">Quickstart (60s) &rarr;</a>
-    <a class="kononect-btn" href="/kononect/guides/multikonnect/">Multikonnect v3.0 (PS3 Eye + Multi-Kinect)</a>
+    <a class="kononect-btn kononect-btn--primary" href="/kononect/contribute/">Help Train Our Model (Submit a 60s Clip) &rarr;</a>
+    <a class="kononect-btn" href="/kononect/guides/multikonnect/">Multikonnect (PS3 Eye + Multi-Kinect + Webcams)</a>
     <a class="kononect-btn" href="/kononect/guides/stock-sdk-migration/">Convert from Stock SDK</a>
     <a class="kononect-btn" href="/kononect/benchmarks/">Benchmarks &amp; Roofline</a>
     <a class="kononect-btn" href="/kononect/reference/sdk/">Python SDK</a>
@@ -137,3 +138,16 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 
 <img class="kononect-fig-light" src="/kononect/figures/chart3_blind_occlusion_accuracy.png" alt="Kononect v2.0 Severe Occlusion Disambiguation and Strict-Blind Accuracy" />
 <img class="kononect-fig-dark" src="/kononect/figures/chart3_blind_occlusion_accuracy_dark.png" alt="Kononect v2.0 Severe Occlusion Disambiguation and Strict-Blind Accuracy" />
+
+## Help Train Our Model (Community Dataset)
+
+Want Kononect's 3D skeleton, foot, and severe-occlusion tracking to handle every room, avatar, and extreme pose like an optical mocap suit? **Record a quick 60-second privacy-safe clip** using our one-click standalone recorder (`KononectRecorder-Windows-x64.exe` — **no Python install needed**, face blur enabled by default, lossless 10× compressed depth!):
+
+1. **Download & double-click** [`KononectRecorder-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest) (works with Xbox 360 Kinect `1414`/`1473`, PlayStation 3 Eyes, and **any USB webcam**!).
+2. Follow the **60-second guided prompts** (Walk, 360° Spin, Chair Occlusion, Floor/Crouch, Feet/Kicks, Fast Motion) — it auto-bundles a compact `~100 MB` SHA-256 verified `.zip`.
+3. **Upload the `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)** (or any online file-sharing host) and **post the link in the Resonite Discord**!
+
+<div class="kononect-cta-row">
+  <a class="kononect-btn kononect-btn--primary" href="https://github.com/phystools/kononect/releases/latest">Download KononectRecorder.exe (1-Click) &#8599;</a>
+  <a class="kononect-btn" href="/kononect/contribute/">Full Contribution &amp; Privacy Guide &rarr;</a>
+</div>

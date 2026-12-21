@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .calibration import _solve_pnp_robust, bundle_adjust_rig_poses
+from .calibration import _solve_pnp_robust, bundle_adjust_rig_poses, calibrate_cam_essential_metric
 from .solver import _sample_kinect_rgbd_3d_cam
 from .types import (
     CameraExtrinsics,
@@ -59,13 +59,13 @@ class AutoRecalibrator:
         rig: object,
         save_path: str | Path | None = None,
         enabled: bool = True,
-        bump_thresh_px: float = 36.0,
-        drift_thresh_px: float = 24.0,
-        bump_streak_frames: int = 12,
-        drift_streak_frames: int = 50,
-        min_solve_pts: int = 60,
-        min_joint_conf: float = 0.62,
-        max_accept_rmse_px: float = 20.0,
+        bump_thresh_px: float = 46.0,
+        drift_thresh_px: float = 30.0,
+        bump_streak_frames: int = 24,
+        drift_streak_frames: int = 75,
+        min_solve_pts: int = 90,
+        min_joint_conf: float = 0.68,
+        max_accept_rmse_px: float = 18.0,
     ) -> None:
         self.rig = rig
         self.save_path = Path(save_path) if save_path is not None else None
@@ -91,6 +91,8 @@ class AutoRecalibrator:
         }
         self._pts_w: dict[str, list[np.ndarray]] = {cid: [] for cid in self._status}
         self._pts_uv: dict[str, list[np.ndarray]] = {cid: [] for cid in self._status}
+        self._ref_uv: dict[str, list[np.ndarray]] = {cid: [] for cid in self._status}
+        self._ref_z: dict[str, list[float]] = {cid: [] for cid in self._status}
         self._last_sample_t: dict[str, float] = {cid: 0.0 for cid in self._status}
         self._solving: set[str] = set()
         self._bumped_err_ref: dict[str, float] = {}
@@ -105,6 +107,8 @@ class AutoRecalibrator:
                     continue
                 self._pts_w[cid].clear()
                 self._pts_uv[cid].clear()
+                self._ref_uv[cid].clear()
+                self._ref_z[cid].clear()
                 st = self._status[cid]
                 st.state = "COLLECTING"
                 st.collected_pts = 0
@@ -146,23 +150,24 @@ class AutoRecalibrator:
         if ref_obs is None or ref_k is None or ref_obs.depth_m is None:
             return
 
-        # Precompute high-confidence metric 3D reference joints once for this frame
-        ref_3d: dict[int, np.ndarray] = {}
+        # Precompute high-confidence metric 3D reference joints once for this frame (with joint-center radius!)
+        ref_3d: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
         for j in _RECAL_JOINTS:
             if float(ref_k[j, 2]) < self.min_joint_conf:
                 continue
             u_r, v_r = float(ref_k[j, 0]), float(ref_k[j, 1])
-            z_m = _sample_kinect_rgbd_3d_cam(ref_obs, u_r, v_r)
+            z_m = _sample_kinect_rgbd_3d_cam(ref_obs, u_r, v_r, joint_idx=j, apply_joint_radius=True)
             if z_m is None or z_m < 0.45 or z_m > 3.8:
                 continue
             xn, yn = ref_obs.intrinsics.undistort_point(u_r, v_r)
-            ref_3d[j] = ref_obs.extrinsics.cam_to_world(np.array([xn * z_m, yn * z_m, z_m], dtype=np.float64))
+            p_w = ref_obs.extrinsics.cam_to_world(np.array([xn * z_m, yn * z_m, z_m], dtype=np.float64))
+            ref_3d[j] = (p_w, np.array([u_r, v_r], dtype=np.float64), float(z_m))
 
         if len(ref_3d) < 4:
             return
 
         now = time.perf_counter()
-        to_solve: list[tuple[str, np.ndarray, np.ndarray, CameraObservation, bool]] = []
+        to_solve: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, CameraObservation, CameraObservation, bool]] = []
 
         with self._lock:
             for cid, st in self._status.items():
@@ -176,12 +181,18 @@ class AutoRecalibrator:
                 # Match jointly visible high-confidence landmarks
                 matched_w: list[np.ndarray] = []
                 matched_uv: list[np.ndarray] = []
-                for j, p_w in ref_3d.items():
+                matched_ruv: list[np.ndarray] = []
+                matched_rz: list[float] = []
+                matched_j: list[int] = []
+                for j, (p_w, r_uv, r_z) in ref_3d.items():
                     if float(k2d[j, 2]) >= self.min_joint_conf:
                         matched_w.append(p_w)
                         matched_uv.append(np.array([float(k2d[j, 0]), float(k2d[j, 1])], dtype=np.float64))
+                        matched_ruv.append(r_uv)
+                        matched_rz.append(r_z)
+                        matched_j.append(j)
 
-                if len(matched_w) < 4:
+                if len(matched_w) < 5:
                     continue
 
                 arr_w = np.asarray(matched_w, dtype=np.float64)
@@ -189,6 +200,24 @@ class AutoRecalibrator:
                 proj_uv, proj_z = obs.extrinsics.project_world(arr_w, obs.intrinsics)
                 errs = np.where(proj_z > 0.15, np.linalg.norm(proj_uv - arr_uv, axis=1), 999.0)
                 med_err = float(np.median(errs))
+
+                # L/R swap immunity: during a 360-deg spin, a 1-camera bilateral L/R swap can temporarily spike error;
+                # never mistake a momentary L/R swap for a physical camera bump!
+                if med_err >= self.drift_thresh_px and len(matched_j) >= 5:
+                    _LR_SWAP = {5: 6, 6: 5, 7: 8, 8: 7, 9: 10, 10: 9, 11: 12, 12: 11, 13: 14, 14: 13}
+                    sw_uv = []
+                    for idx_m, j in enumerate(matched_j):
+                        sj = _LR_SWAP.get(j, j)
+                        if float(k2d[sj, 2]) >= self.min_joint_conf * 0.7:
+                            sw_uv.append([float(k2d[sj, 0]), float(k2d[sj, 1])])
+                        else:
+                            sw_uv.append(matched_uv[idx_m].tolist())
+                    sw_errs = np.where(proj_z > 0.15, np.linalg.norm(proj_uv - np.asarray(sw_uv, dtype=np.float64), axis=1), 999.0)
+                    sw_med = float(np.median(sw_errs))
+                    if sw_med < 0.65 * med_err and sw_med < self.bump_thresh_px:
+                        # Pose L/R swap on this frame -> skip updating bump counters!
+                        continue
+
                 st.median_err_px = 0.65 * st.median_err_px + 0.35 * med_err if st.median_err_px > 0 else med_err
 
                 # State transitions: LOCKED/HEALED -> BUMPED/COLLECTING on coherent persistent error!
@@ -209,6 +238,8 @@ class AutoRecalibrator:
                         st.state = "BUMPED"
                         self._pts_w[cid].clear()
                         self._pts_uv[cid].clear()
+                        self._ref_uv[cid].clear()
+                        self._ref_z[cid].clear()
                         st.collected_pts = 0
                         self._bumped_err_ref[cid] = med_err
                         print(
@@ -220,6 +251,8 @@ class AutoRecalibrator:
                         st.state = "COLLECTING"
                         self._pts_w[cid].clear()
                         self._pts_uv[cid].clear()
+                        self._ref_uv[cid].clear()
+                        self._ref_z[cid].clear()
                         st.collected_pts = 0
                         self._bumped_err_ref[cid] = med_err
                         print(
@@ -234,37 +267,43 @@ class AutoRecalibrator:
                         st.state = "COLLECTING"
                     if (now - self._last_sample_t[cid]) >= 0.09 or sync:
                         self._last_sample_t[cid] = now
-                        for pw, uv in zip(matched_w, matched_uv):
-                            # Spatial diversity check: skip exact static duplicate within 2.5 cm of last 12 pts
+                        for pw, uv, ruv, rz in zip(matched_w, matched_uv, matched_ruv, matched_rz):
                             if (not sync) and self._pts_w[cid]:
                                 recent = self._pts_w[cid][-12:]
                                 if min(float(np.linalg.norm(pw - r)) for r in recent) < 0.025:
                                     continue
                             self._pts_w[cid].append(pw)
                             self._pts_uv[cid].append(uv)
+                            self._ref_uv[cid].append(ruv)
+                            self._ref_z[cid].append(rz)
                         if len(self._pts_w[cid]) > self.min_solve_pts * 3:
-                            del self._pts_w[cid][: -self.min_solve_pts * 2]
-                            del self._pts_uv[cid][: -self.min_solve_pts * 2]
+                            keep_n = self.min_solve_pts * 2
+                            del self._pts_w[cid][:-keep_n]
+                            del self._pts_uv[cid][:-keep_n]
+                            del self._ref_uv[cid][:-keep_n]
+                            del self._ref_z[cid][:-keep_n]
                         st.collected_pts = len(self._pts_w[cid])
 
                     if st.collected_pts >= self.min_solve_pts:
                         pw_arr = np.asarray(self._pts_w[cid], dtype=np.float64)
                         uv_arr = np.asarray(self._pts_uv[cid], dtype=np.float64)
-                        # Ensure genuine 3D spatial spread (>= 25 cm span) before solving PnP
+                        ruv_arr = np.asarray(self._ref_uv[cid], dtype=np.float64)
+                        rz_arr = np.asarray(self._ref_z[cid], dtype=np.float64)
                         spread = float(np.linalg.norm(np.ptp(pw_arr, axis=0)))
-                        if spread >= 0.25:
+                        min_spread = 0.25 if sync else 0.52
+                        if spread >= min_spread:
                             st.state = "SOLVING"
                             self._solving.add(cid)
                             is_manual = cid in self._manual_force
-                            to_solve.append((cid, pw_arr, uv_arr, obs, is_manual))
+                            to_solve.append((cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, ref_obs, is_manual))
 
-        for cid, pw_arr, uv_arr, obs, is_manual in to_solve:
+        for cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, r_obs, is_manual in to_solve:
             if sync:
-                self._solve_worker(cid, pw_arr, uv_arr, obs, is_manual)
+                self._solve_worker(cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, r_obs, is_manual)
             else:
                 threading.Thread(
                     target=self._solve_worker,
-                    args=(cid, pw_arr, uv_arr, obs, is_manual),
+                    args=(cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, r_obs, is_manual),
                     name=f"AutoRecal-{cid}",
                     daemon=True,
                 ).start()
@@ -274,45 +313,86 @@ class AutoRecalibrator:
         cid: str,
         pw_arr: np.ndarray,
         uv_arr: np.ndarray,
+        ruv_arr: np.ndarray,
+        rz_arr: np.ndarray,
         obs: CameraObservation,
+        ref_obs: CameraObservation,
         is_manual: bool,
     ) -> None:
         try:
-            # Try current intrinsics (and for PS3 Eye also test narrow-FOV red-dot lens ring automatically!)
+            # Test current intrinsics; for PS3 Eye VGA auto-test BOTH blue-dot (554px) & red-dot (772px) rings,
+            # and for generic webcams (`uvc`/`webcam`) test wide/standard/narrow FOV presets automatically!
+            from .types import CameraIntrinsics
             intr_cands = [obs.intrinsics]
-            if "ps3" in cid.lower() and obs.intrinsics.width == 640 and abs(obs.intrinsics.fx - 554.3) < 40.0:
-                from .types import CameraIntrinsics
-                intr_cands.append(CameraIntrinsics.ps3_eye_vga(wide_fov=False))
+            cid_low = cid.lower()
+            if "ps3" in cid_low and obs.intrinsics.width == 640:
+                for wide in (True, False):
+                    cand_i = CameraIntrinsics.ps3_eye_vga(wide_fov=wide)
+                    if all(abs(cand_i.fx - x.fx) > 25.0 for x in intr_cands):
+                        intr_cands.append(cand_i)
+            elif ("uvc" in cid_low or "webcam" in cid_low or "cam" in cid_low) and is_manual:
+                for hfov in (55.0, 65.0, 78.0, 90.0):
+                    cand_i = CameraIntrinsics.default_pinhole(obs.intrinsics.width, obs.intrinsics.height, hfov_deg=hfov)
+                    if all(abs(cand_i.fx - x.fx) > 35.0 for x in intr_cands):
+                        intr_cands.append(cand_i)
 
             best_tuple = None
             idxs = np.arange(pw_arr.shape[0], dtype=np.int32)
             for intr_try in intr_cands:
-                init_ext, _, _ = _solve_pnp_robust(pw_arr, uv_arr, intr_try, reproj_thresh_px=20.0)
-                refined_map, inl_rmse = bundle_adjust_rig_poses(
-                    world_points=pw_arr,
-                    observations_2d={cid: (idxs, uv_arr)},
-                    intrinsics={cid: intr_try},
-                    init_extrinsics={cid: init_ext},
-                    fixed_cam_ids=(),
-                    iters=18,
-                    huber_px=7.0,
-                )
-                cand_ext = refined_map[cid]
-                proj_uv, proj_z = cand_ext.project_world(pw_arr, intr_try)
-                errs = np.where(proj_z > 0.15, np.linalg.norm(proj_uv - uv_arr, axis=1), 999.0)
-                med = float(np.median(errs))
-                if best_tuple is None or med < best_tuple[0]:
-                    best_tuple = (med, inl_rmse, cand_ext, intr_try, errs)
+                cand_exts: list[tuple[CameraExtrinsics, float, float]] = []
+                # Hypothesis 1: RANSAC PnP + Huber LM
+                try:
+                    init_ext, _, _ = _solve_pnp_robust(pw_arr, uv_arr, intr_try, reproj_thresh_px=20.0)
+                    refined_map, inl_rmse = bundle_adjust_rig_poses(
+                        world_points=pw_arr,
+                        observations_2d={cid: (idxs, uv_arr)},
+                        intrinsics={cid: intr_try},
+                        init_extrinsics={cid: init_ext},
+                        fixed_cam_ids=(),
+                        iters=18,
+                        huber_px=7.0,
+                    )
+                    cand_exts.append((refined_map[cid], inl_rmse, 0.05))
+                except Exception:
+                    pass
 
-            assert best_tuple is not None
-            new_med, inl_rmse, new_ext, best_intr, errs = best_tuple
+                # Hypothesis 2: Hybrid 2D-2D Essential Matrix + Metric Depth Scale (immune to surface-depth bias!)
+                try:
+                    ext_e, z_mad, _, _ = calibrate_cam_essential_metric(
+                        ruv_arr, uv_arr, rz_arr, ref_obs.intrinsics, ref_obs.extrinsics, intr_try
+                    )
+                    ref_e, rmse_e = bundle_adjust_rig_poses(
+                        world_points=pw_arr,
+                        observations_2d={cid: (idxs, uv_arr)},
+                        intrinsics={cid: intr_try},
+                        init_extrinsics={cid: ext_e},
+                        fixed_cam_ids=(),
+                        iters=10,
+                        huber_px=6.0,
+                    )
+                    cand_exts.append((ext_e, rmse_e, z_mad))
+                    cand_exts.append((ref_e[cid], rmse_e, z_mad))
+                except Exception:
+                    pass
+
+                for cand_ext, inl_rmse, z_mad in cand_exts:
+                    proj_uv, proj_z = cand_ext.project_world(pw_arr, intr_try)
+                    errs = np.where(proj_z > 0.15, np.linalg.norm(proj_uv - uv_arr, axis=1), 999.0)
+                    med = float(np.median(errs))
+                    score = med + 60.0 * z_mad
+                    if best_tuple is None or score < best_tuple[0]:
+                        best_tuple = (score, med, inl_rmse, cand_ext, intr_try, errs)
+
+            if best_tuple is None:
+                raise RuntimeError("All calibration hypotheses failed")
+            _, new_med, inl_rmse, new_ext, best_intr, errs = best_tuple
             inlier_frac = float(np.mean(errs <= 24.0))
             cc = new_ext.camera_center_world()
             dist_from_ref = float(np.linalg.norm(cc))
 
             old_ref = self._bumped_err_ref.get(cid, 35.0)
-            good_geom = (0.12 <= dist_from_ref <= 8.0) and (inlier_frac >= 0.50)
-            good_err = (new_med <= self.max_accept_rmse_px) and (is_manual or new_med < 0.72 * old_ref)
+            good_geom = (0.12 <= dist_from_ref <= 8.0) and (inlier_frac >= 0.58)
+            good_err = (new_med <= self.max_accept_rmse_px) and (is_manual or new_med < 0.65 * old_ref)
 
             if good_geom and good_err:
                 # Atomically commit healed pose (& auto-detected lens FOV!) to live MultikonnectRig!
@@ -336,22 +416,24 @@ class AutoRecalibrator:
                     st.last_healed_rmse_px = inl_rmse
                     self._pts_w[cid].clear()
                     self._pts_uv[cid].clear()
+                    self._ref_uv[cid].clear()
+                    self._ref_z[cid].clear()
                     self._manual_force.discard(cid)
                 print(
-                    f"[AutoRecal] HEALED {cid}! New pos=({cc[0]:+.2f}m, {cc[1]:+.2f}m, {cc[2]:+.2f}m) | "
+                    f"[AutoRecal] HEALED {cid} (fx={best_intr.fx:.1f})! New pos=({cc[0]:+.2f}m, {cc[1]:+.2f}m, {cc[2]:+.2f}m) | "
                     f"median={new_med:.1f}px (was {old_ref:.1f}px) | inliers={inlier_frac*100:.0f}% | saved={self.save_path}",
                     flush=True,
                 )
             else:
-                # Keep collecting a bit more diverse motion and retry cleanly
                 with self._lock:
                     st = self._status[cid]
                     st.state = "COLLECTING"
-                    # Trim oldest half so fresh wide-angle movement dominates next solve
                     half = len(self._pts_w[cid]) // 2
                     if half > 0:
                         del self._pts_w[cid][:half]
                         del self._pts_uv[cid][:half]
+                        del self._ref_uv[cid][:half]
+                        del self._ref_z[cid][:half]
                     st.collected_pts = len(self._pts_w[cid])
                 print(
                     f"[AutoRecal] {cid} candidate rejected (med={new_med:.1f}px, inliers={inlier_frac*100:.0f}%, "
@@ -364,6 +446,8 @@ class AutoRecalibrator:
                 st.state = "COLLECTING"
                 self._pts_w[cid].clear()
                 self._pts_uv[cid].clear()
+                self._ref_uv[cid].clear()
+                self._ref_z[cid].clear()
                 st.collected_pts = 0
             print(f"[AutoRecal] Solve attempt failed for {cid} ({exc}); retrying...", flush=True)
         finally:
