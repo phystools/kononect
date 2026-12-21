@@ -20,3 +20,5 @@ recordings/
 *.jsonl
 *.log
 *.zip
+multikonnect_rig.json
+*_rig.json

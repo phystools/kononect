@@ -31,7 +31,9 @@ from .gpu_runtime import (
     enumerate_dxgi_adapters,
 )
 from .multikonnect import (
+    AutoRecalibrator,
     CameraExtrinsics,
+    CameraHealthStatus,
     CameraIntrinsics,
     CameraModality,
     KinectNode,
@@ -55,8 +57,10 @@ __all__ = [
     "AcceleratedORTSession",
     "AdapterInfo",
     "AmethystBridge",
+    "AutoRecalibrator",
     "BodyTracker",
     "CameraExtrinsics",
+    "CameraHealthStatus",
     "CameraIntrinsics",
     "CameraModality",
     "FramePacket",

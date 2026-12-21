@@ -28,6 +28,7 @@ from occlusion_tracker_3d import (
 )
 from pose_estimator_dml import DirectMLPoseEngine
 from ..gpu_runtime import GpuProfile, detect_gpu_profile
+from .recalibrator import AutoRecalibrator, CameraHealthStatus
 from .solver import MultiViewJointSolution, MultikonnectSolver3D
 from .sources import CameraNode
 from .types import (
@@ -56,8 +57,12 @@ class MultikonnectRig:
         self.max_skew_s = float(max_skew_s)
         self.calibration: RigCalibration | None = None
         if calibration is not None:
-            cal = RigCalibration.load(calibration) if isinstance(calibration, str) else calibration
-            self.apply_calibration(cal)
+            if isinstance(calibration, str):
+                from pathlib import Path as _Path
+                if _Path(calibration).exists():
+                    self.apply_calibration(RigCalibration.load(calibration))
+            else:
+                self.apply_calibration(calibration)
 
     def apply_calibration(self, cal: RigCalibration) -> None:
         self.calibration = cal
@@ -169,12 +174,21 @@ class MultikonnectTracker:
         device_id: int = 0,
         solver: MultikonnectSolver3D | None = None,
         pose_fn: Pose2DFn | None = None,
+        auto_recalibrate: bool = True,
+        calibration_save_path: str | None = None,
+        detect_interval: int = 16,
     ) -> None:
         self.rig = rig
         self.solver = solver if solver is not None else MultikonnectSolver3D()
         self._custom_pose_fn = pose_fn
+        self.detect_interval = max(4, int(detect_interval))
         self.gpu_profile: GpuProfile | None = None
         self.pose_engine: DirectMLPoseEngine | None = None
+        self.recalibrator = AutoRecalibrator(
+            rig=rig,
+            save_path=calibration_save_path,
+            enabled=auto_recalibrate,
+        )
 
         if pose_fn is None:
             try:
@@ -192,7 +206,7 @@ class MultikonnectTracker:
             )
             self.pose_engine = DirectMLPoseEngine(
                 device_id=self.gpu_profile.device_id,
-                detect_interval=4,
+                detect_interval=self.detect_interval,
                 backbone=bb,  # type: ignore[arg-type]
                 seg_device_id=self.gpu_profile.secondary_igpu_id,
                 use_chrono_gpu=use_chrono,
@@ -221,8 +235,81 @@ class MultikonnectTracker:
         self._bone_samples = np.zeros(len(BONES), dtype=np.int32)
         self._last_meas_ts: float = 0.0
         self._active: bool = False
+        self._floor_y: float | None = None
         self.last_solution: MultiViewJointSolution | None = None
         self.last_poses_2d: dict[str, np.ndarray] = {}
+        # Isolated per-camera detector/crop state so one GPU pose engine serves N views cleanly
+        self._cam_pose_states: dict[str, dict[str, Any]] = {}
+        # Staggered YOLO-Seg scheduling so multiple cameras NEVER trigger detector on the same tick!
+        self._step_counter: int = 0
+        self._cam_order: list[str] = list(rig.nodes.keys())
+        self._cam_last_kpts_640: dict[str, np.ndarray] = {}
+
+    def trigger_recalibrate(self, cam_id: str | None = None) -> None:
+        """Manually trigger non-blocking background recalibration for one or all secondary cameras."""
+        self.recalibrator.trigger_recalibrate(cam_id=cam_id)
+
+    def get_camera_health(self) -> dict[str, CameraHealthStatus]:
+        return self.recalibrator.get_statuses()
+
+    @staticmethod
+    def _bbox_from_2d_points(pts_xy: np.ndarray, w: int = 640, h: int = 480) -> np.ndarray | None:
+        """Build a tight padded person crop [x1, y1, x2, y2] from finite 2D joint points (skips YOLO!)."""
+        ok = np.isfinite(pts_xy[:, 0]) & np.isfinite(pts_xy[:, 1]) & (pts_xy[:, 0] >= -40) & (pts_xy[:, 0] <= w + 40) & (pts_xy[:, 1] >= -40) & (pts_xy[:, 1] <= h + 40)
+        if int(np.sum(ok)) < 5:
+            return None
+        p = pts_xy[ok]
+        x1, y1 = float(np.min(p[:, 0])), float(np.min(p[:, 1]))
+        x2, y2 = float(np.max(p[:, 0])), float(np.max(p[:, 1]))
+        bw = max(x2 - x1, 60.0)
+        bh = max(y2 - y1, 80.0)
+        pad_x = 0.24 * bw + 18.0
+        pad_y = 0.20 * bh + 18.0
+        return np.array(
+            [
+                max(0.0, x1 - pad_x),
+                max(0.0, y1 - pad_y),
+                min(float(w - 1), x2 + pad_x),
+                min(float(h - 1), y2 + pad_y),
+            ],
+            dtype=np.float32,
+        )
+
+    def _swap_pose_engine_state(self, cam_id: str, save: bool = False) -> None:
+        assert self.pose_engine is not None
+        pe = self.pose_engine
+        fields = (
+            "_last_bbox",
+            "_last_yolo_bbox",
+            "_last_person_mask",
+            "_last_occ_mask",
+            "_last_occ_mask_dil",
+            "_last_all_furn_mask_dil",
+            "_last_person_score",
+            "_frames_since_seg",
+            "_misses",
+            "_last_seg_kpts",
+            "_frame_idx",
+        )
+        if save:
+            self._cam_pose_states[cam_id] = {f: getattr(pe, f, None) for f in fields}
+            return
+        st = self._cam_pose_states.get(cam_id)
+        if st is None:
+            pe._last_bbox = None
+            pe._last_yolo_bbox = None
+            pe._last_person_mask = None
+            pe._last_occ_mask = None
+            pe._last_occ_mask_dil = None
+            pe._last_all_furn_mask_dil = None
+            pe._last_person_score = 0.0
+            pe._frames_since_seg = 99
+            pe._misses = 0
+            pe._last_seg_kpts = None
+            pe._frame_idx = 0
+        else:
+            for f, v in st.items():
+                setattr(pe, f, v)
 
     def _infer_2d_for_obs(self, obs: CameraObservation) -> np.ndarray | None:
         if obs.modality == CameraModality.DEPTH or obs.rgb_bgr is None:
@@ -238,22 +325,63 @@ class MultikonnectTracker:
         assert self.pose_engine is not None
         rgb = obs.rgb_bgr
         h, w = rgb.shape[:2]
-        # DirectMLPoseEngine operates on arbitrary BGR resolution cleanly via ROI crop
-        pose = self.pose_engine.infer(
-            rgb,
-            predicted_kpts_2d=pred_2d,
-            depth_m=obs.depth_m if (obs.modality == CameraModality.RGBD and obs.depth_is_kinect_ir) else None,
-            dcol=obs.dcol,
-            torso_z=float(np.clip(self._pos[18, 2], 0.5, 4.5)) if self._active else 1.8,
-            skip_detect=False,
-        )
-        if not pose.valid:
+        if w != 640 or h != 480:
+            rgb_in = cv2.resize(rgb, (640, 480), interpolation=cv2.INTER_LINEAR)
+            if pred_2d is not None:
+                pred_2d = pred_2d.copy()
+                pred_2d[:, 0] *= 640.0 / float(obs.intrinsics.width)
+                pred_2d[:, 1] *= 480.0 / float(obs.intrinsics.height)
+        else:
+            rgb_in = rgb
+
+        self._swap_pose_engine_state(obs.cam_id, save=False)
+        # Fast-path 50+ Hz multi-view acceleration:
+        #   - Stagger YOLO-Seg across cameras (only 1 camera every `detect_interval` frames!)
+        #   - Between YOLO frames, feed tight bbox from last confident 2D joints (or 3D reprojection) ->
+        #     runs PURE 3.5 ms Chrono-ROCm ViTPose++ with ZERO redundant YOLO overhead!
+        cam_idx = self._cam_order.index(obs.cam_id) if obs.cam_id in self._cam_order else 0
+        n_cams = max(len(self._cam_order), 1)
+        stagger_phase = (cam_idx * max(1, self.detect_interval // n_cams)) % self.detect_interval
+        is_det_tick = (self._step_counter % self.detect_interval) == stagger_phase
+
+        # Derive tight crop from previous frame's 2D joints (immune to camera bumps!) or 3D projection
+        prev_k640 = self._cam_last_kpts_640.get(obs.cam_id)
+        fast_box = None
+        if prev_k640 is not None:
+            hi_m = prev_k640[:, 2] >= 0.35
+            if int(np.sum(hi_m)) >= 5:
+                fast_box = self._bbox_from_2d_points(prev_k640[hi_m, :2], 640, 480)
+        if fast_box is None and pred_2d is not None:
+            fast_box = self._bbox_from_2d_points(pred_2d, 640, 480)
+
+        if fast_box is not None and self.pose_engine._last_bbox is not None and not is_det_tick:
+            self.pose_engine._last_bbox = 0.70 * fast_box + 0.30 * self.pose_engine._last_bbox
+        skip_det = (not is_det_tick) and (self.pose_engine._last_bbox is not None) and (self.pose_engine._misses == 0)
+
+        try:
+            pose = self.pose_engine.infer(
+                rgb_in,
+                predicted_kpts_2d=pred_2d,
+                depth_m=obs.depth_m if (obs.modality == CameraModality.RGBD and obs.depth_is_kinect_ir and obs.flip_depth_x) else None,
+                dcol=obs.dcol,
+                torso_z=float(np.clip(self._pos[18, 2], 0.5, 4.5)) if self._active else 1.8,
+                force_detect=is_det_tick and (self.pose_engine._last_bbox is None),
+                skip_detect=skip_det,
+            )
+        finally:
+            self._swap_pose_engine_state(obs.cam_id, save=True)
+
+        if pose is None or pose.kpts_xy is None or float(np.max(pose.kpts_conf)) < 0.20:
+            self._cam_last_kpts_640.pop(obs.cam_id, None)
             return None
-        kpts = pose.keypoints.astype(np.float32).copy()
-        # Scale keypoints into obs.intrinsics pixel space if rgb image was resized vs intrinsics
-        if w != obs.intrinsics.width or h != obs.intrinsics.height:
-            kpts[:, 0] *= float(obs.intrinsics.width) / float(w)
-            kpts[:, 1] *= float(obs.intrinsics.height) / float(h)
+        kpts = np.zeros((17, 3), dtype=np.float32)
+        kpts[:, :2] = pose.kpts_xy[:17]
+        kpts[:, 2] = pose.kpts_conf[:17]
+        self._cam_last_kpts_640[obs.cam_id] = kpts.copy()
+        # Scale keypoints from 640x480 inference frame into obs.intrinsics pixel space
+        if obs.intrinsics.width != 640 or obs.intrinsics.height != 480:
+            kpts[:, 0] *= float(obs.intrinsics.width) / 640.0
+            kpts[:, 1] *= float(obs.intrinsics.height) / 480.0
         return kpts
 
     def _update_bone_lengths(self, j20: np.ndarray, c20: np.ndarray, v20: np.ndarray) -> None:
@@ -300,6 +428,7 @@ class MultikonnectTracker:
         if frame is None or not frame.observations:
             return self.predict(now)
 
+        self._step_counter += 1
         poses_2d: dict[str, np.ndarray] = {}
         for cid, obs in frame.observations.items():
             kpts = self._infer_2d_for_obs(obs)
@@ -307,8 +436,12 @@ class MultikonnectTracker:
                 poses_2d[cid] = kpts
         self.last_poses_2d = poses_2d
 
+        # Non-blocking background camera-bump watchdog & self-recalibrator
+        self.recalibrator.observe(frame.observations, poses_2d)
+        cam_w = self.recalibrator.get_camera_weights()
+
         prior17 = self._pos[:17] if self._active else None
-        sol = self.solver.fuse(frame.observations, poses_2d, prior_joints_world=prior17)
+        sol = self.solver.fuse(frame.observations, poses_2d, prior_joints_world=prior17, cam_weights=cam_w)
         self.last_solution = sol
 
         j20, c20, v20 = _coco17_to_kononect20(sol.joints_world, sol.confidence, sol.valid_mask)
@@ -354,10 +487,84 @@ class MultikonnectTracker:
                     self._states[j] = "OCCLUDED"
 
             self._enforce_bone_constraints(self._pos, self._conf)
+            # Online floor plane tracking from lowest confident visible ankle (Y up in Kononect World)
+            for aj in (15, 16):
+                if v20[aj] and c20[aj] >= 0.45:
+                    est_floor = float(self._pos[aj, 1]) - 0.06
+                    if self._floor_y is None:
+                        self._floor_y = est_floor
+                    elif est_floor < self._floor_y:
+                        self._floor_y = 0.70 * self._floor_y + 0.30 * est_floor
+                    else:
+                        self._floor_y = 0.995 * self._floor_y + 0.005 * est_floor
             self._last_meas_ts = now
             self._active = True
 
         return self.predict(now, observations=frame.observations)
+
+    def _compute_extra_feet_and_hands(self, pos: np.ndarray, conf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Compute 3D `[l_toe, l_heel, r_toe, r_heel, l_hand, r_hand]` (`extra_3d`) for true 6-DOF Amethyst feet & hands."""
+        extra_3d = np.zeros((6, 3), dtype=np.float32)
+        extra_c = np.zeros(6, dtype=np.float32)
+
+        # Body forward direction in Kononect World (+X img right, +Y up, +Z away):
+        # For an unmirrored camera facing the user: l_hip(11) is on +X, r_hip(12) is on -X,
+        # so cross(up, l_hip - r_hip) points toward camera (-Z = user forward!).
+        hip_lr = pos[11] - pos[12]
+        sh_lr = pos[5] - pos[6]
+        axis_lr = 0.5 * (hip_lr + sh_lr)
+        up = pos[17] - pos[18]
+        un = float(np.linalg.norm(up))
+        up_u = (up / un) if un > 0.1 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        fwd = np.cross(up_u, axis_lr)
+        fn = float(np.linalg.norm(fwd))
+        fwd_u = (fwd / fn) if fn > 0.05 else np.array([0.0, 0.0, -1.0], dtype=np.float32)
+        # Keep horizontal foot forward projection cleanly level with floor
+        fwd_h = np.array([fwd_u[0], 0.0, fwd_u[2]], dtype=np.float32)
+        fhn = float(np.linalg.norm(fwd_h))
+        fwd_h = (fwd_h / fhn) if fhn > 0.05 else np.array([0.0, 0.0, -1.0], dtype=np.float32)
+
+        for side_idx, (hip_j, knee_j, ank_j, toe_slot, heel_slot) in enumerate(
+            ((11, 13, 15, 0, 1), (12, 14, 16, 2, 3))
+        ):
+            p_ank = pos[ank_j]
+            # Refine foot yaw from true 3D knee-flexion direction when knee is bent!
+            u_thigh = pos[knee_j] - pos[hip_j]
+            u_shin = p_ank - pos[knee_j]
+            tn, sn = float(np.linalg.norm(u_thigh)), float(np.linalg.norm(u_shin))
+            foot_dir = fwd_h.copy()
+            if tn > 0.10 and sn > 0.10:
+                u1 = u_thigh / tn
+                u2 = u_shin / sn
+                # Knee bends forward -> (u1 - u2) points forward along the foot's sagittal plane!
+                bend = u1 - u2
+                bend_h = np.array([bend[0], 0.0, bend[2]], dtype=np.float32)
+                bn = float(np.linalg.norm(bend_h))
+                if bn > 0.18 and float(np.dot(bend_h, fwd_h)) > 0.0:
+                    w_b = min(0.75, (bn - 0.18) / 0.35)
+                    mix = (1.0 - w_b) * fwd_h + w_b * (bend_h / bn)
+                    mn = float(np.linalg.norm(mix))
+                    if mn > 1e-4:
+                        foot_dir = mix / mn
+
+            toe_y = float(p_ank[1]) - 0.035
+            heel_y = float(p_ank[1]) - 0.045
+            if self._floor_y is not None:
+                toe_y = max(toe_y, self._floor_y)
+                heel_y = max(heel_y, self._floor_y)
+            extra_3d[toe_slot] = np.array([p_ank[0] + 0.15 * foot_dir[0], toe_y, p_ank[2] + 0.15 * foot_dir[2]], dtype=np.float32)
+            extra_3d[heel_slot] = np.array([p_ank[0] - 0.05 * foot_dir[0], heel_y, p_ank[2] - 0.05 * foot_dir[2]], dtype=np.float32)
+            extra_c[toe_slot] = float(conf[ank_j])
+            extra_c[heel_slot] = float(conf[ank_j])
+
+        # Hands (4=l_hand, 5=r_hand) extrapolated 8 cm past wrist along forearm
+        for elb_j, wr_j, h_slot in ((7, 9, 4), (8, 10, 5)):
+            dv = pos[wr_j] - pos[elb_j]
+            dn = float(np.linalg.norm(dv))
+            extra_3d[h_slot] = (pos[wr_j] + 0.08 * (dv / dn)) if dn > 0.05 else pos[wr_j]
+            extra_c[h_slot] = float(conf[wr_j])
+
+        return extra_3d, extra_c
 
     def predict(
         self,
@@ -372,9 +579,11 @@ class MultikonnectTracker:
         lead = tau * (1.0 - math.exp(-dt / tau))
         pos = (self._pos + self._vel * lead).astype(np.float32)
         vel = (self._vel * math.exp(-dt / tau)).astype(np.float32)
+        extra_3d, extra_conf = self._compute_extra_feet_and_hands(pos, self._conf)
 
         # Project into first available camera for 2D overlay visualization
         j2d = np.zeros((NUM_JOINTS, 2), dtype=np.float32)
+        extra_2d = np.zeros((6, 2), dtype=np.float32)
         ref_obs = None
         if observations:
             ref_obs = next(iter(observations.values()))
@@ -382,9 +591,13 @@ class MultikonnectTracker:
             ref_node = next(iter(self.rig.nodes.values()))
             uv, _ = ref_node.extrinsics.project_world(pos, ref_node.intrinsics)
             j2d = uv.astype(np.float32)
+            uv_e, _ = ref_node.extrinsics.project_world(extra_3d, ref_node.intrinsics)
+            extra_2d = uv_e.astype(np.float32)
         if ref_obs is not None:
             uv, _ = ref_obs.extrinsics.project_world(pos, ref_obs.intrinsics)
             j2d = uv.astype(np.float32)
+            uv_e, _ = ref_obs.extrinsics.project_world(extra_3d, ref_obs.intrinsics)
+            extra_2d = uv_e.astype(np.float32)
 
         occ_time = np.where(self._last_obs_ts > 0, np.maximum(0.0, ts - self._last_obs_ts), 9.9).astype(np.float32)
         unc = np.clip(0.015 + 0.08 * (1.0 - self._conf), 0.01, 0.30).astype(np.float32)
@@ -402,6 +615,10 @@ class MultikonnectTracker:
             torso_z=torso_z,
             recommended_range="near" if torso_z < 2.4 else "normal",
             active=self._active and ((ts - self._last_meas_ts) < 1.5 if self._last_meas_ts > 0 else False),
+            extra_3d=extra_3d,
+            extra_2d=extra_2d,
+            extra_conf=extra_conf,
+            floor_y=self._floor_y,
         )
 
     def close(self) -> None:

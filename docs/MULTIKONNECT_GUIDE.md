@@ -73,25 +73,40 @@ If you already have the **CL-Eye Driver** (Windows) or standard kernel **`gspca_
 
 ## 4. 60-Second Extrinsic Calibration (`kononect-calibrate`)
 
-### Workflow 1: Bright Flashlight / LED Wand (Anchored to Kinect Metric Depth — Zero Rulers!)
+### Workflow 1: Zero-Prop Walk-Around Calibration (`--mode person`, Default!)
 ```powershell
-# Wave your phone flashlight slowly through the playspace visible to both Kinect and PS3 Eye(s):
+# Stand/wave your arms in front of both cameras — zero props or rulers needed!
+# [SPACE] start/pause | [M] switch Person/Wand | [C] solve now | [R] reset | [Q] done
 kononect-calibrate `
   --cam kinect:0:rgbd:ultra `
-  --cam ps3eye:0:640x480@60 `
+  --cam ps3eye:0:640x480@50 `
+  --mode person --samples 180 `
+  --out multikonnect_rig.json
+```
+
+### Workflow 2: Bright Flashlight / LED Wand (Anchored to Kinect Metric Depth)
+```powershell
+kononect-calibrate `
+  --cam kinect:0:rgbd:ultra `
+  --cam ps3eye:0:640x480@50 `
   --mode wand --samples 60 `
   --out multikonnect_rig.json
 ```
-Kononect reads exact 3D metric coordinates directly from the primary Kinect's depth map, matches synchronized sub-pixel LED centroids across all secondary cameras, solves `SE(3)` poses via `solvePnPRansac`, runs global **Levenberg–Marquardt bundle adjustment**, and writes `multikonnect_rig.json`.
 
-### Workflow 2: Printed Checkerboard
+### Workflow 3: Printed Checkerboard
 ```powershell
 kononect-calibrate `
   --cam kinect:0:rgbd:ultra `
-  --cam ps3eye:0:640x480@60 `
+  --cam ps3eye:0:640x480@50 `
   --mode checkerboard --board-cols 9 --board-rows 6 --square-m 0.025 `
   --out multikonnect_rig.json
 ```
+
+### Self-Healing Automatic Background Recalibration (Camera-Bump Protection!)
+Enabled by default inside `MultikonnectTracker(auto_recalibrate=True)` and `kononect-multikonnect` (disable via `--no-auto-recalibrate`):
+- Continuously monitors the **median** reprojection residual across jointly visible high-confidence landmarks (immune to single-joint occlusion or limb swaps!).
+- If you **accidentally bump a camera** (coherent shift `>= 24 px`), Multikonnect immediately down-weights the bumped camera (`0.05×`) so live `120 Hz` Amethyst tracking never glitches, collects `48` fresh spatially diverse 3D↔2D pairs from your natural motion in `~2–3 s`, solves `solvePnPRansac` + Huber LM on a **non-blocking background thread**, verifies strict geometry/inlier sanity gates, atomically commits the healed `SE(3)` pose, and auto-saves the updated `multikonnect_rig.json`!
+- Press **`[R]`** anytime in the live `--viewer` HUD to trigger instant non-blocking background recalibration manually.
 
 ---
 

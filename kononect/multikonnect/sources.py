@@ -74,7 +74,13 @@ class CameraNode(ABC):
 
 
 class KinectNode(CameraNode):
-    """Xbox 360 Kinect Model 1414 or 1473 camera node (`RGBD`, `DEPTH`, or `RGB`)."""
+    """Xbox 360 Kinect Model 1414 or 1473 camera node (`RGBD`, `DEPTH`, or `RGB`).
+
+    By default `unmirror_rgb=True` un-mirrors the Kinect hardware Bayer stream (`MT9M114`/`MT9M112`)
+    and uses raw unmirrored depth (`flip_depth_x=False`) so Kinect coordinates share exact proper
+    right-handed `SO(3)` physical chirality (`det(R) = +1`) with unmirrored secondary cameras
+    (PlayStation 3 Eye, UVC webcams, RealSense) and Amethyst Kinect SDK 1.8 Skeleton Space!
+    """
 
     def __init__(
         self,
@@ -87,7 +93,7 @@ class KinectNode(CameraNode):
         profile: str | HardwareProfile = "extreme",
         range_mode: RangeMode = "near",
         dynamic_roi: bool = False,
-        flip_depth_x: bool = True,
+        unmirror_rgb: bool = True,
         intrinsics: CameraIntrinsics | None = None,
         extrinsics: CameraExtrinsics | None = None,
     ) -> None:
@@ -97,12 +103,14 @@ class KinectNode(CameraNode):
         )
         super().__init__(cam_id=cam_id, modality=mod, intrinsics=intr, extrinsics=extrinsics, label=f"Kinect({cam_id})")
         self.depth_intrinsics = CameraIntrinsics.kinect_depth_vga()
-        self.flip_depth_x = bool(flip_depth_x)
+        self.unmirror_rgb = bool(unmirror_rgb)
+        # Raw MT9M001 depth (flip_depth_x=False) is natively unmirrored; flip_depth_x=True only matches mirrored RGB!
+        self.flip_depth_x = not self.unmirror_rgb
         self.camera = KinectCamera(
             profile=profile,
             range_mode=range_mode,
             dynamic_roi=dynamic_roi,
-            flip_depth_x=flip_depth_x,
+            flip_depth_x=self.flip_depth_x,
             device_index=device_index,
             bus=bus,
             address=address,
@@ -143,13 +151,16 @@ class KinectNode(CameraNode):
             fps = max(pkt.rgb_fps, 30.0)
             ts = pkt.rgb_ts
             seq = pkt.rgb_seq
+        rgb_out = None
+        if self.modality != CameraModality.DEPTH and pkt.rgb_bgr is not None:
+            rgb_out = cv2.flip(pkt.rgb_bgr, 1) if self.unmirror_rgb else pkt.rgb_bgr
         return CameraObservation(
             cam_id=self.cam_id,
             modality=self.modality,
             timestamp=ts - (0.5 / fps),
             intrinsics=self.intrinsics,
             extrinsics=self.extrinsics,
-            rgb_bgr=pkt.rgb_bgr if self.modality != CameraModality.DEPTH else None,
+            rgb_bgr=rgb_out,
             depth_m=pkt.depth_m if self.modality != CameraModality.RGB else None,
             depth_intrinsics=self.depth_intrinsics,
             dcol=pkt.dcol,

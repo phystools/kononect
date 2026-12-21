@@ -79,7 +79,7 @@ def _solve_pnp_robust(
     pts_world: np.ndarray,
     pts_uv: np.ndarray,
     intr: CameraIntrinsics,
-    reproj_thresh_px: float = 6.0,
+    reproj_thresh_px: float = 14.0,
 ) -> tuple[CameraExtrinsics, float, np.ndarray]:
     """Solve camera `SE(3)` extrinsics from Kononect World (Y up) <-> 2D pixel correspondences via RANSAC + LM."""
     obj_w = np.asarray(pts_world, dtype=np.float64).reshape(-1, 3)
@@ -90,19 +90,21 @@ def _solve_pnp_robust(
 
     K = intr.k_matrix()
     dist = intr.dist_coeffs
+    pnp_flag = getattr(cv2, "SOLVEPNP_SQPNP", cv2.SOLVEPNP_EPNP)
     ok, rvec, tvec, inliers = cv2.solvePnPRansac(
         obj,
         img,
         K,
         dist,
-        iterationsCount=400,
+        iterationsCount=600,
         reprojectionError=float(reproj_thresh_px),
         confidence=0.995,
         flags=cv2.SOLVEPNP_EPNP,
     )
     if not ok or inliers is None or len(inliers) < 4:
-        # Fallback to iterative PnP when points are near-coplanar (e.g. single chessboard)
-        ok2, rvec, tvec = cv2.solvePnP(obj, img, K, dist, flags=cv2.SOLVEPNP_ITERATIVE)
+        ok2, rvec, tvec = cv2.solvePnP(obj, img, K, dist, flags=pnp_flag)
+        if not ok2:
+            ok2, rvec, tvec = cv2.solvePnP(obj, img, K, dist, flags=cv2.SOLVEPNP_ITERATIVE)
         if not ok2:
             raise RuntimeError("solvePnP failed to converge for camera extrinsics")
         inlier_idx = np.arange(obj.shape[0], dtype=np.int32)
@@ -189,8 +191,11 @@ def bundle_adjust_rig_poses(
             refined[cid] = ext
 
         proj_final, _ = ext.project_world(obj_w, intr)
-        sq = np.sum((proj_final - img) ** 2, axis=1)
-        all_sq_errs.extend(sq.tolist())
+        err_px = np.linalg.norm(proj_final - img, axis=1)
+        # Compute inlier RMSE (rejecting obvious wall-bleed / occlusion outliers > 3.5 * huber_px)
+        inl_mask = err_px <= max(18.0, 3.5 * float(huber_px))
+        used = err_px[inl_mask] if int(np.sum(inl_mask)) >= max(4, int(0.4 * err_px.size)) else err_px
+        all_sq_errs.extend((used ** 2).tolist())
 
     rmse = float(np.sqrt(np.mean(all_sq_errs))) if all_sq_errs else 0.0
     return refined, rmse
@@ -205,7 +210,7 @@ def calibrate_rig_from_world_anchors(
     reference_extrinsics: CameraExtrinsics | None = None,
     labels: dict[str, str] | None = None,
     drivers: dict[str, str] | None = None,
-    reproj_thresh_px: float = 8.0,
+    reproj_thresh_px: float = 14.0,
     scale_source: str = "metric_depth",
 ) -> RigCalibration:
     """Calibrate an arbitrary multi-camera rig given shared 3D World anchor points & per-camera 2D observations.

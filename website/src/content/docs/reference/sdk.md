@@ -61,7 +61,8 @@ description: Complete API reference for phystools-kononect v3.0 Python classes, 
 | `UVCCameraNode` / `CallbackCameraNode` | `(cam_id, device_index=0, ...)` / `(cam_id, modality, intrinsics, ...)` | Standard USB webcam node or bring-your-own RGB-D/Depth/RGB frame provider. |
 | `MultikonnectRig` | `(nodes, calibration=None, max_skew_s=0.040)` | Lifecycle manager & exposure-midpoint soft synchronizer across heterogeneous cameras. |
 | `MultikonnectSolver3D` | `.fuse(observations, poses_2d, prior_joints_world=None) -> MultiViewJointSolution` | Robust Huber IRLS Plücker ray triangulation + metric depth anchors + `DEPTH_ONLY` 3D surface refinement & free-space check. |
-| `MultikonnectTracker` | `(rig, quality="auto", gpu="auto", ...)` -> `.step()` / `.predict()` | End-to-end multi-view GPU 3D tracker emitting 20-joint `Skeleton3DFrame` directly into Amethyst / VRChat OSC / UDP. |
+| `MultikonnectTracker` | `(rig, quality="auto", gpu="auto", auto_recalibrate=True, calibration_save_path=None, detect_interval=16)` -> `.step()` / `.predict()` / `.trigger_recalibrate()` | End-to-end multi-view GPU 3D tracker with staggered 3D-bbox fast-path & non-blocking background camera-bump healing, emitting 20-joint `Skeleton3DFrame` directly into Amethyst / VRChat OSC / UDP. |
+| `AutoRecalibrator` | `.observe(...)` / `.trigger_recalibrate()` / `.get_statuses()` | Self-healing background camera-bump detector & online Huber-LM pose updater with automatic `multikonnect_rig.json` persistence. |
 | `RigCalibration` | `.save(path)` / `.load(path)` / `calibrate_rig_from_world_anchors(...)` | Multi-camera `solvePnPRansac` + global Levenberg–Marquardt bundle adjustment + Essential-matrix RGB pair calibration. |
 | `discover_all_cameras` | `() -> dict` | Discovers all connected Kinects (`1414`/`1473`) and PlayStation 3 Eyes (`1415:2000`) in one call. |
 
@@ -74,8 +75,8 @@ Installed automatically via `pip install -e .`:
 | Command | Purpose | Common Flags |
 |---|---|---|
 | **`kononect-track`** | Single-Kinect 120 Hz 3D tracker, viewer, or headless Amethyst daemon | `--amethyst`, `--quality auto\|balanced\|mocap\|eco`, `--hw-profile extreme\|worldrecord\|max\|ultra\|roi120\|turbo260\|turbo300\|safe`, `--dynamic-roi`, `--gpu auto`, `--multi-skeleton` |
-| **`kononect-multikonnect`** | **Multikonnect v3.0** heterogeneous multi-Kinect + PS3 Eye 120 Hz tracker | `--list`, `--cam kinect:0:rgbd:ultra`, `--cam kinect:1:depth`, `--cam ps3eye:0:320x240@125`, `--calibration multikonnect_rig.json`, `--amethyst`, `--osc host:port`, `--udp host:port` |
-| **`kononect-calibrate`** | Multi-camera extrinsic & metric-scale calibration (`multikonnect_rig.json`) | `--list`, `--cam ...`, `--mode wand\|checkerboard`, `--samples 60`, `--out multikonnect_rig.json` |
+| **`kononect-multikonnect`** | **Multikonnect v3.0** heterogeneous multi-Kinect + PS3 Eye 120 Hz tracker | `--list`, `--cam kinect:0:rgbd:ultra`, `--cam ps3eye:0:640x480@50`, `--calibration multikonnect_rig.json`, `--viewer`, `--amethyst`, `--no-auto-recalibrate`, `--osc host:port`, `--udp host:port` |
+| **`kononect-calibrate`** | Multi-camera interactive visual calibration (`multikonnect_rig.json`) | `--list`, `--cam ...`, `--mode person\|wand\|checkerboard`, `--samples 180`, `--out multikonnect_rig.json` |
 | **`kononect-bench`** | Live GPU silicon & codec roofline benchmark | `--gpu auto`, `--iters 80`, `--live-kinect`, `--profile extreme` |
 | **`kononect-flash`** | Brick-proof Bank B `bulk_3072_v3` flasher (`1414` + `1473`) & stock rollback | `--install`, `--restore <backup.bin>`, `--device-index 0` |
 | **`kononect-grab`** | 100% read-only Universal Firmware Grabber (`1517`/other FW) | `--check-only`, `--model-label 1517`, `--device-index 0`, `--out-dir firmware_dumps` |

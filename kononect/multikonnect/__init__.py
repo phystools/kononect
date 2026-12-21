@@ -16,6 +16,7 @@ from .calibration import (
     detect_bright_led_blob,
     detect_chessboard_corners,
 )
+from .recalibrator import AutoRecalibrator, CameraHealthStatus
 from .rig import MultikonnectRig, MultikonnectTracker
 from .solver import MultikonnectSolver3D, MultiViewJointSolution
 from .sources import (
@@ -38,8 +39,10 @@ from .types import (
 )
 
 __all__ = [
+    "AutoRecalibrator",
     "CallbackCameraNode",
     "CameraExtrinsics",
+    "CameraHealthStatus",
     "CameraIntrinsics",
     "CameraModality",
     "CameraNode",

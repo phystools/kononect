@@ -79,12 +79,67 @@ def _sample_kinect_rgbd_3d_cam(obs: CameraObservation, u: float, v: float) -> fl
     return _sample_depth_patch_m(obs.depth_m, u * sx, v * sy, radius=4)
 
 
+# Hierarchical COCO-17 solve order (parent before child) so single-ray distal joints (e.g. feet visible ONLY
+# in an overhead PS3 Eye while below the Kinect's vertical FOV!) intersect the exact anatomical bone sphere!
+_COCO_SOLVE_ORDER = (11, 12, 5, 6, 0, 1, 2, 3, 4, 7, 8, 9, 10, 13, 14, 15, 16)
+_COCO_KINEMATIC_PARENT: dict[int, tuple[int, float]] = {
+    7: (5, 0.30),    # l_shoulder -> l_elbow
+    8: (6, 0.30),    # r_shoulder -> r_elbow
+    9: (7, 0.26),    # l_elbow -> l_wrist
+    10: (8, 0.26),   # r_elbow -> r_wrist
+    13: (11, 0.42),  # l_hip -> l_knee
+    14: (12, 0.42),  # r_hip -> r_knee
+    15: (13, 0.41),  # l_knee -> l_ankle (foot!)
+    16: (14, 0.41),  # r_knee -> r_ankle (foot!)
+}
+
+
+def _intersect_ray_bone_sphere(
+    o: np.ndarray,
+    d: np.ndarray,
+    parent_w: np.ndarray,
+    bone_len: float,
+    prior_w: np.ndarray | None,
+    prefer_lower: bool = False,
+) -> np.ndarray:
+    """Solve exact 3D point on ray `o + t*d` at distance `bone_len` from `parent_w` (single-ray foot/limb solver!)."""
+    oc = o - parent_w
+    b = float(np.dot(d, oc))
+    c = float(np.dot(oc, oc)) - bone_len * bone_len
+    disc = b * b - c
+    if disc >= 0.0:
+        sq = float(np.sqrt(disc))
+        t1 = -b - sq
+        t2 = -b + sq
+        cands = [o + t * d for t in (t1, t2) if t > 0.25]
+        if len(cands) == 2:
+            if prior_w is not None and float(np.linalg.norm(prior_w)) > 0.05:
+                d0 = float(np.linalg.norm(cands[0] - prior_w))
+                d1 = float(np.linalg.norm(cands[1] - prior_w))
+                return cands[0] if d0 <= d1 else cands[1]
+            if prefer_lower:
+                # For ankles/knees, pick the lower Y intersection (World Y is up)
+                return cands[0] if cands[0][1] <= cands[1][1] else cands[1]
+            return cands[0]
+        if len(cands) == 1:
+            return cands[0]
+    # Ray passes just outside sphere: take closest point on ray to parent, projected onto bone sphere!
+    t_closest = max(0.30, -b)
+    p_ray = o + t_closest * d
+    vec = p_ray - parent_w
+    vn = float(np.linalg.norm(vec))
+    if vn < 1e-5:
+        return parent_w + np.array([0.0, -bone_len, 0.0], dtype=np.float64)
+    return parent_w + vec * (bone_len / vn)
+
+
 class MultikonnectSolver3D:
-    """Robust Huber IRLS multi-view 3D joint triangulator + metric depth & depth-only surface fuser."""
+    """Robust Huber IRLS multi-view 3D joint triangulator + metric depth & single-ray bone-sphere foot fuser."""
 
     def __init__(
         self,
         min_2d_conf: float = 0.22,
+        min_foot_conf: float = 0.15,
         huber_delta_m: float = 0.08,
         ray_sigma_m: float = 0.025,
         depth_sigma_m: float = 0.035,
@@ -92,6 +147,7 @@ class MultikonnectSolver3D:
         irls_iters: int = 5,
     ) -> None:
         self.min_2d_conf = float(min_2d_conf)
+        self.min_foot_conf = float(min_foot_conf)
         self.huber_delta_m = float(huber_delta_m)
         self.ray_sigma_m = float(ray_sigma_m)
         self.depth_sigma_m = float(depth_sigma_m)
@@ -103,18 +159,24 @@ class MultikonnectSolver3D:
         rays: list[tuple[np.ndarray, np.ndarray, float, CameraObservation, float, float]],
         anchors: list[tuple[np.ndarray, float]],
         prior_world: np.ndarray | None = None,
+        parent_world: np.ndarray | None = None,
+        bone_len: float | None = None,
+        prefer_lower: bool = False,
     ) -> tuple[np.ndarray, float, float, bool]:
-        """Solve one 3D joint in world meters from Plucker rays + metric 3D depth anchors via Huber IRLS."""
+        """Solve one 3D joint in world meters from Plucker rays + metric depth + kinematic sphere fallback."""
         n_rays = len(rays)
         n_anc = len(anchors)
         if n_rays == 0 and n_anc == 0:
             return np.zeros(3, dtype=np.float64), 0.0, 999.0, False
 
-        # Case 1: Single ray + no depth anchor -> cannot determine depth without temporal prior
+        # Case 1: Single ray + no depth anchor (e.g. feet visible ONLY in PS3 Eye while below Kinect FOV!)
         if n_rays == 1 and n_anc == 0:
-            if prior_world is None:
-                return np.zeros(3, dtype=np.float64), 0.0, 999.0, False
             o, d, w_r, obs, u, v = rays[0]
+            if parent_world is not None and bone_len is not None:
+                x = _intersect_ray_bone_sphere(o, d, parent_world, bone_len, prior_world, prefer_lower=prefer_lower)
+                return x, float(min(0.78, max(0.42, w_r * 0.85))), 0.0, True
+            if prior_world is None or float(np.linalg.norm(prior_world)) < 0.05:
+                return np.zeros(3, dtype=np.float64), 0.0, 999.0, False
             t = max(0.3, float(np.dot(prior_world - o, d)))
             x = o + t * d
             return x, float(min(0.45, w_r * 0.6)), 0.0, True
@@ -237,6 +299,7 @@ class MultikonnectSolver3D:
         observations: dict[str, CameraObservation],
         poses_2d: dict[str, np.ndarray],
         prior_joints_world: np.ndarray | None = None,
+        cam_weights: dict[str, float] | None = None,
     ) -> MultiViewJointSolution:
         """Fuse per-camera 2D COCO-17 poses `(17, 3)` (`[u, v, conf]`) + all metric depth streams into 3D World joints.
 
@@ -257,9 +320,10 @@ class MultikonnectSolver3D:
             obs for obs in observations.values() if obs.modality == CameraModality.DEPTH and obs.depth_m is not None
         ]
 
-        for j in range(17):
+        for j in _COCO_SOLVE_ORDER:
             rays: list[tuple[np.ndarray, np.ndarray, float, CameraObservation, float, float]] = []
             anchors: list[tuple[np.ndarray, float]] = []
+            conf_thr = self.min_foot_conf if j >= 13 else self.min_2d_conf
 
             for cid, obs in observations.items():
                 if obs.modality == CameraModality.DEPTH:
@@ -268,10 +332,14 @@ class MultikonnectSolver3D:
                 if kpts is None or kpts.shape[0] <= j:
                     continue
                 u, v, c = float(kpts[j, 0]), float(kpts[j, 1]), float(kpts[j, 2])
-                if c < self.min_2d_conf:
+                if c < conf_thr:
                     continue
+                cw = 1.0 if cam_weights is None else float(cam_weights.get(cid, 1.0))
+                if cw <= 0.01:
+                    continue
+                c_eff = c * cw
                 o_w, d_w = obs.extrinsics.unproject_ray_world(u, v, obs.intrinsics)
-                rays.append((o_w, d_w, c, obs, u, v))
+                rays.append((o_w, d_w, c_eff, obs, u, v))
 
                 if obs.modality == CameraModality.RGBD and obs.depth_m is not None:
                     z_m = _sample_kinect_rgbd_3d_cam(obs, u, v)
@@ -279,10 +347,24 @@ class MultikonnectSolver3D:
                         xn, yn = obs.intrinsics.undistort_point(u, v)
                         p_cam = np.array([xn * z_m, yn * z_m, z_m], dtype=np.float64)
                         p_w = obs.extrinsics.cam_to_world(p_cam)
-                        anchors.append((p_w, c))
+                        anchors.append((p_w, c_eff))
 
             prior_j = None if prior_joints_world is None else np.asarray(prior_joints_world[j], dtype=np.float64)
-            x_j, c_j, e_px, ok = self._solve_single_joint(rays, anchors, prior_world=prior_j)
+            parent_w = None
+            bone_len = None
+            if j in _COCO_KINEMATIC_PARENT:
+                p_idx, bl = _COCO_KINEMATIC_PARENT[j]
+                if valid[p_idx]:
+                    parent_w = joints_w[p_idx]
+                    bone_len = bl
+            x_j, c_j, e_px, ok = self._solve_single_joint(
+                rays,
+                anchors,
+                prior_world=prior_j,
+                parent_world=parent_w,
+                bone_len=bone_len,
+                prefer_lower=(j >= 13),
+            )
             joints_w[j] = x_j
             confs[j] = c_j
             n_rays[j] = len(rays)

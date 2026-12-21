@@ -16,6 +16,7 @@ if str(ROOT / "firmware") not in sys.path:
 
 import kononect
 from kononect.multikonnect import (
+    AutoRecalibrator,
     CallbackCameraNode,
     CameraExtrinsics,
     CameraIntrinsics,
@@ -294,3 +295,83 @@ def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
     roll = tracker.predict(100.0 + 7 * (1.0 / 60.0) + 0.008)
     assert roll.active and roll.joints_3d.shape == (20, 3)
     assert kononect.__version__ == "3.0.0"
+
+
+def test_auto_recalibrator_recovers_from_physical_camera_bump(tmp_path: Path) -> None:
+    """Simulate bumping a calibrated PS3 Eye mid-stream (+14 deg yaw + 18cm shift) and verify automatic healing!"""
+    center = np.array([0.0, 0.0, 2.0])
+    old_ps3_ext = CameraExtrinsics.look_at((-1.2, 0.3, 0.7), center)
+    bumped_ps3_ext = CameraExtrinsics.look_at((-1.38, 0.42, 0.85), np.array([0.25, 0.10, 2.15]))
+
+    n0 = CallbackCameraNode("kinect0", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.identity_kononect_world())
+    n1 = CallbackCameraNode("ps3eye0", CameraModality.RGB, CameraIntrinsics.ps3_eye_vga(True), old_ps3_ext)
+    rig = MultikonnectRig([n0, n1])
+    save_p = tmp_path / "healed_rig.json"
+    recal = AutoRecalibrator(
+        rig=rig,
+        save_path=save_p,
+        bump_thresh_px=20.0,
+        bump_streak_frames=5,
+        min_solve_pts=40,
+    )
+
+    # Stream frames where PS3 Eye is physically at `bumped_ps3_ext`, while rig still thinks `old_ps3_ext`!
+    for k in range(18):
+        gt = _make_sample_coco17_world(shift_x=-0.35 + 0.05 * k, shift_z=1.7 + 0.04 * (k % 5))
+        dep = _make_depth_map_for_joints(gt, n0.intrinsics, n0.extrinsics)
+        obs0 = n0.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), depth_m=dep, timestamp=10.0 + 0.1 * k)
+        obs1 = n1.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), timestamp=10.0 + 0.1 * k)
+        uv0, _ = n0.extrinsics.project_world(gt, n0.intrinsics)
+        # True physical camera is at `bumped_ps3_ext`!
+        uv1, _ = bumped_ps3_ext.project_world(gt, n1.intrinsics)
+        poses = {
+            "kinect0": np.concatenate([uv0, np.full((17, 1), 0.95)], axis=1).astype(np.float32),
+            "ps3eye0": np.concatenate([uv1, np.full((17, 1), 0.95)], axis=1).astype(np.float32),
+        }
+        recal.observe({"kinect0": obs0, "ps3eye0": obs1}, poses, sync=True)
+
+    st = recal.get_statuses()["ps3eye0"]
+    assert st.recal_count >= 1, f"Expected bump auto-recalibration to trigger & heal, got state={st}"
+    assert st.state == "HEALED"
+    assert save_p.exists()
+    healed_center = rig.nodes["ps3eye0"].extrinsics.camera_center_world()
+    true_center = bumped_ps3_ext.camera_center_world()
+    err_mm = float(np.linalg.norm(healed_center - true_center) * 1000.0)
+    assert err_mm < 15.0, f"Auto-healed camera center error too high: {err_mm:.2f} mm"
+    assert recal.get_camera_weights()["ps3eye0"] == 1.0
+
+
+def test_multikonnect_tracks_feet_from_ps3eye_even_when_hidden_from_kinect() -> None:
+    """When ankles/feet drop below Kinect's vertical FOV, PS3 Eye ray + knee sphere still solves exact 3D feet & toes!"""
+    gt = _make_sample_coco17_world(shift_x=0.0, shift_z=1.8)
+    center = np.array([0.0, 0.0, 1.8])
+    n0 = CallbackCameraNode("kinect0", CameraModality.RGBD, CameraIntrinsics.kinect_rgb_vga(), CameraExtrinsics.identity_kononect_world())
+    n1 = CallbackCameraNode("ps3eye0", CameraModality.RGB, CameraIntrinsics.ps3_eye_vga(True), CameraExtrinsics.look_at((-1.2, 0.8, 0.9), center))
+    rig = MultikonnectRig([n0, n1])
+
+    def pose_with_kinect_feet_cutoff(obs, _pred):
+        uv, _ = obs.extrinsics.project_world(gt, obs.intrinsics)
+        k = np.concatenate([uv, np.full((17, 1), 0.95)], axis=1).astype(np.float32)
+        # Simulate feet completely cut off below Kinect FOV (zero confidence in kinect0, visible in ps3eye0!)
+        if obs.cam_id == "kinect0":
+            k[15, 2] = 0.0
+            k[16, 2] = 0.0
+        return k
+
+    tracker = MultikonnectTracker(rig, pose_fn=pose_with_kinect_feet_cutoff, auto_recalibrate=False)
+    dep = _make_depth_map_for_joints(gt, n0.intrinsics, n0.extrinsics)
+    n0.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), depth_m=dep, timestamp=1.0)
+    n1.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), timestamp=1.0)
+    skel = tracker.step()
+
+    assert skel.active
+    assert skel.states[15] != "OCCLUDED" and skel.states[16] != "OCCLUDED"
+    l_foot_err_mm = float(np.linalg.norm(skel.joints_3d[15] - gt[15]) * 1000.0)
+    r_foot_err_mm = float(np.linalg.norm(skel.joints_3d[16] - gt[16]) * 1000.0)
+    assert l_foot_err_mm < 25.0 and r_foot_err_mm < 25.0, f"Single-ray PS3 Eye foot errors: L={l_foot_err_mm:.1f}mm R={r_foot_err_mm:.1f}mm"
+    # Verify 3D foot tips (l_toe=0, r_toe=2) are populated for Amethyst 6-DOF feet!
+    assert skel.extra_3d is not None and skel.extra_conf is not None
+    assert float(skel.extra_conf[0]) > 0.35 and float(skel.extra_conf[2]) > 0.35
+    assert float(np.linalg.norm(skel.extra_3d[0] - skel.joints_3d[15])) > 0.10
+
+
