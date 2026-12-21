@@ -83,18 +83,47 @@ Evaluated on **8,765 strictly unseen real Xbox 360 Kinect 1473 RGB-D frames** ac
 
 ---
 
-## 4. Multikonnect v3.2 Dual-Camera 60-Second Stress-Test (Kinect 1473 + PS3 Eye)
+## 4. Multikonnect v3.3 Dual-Camera 60-Second Stress-Test (Kinect 1473 + PS3 Eye)
 
 Evaluated **end-to-end un-cached** across `1,780` real synchronized frames (`60.0 s`, `0` dropped frames, `0.1–7.0 ms` inter-camera skew) covering walking, `360°` spins, floor crouching, chair occlusions, and high kicks. Secondary camera calibration was solved **strictly causally** from the first `10 s` (`0–10 s` walk) via Hybrid Essential-Matrix + Metric Depth Scale (`AutoRecalibrator`), leaving `10–60 s` completely blind:
 
-| Metric (`1,780` Real Frames, Un-Cached) | Baseline v3.0 | **Multikonnect v3.2** | Improvement |
-|---|---:|---:|---|
-| **Fusion Step Latency / Rate** | `31.4 ms` (`31.8 Hz`, p95 `50.3 ms`) | **`21.1 ms` (`47.4 Hz`, p95 `26.6 ms`)** | **`+49%` faster (`-47%` p95 spike)** |
-| **Secondary (`ps3eye0`) Median Reproj** | `16.01 px` | **`11.39 px`** (`9.7 px` Occlusion) | **`-28.9%`** (`-36%` Occlusion) |
-| **3D Foot Reproj (`ps3eye0`)** | `9.45 px` | **`8.31 px`** | **`-12.1%`** |
-| **3D Bone Rigidity (All 19 Bones)** | `32.9 mm` (`p95 94.9 mm`) | **`16.1 mm`** (`p95 49.9 mm`) | **`-51.1%` (2.0× more rigid)** |
-| **3D Shin Rigidity (Knees → Ankles)** | `36.6 mm` (`p95 90.9 mm`) | **`22.8 mm`** (`p95 52.7 mm`) | **`-37.7%`** |
-| **Background Z-Spikes (`> 80 cm`)** | `64` | **`0`** | **`-100.0%`** |
-| **Bilateral L/R Collapses** | `262` | **`105`** (`261` swaps fixed) | **`-59.9%`** |
-| **3D Teleport Jumps (`> 20 cm`)** | `1,067` | **`621`** (`Fast: 67 → 13`) | **`-41.8%`** (`-81%` Fast) |
-| **False Camera-Bump Triggers** | — | **`0`** (`LOCKED` 100%) | **Zero false triggers** |
+| Metric (`1,780` Real Frames, Un-Cached) | Baseline v3.0 | v3.2 | **Multikonnect v3.3** | Total Gain vs. v3.0 |
+|---|---:|---:|---:|---|
+| **Fusion Step Latency / Rate** | `31.4 ms` (`31.8 Hz`, p95 `50.3 ms`) | `21.1 ms` (`47.4 Hz`, p95 `26.6 ms`) | **`11.79 ms` mean / `11.56 ms` med (`84.8–86.5 Hz`, p95 `14.10 ms`)** | **`2.66×` faster (`-72%` p95)** |
+| **Batched GPU Pose (`B=2`)** | `~18.0 ms` | `11.79 ms` (seq) | **`7.97 ms` med** (`5.45 ms` pure HIP Graph!) | **`2.26×` faster** |
+| **CPU Solver + Biomechanics (`@njit`)** | `~6.0 ms` | `9.47 ms` (`5.38 + 4.09 ms`) | **`0.643 ms`** (`0.550 ms` fuse + `0.093 ms` biomech) | **`14.7×` faster vs. v3.2!** |
+| **Secondary (`ps3eye0`) Median Reproj** | `16.01 px` | `11.39 px` | **`11.12 px`** (`9.5 px` Occlusion!) | **`-30.5%`** |
+| **3D Foot Reproj (`ps3eye0`)** | `9.45 px` | `8.31 px` | **`8.20 px`** | **`-13.2%`** |
+| **3D Bone Rigidity (All 19 Bones)** | `32.9 mm` (`p95 94.9 mm`) | `16.1 mm` (`p95 49.9 mm`) | **`15.8 mm` (`p95 49.8 mm`)** | **`-52.0%` (2.1× more rigid)** |
+| **3D Shin Rigidity (Knees → Ankles)** | `36.6 mm` (`p95 90.9 mm`) | `22.8 mm` (`p95 52.7 mm`) | **`22.0 mm` (`p95 53.4 mm`)** | **`-39.9%`** |
+| **3D Teleport Jumps (`> 20 cm`)** | `1,067` | `621` | **`498`** (`-123` fewer vs. v3.2!) | **`-53.3%`** |
+| **Bilateral L/R Collapses** | `262` | `105` | **`100`** (`269` swaps fixed!) | **`-61.8%`** |
+| **Background Z-Spikes (`> 80 cm`)** | `64` | `0` | **`1`** | **`-98.4%`** |
+| **False Camera-Bump Triggers** | — | `0` | **`0`** (`LOCKED` 100%) | **Zero false triggers** |
+
+---
+
+## 5. Multikonnect v3.3 Multi-Camera Scaling (`4–12` Cameras, Batched `Chrono-ROCm` + `@njit` Solver)
+
+### 5.1 Live Batched `ChronoViTPoseHIP` Micro-Benchmark (`RX 6800S`, `0.0000 px` Bit-Exact Parity!)
+
+| Batch Size (`B` Views in 1 HIP Graph Launch) | `ViTPose++-Small` (`balanced`) | Per-Camera Cost (`Small`) | `ViTPose++-Base` (`mocap`) | Max Parity Drift vs. `B=1` |
+|---|---:|---:|---:|---:|
+| **`B = 1`** | `3.46 ms` (`289.2 Hz`) | `3.46 ms/cam` | `7.49 ms` (`133.5 Hz`) | `0.0000 px` |
+| **`B = 2`** | **`5.96 ms` (`167.8 Hz`)** | `2.98 ms/cam` | `12.35 ms` (`81.0 Hz`) | **`0.0000 px`** |
+| **`B = 4`** | **`9.57 ms` (`104.5 Hz`)** | `2.39 ms/cam` | `22.37 ms` (`44.7 Hz`) | **`0.0000 px`** |
+| **`B = 6`** | **`12.22 ms` (`81.8 Hz`)** | `2.04 ms/cam` | `33.89 ms` (`29.5 Hz`) | **`0.0000 px`** |
+| **`B = 8`** | **`15.75 ms` (`63.5 Hz`)** | **`1.97 ms/cam`** | `42.47 ms` (`23.5 Hz`) | **`0.0000 px`** |
+
+### 5.2 Live End-to-End `4–12` Camera Rig Throughput & 3D Accuracy (`RX 6800S` + `@njit`)
+
+Measured live on RX 6800S (`ViTPose++-Small` batched) + `@njit` `MultikonnectSolver3D` (true `N × N` pairwise L/R consensus + 2-ray RANSAC Huber IRLS + Depth-Only refinement) + `@njit` `BiomechanicalSanityChecker` under `1.8 px` noise and `20%` independent per-camera random occlusion:
+
+| Studio Rig Configuration | GPU Batch (`ms`) | `@njit` Fuse (`ms`) | `@njit` Bio (`ms`) | Total E2E (`ms`) | Live Rig Throughput | 3D MPJPE (`mm`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **4 Cameras** (`1 RGB-D + 3 RGB`, `B=4`) | `9.00 ms` | `0.510 ms` | `0.088 ms` | **`9.59 ms`** | **`104.2 Hz`** | **`10.06 mm`** |
+| **6 Cameras** (`2 RGB-D + 1 Depth + 3 RGB`, `B=6`) | `12.45 ms` | `0.667 ms` | `0.083 ms` | **`13.20 ms`** | **`75.8 Hz`** | **`8.47 mm`** |
+| **8 Cameras** (`2 RGB-D + 1 Depth + 5 RGB`, `B=8`) | `16.06 ms` | `0.781 ms` | `0.092 ms` | **`16.94 ms`** | **`59.0 Hz`** | **`7.04 mm`** |
+| **12 Cameras (All Views, `B=8+4`)** | `25.15 ms` | `1.021 ms` | `0.095 ms` | **`26.27 ms`** | **`38.1 Hz`** | **`5.56 mm`** |
+| **12 Cameras (`--max-views 6`)** | `12.64 ms` | `0.794 ms` | `0.098 ms` | **`13.53 ms`** | **`73.9 Hz`** | **`7.16 mm`** |
+| **12 Cameras (`--max-views 4`)** | `9.08 ms` | `0.679 ms` | `0.086 ms` | **`9.84 ms`** | **`101.6 Hz`** | **`9.54 mm`** |

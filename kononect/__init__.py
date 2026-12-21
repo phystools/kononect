@@ -9,7 +9,7 @@ sanity checking, multi-Kinect IR sync, and `kononect-record` community dataset c
 
 from __future__ import annotations
 
-__version__ = "3.1.0"
+__version__ = "3.3.0"
 
 from . import multikonnect
 from .camera import (
@@ -54,6 +54,7 @@ from .multikonnect import (
     MultikonnectSolver3D,
     MultikonnectTracker,
     PS3EyeNode,
+    PhaseLockController,
     PoseSanityReport,
     RigCalibration,
     UVCCameraNode,
@@ -98,6 +99,7 @@ __all__ = [
     "MultikonnectTracker",
     "OSCSkeletonSink",
     "PS3EyeNode",
+    "PhaseLockController",
     "Pose2DResult",
     "PoseSanityReport",
     "RigCalibration",

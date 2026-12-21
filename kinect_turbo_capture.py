@@ -489,6 +489,9 @@ class KinectTurboCapture:
         self._depth_lost: int = 0
         self._pending_mode: RangeMode | None = None
         self._pending_depth_h: int | None = None
+        self._orig_emitter_sp: int | None = None
+        self._laser_enabled: bool = True
+        self._orig_vblank_hw: int | None = None
 
         # Pre-allocated 4-slot ping-pong rings -> eliminates ~130 MB/s per-frame NumPy heap allocation & GC churn!
         self._ring_n = 4
@@ -553,6 +556,96 @@ class KinectTurboCapture:
         dh = max(200, min(480, int(dep_h)))
         if dh != self.depth_height and self.depth_compressed:
             self._pending_depth_h = dh
+
+    def get_ir_emitter_info(self) -> dict[str, int]:
+        """Read PS1080 firmware emitter/APC telemetry via safe Opcode `0x20` (`GET_EMITTER_DATA`)."""
+        b = self._b
+        if b is None:
+            return {}
+        try:
+            with self._cmd_lock:
+                err, body = b.send_cmd(0x20, b"")
+            if err != 0 or len(body) < 12:
+                return {}
+            fields = struct.unpack_from("<10H", body + b"\x00" * 20, 0)
+            if self._orig_emitter_sp is None and fields[1] > 0:
+                self._orig_emitter_sp = int(fields[1])
+            return {
+                "state": int(fields[0]),
+                "setpoint": int(fields[1]),
+                "pd_reading": int(fields[2]),
+                "dac_duty": int(fields[4]),
+                "pwm_period": int(fields[5]),
+            }
+        except Exception:
+            return {}
+
+    def set_ir_laser(self, enabled: bool) -> bool:
+        """Safely gate the 830 nm IR laser ON/OFF WITHOUT stopping the `0x0006=2` USB depth stream!
+
+        Uses ONLY the firmware-managed PS1080 Opcode `0x1F` (`SET_EMITTER_SET_POINT`, `0 <-> factory_sp`)
+        plus `0x0105=0` LDP guard (verified live on Kinect 1473: 91.6% -> 0.0% -> 91.6% valid depth,
+        0 dropped USB packets). NEVER touches unsafe raw AHB `0x2A00_44xx` PWM registers!
+        """
+        b = self._b
+        if b is None:
+            return False
+        want_on = bool(enabled)
+        try:
+            if self._orig_emitter_sp is None:
+                info = self.get_ir_emitter_info()
+                sp_read = info.get("setpoint", 0)
+                self._orig_emitter_sp = sp_read if sp_read > 0 else 107
+            target_sp = int(self._orig_emitter_sp) if want_on else 0
+            with self._cmd_lock:
+                b.write_reg(0x0105, 0x0000)
+                err, _ = b.send_cmd(0x1F, struct.pack("<H", target_sp))
+            if err == 0:
+                self._laser_enabled = want_on
+                return True
+            return False
+        except Exception:
+            return False
+
+    def set_ir_shutter_duty(self, duty_frac: float = 0.43, gain_boost: bool = True) -> bool:
+        """Safely configure `MT9M001` IR shutter (`Reg 0x09`) to a sub-50% exposure duty cycle for dual-Kinect sync."""
+        b = self._b
+        if b is None:
+            return False
+        frac = max(0.20, min(0.95, float(duty_frac)))
+        ir_h = self.depth_height * 2 + 16
+        vbl = self._orig_vblank_hw if self._orig_vblank_hw is not None else max(4, int(self.vblank))
+        total_lines = ir_h + vbl
+        shut_lines = max(64, min(total_lines - 12, int(round(total_lines * frac))))
+        try:
+            with self._cmd_lock:
+                write_mt9m001(b, 0x09, shut_lines)
+                if gain_boost and frac < 0.55:
+                    base_gain = int(RANGE_PRESETS[self.range_mode]["gain"])
+                    write_mt9m001(b, 0x35, min(0x007C, int(round(base_gain * 1.18))))
+            return True
+        except Exception:
+            return False
+
+    def nudge_ir_phase_lines(self, delta_lines: int) -> bool:
+        """Apply a single-frame `MT9M001 Reg 0x06` (VBlank) phase shift (verified live: +260 lines = +8.3 ms, 0 drops!)."""
+        b = self._b
+        if b is None:
+            return False
+        delta = max(0, min(320, int(delta_lines)))
+        if delta == 0:
+            return True
+        base_vbl = self._orig_vblank_hw if self._orig_vblank_hw is not None else max(4, int(self.vblank))
+        frame_wait_s = max(0.014, min(0.042, 1.0 / max(self._depth_fps, 25.0)))
+        try:
+            with self._cmd_lock:
+                write_mt9m001(b, 0x06, base_vbl + delta)
+            time.sleep(frame_wait_s)
+            with self._cmd_lock:
+                write_mt9m001(b, 0x06, base_vbl)
+            return True
+        except Exception:
+            return False
 
     def start(self) -> None:
         self._b = KinectIsoBench(
@@ -985,6 +1078,11 @@ class KinectTurboCapture:
         if self._b is not None:
             b = self._b
             try:
+                if self._orig_emitter_sp is not None and not self._laser_enabled:
+                    try:
+                        b.send_cmd(0x1F, struct.pack("<H", int(self._orig_emitter_sp)))
+                    except Exception:
+                        pass
                 if self.depth_height < 480:
                     try:
                         self._apply_depth_roi_hw(480)

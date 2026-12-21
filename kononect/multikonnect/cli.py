@@ -521,9 +521,15 @@ def main_multikonnect() -> int:
     ap.add_argument("--no-auto-recalibrate", action="store_true", help="Disable automatic background camera-bump recalibration")
     ap.add_argument(
         "--kinect-sync",
-        choices=("auto", "none", "opposite", "rgb_only_secondary", "tdm", "shake_n_sense"),
+        choices=("auto", "none", "opposite", "rgb_only_secondary", "laser_gate", "tdm", "shake_n_sense"),
         default="auto",
         help="Multi-Kinect 830nm IR structured-light anti-interference sync mode (default: auto)",
+    )
+    ap.add_argument(
+        "--max-views",
+        type=int,
+        default=0,
+        help="Adaptive active-view cap per frame for 6-12+ camera rigs on smaller GPUs (0 = all views batched)",
     )
     ap.add_argument("--amethyst", action="store_true", help="Stream 120 Hz fused skeleton into Amethyst shared memory")
     ap.add_argument("--osc", type=str, default=None, help="Stream VRChat OSC trackers to host:port (e.g. 127.0.0.1:9000)")
@@ -583,6 +589,8 @@ def main_multikonnect() -> int:
         auto_recalibrate=(not args.no_auto_recalibrate),
         calibration_save_path=str(args.calibration) if args.calibration else None,
         detect_interval=24,
+        sync_coordinator=kinect_sync,
+        max_views_per_step=args.max_views,
     ) as tracker:
         # If no saved calibration file existed yet, arm background auto-calibration immediately on startup!
         if rig.calibration is None and len(nodes) >= 2 and not args.no_auto_recalibrate:

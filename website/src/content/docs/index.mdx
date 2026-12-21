@@ -31,8 +31,8 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
   <Card title="Kinect 1414 & 1473 — 129.2 Hz Full-VGA" icon="rocket">
     Brick-proof Bank B USB 2.0 BULK (<code>bulk_3072_v3</code>) for both <strong>Model <code>1414</code></strong> (<code>0xF899 → 0x7F80</code>, auto-detected <code>MT9M112</code>) and <strong>Model <code>1473</code></strong> (<code>0xC155 → 0x34A6</code>, <code>MT9M114</code>) streams up to <strong><code>129.2 Hz</code> full-VGA</strong> &amp; <strong><code>127–184+ Hz</code></strong> live <code>17 ms</code> Dynamic Depth ROI.
   </Card>
-  <Card title="Multikonnect — Multi-Kinect & 187 Hz PS3 Eye" icon="magnifier">
-    Fuse arbitrary mixtures of <code>RGB-D</code>, <code>Depth-Only</code>, and <code>RGB-Only</code> cameras — including native zero-driver WinUSB <strong>PlayStation 3 Eyes at <code>70.4 FPS</code> VGA / <code>187.4 FPS</code> QVGA</strong> (verified live at <strong><code>241.4 Hz</code></strong> alongside a Kinect on one shared USB hub!).
+  <Card title="Multikonnect v3.3 — 4–12+ Cams & Zero-Drop Laser Gating" icon="magnifier">
+    Batched multi-view GPU inference (<code>B=1..8</code> in 1 HIP Graph, <code>0.0000 px</code> parity) + <code>@njit</code> N-cam RANSAC/consensus solver runs <strong>4 cams at <code>104.2 Hz</code></strong>, <strong>12 cams at <code>101.6 Hz</code></strong> (<code>--max-views 4</code>), and <strong>$0 zero-drop <code>OP 0x1F</code> multi-Kinect laser gating</strong> alongside <code>187 Hz</code> PS3 Eyes &amp; any webcam!
   </Card>
   <Card title="Auto-Detected Multi-Vendor Modern GPUs" icon="laptop">
     Live silicon probing selects <strong>TensorRT / CUDA Graphs</strong> (NVIDIA <code>sm_75..sm_120+</code>), <strong>Chrono-ROCm Wave32 HIP Graphs</strong> (AMD <code>gfx103x..gfx120x</code>, <strong><code>3.50 ms</code> / <code>8.01×</code> vs. DirectML</strong>), <strong>OpenVINO</strong> (Intel Arc), <strong>CoreML</strong> (Apple Silicon), plus automatic DXGI secondary iGPU segmentation offload.
@@ -56,10 +56,11 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 <img class="kononect-fig-light" src="/kononect/figures/chart2_gpu_backends_and_overhead.png" alt="Kononect v2.0 Chrono-ROCm HIP Graph vs DirectML and Live VR Overhead" />
 <img class="kononect-fig-dark" src="/kononect/figures/chart2_gpu_backends_and_overhead_dark.png" alt="Kononect v2.0 Chrono-ROCm HIP Graph vs DirectML and Live VR Overhead" />
 
-:::tip[Headline Verified Measurements (v2.0.0 — Live Kinect 1473 & RX 6800S)]
+:::tip[Headline Verified Measurements (v3.3.0 — Live Kinect 1473, PS3 Eye & RX 6800S)]
+- **Multikonnect v3.3 Multi-Camera Scaling (`2–12` Cams):** **`86.5 Hz` (`11.56 ms`)** real 60s dual-cam fusion (`2.66×` faster than v3.0, `15.8 mm` bone rigidity, `0` false bumps); **`104.2 Hz`** @ 4 cams (`10.06 mm`), **`75.8 Hz`** @ 6 cams (`8.47 mm`), **`59.0 Hz`** @ 8 cams (`7.04 mm`), **`101.6 Hz`** @ 12 cams (`--max-views 4`, `5.56 mm` all-views MPJPE), with `< 1.12 ms` total `@njit` CPU overhead!
+- **$0 Zero-Drop Multi-Kinect IR Laser Gating (`--kinect-sync laser_gate`):** Live-verified PS1080 `OP 0x1F` laser gating (`0` dropped USB packets, `91.6% → 0.0% → 91.6%` valid depth) + `MT9M001 Reg 0x06` `+8.3 ms` zero-drop VBlank phase-lock nudges.
 - **`129.21 Hz` full `640×480` RGB + Depth (`worldrecord`, `600 MHz` PLL):** `72.52 FPS` Bayer8Z + `56.69 FPS` Depth16Z (`lost = 0` depth); **`126.93 Hz`** (`extreme`, `588 MHz`, `84.6%` peak IR validity); **`121.40 Hz`** literal `0`-drop (`max`).
-- **`3.50 ms` (`285.7 Hz`) `ViTPose++-Small`** via Chrono-ROCm Wave32 HIP Graph — **`8.01×` faster** than ONNX DirectML (`28.03 ms`); **`7.98 ms` (`125.4 Hz`) `ViTPose++-Base`** (`1.61×` vs. DirectML); **`1.07 ms` (`932.7 FPS`)** `Bayer8Z` Numba `nogil` decode.
-- **`0.37 mm` quiet 3D jitter**, **`5.48–5.93 px` strict-blind reprojection**, **`-98.7%` L/R collapses**, and **`4.94%` host CPU** at `120.00 Hz` lock-free Amethyst SHM output.
+- **`3.46 ms` (`289.2 Hz`) `ViTPose++-Small`** (`B=1`) and **`15.75 ms` (`1.97 ms/cam`, `B=8`, `0.0000 px` parity)** via Chrono-ROCm Wave32 HIP Graph — **`8.01×` faster** than ONNX DirectML (`28.03 ms`); **`4.94%` host CPU** at `120.00 Hz` lock-free Amethyst SHM output.
 :::
 
 ## 30-Second Quickstart

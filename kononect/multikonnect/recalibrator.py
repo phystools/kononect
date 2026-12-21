@@ -97,6 +97,7 @@ class AutoRecalibrator:
         self._solving: set[str] = set()
         self._bumped_err_ref: dict[str, float] = {}
         self._manual_force: set[str] = set()
+        self._obs_tick: int = 0
 
     def trigger_recalibrate(self, cam_id: str | None = None) -> None:
         """Manually trigger instant background recalibration for one camera or all non-reference cameras."""
@@ -145,6 +146,16 @@ class AutoRecalibrator:
         """Inspect latest multi-view detections, detect bumps, buffer pairs, and launch background healing."""
         if not self.enabled or self.ref_cam_id is None:
             return
+        self._obs_tick += 1
+        # In steady-state LOCKED mode (0 bump/drift streaks across all cams), inspect every 2nd frame -> 2x faster!
+        if not sync and (self._obs_tick & 1) == 1:
+            with self._lock:
+                all_calm = all(
+                    st.state == "LOCKED" and st.bump_streak == 0 and st.drift_streak == 0
+                    for st in self._status.values()
+                )
+            if all_calm:
+                return
         ref_obs = observations.get(self.ref_cam_id)
         ref_k = poses_2d.get(self.ref_cam_id)
         if ref_obs is None or ref_k is None or ref_obs.depth_m is None:

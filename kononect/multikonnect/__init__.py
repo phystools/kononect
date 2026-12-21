@@ -31,6 +31,7 @@ from .kinect_sync import (
     KinectOverlapReport,
     KinectSyncMode,
     MultiKinectSyncCoordinator,
+    PhaseLockController,
     analyze_kinect_ir_overlap,
     estimate_ir_interference_score,
 )
@@ -76,6 +77,7 @@ __all__ = [
     "MultikonnectSolver3D",
     "MultikonnectTracker",
     "PS3EyeNode",
+    "PhaseLockController",
     "PoseSanityReport",
     "RigCalibration",
     "RigCameraEntry",

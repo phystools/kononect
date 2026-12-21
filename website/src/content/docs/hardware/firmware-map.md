@@ -103,6 +103,7 @@ description: "Complete PS1080A6, MT9M001, and MT9M114 register map, 69-word bulk
 | **USB ISO Alt0 > `100 µs` bus time** | Windows xHCI rejects `SetConfiguration` with **Code 10** (USB 2.0 periodic budget exceeded). | Switched permanently to Zero-Wait USB 2.0 **BULK** (`bulk_3072_v3`), zero periodic budget required. |
 | **`bulk_3072_v2` 3-deep EP1 wrap `0x3000`** | Hardware streamer SRAM window is 13-bit (`8 KB`, `0x2820_4000..5FFF`), so slot 2 (`0x2820_6000`) aliased slot 0 (`0x2820_4000`), causing frame corruption under load. | Fixed permanently in **`bulk_3072_v3`**: exact 2-deep `2×4 KB = 0x2000` rings on both EP1 & EP2. |
 | **Writing `0x2A001414` (USB/AHB divider)** | Stock value is `6`; writing `5` immediately wedges the USB controller (`LIBUSB_ERROR_PIPE / -9`), requiring a physical USB replug. | **HARD RULE: NEVER write `0x2A001414`.** |
+| **Writing raw AHB `0x2A004400..0x2A004424` (On-Die Laser PWM Block) while streaming** | Direct AHB write `0x2A004400 = 0` mid-bulk-URB wedges the PS1080 mid-transfer; on Windows 11 (Build `26300`) with **`libusbK.sys`** bound to `Xbox NUI Camera`, the abrupt pipe stall triggers a kernel BSOD **`0x000000B8 (ATTEMPTED_SWITCH_FROM_DPC)`** (SPI flash is untouched; 5 s power cycle resets the Kinect). | **HARD RULE: NEVER write raw AHB `0x2A004400..0x2A004424`!** Use firmware **`OP 0x1F` (`SET_EMITTER_SET_POINT`)** for zero-drop laser gating, and prefer Microsoft's inbox **`WinUSB`** driver over `libusbK` in Zadig! |
 | **`MT9M001` IR PIXCLK > `84.0 MHz`** | At `86 MHz` (`PLL > 516 MHz` or lower `IR_DIV`), analog column ADC noise degrades speckle correlation SNR (`81% -> 72%` valid pixels); analog BLC (`0x5F..0x62`) cannot recover it. | Hard silicon SNR wall = **`84.0 MHz`** (`504 MHz / 6`). |
 | **`MT9M001 Reg 0x20` Bit 4 (Row Skip)** | Boosted raw IR SOF to `93.8 FPS`, but skipping rows destroys the PrimeSense structured-light speckle pattern geometry -> **`0.6%` valid depth**. | Use **Vertical ROI cropping (`Reg 0x03` + `Reg 0x09` + 7 `PRIME_PROCESSOR` regs)** instead (`90.4%` valid at `119.3 FPS`). |
 | **Vertical ROI without matching `Reg 0x09` shutter cap** | `MT9M001` extends frame time whenever `ShutterWidth (0x09) > WindowHeight (0x03)` -> frame rate stalls back down. | Always cap `Reg 0x09 <= ir_h - 8` whenever `depth_height < 480`. |
@@ -280,6 +281,7 @@ w0x0E5F..0E61   0x04D3  2DD9 3D03 BB0D              jr 0x03D9 (FAST_STARTER — 
 | `0x2A001404` | **`RGB_DIV`** (`MT9M114` EXTCLK & DVP) | `10` (`24.0 MHz`) | `14` (**`36.0 MHz`**, safe) / `13` (`38.8 MHz`, max) | `12` (`42 MHz`) exceeds DVP timing margin! |
 | `0x2A001408` | **`IR_DIV`** (`MT9M001` PIXCLK) | `5` (`48.0 MHz`) | `6` (**`84.0 MHz`** @ 504 MHz) | Hard optical SNR wall = `84 MHz`. |
 | `0x2A001414` | **USB / AHB Clock Divider** | `6` | **DO NOT MODIFY** | **CRITICAL:** Writing `5` immediately wedges USB (`-9`), requiring physical replug! |
+| `0x2A004400..4424` | **On-Die Laser PWM Block** (`4400=EN`, `4408=PERIOD=500`, `440C=DUTY`, `4424=CNT`) | FW-managed | **NEVER WRITE DIRECTLY** | **CRITICAL:** Raw AHB write mid-stream wedges PS1080 and triggers **`libusbK.sys` BSOD `0xB8`**! Always use firmware **`OP 0x1F` / `OP 0x20`** below instead (`0` drops, `0` crashes)! |
 | `0x2A001814` | EP2 (Depth) HW Packetizer Burst Size | `0x06E0` (`1760 B`) | `0x0C00` (**`3072 B`**) | Patched in `bulk_3072_v3` (`w0xDE25/DE26`). |
 | `0x2A001818` | EP2 (Depth) 13-bit HW Streamer Ring Window | `0x1800` | `0x1FF0` (`8,176 B` aligned) | Patched in `bulk_3072_v3` (`w0xDE5A..DE5D`). |
 | `0x2A001854` | EP1 (Video/IR) HW Packetizer Burst Size | `0x0780` (`1920 B`) | `0x0C00` (**`3072 B`**) | Patched in `bulk_3072_v3` (`w0xDE10/DE11`). |
@@ -302,8 +304,8 @@ w0x0E5F..0E61   0x04D3  2DD9 3D03 BB0D              jr 0x03D9 (FAST_STARTER — 
 | `0x02` | `COL_START` | `20` | `20` (`NORMAL`), **`52` (`NEAR`, `dCol=+32`)**, **`68` (`ULTRA-NEAR`, `dCol=+48`)** | Hardware Optical Near Mode! Shifts disparity by `+4 * dCol`, cutting min Z from `0.80 m` -> `0.40 m` / `0.32 m`. |
 | `0x03` | `WINDOW_HEIGHT` | `1023` (cropped IR) | `ir_h - 1` (`ir_h = 2 * dep_h + 16`) | Vertical ROI height for `81.5–119.3 FPS` real 3D Depth. |
 | `0x05` | `HORIZ_BLANKING` | `90` | **`0`** (verified clean below datasheet `9`!) | Boosts full `640×480` depth to **`57.25 FPS`** (`84.1%` valid, `lost = 0`) and `640×160` to `151 FPS`! |
-| `0x06` | `VERT_BLANKING` | `74` (stock init) | Hardware-clamped floor = **`15` (`0x0F`)** | Writing `< 15` (e.g., `4` or `0`) reads back `15` after next frame boundary (`MT9M001` dark-row clamp). |
-| `0x09` | `SHUTTER_WIDTH` | `0x03E8` | `0x03E8` (`normal`), `0x0280` (`near`), `0x0140` (`ultra_near`), **`<= ir_h - 8` in ROI** | **CRITICAL:** Must be `<= ir_h - 8` in Vertical ROI or shutter throttles FPS! |
+| `0x06` | `VERT_BLANKING` | `74` (stock init) | Floor = **`15` (`0x0F`)**; Phase-Lock nudge **`+1..+280` lines** | Writing `< 15` clamps to `15`. Writing a single-frame `+260` line pulse shifts IR frame phase by an exact **`+8.3 ms` (`+90°`, `33.4 → 41.7 ms`) with `0` lost USB packets** (`PhaseLockController`)! |
+| `0x09` | `SHUTTER_WIDTH` | `0x03E8` | `0x03E8` (`normal`), `0x0280` (`near`), `0x01C0` (**`42.7%` short-duty = `88.7%` valid depth!**), `0x0140` (`ultra_near`), **`<= ir_h - 8` in ROI** | **CRITICAL:** Must be `<= ir_h - 8` in Vertical ROI or shutter throttles FPS! Short duty (`0x01C0`) maximizes clean phase-locked non-overlapping exposure windows. |
 | `0x20` | `READ_MODE_2` | Stock | **Do NOT set Bit 4** | Bit 4 (Row Skip) hits `93.8 FPS` SOF but destroys speckles (`0.6%` valid). |
 | `0x35` | `GLOBAL_GAIN` | `0x0064` | `0x0064` (`normal`/ROI), `0x0058` (`near`), `0x0048` (`ultra_near`) | Prevents IR saturation at close range (`0.32–0.40 m`). |
 | `0x5F..0x62` | Analog BLC Offsets | Stock | Leave stock | Tested at `86 MHz`; cannot recover ADC noise above `84 MHz`. |
@@ -336,6 +338,17 @@ w0x0E5F..0E61   0x04D3  2DD9 3D03 BB0D              jr 0x03D9 (FAST_STARTER — 
 | `0x0013` | `DEPTH_RESOLUTION` | `1` (`640×480` VGA) | `0` (QVGA) rejected/ignored |
 | `0x0014` | `DEPTH_FPS` | `0x1E` (`30 Hz` nominal) | `60` (`0x3C`) rejected |
 | `0x0018`, `0x0037` | Depth Registration / Aux | — | `1` rejected/ignored in FW `5.1.4` |
+| `0x0105` | `LDP_SAFETY_ENABLE` (Extended Param) | `0` (Disarms LDP shutdown during multi-Kinect laser gating!) | — |
+
+### 4.5 Safe Zero-Drop Multi-Kinect IR Laser Gating Opcodes (`OP 0x1F` / `OP 0x20`, Live Hardware Verified!)
+
+Decoded directly from `flash_dump_1473_5.1.4.bin` (`STD_OP_TBL`) and **verified across 16 live gating cycles on real Xbox 360 Kinect 1473 hardware with `0` crashes and `0` dropped USB packets**:
+
+| Firmware Opcode | Name / Arguments | Verified Hardware Behavior |
+|---|---|---|
+| **`OP 0x1F`** | `SET_EMITTER_SET_POINT(setpoint_u16)` | Writing `0` (with `0x0105 = 0`) cleanly ramps the 830 nm IR laser completely **OFF** (`valid_depth: 91.6% → 0.0%`, `I2C bus 0 slave 0x49` photodiode monitor ADC `0x18 → 0x00`, `103–104 ms` APC ramp) while `0x0006 = 2` Depth16Z streams continuously with **`0` dropped USB packets**! Writing the factory setpoint (e.g. `107`) restores full depth (`89.7% → 91.6%`, `36.6 ms` ramp-on) with **`0` drops**. |
+| **`OP 0x20`** | `GET_EMITTER_DATA()` | Returns live telemetry tuple `(state, setpoint, pd_reading, ..., dac_duty=288, pwm_period=500)` used by `KinectTurboCapture.get_ir_emitter_info()` to save & cleanly restore the unit's exact factory laser setpoint on exit. |
+| **`I2C 0x00:0x49`** | Photodiode Monitor ADC | Read-only laser optical output telemetry (`0x18` laser ON, `0x00` laser OFF). |
 
 ---
 
