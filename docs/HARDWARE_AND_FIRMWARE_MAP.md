@@ -21,7 +21,9 @@
 | Mode / Capability | Stock Kinect 1473 (FW 5.1.4) | Modded Kinect 1473 (`bulk_3072_v3` + `504 MHz` PLL) | Gain |
 |---|---|---|---|
 | **USB Transport** | ISO `2×960 B` (`1920 B/uFrame`, `15.36 MB/s` max/EP, no retry) | Zero-Wait USB 2.0 High-Speed **BULK** `3072 B` bursts (`~4 µs` ISR turnaround, `4 KB` TX FIFO/EP, exact `2×4 KB` non-aliasing DMA rings, hardware ACK/retry) | Up to `~40+ MB/s` aggregate, `0` packet loss |
-| **Full `640×480` Simultaneous RGB + Depth** | `30.0 + 30.0 = 60.0 Hz` (`100%` raw 11-bit) | **`60.9–61.8 FPS` RGB + `57.25 FPS` Lossless 11-bit Depth16Z (`hb=0`) = `~118–119 Hz`** (`lost = 0`, `84.1%` valid depth) | **~2.0× full-VGA Hz** |
+| **Full `640×480` Simultaneous RGB + Depth** | `30.0 + 30.0 = 60.0 Hz` (raw) | **`72.52 FPS` Bayer8Z + `56.69 FPS` Depth16Z = `129.21 Hz`** (`worldrecord`, `600 MHz` PLL); **`71.23 + 55.70 = 126.93 Hz`** (`extreme`, `588 MHz`, `84.6%` valid); **`66.33 + 55.08 = 121.40 Hz`** (`max`, `588 MHz`, **literal `0`-loss**) | **2.02× – 2.15× full-VGA Hz!** |
+| **Live `17 ms` Dynamic Hardware Depth ROI** | Impossible (fixed `480` rows) | Full `640×480` RGB8Z (`71.1 FPS`) + live `17 ms` hot-switched Depth ROI (`480 → 360 → 280 → 200` rows, `85.3–89.9%` valid) = **`127 – 184+ Hz` zero-blind-spot!** | **Up to 3.1× dynamic w/ full-VGA RGB** |
+| **RGB Wire Bandwidth (`640×480`)** | `307.2 KB/frame` (raw Bayer8) | **`~228–236 KB/frame`** (bit-exact PS1080 HW lossless 3-ch UYVY-stride `Bayer8Z`, `0x000C=1`), **`1.07 ms` (`932.7 FPS`)** `@njit(nogil=True)` decode | **`-24%` RGB wire savings (`1.31×`)** |
 | **Max Full `640×480` RGB (Borderline DVP)** | `30.0 FPS` (`24 MHz` EXTCLK) | **`65.6 FPS`** (`rdiv=13`, `38.8 MHz` EXTCLK, `0x300A=500`, `0x300C=1182`) | **2.19× full-VGA RGB** |
 | **Max Full `640×480` RGB @ Stock 240 MHz PLL** | `30.0 FPS` | **`55.57 FPS`** via hidden MT9M114 on-chip PLL (`M=16, N=1, P=5 -> 32 MHz`, `lost = 0`, zero smear) | **1.85× RGB w/ zero SoC OC** |
 | **High-Hz Real 3D Structured-Light Depth (Vertical ROI)** | `30.0 FPS` (fixed `640×480`) | **`102 FPS` (`640×240`, `85%`)** / **`122.7 FPS` (`640×200`, `88.8%`)** / **`131.7 FPS` (`640×180`, `79–82%`)** / **`151.3 FPS` (`640×160`, `78.1%`)** / **`167.6 FPS` (`640×140`, `70.0%`)** / **`172.7 FPS` (`640×132`, `61.9%`)** | **4.0× – 5.75× real 3D depth Hz!** |
@@ -324,7 +326,7 @@ w0x0E5F..0E61   0x04D3  2DD9 3D03 BB0D              jr 0x03D9 (FAST_STARTER — 
 |---|---|---|---|
 | `0x0005` | `IMAGE_STREAM_MODE` | `0` (OFF), `1` (Bayer RGB ON), `2` (YUV), `3` (IR ON) | — |
 | `0x0006` | `DEPTH_STREAM_MODE` | `0` (OFF), `2` (Depth ON) | — |
-| `0x000C` | `IMAGE_FORMAT` | `0` (Bayer 8-bit) | — |
+| `0x000C` | `IMAGE_FORMAT` | `0` (Bayer 8-bit raw, `307.2 KB`), **`1` (Bit-exact HW Lossless 3-ch UYVY-stride `Bayer8Z`, `228–236 KB`, `-24%` wire!)** | — |
 | `0x000D` | `IMAGE_RESOLUTION` | `1` (`640×480` VGA) | `0` (QVGA) rejected/ignored |
 | `0x000E` | `IMAGE_FPS` | `0x1E` (`30 Hz` nominal) | — |
 | `0x0012` | `DEPTH_FORMAT` | **`1` (HW Lossless `Depth16Z`, ~4.2× smaller)**, `3` (Raw 11-bit `422.4 KB`) | — |
@@ -338,43 +340,48 @@ w0x0E5F..0E61   0x04D3  2DD9 3D03 BB0D              jr 0x03D9 (FAST_STARTER — 
 
 ### 5.1 Brick-Proof Safety & One-Command Stock Firmware Restore
 Because **Factory Bank A (`id=8`, `off=0x010000`, `CRC=0xEB35`)** and all boot partitions (`id=0..6`) were **never modified**:
-1. **Restore 100% Stock Bank B ISO Firmware (`stock_app_id30.bin`, `CRC = 0xC155`):**
+1. **Restore 100% Stock Bank B ISO Firmware (`CRC = 0xC155`):**
    ```powershell
-   python c:\Users\Allen\Documents\Random\kinect_re\patch_usb_3072.py --mode stock --flash
+   kononect-flash --restore firmware_backups\kinect_1473_stock_bankB_crcC155_*.bin
    ```
-   Deletes Bank B `id=30`, writes pristine `stock_app_id30.bin` (`0x060000`), verifies `CRC = 0xC155` in `FILE_TABLE`, and executes `SET_MODE(4)` soft reboot.
+   Deletes Bank B `id=30`, writes your device's pristine local stock backup (`0x060000`), verifies `CRC = 0xC155` in `FILE_TABLE`, and executes `SET_MODE(4)` soft reboot.
 2. **Re-Flash Modded `bulk_3072_v3` (`CRC = 0x34A6`) Anytime:**
    ```powershell
-   python c:\Users\Allen\Documents\Random\kinect_re\patch_usb_3072.py --mode bulk_3072_v3 --flash
+   kononect-flash --install
    ```
 3. **Automatic Factory Bank A Fallback:** If Bank B (`0x060000`) ever failed CRC verification on boot, `BOOT_MANAGER` (`id=6`) automatically boots Factory Bank A (`id=8`, `0x010000`, stock ISO).
 4. **If USB Ever Wedges or `MT9M114` AE Gets Stuck:** Simply unplug and replug Kinect USB/power (or issue `SET_MODE(4)` via opcode `0x06`). All PLL/AHB/I2C overclocks are **volatile** and reset cleanly to stock `240 MHz` on power cycle or normal script exit.
 
-### 5.2 Hardware Profiles in `kinect_120hz_tracker.py`
+### 5.2 Hardware Profiles in `kononect` v2.0 (`--hw-profile`)
 
-| `--hw-profile` | PLL / Divs (`cpu/ir/rgb`) | `MT9M001` (`hb/vb/h`) | `MT9M114` (`0x300A`) | Depth Format | Measured Capture Performance |
+| `--hw-profile` | PLL / Divs (`cpu/ir/rgb`) | `MT9M001` (`hb/vb/h`) | `MT9M114` (`0x300A`) | Codecs (`RGB / Depth`) | Measured Capture Performance |
 |---|---|---|---|---|---|
-| **`ultra` (default)** | `504 MHz` (`5 / 6 / 14`) | `0 / 4 / 480` | `500` (`640×480`) | Lossless `Depth16Z` | **`~61–62 FPS` RGB + `~57.2 FPS` Full-VGA Depth (`lost = 0`)** |
-| `max` | `504 MHz` (`5 / 6 / 13`) | `0 / 4 / 480` | `500` (`640×480`) | Lossless `Depth16Z` | `~65.6 FPS` RGB (borderline DVP) + `~57.2 FPS` Full-VGA Depth |
-| `roi120` | `504 MHz` (`5 / 6 / 14`) | `0 / 4 / 200` | `500` (`640×480`) | Lossless `Depth16Z` | **`~61–62 FPS` RGB + `~122.7 FPS` `640×200` Real 3D Depth (`~89%` valid)** |
-| `turbo260` | `504 MHz` (`5 / 6 / 14`) | `0 / 4 / 160` | `196` (`640×180`) | Lossless `Depth16Z` | **`119–136.8 FPS` `640×180` RGB + `142–148.5 FPS` `640×160` Depth = `260.2–285.2 Hz` full-640px-wide!** |
-| `turbo300` | `504 MHz` (`5 / 6 / 13`) | `0 / 4 / 160` | `196` (`320×180`) | Lossless `Depth16Z` | **`162.6–169.3 FPS` `320×180` RGB + `145.9–156.2 FPS` `640×160` Depth = `308.5–325.5 Hz` combined!** |
-| `safe` | `504 MHz` (`6 / 7 / 15`) | `90 / 8 / 480` | `676` (`640×480`) | Raw 11-bit (`422 KB`) | `~42 FPS` RGB + `~45 FPS` Full-VGA Depth |
+| **`worldrecord`** | `600 MHz` (`5 / 7 / 14`) | `0 / 4 / 480` | `500` (`640×480`) | `Bayer8Z` + `Depth16Z` | **`72.52 FPS` RGB + `56.69 FPS` Depth = `129.21 Hz` full-VGA (`lost=0` depth)** |
+| **`extreme`** *(default `--amethyst`)* | `588 MHz` (`5 / 7 / 14`) | `0 / 4 / 480` | `500` (`640×480`) | `Bayer8Z` + `Depth16Z` | **`71.23 FPS` RGB + `55.70 FPS` Depth = `126.93 Hz` full-VGA (`84.6%` peak valid)** |
+| **`max`** | `588 MHz` (`5 / 7 / 15`) | `0 / 4 / 480` | `500` (`640×480`) | `Bayer8Z` + `Depth16Z` | **`66.33 FPS` RGB + `55.08 FPS` Depth = `121.40 Hz` literal `0`-loss (`0` RGB, `0` Depth)** |
+| **`ultra`** | `504 MHz` (`5 / 6 / 14`) | `0 / 4 / 480` | `500` (`640×480`) | `Bayer8Z` + `Depth16Z` | **`60.91 FPS` RGB + `55.97 FPS` Depth = `116.88 Hz` conservative `0`-loss** |
+| **`--dynamic-roi`** (modifier) | `588 / 600 MHz` | `0 / 4 / 200..480` | `500` (`640×480`) | `Bayer8Z` + `Depth16Z` | **`127 – 184+ Hz` live `17 ms` hot-switching Depth ROI (`85.3–89.9%` valid) + full-VGA RGB** |
+| `roi120` | `504 MHz` (`5 / 6 / 14`) | `0 / 4 / 200` | `500` (`640×480`) | `Bayer8Z` + `Depth16Z` | **`60.9 FPS` RGB + `122.7 FPS` `640×200` Real 3D Depth (`88.8%` valid)** |
+| `turbo260` | `504 MHz` (`5 / 6 / 14`) | `0 / 4 / 160` | `196` (`640×180`) | `Bayer8` + `Depth16Z` | **`136.8 FPS` `640×180` RGB + `148.4 FPS` `640×160` Depth = `285.2 Hz` full-width** |
+| `turbo300` | `504 MHz` (`5 / 6 / 13`) | `0 / 4 / 160` | `196` (`320×180`) | `Bayer8` + `Depth16Z` | **`169.3 FPS` `320×180` RGB + `156.2 FPS` `640×160` Depth = `325.5 Hz` combined** |
+| `safe` | `504 MHz` (`6 / 7 / 15`) | `90 / 8 / 480` | `676` (`640×480`) | Raw `Bayer8` + Raw 11-bit | `42 FPS` RGB + `45 FPS` Full-VGA Depth (`87 Hz`) |
 
-### 5.3 Recommended WDDM-Safe Live Launch Commands
+### 5.3 Recommended Live Launch Commands
 
-- **Interactive Live 120 Hz 3D Skeleton HUD (WDDM-Safe Default — RX 6800S Chrono ROCm + CPU-Seg, Zero DirectML Contention):**
+- **Headless Ultra-Low-Overhead Amethyst VR Daemon (Auto-Detected GPU + iGPU Seg Offload + 127 Hz `extreme`):**
   ```powershell
-  python c:\Users\Allen\Documents\Random\kinect_re\kinect_120hz_tracker.py --backbone vitpose-plus-base --hw-profile ultra --max-pose-hz 40 --min-gpu-gap-ms 4.0
+  kononect-track --amethyst --quality balanced --hw-profile extreme
   ```
-- **Interactive 120 Hz Depth ROI Mode (`640×200` @ `119.3 FPS` Real 3D Depth + `61 FPS` RGB):**
+- **Live `17 ms` Dynamic Hardware Depth ROI (`127 – 184+ Hz` Auto-Tightening):**
   ```powershell
-  python c:\Users\Allen\Documents\Random\kinect_re\kinect_120hz_tracker.py --backbone vitpose-plus-base --hw-profile roi120 --max-pose-hz 40 --min-gpu-gap-ms 4.0
+  kononect-track --amethyst --quality balanced --hw-profile extreme --dynamic-roi
   ```
-- **Experimental Multi-Skeleton Mode (One-Off Experimental Flag):**
+- **Interactive 120 Hz 2D + 3D OpenCV HUD Viewer (`mocap` Quality):**
   ```powershell
-  python c:\Users\Allen\Documents\Random\kinect_re\kinect_120hz_tracker.py --backbone vitpose-plus-base --hw-profile ultra --multi-skeleton --max-people 3 --max-pose-hz 35 --min-gpu-gap-ms 5.0
+  kononect-track --quality mocap --hw-profile extreme
   ```
-- **Live HUD Hotkeys:** `[N]` cycle Optical Near Mode (`AUTO -> NEAR -> ULTRA-NEAR -> NORMAL`) | `[O]` toggle synthetic occlusion bar | `[S]` save snapshot to `kinect_re/captures/` | `[Q]` / `[ESC]` clean shutdown (ramps PLL safely back to `240 MHz`).
-
-> **WDDM Stability Rule for AMD RX 6800S:** Keep `--seg-use-gpu` **OFF** (default) whenever Chrono ROCm/HIP is enabled so DirectML and `amdhip64_6.dll` never compete on `amdkmdag.sys`, and keep `--max-pose-hz <= 45` with `--min-gpu-gap-ms >= 4.0` so the Windows DWM desktop compositor always has GPU scheduling headroom.
+- **Experimental Multi-Skeleton Mode:**
+  ```powershell
+  kononect-track --multi-skeleton --max-people 3 --hw-profile max
+  ```
+- **Live HUD Hotkeys:** `[N]` cycle Optical Near Mode (`AUTO -> NEAR -> ULTRA-NEAR -> NORMAL`) | `[O]` toggle synthetic occlusion bar | `[S]` save snapshot to `captures/` | `[Q]` / `[ESC]` clean shutdown (ramps PLL safely back to `240 MHz`).

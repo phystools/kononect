@@ -44,6 +44,13 @@ from kinect_turbo_capture import (
     rgb_to_depth_pixel,
 )
 try:
+    from gpu_autotune import AcceleratedORTSession, GpuProfile, create_optimized_ort_session, detect_gpu_profile
+except Exception:
+    AcceleratedORTSession = None  # type: ignore[assignment,misc]
+    GpuProfile = None  # type: ignore[assignment,misc]
+    create_optimized_ort_session = None  # type: ignore[assignment]
+    detect_gpu_profile = None  # type: ignore[assignment]
+try:
     from kinect_chrono_gpu import ChronoViTPoseHIP, is_chrono_rocm_available, set_chrono_sync_mode
 except Exception:
     ChronoViTPoseHIP = None  # type: ignore[assignment,misc]
@@ -166,18 +173,31 @@ class DirectMLPoseEngine:
         seg_model: str = "auto",
         seg_threads: int = 0,
         gpu_sync_mode: str = "fast",
+        gpu_backend: str = "auto",
     ) -> None:
-        self.device_id = device_id
-        self.seg_device_id = device_id if seg_device_id is None else seg_device_id
+        self.gpu_profile = (
+            detect_gpu_profile(preferred_backend=gpu_backend, device_id=device_id)
+            if detect_gpu_profile is not None
+            else None
+        )
+        self.device_id = device_id if self.gpu_profile is None else (device_id if device_id != 0 else self.gpu_profile.device_id)
+        if seg_device_id is None:
+            self.seg_device_id = (
+                self.gpu_profile.secondary_igpu_id
+                if (self.gpu_profile is not None and self.gpu_profile.secondary_igpu_id is not None)
+                else self.device_id
+            )
+        else:
+            self.seg_device_id = seg_device_id
         self.detect_interval = detect_interval
         self.backbone: BackboneType = backbone
-        self.use_chrono_gpu = use_chrono_gpu
+        self.use_chrono_gpu = use_chrono_gpu and (gpu_backend in ("auto", "chrono_rocm", "rocm", "hip", "amd"))
         self.seg_use_gpu = seg_use_gpu
         self.seg_model = seg_model.lower()
         self.gpu_faulted = False
 
         if self.use_chrono_gpu:
-            set_chrono_sync_mode(gpu_sync_mode, device_id=device_id)
+            set_chrono_sync_mode(gpu_sync_mode, device_id=self.device_id)
 
         if self.seg_model == "off":
             seg_path = None
@@ -236,27 +256,39 @@ class DirectMLPoseEngine:
         self._provs_pose = provs_pose
         self._chrono_vit = None
         self.rtm_sess = None
+        self._rtm_accel = None
         self.rtm_in = ""
+        self._pose_active_provider = ""
         if (
             self.use_chrono_gpu
             and ChronoViTPoseHIP is not None
             and self.backbone in ("vitpose-plus-base", "vitpose-plus-small", "vitpose-base", "vitpose-small")
-            and is_chrono_rocm_available(device_id)
+            and is_chrono_rocm_available(self.device_id)
         ):
             try:
-                self._chrono_vit = ChronoViTPoseHIP(rtm_path, device_id=device_id)
+                self._chrono_vit = ChronoViTPoseHIP(rtm_path, device_id=self.device_id)
+                self._pose_active_provider = f"ChronoROCm({self._chrono_vit.rt.arch})"
             except Exception as e:
-                print(f"[!] Chrono ROCm ViTPose init failed ({e}); falling back to DirectML.", flush=True)
+                print(f"[!] Chrono ROCm ViTPose init failed ({e}); falling back to auto-detected ORT provider.", flush=True)
                 self._chrono_vit = None
 
         if self._chrono_vit is None:
-            self.rtm_sess = ort.InferenceSession(str(rtm_path), sess_options=so, providers=provs_pose)
+            if create_optimized_ort_session is not None and self.gpu_profile is not None:
+                self.rtm_sess, self._pose_active_provider = create_optimized_ort_session(
+                    rtm_path,
+                    profile=self.gpu_profile,
+                    role="pose",
+                    device_id_override=self.device_id,
+                    cache_dir=MODELS_DIR / "trt_cache",
+                )
+                if AcceleratedORTSession is not None:
+                    self._rtm_accel = AcceleratedORTSession(self.rtm_sess, self._pose_active_provider)
+            else:
+                self.rtm_sess = ort.InferenceSession(str(rtm_path), sess_options=so, providers=provs_pose)
+                self._pose_active_provider = (self.rtm_sess.get_providers() or ["CPU"])[0]
             self.rtm_in = self.rtm_sess.get_inputs()[0].name
 
-        # Semantic segmentation backend:
-        # - "off": zero-YOLO depth-ROI bbox mode (~0% CPU!)
-        # - CPUExecutionProvider by default when Chrono HIP is active (0% dGPU contention with VR games!)
-        # - DirectML iGPU (device_id=1 Radeon 680M) when seg_use_gpu=True
+        # Semantic segmentation backend (auto-offloads onto secondary iGPU when available -> 0% dGPU contention!):
         self.det_sess = None
         self.det_in = ""
         self.det_in_h = 480
@@ -274,24 +306,40 @@ class DirectMLPoseEngine:
             tag_sz = "11n" if "11n" in seg_path.name.lower() else "11s"
             self.seg_backend_label = f"CPU-Seg({tag_sz})"
         else:
-            try:
-                self.det_sess = ort.InferenceSession(str(seg_path), sess_options=so, providers=provs_seg)
-            except Exception:
-                self.seg_device_id = device_id
-                self.det_sess = ort.InferenceSession(str(seg_path), sess_options=so, providers=provs_pose)
             tag_sz = "11n" if "11n" in seg_path.name.lower() else "11s"
-            self.seg_backend_label = f"DML{self.seg_device_id}-Seg({tag_sz})"
+            try:
+                if create_optimized_ort_session is not None and self.gpu_profile is not None:
+                    self.det_sess, seg_act = create_optimized_ort_session(
+                        seg_path,
+                        profile=self.gpu_profile,
+                        role="seg",
+                        device_id_override=(self.seg_device_id if self.seg_use_gpu else None),
+                        cache_dir=MODELS_DIR / "trt_cache",
+                    )
+                    short_seg = seg_act.replace("ExecutionProvider", "")
+                    if short_seg == "Dml":
+                        short_seg = f"DML{self.seg_device_id}"
+                    self.seg_backend_label = f"{short_seg}-Seg({tag_sz})"
+                else:
+                    self.det_sess = ort.InferenceSession(str(seg_path), sess_options=so, providers=provs_seg)
+                    self.seg_backend_label = f"DML{self.seg_device_id}-Seg({tag_sz})"
+            except Exception:
+                self.seg_device_id = self.device_id
+                self.det_sess = ort.InferenceSession(str(seg_path), sess_options=so, providers=["CPUExecutionProvider"])
+                self.seg_backend_label = f"CPU-Seg({tag_sz})"
         if self.det_sess is not None:
             self.det_in = self.det_sess.get_inputs()[0].name
             det_shape = self.det_sess.get_inputs()[0].shape
             self.det_in_h = int(det_shape[2]) if isinstance(det_shape[2], int) and det_shape[2] > 0 else 480
             self.det_in_w = int(det_shape[3]) if isinstance(det_shape[3], int) and det_shape[3] > 0 else 640
 
-        self.backend_label = (
-            f"RX6800S-ROCm({self._chrono_vit.rt.arch})+{self.seg_backend_label}"
-            if self._chrono_vit is not None
-            else f"RX6800S-DML+{self.seg_backend_label}"
-        )
+        if self._chrono_vit is not None:
+            self.backend_label = f"Chrono-ROCm({self._chrono_vit.rt.arch})+{self.seg_backend_label}"
+        elif self.gpu_profile is not None:
+            short_p = self._pose_active_provider.replace("ExecutionProvider", "")
+            self.backend_label = f"{short_p}({self.gpu_profile.arch_name})+{self.seg_backend_label}"
+        else:
+            self.backend_label = f"ORT+{self.seg_backend_label}"
         self.rtm_in_h = 384 if self.backbone.startswith("rtmw3d") else 256
         self.rtm_in_w = 288 if self.backbone.startswith("rtmw3d") else 192
 
@@ -329,11 +377,16 @@ class DirectMLPoseEngine:
         self._occ_mem_z = np.zeros((120, 160), dtype=np.float32)
         self._occ_mem_age = np.zeros((120, 160), dtype=np.int16)
 
+    def _run_rtm(self, inp: np.ndarray) -> list[np.ndarray]:
+        if self._rtm_accel is not None:
+            return self._rtm_accel.run_single(inp)
+        return self.rtm_sess.run(None, {self.rtm_in: inp})
+
     def _warmup(self) -> None:
         if self.det_sess is not None:
             self.det_sess.run(None, {self.det_in: np.zeros((1, 3, self.det_in_h, self.det_in_w), dtype=np.float32)})
         if self.rtm_sess is not None:
-            self.rtm_sess.run(None, {self.rtm_in: np.zeros((1, 3, self.rtm_in_h, self.rtm_in_w), dtype=np.float32)})
+            self._run_rtm(np.zeros((1, 3, self.rtm_in_h, self.rtm_in_w), dtype=np.float32))
 
     @staticmethod
     def _estimate_bbox_from_depth(depth_m: np.ndarray | None, dcol: int = 0) -> tuple[np.ndarray | None, float]:
@@ -984,7 +1037,7 @@ class DirectMLPoseEngine:
             inp = cv2.dnn.blobFromImage(crop_bgr, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
             inp = (inp - VIT_MEAN) * VIT_INV_STD
 
-            hm = self.rtm_sess.run(None, {self.rtm_in: inp})[0][0]  # (17, 64, 48)
+            hm = self._run_rtm(inp)[0][0]  # (17, 64, 48)
             n_k, hh, hw = hm.shape
             scale_px = float(math.hypot(float(M_inv[0, 0]), float(M_inv[1, 0])))
 
@@ -1151,7 +1204,7 @@ class DirectMLPoseEngine:
         inp = cv2.dnn.blobFromImage(crop_bgr, scalefactor=1.0, mean=(103.53, 116.28, 123.675), swapRB=True, crop=False)
         inp *= IMAGENET_INV_STD
 
-        kpts_out, scores_out = self.rtm_sess.run(None, {self.rtm_in: inp})
+        kpts_out, scores_out = self._run_rtm(inp)
         k = kpts_out[0]
         sc = np.clip(scores_out[0], 0.0, 1.0).astype(np.float32)
 
@@ -1172,7 +1225,7 @@ class DirectMLPoseEngine:
         inp = cv2.dnn.blobFromImage(crop_bgr, scalefactor=1.0, mean=(103.53, 116.28, 123.675), swapRB=True, crop=False)
         inp *= IMAGENET_INV_STD
 
-        sx_o, sy_o, sz_o = self.rtm_sess.run(None, {self.rtm_in: inp})
+        sx_o, sy_o, sz_o = self._run_rtm(inp)
         sx, sy, sz = sx_o[0], sy_o[0], sz_o[0]
         j_all = np.arange(133)
         ix, iy, iz = np.argmax(sx, axis=1), np.argmax(sy, axis=1), np.argmax(sz, axis=1)
@@ -1207,7 +1260,7 @@ class DirectMLPoseEngine:
         inp = cv2.dnn.blobFromImage(crop_bgr, scalefactor=1.0, mean=(103.53, 116.28, 123.675), swapRB=True, crop=False)
         inp *= IMAGENET_INV_STD
 
-        simcc_x, simcc_y = self.rtm_sess.run(None, {self.rtm_in: inp})
+        simcc_x, simcc_y = self._run_rtm(inp)
         sx, sy = simcc_x[0], simcc_y[0]
         j_idx = np.arange(17)
         idx_x, idx_y = np.argmax(sx, axis=1), np.argmax(sy, axis=1)

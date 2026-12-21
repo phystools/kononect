@@ -57,6 +57,10 @@ MULTI_COLORS = [(70, 255, 110), (255, 200, 60), (255, 100, 240), (80, 220, 255),
 from pose_estimator_dml import BackboneType, DirectMLPoseEngine, Pose2DResult
 from amethyst_bridge import AmethystSharedMemoryBridge, DEFAULT_SHM_NAME
 from verify_rgbd_alignment import project_depth_to_rgb_overlay
+try:
+    from gpu_autotune import detect_gpu_profile
+except Exception:
+    detect_gpu_profile = None  # type: ignore[assignment]
 
 CAPS = Path(__file__).resolve().parent / "captures"
 CAPS.mkdir(exist_ok=True)
@@ -322,16 +326,18 @@ class Kinect120HzSystem:
         device_id: int = 0,
         backbone: BackboneType = "vitpose-plus-base",
         async_seg: bool = True,
-        seg_device_id: int = 1,
+        seg_device_id: int | None = None,
         seg_use_gpu: bool = False,
         seg_model: str = "auto",
         gpu_sync_mode: str = "fast",
+        gpu_backend: str = "auto",
         smart_st_gate: bool = True,
         shm_name: str | None = DEFAULT_SHM_NAME,
         multi_skeleton: bool = False,
         max_people: int = 3,
         use_chrono_gpu: bool = True,
         hw_profile: str = "ultra",
+        dynamic_roi: bool = False,
         max_pose_hz: float = 0.0,
         min_gpu_gap_ms: float = 0.0,
         adaptive_hz: bool = False,
@@ -354,6 +360,12 @@ class Kinect120HzSystem:
         self.max_people = max_people
         self.use_chrono_gpu = use_chrono_gpu
         self.hw_profile = hw_profile
+        self.dynamic_roi = bool(dynamic_roi) and (not multi_skeleton) and (hw_profile in ("extreme", "worldrecord", "max", "ultra"))
+        self._dyn_roi_cur_h: int = 480
+        self._dyn_roi_cand_h: int = 480
+        self._dyn_roi_cand_since: float = 0.0
+        self._dyn_roi_last_switch: float = 0.0
+        self._dyn_roi_switches: int = 0
         self.max_pose_hz = float(max_pose_hz)
         self.min_pose_period_s = (1.0 / self.max_pose_hz) if self.max_pose_hz > 0.0 else 0.0
         self.min_gpu_gap_s = max(0.0, float(min_gpu_gap_ms) * 0.001)
@@ -366,19 +378,26 @@ class Kinect120HzSystem:
         self._occ_body_cnt: int = 0
 
         if hw_profile == "safe":
-            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=6, ir_div=7, rgb_div=15, hblank=90, vblank=8, rgb_frame_lines=676, depth_compressed=False, range_mode=range_mode)
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=6, ir_div=7, rgb_div=15, hblank=90, vblank=8, rgb_frame_lines=676, rgb_compressed=False, depth_compressed=False, range_mode=range_mode)
+        elif hw_profile == "worldrecord":
+            # Verified 129.21 Hz full-VGA: 600 MHz PLL (2.50x stock!) + bit-exact Bayer8Z (72.5 FPS) + Depth16Z (56.7 FPS)!
+            self.cap = KinectTurboCapture(pll_mhz=600, cpu_div=5, ir_div=7, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=500, rgb_compressed=True, depth_compressed=True, range_mode=range_mode)
+        elif hw_profile == "extreme":
+            # Verified 126.74 Hz full-VGA: 588 MHz PLL (2.45x stock, peak 84.6% IR valid!) + Bayer8Z (71.1 FPS) + Depth16Z (55.7 FPS)!
+            self.cap = KinectTurboCapture(pll_mhz=588, cpu_div=5, ir_div=7, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=500, rgb_compressed=True, depth_compressed=True, range_mode=range_mode)
         elif hw_profile == "max":
-            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=13, hblank=0, vblank=4, rgb_frame_lines=500, depth_compressed=True, range_mode=range_mode)
+            # Verified 121.40 Hz literal zero-loss full-VGA: 588 MHz PLL + Bayer8Z (66.3 FPS, lost=0) + Depth16Z (55.1 FPS, lost=0, 84.8% valid)!
+            self.cap = KinectTurboCapture(pll_mhz=588, cpu_div=5, ir_div=7, rgb_div=15, hblank=0, vblank=4, rgb_frame_lines=500, rgb_compressed=True, depth_compressed=True, range_mode=range_mode)
         elif hw_profile == "roi120":
-            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=500, depth_compressed=True, depth_height=200, range_mode=range_mode)
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=500, rgb_compressed=True, depth_compressed=True, depth_height=200, range_mode=range_mode)
         elif hw_profile == "turbo260":
             # Verified 285.23 Hz full-640px-wide: 640x180 RGB (~137 FPS) + 640x160 lossless Depth (~148 FPS)!
-            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=196, rgb_width=640, rgb_height=180, depth_compressed=True, depth_height=160, range_mode=range_mode)
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=196, rgb_width=640, rgb_height=180, rgb_compressed=False, depth_compressed=True, depth_height=160, range_mode=range_mode)
         elif hw_profile == "turbo300":
             # Verified 325.48 Hz combined: 320x180 RGB (~169 FPS @ rdiv=13) + 640x160 lossless Depth (~156 FPS)!
-            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=13, hblank=0, vblank=4, rgb_frame_lines=196, rgb_width=320, rgb_height=180, depth_compressed=True, depth_height=160, range_mode=range_mode)
-        else:  # "ultra" (default): zero-loss ~61-62 FPS RGB + ~57.2 FPS lossless 11-bit Depth (hb=0) = ~118-119 Hz full-VGA!
-            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=500, depth_compressed=True, range_mode=range_mode)
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=13, hblank=0, vblank=4, rgb_frame_lines=196, rgb_width=320, rgb_height=180, rgb_compressed=False, depth_compressed=True, depth_height=160, range_mode=range_mode)
+        else:  # "ultra": conservative 504 MHz zero-loss Bayer8Z (60.9 FPS) + Depth16Z (56.0 FPS) = 116.9 Hz full-VGA!
+            self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=500, rgb_compressed=True, depth_compressed=True, range_mode=range_mode)
         self.pose_engine = DirectMLPoseEngine(
             device_id=device_id,
             detect_interval=6,
@@ -388,6 +407,7 @@ class Kinect120HzSystem:
             seg_use_gpu=seg_use_gpu,
             seg_model=seg_model,
             gpu_sync_mode=gpu_sync_mode,
+            gpu_backend=gpu_backend,
         )
         self.tracker = OcclusionAwareTracker3D(
             auto_near_mode=auto_near,
@@ -578,6 +598,49 @@ class Kinect120HzSystem:
                             self._motion_wake_until = time.perf_counter() + 0.30
                         if self.auto_near and self.tracker.current_range != self.cap.range_mode:
                             self.cap.set_range_mode(self.tracker.current_range)
+                        # Hysteretic Zero-Blind-Spot Dynamic Hardware Depth ROI (~17 ms hot-switch!):
+                        # Full 640x480 RGB8Z sees the entire room on every frame; Depth ROI tightens to
+                        # {360, 280, 200} rows (~70..118 FPS depth -> 140..190 Hz combined!) when the tracked
+                        # person's vertical extent stays stably above the tier boundary for >0.75s, and snaps
+                        # IMMEDIATELY back to 480 rows in ~17ms if any joint/bbox approaches within 36px!
+                        if self.dynamic_roi:
+                            now_roi = time.perf_counter()
+                            want_h = 480
+                            if self.tracker.active and pose.bbox_xyxy is not None:
+                                y_bot = float(pose.bbox_xyxy[3])
+                                vis_ys = pose.kpts_xy[pose.kpts_conf >= 0.25, 1]
+                                if vis_ys.size > 0:
+                                    y_bot = max(y_bot, float(vis_ys.max()) + 16.0)
+                                # Convert RGB y_bot -> conservative Depth y_bot (+44 px safety margin)
+                                y_need = y_bot + 44.0
+                                if y_need <= 200.0:
+                                    want_h = 200
+                                elif y_need <= 280.0:
+                                    want_h = 280
+                                elif y_need <= 360.0:
+                                    want_h = 360
+                                else:
+                                    want_h = 480
+                            cur_h = self._dyn_roi_cur_h
+                            if want_h > cur_h:
+                                # Expand IMMEDIATELY (zero blind spot!)
+                                self._dyn_roi_cur_h = want_h
+                                self._dyn_roi_cand_h = want_h
+                                self._dyn_roi_last_switch = now_roi
+                                self._dyn_roi_switches += 1
+                                self.cap.set_depth_roi_height(want_h)
+                            elif want_h < cur_h:
+                                # Tighten only after 0.75s stable hysteresis + 1.0s cooldown (zero thrashing!)
+                                if want_h != self._dyn_roi_cand_h:
+                                    self._dyn_roi_cand_h = want_h
+                                    self._dyn_roi_cand_since = now_roi
+                                elif (now_roi - self._dyn_roi_cand_since) >= 0.75 and (now_roi - self._dyn_roi_last_switch) >= 1.0:
+                                    self._dyn_roi_cur_h = want_h
+                                    self._dyn_roi_last_switch = now_roi
+                                    self._dyn_roi_switches += 1
+                                    self.cap.set_depth_roi_height(want_h)
+                            else:
+                                self._dyn_roi_cand_h = cur_h
             except Exception as e:
                 print(f"[!] Pose worker GPU error ({e}); backing off 250ms to protect WDDM driver!", flush=True)
                 last_gpu_end = time.perf_counter()
@@ -920,7 +983,9 @@ def run_headless(sys_obj: Kinect120HzSystem) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--amethyst", action="store_true", help="Ultra-low-overhead Amethyst VR preset (headless + adaptive motion-wake pose + iGPU YOLO-Seg + 120Hz lock-free SHM + zero JSON)")
-    ap.add_argument("--quality", choices=("balanced", "mocap", "eco"), default=None, help="Compute/accuracy preset: balanced (vitpose-plus-small 3.4ms + y11n-seg + adaptive-hz, ~10-16%% dGPU), mocap (vitpose-plus-base 7.9ms + y11s-seg + adaptive-hz), eco (vitpose-plus-small @ <=40Hz + adaptive-hz, ~6-10%% dGPU)")
+    ap.add_argument("--quality", choices=("auto", "balanced", "mocap", "eco"), default=None, help="Compute/accuracy preset: auto (GPU-profile tuned), balanced (vitpose-plus-small 3.4ms + y11n-seg + adaptive-hz), mocap (vitpose-plus-base + y11s-seg), eco (<=40Hz cap)")
+    ap.add_argument("--gpu", choices=("auto", "chrono_rocm", "tensorrt", "cuda", "rocm", "directml", "openvino", "coreml", "cpu"), default="auto", help="GPU acceleration backend (default: auto-detect NVIDIA TensorRT/CUDA, AMD Chrono-ROCm/DML, Intel OpenVINO/DML, Apple CoreML, or CPU)")
+    ap.add_argument("--dynamic-roi", action="store_true", help="Enable live 17ms auto-tracking hardware Depth ROI (480->360->280->200 rows -> up to ~190 Hz combined with full 640x480 RGB8Z!)")
     ap.add_argument("--adaptive-hz", action="store_true", default=None, help="Enable motion-wake adaptive pose cadence (full 65Hz on motion/occlusion, 30Hz quiet idle -> ~50%% less dGPU)")
     ap.add_argument("--no-adaptive-hz", action="store_true", help="Disable adaptive motion-wake cadence (always run full camera pose rate)")
     ap.add_argument("--headless", action="store_true", help="Run without OpenCV GUI window for minimal CPU/GPU overhead")
@@ -933,14 +998,14 @@ def main() -> int:
     ap.add_argument("--backbone", choices=("vitpose-plus-base", "vitpose-plus-small", "vitpose-plus-large", "vitpose-base", "vitpose-small", "rtmw3d-l", "rtmw3d-x", "rtmpose-m"), default=None, help="SOTA pose backbone (default: vitpose-plus-small in --amethyst, vitpose-plus-base otherwise)")
     ap.add_argument("--no-async-seg", action="store_true", help="Disable asynchronous YOLO-Seg offloading")
     ap.add_argument("--no-chrono-gpu", action="store_true", help="Disable Chrono native RDNA2 ROCm/HIP Graph engine (use DirectML fallback)")
-    ap.add_argument("--hw-profile", choices=("ultra", "max", "roi120", "turbo260", "turbo300", "safe"), default=None, help="Kinect hardware profile: max (65+56 FPS = 121 Hz full-VGA, default in --amethyst), ultra (61+56 FPS), roi120 (61 FPS RGB + 120 FPS 640x200 depth), turbo260, turbo300, safe")
+    ap.add_argument("--hw-profile", choices=("ultra", "max", "extreme", "worldrecord", "roi120", "turbo260", "turbo300", "safe"), default=None, help="Kinect hardware profile: max (588MHz 66+55=121.4Hz zero-loss Bayer8Z+Depth16Z, default in --amethyst), extreme (588MHz 71.1+55.7=126.8Hz), worldrecord (600MHz 72.5+56.7=129.2Hz), ultra (504MHz 116.9Hz), roi120, turbo260, turbo300, safe")
     ap.add_argument("--max-pose-hz", type=float, default=0.0, help="Optional GPU pose cadence cap in Hz (default 0.0 = uncapped full camera rate; set e.g. 45 to cap VR dGPU budget)")
     ap.add_argument("--min-gpu-gap-ms", type=float, default=0.0, help="Optional inter-launch GPU yield gap in ms (default 0.0)")
     ap.add_argument("--gpu-sync", choices=("fast", "yield"), default=None, help="HIP stream sync mode: yield=low-CPU hipEventQuery sleep (default in --amethyst), fast=hipStreamSynchronize")
     ap.add_argument("--seg-model", choices=("auto", "n", "s", "off"), default=None, help="YOLO segmentation model: n (yolo11n-seg 11.7MB), s (yolo11s-seg 40.6MB), off (zero-YOLO depth ROI)")
     ap.add_argument("--seg-use-gpu", action="store_true", default=None, help="Run YOLO-Seg on DirectML GPU (Radeon 680M iGPU --seg-device-id 1 -> 0%% dGPU & <0.5%% CPU!)")
     ap.add_argument("--seg-cpu", action="store_true", help="Force YOLO-Seg on CPU even in --amethyst mode")
-    ap.add_argument("--seg-device-id", type=int, default=1, help="DirectML GPU index for YOLO-Seg (1=Radeon 680M iGPU)")
+    ap.add_argument("--seg-device-id", type=int, default=-1, help="DirectML GPU index for YOLO-Seg (-1=auto-detect secondary iGPU)")
     ap.add_argument("--no-smart-st-gate", action="store_true", help="Run ST-OccNet v5 on every frame instead of smart occlusion/glitch gating")
     ap.add_argument("--multi-skeleton", action="store_true", help="[EXPERIMENTAL] Enable multi-person 3D skeleton tracking")
     ap.add_argument("--max-people", type=int, default=3, help="Max simultaneous people in --multi-skeleton mode")
@@ -952,7 +1017,13 @@ def main() -> int:
     #   balanced (default in --amethyst): vitpose-plus-small (3.4ms HIP Graph) + yolo11n-seg on idle iGPU + adaptive motion-wake!
     #   mocap   (default interactive):    vitpose-plus-base  (7.9ms HIP Graph) + yolo11s-seg + adaptive motion-wake!
     #   eco     (minimum VR overhead):    vitpose-plus-small + yolo11n-seg + 40 Hz cap + adaptive motion-wake (~6-10% dGPU)!
-    quality = args.quality if args.quality is not None else ("balanced" if args.amethyst else "mocap")
+    gpu_prof = detect_gpu_profile(preferred_backend=args.gpu, device_id=args.device_id) if detect_gpu_profile is not None else None
+    if gpu_prof is not None:
+        print(f"[Kononect GPU] {gpu_prof.summary()}", flush=True)
+    if args.quality is None or args.quality == "auto":
+        quality = (gpu_prof.recommended_quality if (gpu_prof is not None and not args.amethyst) else ("balanced" if args.amethyst else "mocap"))
+    else:
+        quality = args.quality
     headless = args.headless or args.amethyst
     if args.backbone is not None:
         backbone = args.backbone
@@ -966,7 +1037,7 @@ def main() -> int:
         seg_model = "n" if args.amethyst else "auto"
     else:
         seg_model = "s" if args.amethyst else "auto"
-    hw_profile = args.hw_profile if args.hw_profile is not None else ("max" if args.amethyst else "ultra")
+    hw_profile = args.hw_profile if args.hw_profile is not None else ("extreme" if args.amethyst else "max")
     max_pose_hz = args.max_pose_hz if args.max_pose_hz > 0.0 else (40.0 if quality == "eco" else 0.0)
     if args.no_adaptive_hz:
         adaptive_hz = False
@@ -979,8 +1050,9 @@ def main() -> int:
     elif args.seg_use_gpu is not None:
         seg_use_gpu = bool(args.seg_use_gpu)
     else:
-        seg_use_gpu = bool(args.amethyst)
-    gpu_sync = args.gpu_sync if args.gpu_sync is not None else ("yield" if args.amethyst else "fast")
+        seg_use_gpu = bool(args.amethyst and (gpu_prof is None or gpu_prof.secondary_igpu_id is not None or gpu_prof.backend in ("tensorrt", "cuda", "coreml")))
+    seg_dev_id: int | None = None if args.seg_device_id < 0 else args.seg_device_id
+    gpu_sync = args.gpu_sync if args.gpu_sync is not None else ("yield" if args.amethyst else (gpu_prof.recommended_sync_mode if gpu_prof is not None else "fast"))
     udp_port = args.udp_port if args.udp_port >= 0 else (0 if args.amethyst else 9000)
 
     sys_obj = Kinect120HzSystem(
@@ -991,16 +1063,18 @@ def main() -> int:
         device_id=args.device_id,
         backbone=backbone,
         async_seg=not args.no_async_seg,
-        seg_device_id=args.seg_device_id,
+        seg_device_id=seg_dev_id,
         seg_use_gpu=seg_use_gpu,
         seg_model=seg_model,
         gpu_sync_mode=gpu_sync,
+        gpu_backend=args.gpu,
         smart_st_gate=not args.no_smart_st_gate,
         shm_name=(args.shm_name if args.shm_name else None),
         multi_skeleton=args.multi_skeleton,
         max_people=args.max_people,
-        use_chrono_gpu=not args.no_chrono_gpu,
+        use_chrono_gpu=(not args.no_chrono_gpu) and (args.gpu in ("auto", "chrono_rocm", "rocm", "hip", "amd")),
         hw_profile=hw_profile,
+        dynamic_roi=args.dynamic_roi,
         max_pose_hz=max_pose_hz,
         min_gpu_gap_ms=args.min_gpu_gap_ms,
         adaptive_hz=adaptive_hz,

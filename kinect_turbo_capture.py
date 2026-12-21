@@ -231,6 +231,77 @@ decode_depth16z_lut = (
 )
 
 
+def _decode_bayer8z_impl(buf: np.ndarray, out_flat: np.ndarray, max_px: int) -> int:
+    """Bit-exact PS1080 Hardware Lossless Image8Z / Bayer8Z (0x000C=1) nibble decoder (~1.2 ms for 640x480!).
+
+    PS1080's hardware 8Z compressor uses a 3-channel UYVY-stride predictor (0->ch0, 1->ch1, 2->ch2, 3->ch1):
+      - 0x0..0xC      : 4-bit signed delta (c - 6 in [-6..+6], mod 256)
+      - 0xD           : EOF pad nibble (ignored)
+      - 0xE + n       : RLE repeat (n + 1 pixels)
+      - 0xF + n1 + n2 : raw 8-bit pixel value ((n1 << 4) | n2)
+    """
+    n_nibs = np.int32(buf.shape[0] * 2)
+    i = np.int32(0)
+    oi = np.int32(0)
+    last0 = np.int32(0)
+    last1 = np.int32(0)
+    last2 = np.int32(0)
+    lim = np.int32(max_px)
+    while i < n_nibs and oi < lim:
+        b = np.int32(buf[i >> 1])
+        c = (b >> 4) if ((i & 1) == 0) else (b & 0x0F)
+        i += 1
+        m4 = oi & 3
+        if c <= 0xC:
+            d = c - np.int32(6)
+            if m4 == 0:
+                last0 = (last0 + d) & np.int32(0xFF)
+                out_flat[oi] = last0
+            elif m4 == 2:
+                last2 = (last2 + d) & np.int32(0xFF)
+                out_flat[oi] = last2
+            else:
+                last1 = (last1 + d) & np.int32(0xFF)
+                out_flat[oi] = last1
+            oi += 1
+        elif c == 0xE:
+            if i >= n_nibs:
+                break
+            b1 = np.int32(buf[i >> 1])
+            cnt = ((b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)) + np.int32(1)
+            i += 1
+            rem = lim - oi
+            if cnt > rem:
+                cnt = rem
+            for _ in range(cnt):
+                mm = oi & 3
+                out_flat[oi] = last0 if mm == 0 else (last2 if mm == 2 else last1)
+                oi += 1
+        elif c == 0xF:
+            if i + 2 > n_nibs:
+                break
+            b1 = np.int32(buf[i >> 1])
+            n1 = (b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)
+            b2 = np.int32(buf[(i + 1) >> 1])
+            n2 = (b2 >> 4) if (((i + 1) & 1) == 0) else (b2 & 0x0F)
+            i += 2
+            v = (n1 << 4) | n2
+            if m4 == 0:
+                last0 = v
+            elif m4 == 2:
+                last2 = v
+            else:
+                last1 = v
+            out_flat[oi] = v
+            oi += 1
+    return int(oi)
+
+
+decode_bayer8z = (
+    njit(nogil=True, cache=True)(_decode_bayer8z_impl) if njit is not None else _decode_bayer8z_impl
+)
+
+
 def write_mt9m114(b: KinectIsoBench, reg16: int, val16: int) -> int:
     """Direct 16-bit I2C write to Aptina MT9M114 RGB CMOS sensor (bus=1, slave=0x48, ID=0x2481)."""
     err, _ = b.send_cmd(
@@ -286,6 +357,8 @@ class FramePacket:
     depth_fps: float
     rgb_lost: int
     depth_lost: int
+    depth_roi_h: int = 480           # active top-anchored hardware Depth ROI height (200..480)
+    rgb_compressed: bool = False     # True when PS1080 Bayer8Z (0x000C=1) lossless compression is active
 
 
 class KinectTurboCapture:
@@ -302,6 +375,7 @@ class KinectTurboCapture:
         rgb_frame_lines: int = 500,
         rgb_width: int = 640,
         rgb_height: int = 480,
+        rgb_compressed: bool = False,
         depth_compressed: bool = True,
         depth_height: int = 480,
         range_mode: RangeMode = "near",
@@ -317,8 +391,10 @@ class KinectTurboCapture:
         self.rgb_frame_lines = rgb_frame_lines
         self.rgb_width = 320 if int(rgb_width) <= 320 else 640
         self.rgb_height = max(160, min(480, int(rgb_height)))
+        self.rgb_compressed = bool(rgb_compressed) and (njit is not None) and (self.rgb_width == 640 and self.rgb_height == 480)
         self.depth_compressed = depth_compressed and (njit is not None)
         self.depth_height = max(140, min(480, int(depth_height)))
+        self._init_depth_height = self.depth_height
         self.range_mode: RangeMode = range_mode
         self.flip_depth_x = flip_depth_x
         self.bayer_code = bayer_code
@@ -332,6 +408,9 @@ class KinectTurboCapture:
             _r_out = np.empty((480, 640), dtype=np.uint16)
             _m_out = np.empty((480, 640), dtype=np.float32)
             decode_depth16z_lut(_d_in, self._luts[range_mode], flip_depth_x, _r_out, _m_out)
+        self._bayer8z_scratch = np.empty(307200, dtype=np.uint8)
+        if self.rgb_compressed:
+            decode_bayer8z(np.array([0xF5, 0x0F, 0x73], dtype=np.uint8), self._bayer8z_scratch, 307200)
 
         self._b: KinectIsoBench | None = None
         self._orig_pll = 0x00040013
@@ -359,6 +438,7 @@ class KinectTurboCapture:
         self._rgb_lost: int = 0
         self._depth_lost: int = 0
         self._pending_mode: RangeMode | None = None
+        self._pending_depth_h: int | None = None
 
         # Pre-allocated 4-slot ping-pong rings -> eliminates ~130 MB/s per-frame NumPy heap allocation & GC churn!
         self._ring_n = 4
@@ -394,6 +474,36 @@ class KinectTurboCapture:
         if mode != self.range_mode:
             self._pending_mode = mode
 
+    def _apply_depth_roi_hw(self, dep_h: int) -> None:
+        """Hot-switch top-anchored MT9M001 + PRIME_PROCESSOR vertical ROI live (~17 ms, zero USB reopen!)."""
+        assert self._b is not None
+        dh = max(200, min(480, int(dep_h)))
+        ir_h = dh * 2 + 16
+        cfg = RANGE_PRESETS[self.range_mode]
+        exp_val = int(cfg["exp"])
+        gain_val = int(cfg["gain"])
+        if dh < 480:
+            exp_val = min(exp_val, max(ir_h - 8, 32))
+            gain_val = max(gain_val, 0x0064)
+        with self._cmd_lock:
+            write_mt9m001(self._b, 0x03, ir_h - 1)
+            write_mt9m001(self._b, 0x09, exp_val)
+            write_mt9m001(self._b, 0x35, gain_val)
+            write_ahb(self._b, 0x2A003804, (0x05FF << 16) | (ir_h + 11))
+            write_ahb(self._b, 0x2A003830, (dh << 16) | dh)
+            write_ahb(self._b, 0x2A0038B4, (dh - 1) << 16)
+            write_ahb(self._b, 0x2A0038B8, ((dh - 1) << 16) | 0x027F)
+            write_ahb(self._b, 0x2A0038C4, (ir_h + 11) << 16)
+            write_ahb(self._b, 0x2A0038E8, ((6 * dh) << 16) | 0x0032)
+            write_ahb(self._b, 0x2A003C20, ((8 * dh) << 16) | 0x0303)
+        self.depth_height = dh
+
+    def set_depth_roi_height(self, dep_h: int) -> None:
+        """Queue a live ~17 ms hardware Depth ROI height switch (200..480 rows, top-anchored) without stopping USB."""
+        dh = max(200, min(480, int(dep_h)))
+        if dh != self.depth_height and self.depth_compressed:
+            self._pending_depth_h = dh
+
     def start(self) -> None:
         self._b = KinectIsoBench()
         b = self._b
@@ -421,11 +531,17 @@ class KinectTurboCapture:
         b.write_reg(0x0013, 0x0001)  # 640x480 VGA
         b.write_reg(0x0014, 0x001E)  # 30 Hz nominal
         b.write_reg(0x0006, 0x0002)  # Depth ON
-        b.write_reg(0x000C, 0x0000)  # Bayer 8-bit
+        b.write_reg(0x000C, 0x0000)  # Bayer 8-bit wake FIRST (required after soft reset so MT9M114 phase locks!)
         b.write_reg(0x000D, 0x0001)  # 640x480 VGA
         b.write_reg(0x000E, 0x001E)  # 30 Hz nominal
         b.write_reg(0x0005, 0x0001)  # RGB ON
-        time.sleep(0.12)
+        time.sleep(0.14)
+        if self.rgb_compressed:
+            # Switch cleanly to PS1080 Hardware Lossless Bayer8Z (0x000C=1, -24% USB bandwidth -> 66-72.5 FPS full-VGA!)
+            b.write_reg(0x0005, 0x0000)
+            b.write_reg(0x000C, 0x0001)
+            b.write_reg(0x0005, 0x0001)
+            time.sleep(0.08)
 
         # CRITICAL MT9M114 SILICON FIX (Prevents AE CIT > FLL Rolling-Shutter Permanent Blackout Latch!):
         # Always commit cam_sensor_cfg_fll (0xC812) + matched Q8.8 min/max FPS (0xC88C/0xC88E) + 4x analog gain (0xC886)
@@ -644,12 +760,19 @@ class KinectTurboCapture:
         tv = Timeval(0, 10000)
         while not self._stop_evt.is_set():
             b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
-            # Apply queued Near Mode hot-switch safely on the libusb thread
+            # Apply queued Near Mode & Dynamic Depth ROI hot-switches safely on the libusb thread
             pm = self._pending_mode
             if pm is not None:
                 self._pending_mode = None
                 try:
                     self._apply_range_mode_hw(pm)
+                except Exception:
+                    pass
+            pdh = self._pending_depth_h
+            if pdh is not None:
+                self._pending_depth_h = None
+                try:
+                    self._apply_depth_roi_hw(pdh)
                 except Exception:
                     pass
 
@@ -677,8 +800,15 @@ class KinectTurboCapture:
                 buf, ts, fps, lost = rgb_job
                 rw, rh = self.rgb_width, self.rgb_height
                 if rw == 640 and rh == 480:
-                    if len(buf) >= 307200:
+                    bayer = None
+                    if self.rgb_compressed:
+                        if len(buf) >= 60000:
+                            npx_r = decode_bayer8z(np.frombuffer(buf, dtype=np.uint8), self._bayer8z_scratch, 307200)
+                            if npx_r == 307200:
+                                bayer = self._bayer8z_scratch.reshape(480, 640)
+                    elif len(buf) >= 307200:
                         bayer = np.frombuffer(buf, dtype=np.uint8, count=307200).reshape(480, 640)
+                    if bayer is not None:
                         ri = self._rgb_ring_idx
                         self._rgb_ring_idx = (ri + 1) % self._ring_n
                         bgr = self._rgb_ring[ri]
@@ -711,17 +841,21 @@ class KinectTurboCapture:
                 raw11 = None
                 z_m = None
                 if self.depth_compressed:
-                    min_b = 16000 if self.depth_height >= 480 else 1000
+                    dh_now = self.depth_height
+                    min_b = 16000 if dh_now >= 480 else 1000
                     if len(buf) >= min_b:
                         di = self._dep_ring_idx
                         raw11 = self._dep_raw_ring[di]
                         z_m = self._dep_m_ring[di]
                         n_px = decode_depth16z_lut(np.frombuffer(buf, dtype=np.uint8), lut, self.flip_depth_x, raw11, z_m)
-                        min_px = 307200 if self.depth_height >= 480 else (self.depth_height * 640 // 2)
+                        min_px = 307200 if dh_now >= 480 else (dh_now * 640 // 2)
                         if n_px < min_px:
                             raw11 = None
                             z_m = None
                         else:
+                            if dh_now < 480:
+                                raw11[dh_now:, :] = 0
+                                z_m[dh_now:, :] = 0.0
                             self._dep_ring_idx = (di + 1) % self._ring_n
                 else:
                     if len(buf) >= 422400:
@@ -755,6 +889,8 @@ class KinectTurboCapture:
                 depth_fps=self._depth_fps,
                 rgb_lost=self._rgb_lost,
                 depth_lost=self._depth_lost,
+                depth_roi_h=self.depth_height,
+                rgb_compressed=self.rgb_compressed,
             )
 
     def stop(self) -> None:
@@ -770,8 +906,14 @@ class KinectTurboCapture:
         if self._b is not None:
             b = self._b
             try:
+                if self.depth_height < 480:
+                    try:
+                        self._apply_depth_roi_hw(480)
+                    except Exception:
+                        pass
                 b.write_reg(0x0005, 0x0000)
                 b.write_reg(0x0006, 0x0000)
+                b.write_reg(0x000C, 0x0000)
                 write_ahb(b, 0x2A001404, 15)
                 write_ahb(b, 0x2A001408, 8)
                 write_ahb(b, 0x2A001400, 6)

@@ -37,6 +37,11 @@ from kinect_turbo_capture import (
 )
 from pose_estimator_dml import Pose2DResult
 try:
+    from gpu_autotune import create_optimized_ort_session, detect_gpu_profile
+except Exception:
+    create_optimized_ort_session = None  # type: ignore[assignment]
+    detect_gpu_profile = None  # type: ignore[assignment]
+try:
     from kinect_chrono_gpu import ChronoSTOccNetV5HIP, is_chrono_rocm_available
 except Exception:
     ChronoSTOccNetV5HIP = None  # type: ignore[assignment,misc]
@@ -93,7 +98,22 @@ def _get_st_occnet_session(device_id: int = 0, use_chrono_gpu: bool = True) -> t
             return eng, "__chrono_hip__", 48, 4
         except Exception as e:
             print(f"[!] Chrono ROCm ST-OccNet ({p.name}) init failed ({e}); falling back to CPU.", flush=True)
-    # Fallback: prefer CPU when use_chrono_gpu=True so DirectML never collides with ROCm/HIP on amdkmdag.sys!
+    # Auto-detected modern GPU ORT session (TensorRT / CUDA Graph / ROCm / OpenVINO / CoreML / DirectML / CPU).
+    # Note: on Windows AMD with Chrono-HIP active, keep fallback on CPU so DirectML never collides with HIP on amdkmdag.sys.
+    if create_optimized_ort_session is not None and detect_gpu_profile is not None:
+        try:
+            prof = detect_gpu_profile(device_id=device_id)
+            role = "cpu" if (use_chrono_gpu and prof.backend == "chrono_rocm") else "pose"
+            sess, _ = create_optimized_ort_session(p, profile=prof, role=role, device_id_override=device_id, cache_dir=MODELS_DIR / "trt_cache")
+            inp = sess.get_inputs()[0]
+            in_name = inp.name
+            seq_len = int(inp.shape[1]) if isinstance(inp.shape[1], int) and inp.shape[1] > 0 else 24
+            n_outs = len(sess.get_outputs())
+            sess.run(None, {in_name: np.zeros((1, seq_len, 20, 12), dtype=np.float32)})
+            _ST_OCCNET_CACHE[key] = (sess, in_name, seq_len, n_outs)
+            return sess, in_name, seq_len, n_outs
+        except Exception:
+            pass
     fallback_chain = (
         [(["CPUExecutionProvider"], 2)]
         if use_chrono_gpu

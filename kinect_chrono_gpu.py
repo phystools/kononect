@@ -15,8 +15,12 @@ on AMD Radeon RX 6800S (gfx1032, 32 MB Infinity Cache, Wave32, 19.3 TFLOP/s v_do
 from __future__ import annotations
 
 import ctypes
+import glob
 import hashlib
 import math
+import os
+import site
+import sys
 import threading
 import time
 from pathlib import Path
@@ -27,15 +31,36 @@ import numpy as np
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 HSACO_CACHE_DIR = MODELS_DIR / "chrono_hsaco_cache"
 
-_HIPRTC_CANDS = [
-    r"C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\site-packages\_rocm_sdk_core\bin\hiprtc0702.dll",
-    r"C:\Windows\System32\hiprtc0604.dll",
-    r"C:\Windows\System32\hiprtc.dll",
-]
-_AMDHIP_CANDS = [
-    r"C:\Windows\System32\amdhip64_6.dll",
-    "amdhip64_6.dll",
-]
+
+def _discover_hiprtc_candidates() -> list[str]:
+    """Dynamically locate `hiprtc` across Windows/Linux ROCm SDKs & Python site-packages (zero hardcoded paths)."""
+    cands: list[str] = []
+    if sys.platform == "win32":
+        for root in [os.environ.get("ROCM_PATH", ""), os.environ.get("HIP_PATH", "")]:
+            if root:
+                cands.extend(sorted(glob.glob(str(Path(root) / "bin" / "hiprtc*.dll")), reverse=True))
+        sp_dirs = list(site.getsitepackages()) + [
+            site.getusersitepackages(),
+            str(Path(sys.base_prefix) / "Lib" / "site-packages"),
+            str(Path(sys.base_exec_prefix) / "Lib" / "site-packages"),
+        ]
+        for sp in sp_dirs:
+            if sp:
+                cands.extend(sorted(glob.glob(str(Path(sp) / "_rocm_sdk_core" / "bin" / "hiprtc*.dll")), reverse=True))
+        cands.extend(sorted(glob.glob(r"C:\Program Files\AMD\ROCm\*\bin\hiprtc*.dll"), reverse=True))
+        cands.extend([r"C:\Windows\System32\hiprtc0604.dll", r"C:\Windows\System32\hiprtc.dll", "hiprtc.dll"])
+    else:
+        for root in [os.environ.get("ROCM_PATH", "/opt/rocm"), os.environ.get("HIP_PATH", "")]:
+            if root:
+                cands.extend(sorted(glob.glob(str(Path(root) / "lib" / "libhiprtc.so*"))))
+        cands.extend(["libhiprtc.so.6", "libhiprtc.so"])
+    return cands
+
+
+def _discover_amdhip_candidates() -> list[str]:
+    if sys.platform == "win32":
+        return [r"C:\Windows\System32\amdhip64_6.dll", "amdhip64_6.dll", "amdhip64.dll"]
+    return ["libamdhip64.so.6", "libamdhip64.so", "/opt/rocm/lib/libamdhip64.so"]
 
 
 # ============================================================================
@@ -1296,14 +1321,14 @@ class _HipRuntime:
         self.faulted = False
         self.sync_mode = "fast"  # "fast" = direct hipStreamSynchronize (0ms timer overhead); "yield" = hipEventQuery watchdog
         self.hip = None
-        for c in _AMDHIP_CANDS:
+        for c in _discover_amdhip_candidates():
             try:
-                self.hip = ctypes.WinDLL(c)
+                self.hip = ctypes.WinDLL(c) if sys.platform == "win32" else ctypes.CDLL(c)
                 break
             except OSError:
                 continue
         if self.hip is None:
-            raise RuntimeError("amdhip64_6.dll not found")
+            raise RuntimeError("amdhip64 runtime library not found")
 
         h = self.hip
         h.hipInit.argtypes = [ctypes.c_uint]
@@ -1413,10 +1438,10 @@ class _HipRuntime:
             raw = cache_path.read_bytes()
         else:
             rtc = None
-            for c in _HIPRTC_CANDS:
-                if Path(c).exists():
+            for c in _discover_hiprtc_candidates():
+                if Path(c).exists() or not os.path.isabs(c):
                     try:
-                        rtc = ctypes.WinDLL(c)
+                        rtc = ctypes.WinDLL(c) if sys.platform == "win32" else ctypes.CDLL(c)
                         break
                     except OSError:
                         continue

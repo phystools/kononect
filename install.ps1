@@ -13,7 +13,7 @@ $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 $PluginZipUrl = "https://github.com/phystools/kononectplugin/releases/download/v1.0.0/plugin_Kinect1473Turbo-v1.0.0-win-x64.zip"
 
 Write-Host "========================================================================" -ForegroundColor Cyan
-Write-Host "  KONONECT — One-Click Installer (121 Hz Modded Kinect -> 120 Hz FBT)" -ForegroundColor Cyan
+Write-Host "  KONONECT v2.0 — One-Click Installer (129 Hz Kinect SDK + Auto Multi-GPU)" -ForegroundColor Cyan
 Write-Host "  https://github.com/phystools/kononect" -ForegroundColor DarkCyan
 Write-Host "========================================================================" -ForegroundColor Cyan
 
@@ -59,6 +59,8 @@ if (-not (Test-Path $VenvPy)) {
 & $VenvPy -m pip install --upgrade pip --quiet
 & $VenvPy -m pip install -r (Join-Path $Root "requirements.txt")
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+& $VenvPy -m pip install -e $Root --no-deps --quiet
+& $VenvPy -c "import kononect; print('  [GPU Auto-Detect]', kononect.detect_gpu_profile().summary())"
 
 # 3. Download verified FP16 ONNX tracking models from GitHub Releases
 if (-not $SkipModels) {
@@ -97,7 +99,7 @@ if (-not $SkipFirmware) {
         }
     } elseif ($fwCode -eq 0) {
         Write-Host ""
-        $doFlash = Read-Host "[?] If your Kinect 1473 is still on stock ISO firmware, upgrade Bank B to 121 Hz bulk_3072_v3 now (with automatic 1 MiB backup)? [y/N]"
+        $doFlash = Read-Host "[?] If your Kinect 1473 is still on stock ISO firmware, upgrade Bank B to 129 Hz bulk_3072_v3 now (with automatic 1 MiB backup)? [y/N]"
         if ($doFlash.Trim().ToLower() -eq "y") {
             & $VenvPy (Join-Path $Root "firmware\kononect_flasher.py") --install --backup-dir (Join-Path $Root "firmware_backups")
         }

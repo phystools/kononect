@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phystools-kononect"
+version = "2.0.0"
+description = "Kononect — 129 Hz Modded Kinect 1473 Hardware-Roofline RGB-D Capture & Auto-Detected Multi-Vendor GPU 3D Mocap SDK"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "phystools" }]
+keywords = [
+    "kinect",
+    "rgbd",
+    "mocap",
+    "pose-estimation",
+    "full-body-tracking",
+    "vr",
+    "amethyst",
+    "cuda",
+    "tensorrt",
+    "rocm",
+    "hip",
+    "directml",
+    "openvino",
+    "coreml",
+    "firmware",
+    "ps1080",
+]
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python>=4.8",
+    "numba>=0.59",
+]
+
+[project.optional-dependencies]
+directml = ["onnxruntime-directml>=1.18"]
+cuda = ["onnxruntime-gpu>=1.18"]
+openvino = ["onnxruntime-openvino>=1.18"]
+coreml = ["onnxruntime>=1.18"]
+cpu = ["onnxruntime>=1.18"]
+dev = ["pytest>=7.0", "matplotlib>=3.8"]
+
+[project.urls]
+Homepage = "https://github.com/phystools/kononect"
+Repository = "https://github.com/phystools/kononect"
+Documentation = "https://github.com/phystools/kononect/tree/main/docs"
+Issues = "https://github.com/phystools/kononect/issues"
+
+[project.scripts]
+kononect-track = "kinect_120hz_tracker:main"
+kononect-bench = "kononect.bench_cli:main"
+kononect-flash = "firmware.kononect_flasher:main"
+kononect-grab = "firmware.grab_kinect_firmware:main"
+
+[tool.setuptools.packages.find]
+include = ["kononect*", "firmware*"]
+
+[tool.setuptools]
+py-modules = [
+    "amethyst_bridge",
+    "bench_stream",
+    "download_models",
+    "gpu_autotune",
+    "kinect_120hz_tracker",
+    "kinect_chrono_gpu",
+    "kinect_turbo_capture",
+    "occlusion_tracker_3d",
+    "overclock_ir_bench",
+    "pose_estimator_dml",
+    "verify_rgbd_alignment",
+]
