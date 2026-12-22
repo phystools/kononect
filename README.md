@@ -12,7 +12,7 @@
 **Hardware-Roofline Modded Xbox 360 Kinect `1414` & `1473` Capture (`129.2 Hz` Full-VGA / `325.5 Hz` ROI), Multikonnect Multi-Kinect + PlayStation 3 Eye (`241+ Hz` Live Fusion), & Auto-Detected Multi-Vendor GPU 3D Human Pose SDK**
 
 [![Docs: Starlight](https://img.shields.io/badge/Docs-phystools.github.io%2Fkononect-4f46e5.svg)](https://phystools.github.io/kononect/)
-[![Release: v3.4.0](https://img.shields.io/badge/Release-v3.4.0-6366f1.svg)](https://github.com/phystools/kononect/releases)
+[![Release: v3.4.1](https://img.shields.io/badge/Release-v3.4.1-6366f1.svg)](https://github.com/phystools/kononect/releases)
 [![Kononect Studio & Avalonia Installer](https://img.shields.io/badge/Desktop%20Suite-Installer%20%7C%20Studio%20%7C%20Recorder-2ea043.svg)](docs/KONONECT_STUDIO.md)
 [![Multikonnect: Multi-Kinect + PS3 Eye + Webcams](https://img.shields.io/badge/Multikonnect-RGB--D%20%7C%20Depth%20%7C%20PS3%20Eye%20%7C%20Webcam-ec4899.svg)](docs/MULTIKONNECT_GUIDE.md)
 [![Hardware: Kinect 1414 + 1473](https://img.shields.io/badge/Kinect%201414%20%2B%201473-129.2%20Hz%20Full--VGA%20%7C%20325.5%20Hz%20ROI-0ea5e9.svg)](#kinect-1473-hardware-silicon-profiles)

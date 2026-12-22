@@ -31,12 +31,6 @@ from bench_stream import (
     Timeval,
     list_kinect_devices,
 )
-from kononect.kinect_errors import (
-    KinectError,
-    diagnose_libusb_error,
-    diagnose_ps1080_protocol_error,
-    diagnose_stream_stall,
-)
 from overclock_ir_bench import read_ahb, write_ahb, write_mt9m001
 
 LIBUSB_TRANSFER_TYPE_BULK = 2
@@ -446,6 +440,29 @@ class KinectTurboCapture:
         self.rgb_compressed = bool(rgb_compressed) and self.stream_rgb and (njit is not None) and (self.rgb_width == 640 and self.rgb_height == 480)
         self.depth_compressed = bool(depth_compressed) and self.stream_depth and (njit is not None)
         self.depth_height = max(140, min(480, int(depth_height)))
+        self._no_numba_clamped = False
+        # Without Numba JIT (e.g. standalone PyInstaller .exe), raw uncompressed RGB (307 KB) + Depth (422 KB)
+        # exceeds USB 2.0's ~38 MB/s wire ceiling above ~42/45 FPS -> clamp to verified zero-starvation 'safe' timing!
+        if (njit is None) and self.stream_rgb and self.stream_depth and self.pll_mhz > 240:
+            if (
+                rgb_compressed
+                or depth_compressed
+                or self.hblank < 90
+                or self.rgb_frame_lines < 676
+                or self.cpu_div < 6
+                or self.depth_height < 480
+            ):
+                self.pll_mhz = 504
+                self.cpu_div = 6
+                self.ir_div = 7
+                self.rgb_div = 15
+                self.hblank = 90
+                self.vblank = 8
+                self.rgb_frame_lines = 676
+                self.rgb_width = 640
+                self.rgb_height = 480
+                self.depth_height = 480
+                self._no_numba_clamped = True
         self._init_depth_height = self.depth_height
         self.range_mode: RangeMode = range_mode
         self.flip_depth_x = flip_depth_x
@@ -552,7 +569,7 @@ class KinectTurboCapture:
         gain_val = int(cfg["gain"])
         if dh < 480:
             exp_val = min(exp_val, max(ir_h - 8, 32))
-            gain_val = max(gain_val, 0x0064)
+            gain_val = max(gain_val, 0x0074)
         with self._cmd_lock:
             write_mt9m001(self._b, 0x03, ir_h - 1)
             write_mt9m001(self._b, 0x09, exp_val)
@@ -595,28 +612,65 @@ class KinectTurboCapture:
         except Exception:
             return {}
 
-    def set_ir_laser(self, enabled: bool) -> bool:
-        """Safely gate the 830 nm IR laser ON/OFF WITHOUT stopping the `0x0006=2` USB depth stream!
+    def set_ir_laser(self, enabled: bool, *, fast_gate: bool = False) -> bool:
+        """Toggle the 830 nm IR laser ON/OFF safely without risking a USB stall or 0x000D latch.
 
-        Uses ONLY the firmware-managed PS1080 Opcode `0x1F` (`SET_EMITTER_SET_POINT`, `0 <-> factory_sp`)
-        plus `0x0105=0` LDP guard (verified live on Kinect 1473: 91.6% -> 0.0% -> 91.6% valid depth,
-        0 dropped USB packets). NEVER touches unsafe raw AHB `0x2A00_44xx` PWM registers!
+        - `fast_gate=False` (DEFAULT — interactive UI toggle / arbitrary OFF duration on BOTH Stock & Modded):
+          Uses PS1080 `0x0006=0` (Depth & IR Laser cleanly OFF; RGB keeps streaming at full FPS with zero
+          photodiode watchdog trip!) and `0x0006=2` (re-ignites IR laser cleanly + re-applies modded MT9M001
+          timings / range mode / ROI!). Never trips PS1080's ~1.0 s APC open-circuit `0x000D` latch!
+        - `fast_gate=True` (rapid `<400 ms` multi-Kinect TDM laser-gating slots ONLY):
+          Uses firmware-managed PS1080 Opcode `0x1F` (`SET_EMITTER_SET_POINT`, `0 <-> factory_sp`) + `0x0105=0`
+          for zero-drop rapid switching (`~36 ms` ramp-on). NEVER touches unsafe raw AHB `0x2A00_44xx`!
         """
         b = self._b
         if b is None:
             return False
         want_on = bool(enabled)
         try:
-            if self._orig_emitter_sp is None:
-                info = self.get_ir_emitter_info()
-                sp_read = info.get("setpoint", 0)
-                self._orig_emitter_sp = sp_read if sp_read > 0 else 107
-            target_sp = int(self._orig_emitter_sp) if want_on else 0
+            if fast_gate and self.debug_unlocked and not self.stock_mode:
+                if self._orig_emitter_sp is None:
+                    info = self.get_ir_emitter_info()
+                    sp_read = info.get("setpoint", 0)
+                    self._orig_emitter_sp = sp_read if sp_read > 0 else 107
+                target_sp = int(self._orig_emitter_sp) if want_on else 0
+                with self._cmd_lock:
+                    b.write_reg(0x0105, 0x0000)
+                    err, _ = b.send_cmd(0x1F, struct.pack("<H", target_sp))
+                if err == 0:
+                    self._laser_enabled = want_on
+                    return True
+                return False
+
+            # Safe indefinite OFF/ON mode via PS1080 stream0 control (works on Stock ISO & Modded BULK, zero latch!)
             with self._cmd_lock:
-                b.write_reg(0x0105, 0x0000)
-                err, _ = b.send_cmd(0x1F, struct.pack("<H", target_sp))
+                if want_on:
+                    err = b.write_reg(0x0006, 0x0002)
+                    if err == 0 and self.debug_unlocked and not self.stock_mode:
+                        time.sleep(0.06)
+                        write_mt9m001(b, 0x01, 36)
+                        write_mt9m001(b, 0x05, self.hblank)
+                        write_mt9m001(b, 0x06, self.vblank)
+                        cfg = RANGE_PRESETS[self.range_mode]
+                        write_mt9m001(b, 0x02, int(cfg["col_start"]))
+                        exp_v = int(cfg["exp"])
+                        gain_v = int(cfg["gain"])
+                        if self.depth_height < 480:
+                            ir_h = self.depth_height * 2 + 16
+                            exp_v = min(exp_v, max(ir_h - 8, 32))
+                            gain_v = max(gain_v, 0x0064)
+                            write_mt9m001(b, 0x03, ir_h - 1)
+                        write_mt9m001(b, 0x09, exp_v)
+                        write_mt9m001(b, 0x35, gain_v)
+                else:
+                    err = b.write_reg(0x0006, 0x0000)
             if err == 0:
                 self._laser_enabled = want_on
+                if not want_on:
+                    with self._lock:
+                        self._depth_m = np.zeros((480, 640), dtype=np.float32)
+                        self._depth_raw = np.zeros((480, 640), dtype=np.uint16)
+                        self._depth_fps = 0.0
                 return True
             return False
         except Exception:
@@ -669,22 +723,44 @@ class KinectTurboCapture:
 
     def start(self) -> None:
         self.last_error = None
-        self._b = KinectIsoBench(
-            device_index=self.device_index,
-            bus=self.bus,
-            address=self.address,
-            serial=self.serial,
-        )
-        b = self._b
-        try:
-            self._start_opened_device(b)
-        except Exception:
+        for attempt in range(2):
+            self._b = KinectIsoBench(
+                device_index=self.device_index,
+                bus=self.bus,
+                address=self.address,
+                serial=self.serial,
+            )
+            b = self._b
             try:
-                b.close()
+                self._start_opened_device(b)
+                return
+            except KinectError as exc:
+                # Auto-recover ONCE from PS1080 0x000D emitter safety latch via safe soft-reboot OP 0x06(4)!
+                if attempt == 0 and exc.code == "KINECT_EMITTER_LATCH":
+                    try:
+                        b.send_cmd(0x06, struct.pack("<H", 4))
+                    except Exception:
+                        pass
+                    try:
+                        b.close()
+                    except Exception:
+                        pass
+                    self._b = None
+                    time.sleep(3.8)
+                    continue
+                try:
+                    b.close()
+                except Exception:
+                    pass
+                self._b = None
+                raise
             except Exception:
-                pass
-            self._b = None
-            raise
+                try:
+                    b.close()
+                except Exception:
+                    pass
+                self._b = None
+                raise
 
     def _start_opened_device(self, b: KinectIsoBench) -> None:
         ver_info = b.get_version()
@@ -769,6 +845,20 @@ class KinectTurboCapture:
                 b.write_reg(0x0005, 0x0001)
                 time.sleep(0.08)
 
+        # Always restore MT9M001 back to factory normal framing when running stock_mode on a modded Kinect
+        # (prevents garbled/shifted depth if a previous session left col_start=52 or cropped height!)
+        if self.debug_unlocked and self.stock_mode and self.stream_depth:
+            try:
+                write_mt9m001(b, 0x01, 36)
+                write_mt9m001(b, 0x02, int(RANGE_PRESETS["normal"]["col_start"]))
+                write_mt9m001(b, 0x03, 975)
+                write_mt9m001(b, 0x05, 90)
+                write_mt9m001(b, 0x06, 74)
+                write_mt9m001(b, 0x09, int(RANGE_PRESETS["normal"]["exp"]))
+                write_mt9m001(b, 0x35, int(RANGE_PRESETS["normal"]["gain"]))
+            except Exception:
+                pass
+
         # Overclock / MT9M114 VBlank / MT9M001 Near Mode — ONLY on debug-unlocked non-stock modded Kinects!
         if self.debug_unlocked and not self.stock_mode:
             if self.stream_rgb and self.rgb_sensor == "MT9M114" and (
@@ -801,6 +891,13 @@ class KinectTurboCapture:
                 mt9m114_set_state(b, 0x28)
                 time.sleep(0.08)
 
+            # Configure MT9M001 IR sensor I2C registers at stock 60 MHz CPU clock BEFORE PLL overclock for 100% ACK!
+            if self.stream_depth:
+                write_mt9m001(b, 0x01, 36)
+                write_mt9m001(b, 0x05, self.hblank)
+                write_mt9m001(b, 0x06, self.vblank)
+                self._apply_range_mode_hw(self.range_mode)
+
             target_n = (self.pll_mhz // 12) - 1
             safe_ramp_cdiv = max(self.cpu_div, 6)
             write_ahb(b, 0x2A001400, safe_ramp_cdiv)
@@ -816,23 +913,10 @@ class KinectTurboCapture:
             write_ahb(b, 0x2A001400, self.cpu_div)
             write_ahb(b, 0x2A001404, self.rgb_div)
             write_ahb(b, 0x2A001408, self.ir_div)
-            if self.stream_depth:
-                write_mt9m001(b, 0x01, 36)
-                write_mt9m001(b, 0x05, self.hblank)
-                write_mt9m001(b, 0x06, self.vblank)
-                if self.depth_height < 480:
-                    time.sleep(0.06)
-                    dep_h = self.depth_height
-                    ir_h = dep_h * 2 + 16
-                    write_mt9m001(b, 0x03, ir_h - 1)
-                    write_ahb(b, 0x2A003804, (0x05FF << 16) | (ir_h + 11))
-                    write_ahb(b, 0x2A003830, (dep_h << 16) | dep_h)
-                    write_ahb(b, 0x2A0038B4, (dep_h - 1) << 16)
-                    write_ahb(b, 0x2A0038B8, ((dep_h - 1) << 16) | 0x027F)
-                    write_ahb(b, 0x2A0038C4, (ir_h + 11) << 16)
-                    write_ahb(b, 0x2A0038E8, ((6 * dep_h) << 16) | 0x0032)
-                    write_ahb(b, 0x2A003C20, ((8 * dep_h) << 16) | 0x0303)
-                self._apply_range_mode_hw(self.range_mode)
+            if self.stream_depth and self._init_depth_height < 480:
+                # Start EP2 draining at 480 rows first, then hot-switch ROI on the live USB thread (~17 ms, 0 FIFO overrun!)
+                self.depth_height = 480
+                self._pending_depth_h = self._init_depth_height
 
         self._stop_evt.clear()
         self._stream_start_ts = time.perf_counter()
@@ -875,13 +959,23 @@ class KinectTurboCapture:
                     break
                 seq = buf_in[off + 5]
                 fl = buf_in[off + 3]
+                sub = fl & 0x0F
                 if st["last_seq"] >= 0 and st["xfers"] > 4 and ((st["last_seq"] + 1) & 0xFF) != seq:
                     st["lost"] += (seq - st["last_seq"] - 1) & 0xFF
+                    # On cropped ROI (<480 rows), PS1080 omits the EOF packet slot so seq jumps at the NEXT sub==1;
+                    # only mid-frame (sub != 1) sequence gaps indicate actual missing payload inside the current frame!
+                    if sub != 1 or self.depth_height >= 480 or ep != 0x82:
+                        st["corrupt"] = True
                 st["last_seq"] = seq
-                sub = fl & 0x0F
                 payload = mv_in[off + 12 : off + plen]
                 if sub == 1:
-                    if ep == 0x82 and self.depth_height < 480 and st["in_f"] and len(st["cur"]) >= 1000:
+                    if (
+                        ep == 0x82
+                        and self.depth_height < 480
+                        and st["in_f"]
+                        and not st.get("corrupt", False)
+                        and len(st["cur"]) >= 1000
+                    ):
                         buf = bytes(st["cur"])
                         win: list[float] = st["ts_win"]
                         win.append(now)
@@ -891,7 +985,13 @@ class KinectTurboCapture:
                         with self._decode_cond:
                             self._pending_depth = (buf, now, fps, st["lost"])
                             self._decode_cond.notify()
-                    elif ep == 0x81 and (self.rgb_height < 480 or self.rgb_width < 640) and st["in_f"] and len(st["cur"]) >= (self.rgb_width * self.rgb_height // 2):
+                    elif (
+                        ep == 0x81
+                        and (self.rgb_height < 480 or self.rgb_width < 640)
+                        and st["in_f"]
+                        and not st.get("corrupt", False)
+                        and len(st["cur"]) >= (self.rgb_width * self.rgb_height // 2)
+                    ):
                         buf = bytes(st["cur"])
                         win_r: list[float] = st["ts_win"]
                         win_r.append(now)
@@ -905,23 +1005,25 @@ class KinectTurboCapture:
                     cur_b.clear()
                     cur_b.extend(payload)
                     st["in_f"] = True
+                    st["corrupt"] = False
                 elif sub == 2 and st["in_f"]:
                     st["cur"].extend(payload)
                 elif sub == 5 and st["in_f"]:
                     st["cur"].extend(payload)
                     st["in_f"] = False
-                    buf = bytes(st["cur"])
-                    win_e: list[float] = st["ts_win"]
-                    win_e.append(now)
-                    if len(win_e) > 30:
-                        del win_e[:-30]
-                    fps_e = (len(win_e) - 1) / (win_e[-1] - win_e[0]) if len(win_e) >= 2 and win_e[-1] > win_e[0] else 0.0
-                    with self._decode_cond:
-                        if ep == 0x81:
-                            self._pending_rgb = (buf, now, fps_e, st["lost"])
-                        else:
-                            self._pending_depth = (buf, now, fps_e, st["lost"])
-                        self._decode_cond.notify()
+                    if not st.get("corrupt", False):
+                        buf = bytes(st["cur"])
+                        win_e: list[float] = st["ts_win"]
+                        win_e.append(now)
+                        if len(win_e) > 30:
+                            del win_e[:-30]
+                        fps_e = (len(win_e) - 1) / (win_e[-1] - win_e[0]) if len(win_e) >= 2 and win_e[-1] > win_e[0] else 0.0
+                        with self._decode_cond:
+                            if ep == 0x81:
+                                self._pending_rgb = (buf, now, fps_e, st["lost"])
+                            else:
+                                self._pending_depth = (buf, now, fps_e, st["lost"])
+                            self._decode_cond.notify()
                 off += plen
             else:
                 nxt = buf_in.find(b"RB", off + 1)
@@ -1195,7 +1297,7 @@ class KinectTurboCapture:
                 except Exception:
                     pass
             pdh = self._pending_depth_h
-            if pdh is not None:
+            if pdh is not None and (self._depth_seq >= 4 or (time.perf_counter() - self._stream_start_ts) >= 0.45):
                 self._pending_depth_h = None
                 try:
                     self._apply_depth_roi_hw(pdh)
@@ -1274,7 +1376,7 @@ class KinectTurboCapture:
                         raw11 = self._dep_raw_ring[di]
                         z_m = self._dep_m_ring[di]
                         n_px = decode_depth16z_lut(np.frombuffer(buf, dtype=np.uint8), lut, self.flip_depth_x, raw11, z_m)
-                        min_px = 307200 if dh_now >= 480 else (dh_now * 640 // 2)
+                        min_px = 307200 if dh_now >= 480 else int(dh_now * 640 * 0.80)
                         if n_px < min_px:
                             raw11 = None
                             z_m = None
@@ -1358,6 +1460,17 @@ class KinectTurboCapture:
                     write_ahb(b, 0x2A001404, 10)
                     write_ahb(b, 0x2A001408, 5)
                     write_ahb(b, 0x2A001400, self._orig_cdiv)
+                    # Restore MT9M001 IR sensor back to factory normal framing so subsequent stock/normal sessions start clean!
+                    try:
+                        write_mt9m001(b, 0x01, 36)
+                        write_mt9m001(b, 0x02, int(RANGE_PRESETS["normal"]["col_start"]))
+                        write_mt9m001(b, 0x03, 975)
+                        write_mt9m001(b, 0x05, 90)
+                        write_mt9m001(b, 0x06, 74)
+                        write_mt9m001(b, 0x09, int(RANGE_PRESETS["normal"]["exp"]))
+                        write_mt9m001(b, 0x35, int(RANGE_PRESETS["normal"]["gain"]))
+                    except Exception:
+                        pass
                     if self.stream_rgb and self.rgb_sensor == "MT9M114" and (self.rgb_height < 480 or self.rgb_width < 640):
                         # Clean soft reboot so MT9M114 MCU RAM returns to pristine 640x480 factory state!
                         try:
@@ -1374,3 +1487,12 @@ class KinectTurboCapture:
 
     def __exit__(self, *args) -> None:
         self.stop()
+
+
+# Imported after KinectTurboCapture is defined so importing `kinect_turbo_capture` directly never circular-imports `kononect`.
+from kononect.kinect_errors import (  # noqa: E402
+    KinectError,
+    diagnose_libusb_error,
+    diagnose_ps1080_protocol_error,
+    diagnose_stream_stall,
+)

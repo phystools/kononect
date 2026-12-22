@@ -846,7 +846,7 @@ def launch_fluent_studio(
             hw_l.addWidget(self._range_combo)
 
             r_las = QHBoxLayout()
-            r_las.addWidget(BodyLabel("IR Laser (OP 0x1F)", c_hw))
+            r_las.addWidget(BodyLabel("IR Laser (830 nm)", c_hw))
             r_las.addStretch(1)
             self._laser_sw = SwitchButton(c_hw)
             self._laser_sw.setOnText("")
@@ -1318,16 +1318,31 @@ def launch_fluent_studio(
             spec = spec.replace("__PROF__", self._prof_combo.currentText() or "auto")
             try:
                 node = _parse_recorder_cam_spec(spec, 0)
+                if isinstance(node, KinectNode):
+                    # Sync Studio's selected Optical Range Mode (default: normal = full-room 0.65-5.0 m)
+                    rm_sel = self._range_combo.currentText() or "normal"
+                    node.camera._cap.range_mode = rm_sel  # type: ignore[assignment]
                 rig = _LightweightCaptureRig([node])
                 rig.__enter__()
                 self._nodes = [node]
                 self._rig = rig
                 self._shown_error_code = ""
+                self._laser_sw.blockSignals(True)
+                self._laser_sw.setChecked(True)
+                self._laser_sw.blockSignals(False)
                 self._btn_connect.setText("Disconnect")
                 self._btn_connect.setIcon(FIF.PAUSE)
                 if isinstance(node, KinectNode):
-                    tr = "STOCK ISO 30Hz" if node.stock_mode else "MODDED BULK"
+                    if node.stock_mode:
+                        tr = "STOCK ISO 30Hz"
+                    elif getattr(node.camera._cap, "_no_numba_clamped", False):
+                        tr = "MODDED BULK 87Hz"
+                    else:
+                        tr = "MODDED BULK"
                     self._status_lbl.setText(f"LIVE: KINECT {node.kinect_model} ({tr})")
+                    self._range_combo.blockSignals(True)
+                    self._range_combo.setCurrentText(node.camera._cap.range_mode)
+                    self._range_combo.blockSignals(False)
                 else:
                     self._status_lbl.setText(f"LIVE: {node.cam_id}")
                 self._status_lbl.setStyleSheet(
@@ -1376,10 +1391,12 @@ def launch_fluent_studio(
         def _apply_live_laser(self, checked: bool) -> None:
             for n in self._nodes:
                 if isinstance(n, KinectNode):
-                    ok = n.camera._cap.set_ir_laser(bool(checked))
+                    ok = n.camera._cap.set_ir_laser(bool(checked), fast_gate=False)
                     if not ok:
-                        self._laser_sw.setChecked(True)
-                        InfoBar.warning("IR Laser Control", "OP 0x1F IR laser gating did not respond on this firmware.", duration=3500, position=InfoBarPosition.TOP, parent=self)
+                        self._laser_sw.blockSignals(True)
+                        self._laser_sw.setChecked(not checked)
+                        self._laser_sw.blockSignals(False)
+                        InfoBar.warning("IR Laser Control", "Kinect did not accept the IR laser toggle command.", duration=3500, position=InfoBarPosition.TOP, parent=self)
 
         def _selected_privacy(self) -> PrivacyMode:
             idx = self._priv_combo.currentIndex()

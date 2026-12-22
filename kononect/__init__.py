@@ -9,7 +9,7 @@ sanity checking, multi-Kinect IR sync, and `kononect-record` community dataset c
 
 from __future__ import annotations
 
-__version__ = "3.4.0"
+__version__ = "3.4.1"
 
 from . import multikonnect
 from .camera import (

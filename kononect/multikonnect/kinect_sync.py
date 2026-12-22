@@ -258,14 +258,19 @@ class MultiKinectSyncCoordinator:
             except Exception:
                 return False
 
-        # 2) KinectTurboCapture safe OP 0x1F laser gate
+        # 2) KinectTurboCapture safe rapid OP 0x1F laser gate (<400 ms slots, 0 drops!)
         cam = getattr(node, "camera", None)
         cap = getattr(cam, "_cap", None) if cam is not None else None
         if cap is not None:
             cap_fn = getattr(cap, "set_ir_laser", None)
             if callable(cap_fn):
                 try:
-                    return bool(cap_fn(bool(enabled)))
+                    return bool(cap_fn(bool(enabled), fast_gate=True))
+                except TypeError:
+                    try:
+                        return bool(cap_fn(bool(enabled)))
+                    except Exception:
+                        return False
                 except Exception:
                     return False
 

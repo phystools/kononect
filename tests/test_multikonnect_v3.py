@@ -294,7 +294,7 @@ def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
     assert err_mm < 20.0, f"End-to-end MultikonnectTracker error too high: {err_mm:.2f} mm"
     roll = tracker.predict(100.0 + 7 * (1.0 / 60.0) + 0.008)
     assert roll.active and roll.joints_3d.shape == (20, 3)
-    assert kononect.__version__ == "3.4.0"
+    assert kononect.__version__ == "3.4.1"
 
 
 def test_auto_recalibrator_recovers_from_physical_camera_bump(tmp_path: Path) -> None:
@@ -630,9 +630,11 @@ def test_kinect_error_diagnostics_clear_messages() -> None:
     e_iso = diagnose_libusb_error("libusb_submit_transfer", -2, transport="iso")
     assert isinstance(e_iso, KinectStreamError) and e_iso.code == "KINECT_ISO_BANDWIDTH" and "Isochronous" in str(e_iso)
 
-    # 7) Stock firmware locked AHB command & stream watchdog stall
+    # 7) Stock firmware locked AHB command, 0x000D emitter safety latch & stream watchdog stall
     e_fw = diagnose_ps1080_protocol_error(0x14, err_code=0x0001)
     assert isinstance(e_fw, KinectIOError) and e_fw.code == "KINECT_STOCK_FW_LOCKED" and "stock" in str(e_fw).lower()
+    e_latch = diagnose_ps1080_protocol_error(0x03, err_code=0x000D, reason="0x0006=2")
+    assert isinstance(e_latch, KinectIOError) and e_latch.code == "KINECT_EMITTER_LATCH" and "0x000D" in str(e_latch)
     e_stall = diagnose_stream_stall(transport="iso", kinect_model="1414", elapsed_s=5.1)
     assert isinstance(e_stall, KinectStreamError) and e_stall.code == "KINECT_STREAM_NO_FRAMES" and "1414" in str(e_stall)
     assert len(e_stall.short_banner()) > 20

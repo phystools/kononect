@@ -14,14 +14,6 @@ from pathlib import Path
 
 import libusb_package
 
-from kononect.kinect_errors import (
-    KinectDriverError,
-    KinectError,
-    diagnose_kinect_open_failure,
-    diagnose_libusb_error,
-    diagnose_ps1080_protocol_error,
-)
-
 VID = 0x045E
 PID = 0x02AE
 KINECT_AUX_PIDS = (0x02B0, 0x02AD)  # Xbox NUI Motor / Audio (visible on 5V USB even when 12V camera power is off!)
@@ -262,6 +254,8 @@ class KinectIsoBench:
         vid: int = VID,
         pid: int | None = None,
     ) -> None:
+        from kononect.kinect_errors import diagnose_kinect_open_failure, diagnose_libusb_error
+
         dll_path = str(libusb_package.get_library_path())
         self.lib = ctypes.CDLL(dll_path)
         self._setup_sigs()
@@ -421,6 +415,8 @@ class KinectIsoBench:
         }
 
     def set_alt(self, alt: int) -> None:
+        from kononect.kinect_errors import diagnose_libusb_error
+
         rc = self.lib.libusb_set_interface_alt_setting(self.handle, 0, alt)
         if rc != 0:
             raise diagnose_libusb_error(
@@ -444,6 +440,8 @@ class KinectIsoBench:
             self.ctx = None
 
     def send_cmd(self, opcode: int, payload: bytes = b"") -> tuple[int, bytes]:
+        from kononect.kinect_errors import diagnose_libusb_error, diagnose_ps1080_protocol_error
+
         seq = self.tag & 0xFFFF
         self.tag = (self.tag + 1) & 0xFFFF
         pkt = struct.pack("<2sHHH", b"GM", len(payload) // 2, opcode, seq) + payload
