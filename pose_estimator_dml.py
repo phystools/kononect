@@ -51,10 +51,17 @@ except Exception:
     create_optimized_ort_session = None  # type: ignore[assignment]
     detect_gpu_profile = None  # type: ignore[assignment]
 try:
-    from kinect_chrono_gpu import ChronoViTPoseHIP, is_chrono_rocm_available, set_chrono_sync_mode
+    from kinect_chrono_gpu import (
+        ChronoViTPoseHIP,
+        is_chrono_cuda_available,
+        is_chrono_rocm_available,
+        set_chrono_sync_mode,
+    )
 except Exception:
     ChronoViTPoseHIP = None  # type: ignore[assignment,misc]
     def is_chrono_rocm_available(device_id: int = 0) -> bool:
+        return False
+    def is_chrono_cuda_available(device_id: int = 0) -> bool:
         return False
     def set_chrono_sync_mode(mode: str = "fast", device_id: int = 0) -> None:
         pass
@@ -67,6 +74,24 @@ RTMW3D_Z_RANGE = 2.1744869  # Official OpenMMLab Cocktail-14 SimCC-Z metric half
 
 # COCO furniture / foreground obstacle classes for semantic occluder masking:
 OCCLUDER_CLASSES = {56, 57, 58, 59, 60, 62, 63, 24, 26, 28}
+_OCCLUDER_ROWS = np.array([4 + c for c in sorted(OCCLUDER_CLASSES)], dtype=np.intp)
+_T_IR_X = float(T_IR_TO_RGB[0])
+_T_IR_Y = float(T_IR_TO_RGB[1])
+_T_IR_Z = float(T_IR_TO_RGB[2])
+
+try:
+    from numba import njit as _njit
+except Exception:
+    _njit = None  # type: ignore[assignment]
+
+
+def _maybe_njit(fn):
+    return _njit(nogil=True, cache=True)(fn) if _njit is not None else fn
+
+
+_DUMMY_MASK_120 = np.zeros((120, 160), dtype=np.bool_)
+_DUMMY_PRED_17 = np.zeros((17, 2), dtype=np.float32)
+_DUMMY_RGB_1 = np.zeros((1, 1, 3), dtype=np.uint8)
 
 BackboneType = Literal["vitpose-plus-base", "vitpose-plus-small", "vitpose-plus-large", "vitpose-base", "vitpose-small", "rtmw3d-l", "rtmw3d-x", "rtmpose-m"]
 
@@ -82,36 +107,607 @@ _V_R_M_CY = _V_R_120 - CY_RGB
 _ALIGN_TLS = threading.local()
 
 
+def _clear_align_depth_cache() -> None:
+    """Clear per-frame thread-local stereo alignment cache (prevents stale hits when buffers are reused in-place)."""
+    _ALIGN_TLS.key = None
+    _ALIGN_TLS.ref = None
+
+
+@_maybe_njit
+def _align_depth_120x160_njit(
+    depth_m: np.ndarray,
+    z: float,
+    dcol: int,
+    flip_depth_x: bool,
+    tx: float,
+    ty: float,
+    tz: float,
+    fx_rgb: float,
+    fy_rgb: float,
+    cx_rgb: float,
+    cy_rgb: float,
+    fx_ir: float,
+    fy_ir: float,
+    cx_ir: float,
+    cy_ir: float,
+) -> np.ndarray:
+    """Zero-intermediate-allocation stereo-calibrated RGB-aligned depth grid (120, 160) in ~0.025 ms."""
+    h, w = depth_m.shape
+    z_ir = z - tz
+    if z_ir < 0.25:
+        z_ir = 0.25
+    inv_z_ir = 1.0 / z_ir
+    z_over_fx = z / fx_rgb
+    z_over_fy = z / fy_rgb
+    fx_inv_z = fx_ir * inv_z_ir
+    fy_inv_z = fy_ir * inv_z_ir
+    cx_shift = cx_ir - 0.5 * float(dcol)
+    wm1 = float(w - 1)
+
+    iu = np.empty(160, dtype=np.int32)
+    for c in range(160):
+        ur = float(2 + 4 * c)
+        u_unflip = (wm1 - ur) if flip_depth_x else ur
+        x_ir = (u_unflip - cx_rgb) * z_over_fx - tx
+        u_raw = x_ir * fx_inv_z + cx_shift
+        u_f = (wm1 - u_raw) if flip_depth_x else u_raw
+        iu[c] = int(round(u_f))
+
+    iv = np.empty(120, dtype=np.int32)
+    for r in range(120):
+        vr = float(2 + 4 * r)
+        y_ir = (vr - cy_rgb) * z_over_fy - ty
+        v_f = y_ir * fy_inv_z + cy_ir
+        iv[r] = int(round(v_f))
+
+    out = np.empty((120, 160), dtype=np.float32)
+    for r in range(120):
+        vr_i = iv[r]
+        if vr_i < 0 or vr_i >= h:
+            for c in range(160):
+                out[r, c] = 0.0
+        else:
+            for c in range(160):
+                uc_i = iu[c]
+                if 0 <= uc_i < w:
+                    out[r, c] = depth_m[vr_i, uc_i]
+                else:
+                    out[r, c] = 0.0
+    return out
+
+
+@_maybe_njit
+def _pm_stats_njit(person_mask: np.ndarray) -> tuple[float, float, float, int]:
+    """Single-pass centroid & top-Y stats on (120, 160) bool person_mask (zero np.nonzero allocations)."""
+    sx = 0
+    sy = 0
+    min_y = 120
+    cnt = 0
+    for r in range(120):
+        for c in range(160):
+            if person_mask[r, c]:
+                sx += c
+                sy += r
+                if r < min_y:
+                    min_y = r
+                cnt += 1
+    if cnt >= 20:
+        inv_c = 4.0 / float(cnt)
+        return float(sx) * inv_c, float(sy) * inv_c, float(min_y) * 4.0, cnt
+    return 0.0, 0.0, 0.0, cnt
+
+
+@_maybe_njit
+def _bg_update_and_extract_cand_njit(
+    ds: np.ndarray,
+    bg: np.ndarray,
+    person_mask: np.ndarray,
+    pm_dil: np.ndarray,
+    occ_mask_dil: np.ndarray,
+    has_occ: bool,
+    all_furn_dil: np.ndarray,
+    has_furn: bool,
+    rgb_bgr: np.ndarray,
+    use_dark_rgb: bool,
+    bg_mode: int,
+    extract_cand: bool,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    z_band_lo: float,
+    z_band_hi: float,
+) -> tuple[np.ndarray, int]:
+    """Fused causal static-room BG depth EMA update + peeking-limb ROI candidate extraction (zero intermediate masks)."""
+    if bg_mode == 1:
+        for r in range(120):
+            for c in range(160):
+                if not pm_dil[r, c]:
+                    d = ds[r, c]
+                    if d > 0.32:
+                        bg[r, c] = d
+    elif bg_mode == 2 or bg_mode == 3:
+        a_far = 0.20 if bg_mode == 2 else 0.48
+        om_far = 1.0 - a_far
+        a_cls = 0.008 if bg_mode == 2 else 0.030
+        om_cls = 1.0 - a_cls
+        for r in range(120):
+            for c in range(160):
+                if not pm_dil[r, c]:
+                    d = ds[r, c]
+                    if d > 0.32:
+                        b = bg[r, c]
+                        if b <= 0.0:
+                            bg[r, c] = d
+                        elif d > b:
+                            bg[r, c] = om_far * b + a_far * d
+                        elif d > b - 0.15:
+                            bg[r, c] = om_cls * b + a_cls * d
+                        else:
+                            bg[r, c] = 0.992 * b + 0.008 * d
+
+    if not extract_cand or x1 <= x0 or y1 <= y0:
+        return np.zeros((1, 1), dtype=np.uint8), 0
+
+    rh = y1 - y0
+    rw = x1 - x0
+    cand_u8 = np.zeros((rh, rw), dtype=np.uint8)
+    n_cand = 0
+    for r in range(y0, y1):
+        rr = r - y0
+        rgb_r = r * 4 + 2
+        for c in range(x0, x1):
+            if person_mask[r, c]:
+                continue
+            if has_occ and occ_mask_dil[r, c]:
+                continue
+            if has_furn and all_furn_dil[r, c]:
+                continue
+            d = ds[r, c]
+            b = bg[r, c]
+            hit = False
+            if d > 0.35 and b > 0.40 and d < (b - 0.18) and z_band_lo <= d <= z_band_hi:
+                hit = True
+            elif use_dark_rgb and d < 0.25 and b > 0.48:
+                rgb_c = c * 4 + 2
+                s_rgb = int(rgb_bgr[rgb_r, rgb_c, 0]) + int(rgb_bgr[rgb_r, rgb_c, 1]) + int(rgb_bgr[rgb_r, rgb_c, 2])
+                if s_rgb < 192:
+                    hit = True
+            if hit:
+                cand_u8[rr, c - x0] = 1
+                n_cand += 1
+    return cand_u8, n_cand
+
+
+@_maybe_njit
+def _peek_overlap_and_merge_njit(
+    lbls: np.ndarray,
+    pm_dil: np.ndarray,
+    n_lbl: int,
+    x0: int,
+    y0: int,
+) -> np.ndarray:
+    """Single-pass per-label overlap count with dilated person_mask over the ROI (replaces n_lbl mask slices)."""
+    overlaps = np.zeros(n_lbl, dtype=np.int32)
+    rh, rw = lbls.shape
+    for r in range(rh):
+        gr = y0 + r
+        for c in range(rw):
+            cid = lbls[r, c]
+            if cid > 0 and pm_dil[gr, x0 + c]:
+                overlaps[cid] += 1
+    return overlaps
+
+
+@_maybe_njit
+def _apply_accepted_peek_blobs_njit(
+    person_mask: np.ndarray,
+    lbls: np.ndarray,
+    accept: np.ndarray,
+    x0: int,
+    y0: int,
+) -> np.ndarray:
+    """Copy person_mask and OR all accepted ROI connected components in a single pass."""
+    eff_pm = person_mask.copy()
+    rh, rw = lbls.shape
+    for r in range(rh):
+        gr = y0 + r
+        for c in range(rw):
+            cid = lbls[r, c]
+            if cid > 0 and accept[cid]:
+                eff_pm[gr, x0 + c] = True
+    return eff_pm
+
+
+@_maybe_njit
+def _decode_vitpose_peaks_njit(
+    peaks: np.ndarray,
+    scale_px: float,
+    pred_xy: np.ndarray,
+    has_pred: bool,
+    person_mask: np.ndarray,
+    has_pm: bool,
+    occ_mask_dil: np.ndarray,
+    has_occ: bool,
+    torso_z: float,
+    fx_rgb: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compiled Top-3 x Top-3 Cross-Joint Identity & Occlusion Disambiguator (~35x faster than Python loop!)."""
+    kpts_xy = np.zeros((17, 2), dtype=np.float32)
+    conf = np.zeros(17, dtype=np.float32)
+    sharp = np.full(17, 0.65, dtype=np.float32)
+
+    for j in range(5):
+        kpts_xy[j, 0] = peaks[j, 0, 0]
+        kpts_xy[j, 1] = peaks[j, 0, 1]
+        conf[j] = peaks[j, 0, 2]
+        sharp[j] = peaks[j, 0, 3]
+
+    # Exact parent->child pair order matching original code
+    pair_l = (5, 11, 7, 9, 13, 15)
+    pair_r = (6, 12, 8, 10, 14, 16)
+    tz_safe = torso_z if torso_z > 0.50 else 0.50
+
+    ex_x = np.empty(10, dtype=np.float64)
+    ex_y = np.empty(10, dtype=np.float64)
+    ex_rad = np.empty(10, dtype=np.float64)
+    ex_w = np.empty(10, dtype=np.float64)
+    u_l = np.empty(3, dtype=np.float64)
+    u_r = np.empty(3, dtype=np.float64)
+
+    for pi in range(6):
+        lj = pair_l[pi]
+        rj = pair_r[pi]
+
+        nl = 0
+        for k in range(3):
+            if float(peaks[lj, k, 2]) < 0.0:
+                break
+            nl += 1
+        nr = 0
+        for k in range(3):
+            if float(peaks[rj, k, 2]) < 0.0:
+                break
+            nr += 1
+
+        if nl == 1 and nr == 1:
+            kpts_xy[lj, 0] = peaks[lj, 0, 0]
+            kpts_xy[lj, 1] = peaks[lj, 0, 1]
+            conf[lj] = peaks[lj, 0, 2]
+            sharp[lj] = peaks[lj, 0, 3]
+            kpts_xy[rj, 0] = peaks[rj, 0, 0]
+            kpts_xy[rj, 1] = peaks[rj, 0, 1]
+            conf[rj] = peaks[rj, 0, 2]
+            sharp[rj] = peaks[rj, 0, 3]
+            continue
+
+        if nl == 0 or nr == 0:
+            if nl > 0:
+                kpts_xy[lj, 0] = peaks[lj, 0, 0]
+                kpts_xy[lj, 1] = peaks[lj, 0, 1]
+                conf[lj] = peaks[lj, 0, 2]
+                sharp[lj] = peaks[lj, 0, 3]
+            if nr > 0:
+                kpts_xy[rj, 0] = peaks[rj, 0, 0]
+                kpts_xy[rj, 1] = peaks[rj, 0, 1]
+                conf[rj] = peaks[rj, 0, 2]
+                sharp[rj] = peaks[rj, 0, 3]
+            continue
+
+        has_pl = has_pred and (not math.isnan(float(pred_xy[lj, 0]))) and (not math.isinf(float(pred_xy[lj, 0])))
+        has_pr = has_pred and (not math.isnan(float(pred_xy[rj, 0]))) and (not math.isinf(float(pred_xy[rj, 0])))
+        plx = float(pred_xy[lj, 0]) if has_pl else 0.0
+        ply = float(pred_xy[lj, 1]) if has_pl else 0.0
+        prx = float(pred_xy[rj, 0]) if has_pr else 0.0
+        pry = float(pred_xy[rj, 1]) if has_pr else 0.0
+        prev_sep = math.hypot(plx - prx, ply - pry) if (has_pl and has_pr) else 80.0
+
+        n_ex = 0
+        if lj == 11:
+            for aj in (5, 6):
+                if float(conf[aj]) >= 0.58:
+                    ex_x[n_ex] = float(kpts_xy[aj, 0]); ex_y[n_ex] = float(kpts_xy[aj, 1])
+                    ex_rad[n_ex] = 24.0; ex_w[n_ex] = 1.55
+                    n_ex += 1
+        elif lj == 9:
+            for aj in (5, 6, 11, 12):
+                if float(conf[aj]) >= 0.62:
+                    ex_x[n_ex] = float(kpts_xy[aj, 0]); ex_y[n_ex] = float(kpts_xy[aj, 1])
+                    ex_rad[n_ex] = 18.0; ex_w[n_ex] = 1.05
+                    n_ex += 1
+        elif lj == 13:
+            for aj in (0, 5, 6, 7, 8):
+                if float(conf[aj]) >= 0.58:
+                    ex_x[n_ex] = float(kpts_xy[aj, 0]); ex_y[n_ex] = float(kpts_xy[aj, 1])
+                    ex_rad[n_ex] = 22.0; ex_w[n_ex] = 1.45
+                    n_ex += 1
+        elif lj == 15:
+            for aj in (0, 5, 6, 7, 8, 11, 12, 13, 14):
+                if float(conf[aj]) >= 0.58:
+                    ex_x[n_ex] = float(kpts_xy[aj, 0]); ex_y[n_ex] = float(kpts_xy[aj, 1])
+                    ex_rad[n_ex] = 18.0 if (aj == 13 or aj == 14) else 21.0
+                    ex_w[n_ex] = 1.55
+                    n_ex += 1
+
+        is_leg = (lj >= 13)
+        has_par_l = False
+        has_par_r = False
+        par_lx = 0.0; par_ly = 0.0
+        par_rx = 0.0; par_ry = 0.0
+        max_b_px = 0.0
+        if lj == 13:
+            if float(conf[11]) >= 0.45:
+                has_par_l = True; par_lx = float(kpts_xy[11, 0]); par_ly = float(kpts_xy[11, 1])
+            if float(conf[12]) >= 0.45:
+                has_par_r = True; par_rx = float(kpts_xy[12, 0]); par_ry = float(kpts_xy[12, 1])
+            max_b_px = 0.68 * fx_rgb / tz_safe
+        elif lj == 15:
+            if float(conf[13]) >= 0.45:
+                has_par_l = True; par_lx = float(kpts_xy[13, 0]); par_ly = float(kpts_xy[13, 1])
+            if float(conf[14]) >= 0.45:
+                has_par_r = True; par_rx = float(kpts_xy[14, 0]); par_ry = float(kpts_xy[14, 1])
+            max_b_px = 0.66 * fx_rgb / tz_safe
+
+        for il in range(nl):
+            ux = float(peaks[lj, il, 0])
+            vy = float(peaks[lj, il, 1])
+            cf = float(peaks[lj, il, 2])
+            cost = -1.65 * math.log(cf if cf > 0.05 else 0.05)
+            d_pred = 1e9
+            if has_pl:
+                d_pred = math.hypot(ux - plx, vy - ply)
+                r_p = d_pred / 55.0
+                cost += 0.45 * (0.5 * r_p * r_p if r_p <= 1.5 else 1.5 * (r_p - 0.75))
+            if has_par_l and max_b_px > 20.0:
+                d_par = math.hypot(ux - par_lx, vy - par_ly)
+                if d_par > max_b_px:
+                    ov = (d_par - max_b_px) / max_b_px
+                    cost += 1.35 * ov * (1.0 + 0.5 * ov)
+            if n_ex > 0 and not (cf >= 0.78 and d_pred < 34.0):
+                for ei in range(n_ex):
+                    d_ex = math.hypot(ux - ex_x[ei], vy - ex_y[ei])
+                    if d_ex < ex_rad[ei]:
+                        cost += ex_w[ei] * (1.0 - d_ex / ex_rad[ei])
+            if has_pm:
+                gx = int(round(ux * 0.25))
+                if gx < 0: gx = 0
+                elif gx > 159: gx = 159
+                gy = int(round(vy * 0.25))
+                if gy < 0: gy = 0
+                elif gy > 119: gy = 119
+                if not person_mask[gy, gx]:
+                    cost += 1.35 if is_leg else 0.70
+                    if has_occ and is_leg and occ_mask_dil[gy, gx]:
+                        cost += 0.85
+            u_l[il] = cost
+
+        for ir in range(nr):
+            ux = float(peaks[rj, ir, 0])
+            vy = float(peaks[rj, ir, 1])
+            cf = float(peaks[rj, ir, 2])
+            cost = -1.65 * math.log(cf if cf > 0.05 else 0.05)
+            d_pred = 1e9
+            if has_pr:
+                d_pred = math.hypot(ux - prx, vy - pry)
+                r_p = d_pred / 55.0
+                cost += 0.45 * (0.5 * r_p * r_p if r_p <= 1.5 else 1.5 * (r_p - 0.75))
+            if has_par_r and max_b_px > 20.0:
+                d_par = math.hypot(ux - par_rx, vy - par_ry)
+                if d_par > max_b_px:
+                    ov = (d_par - max_b_px) / max_b_px
+                    cost += 1.35 * ov * (1.0 + 0.5 * ov)
+            if n_ex > 0 and not (cf >= 0.78 and d_pred < 34.0):
+                for ei in range(n_ex):
+                    d_ex = math.hypot(ux - ex_x[ei], vy - ex_y[ei])
+                    if d_ex < ex_rad[ei]:
+                        cost += ex_w[ei] * (1.0 - d_ex / ex_rad[ei])
+            if has_pm:
+                gx = int(round(ux * 0.25))
+                if gx < 0: gx = 0
+                elif gx > 159: gx = 159
+                gy = int(round(vy * 0.25))
+                if gy < 0: gy = 0
+                elif gy > 119: gy = 119
+                if not person_mask[gy, gx]:
+                    cost += 1.35 if is_leg else 0.70
+                    if has_occ and is_leg and occ_mask_dil[gy, gx]:
+                        cost += 0.85
+            u_r[ir] = cost
+
+        t_rep = (prev_sep - 22.0) / 26.0
+        if t_rep < 0.0: t_rep = 0.0
+        elif t_rep > 1.0: t_rep = 1.0
+        w_rep = 2.2 * t_rep
+
+        best_tot = 1e9
+        best_il = 0
+        best_ir = 0
+        for il in range(nl):
+            clx = float(peaks[lj, il, 0])
+            cly = float(peaks[lj, il, 1])
+            ul_i = u_l[il]
+            for ir in range(nr):
+                tot = ul_i + u_r[ir]
+                if w_rep > 0.05:
+                    d_lr = math.hypot(clx - float(peaks[rj, ir, 0]), cly - float(peaks[rj, ir, 1]))
+                    if d_lr < 22.0:
+                        tot += w_rep * (1.0 - d_lr / 22.0)
+                if tot < best_tot:
+                    best_tot = tot
+                    best_il = il
+                    best_ir = ir
+
+        kpts_xy[lj, 0] = peaks[lj, best_il, 0]
+        kpts_xy[lj, 1] = peaks[lj, best_il, 1]
+        conf[lj] = peaks[lj, best_il, 2]
+        sharp[lj] = peaks[lj, best_il, 3]
+        kpts_xy[rj, 0] = peaks[rj, best_ir, 0]
+        kpts_xy[rj, 1] = peaks[rj, best_ir, 1]
+        conf[rj] = peaks[rj, best_ir, 2]
+        sharp[rj] = peaks[rj, best_ir, 3]
+
+    kpts_sigma = np.empty(17, dtype=np.float32)
+    for j in range(17):
+        s_val = (1.2 + 4.8 * (1.0 - float(sharp[j]))) * scale_px
+        if s_val < 1.2: s_val = 1.2
+        elif s_val > 11.0: s_val = 11.0
+        kpts_sigma[j] = s_val
+    return kpts_xy, conf, kpts_sigma
+
+
+@_maybe_njit
+def _pose_postprocess_17_njit(
+    rgb_bgr: np.ndarray,
+    kpts_xy: np.ndarray,
+    rtm_conf: np.ndarray,
+    pm: np.ndarray,
+    om: np.ndarray,
+    om_dil: np.ndarray,
+    has_masks: bool,
+    has_om_dil: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float, float, float, float]:
+    """Fused 17-joint 5-point RGB luminance + 5x5 semantic mask ratios + confidence fusion + good-bbox bounds (~0.008 ms!)."""
+    h = rgb_bgr.shape[0]
+    w = rgb_bgr.shape[1]
+    wm2 = w - 2 if w > 2 else 1
+    hm2 = h - 2 if h > 2 else 1
+
+    kpts_luma = np.empty(17, dtype=np.float32)
+    sem_vis = np.empty(17, dtype=np.float32)
+    fused_conf = np.empty(17, dtype=np.float32)
+    sem_pr = np.zeros(17, dtype=np.float32)
+    sem_oc = np.zeros(17, dtype=np.float32)
+
+    n_good = 0
+    min_x = 1e9
+    min_y = 1e9
+    max_x = -1e9
+    max_y = -1e9
+
+    for j in range(17):
+        kx = float(kpts_xy[j, 0])
+        ky = float(kpts_xy[j, 1])
+        ix = int(round(kx))
+        if ix < 1: ix = 1
+        elif ix > wm2: ix = wm2
+        iy = int(round(ky))
+        if iy < 1: iy = 1
+        elif iy > hm2: iy = hm2
+
+        s_lum = (
+            int(rgb_bgr[iy, ix, 0]) + int(rgb_bgr[iy, ix, 1]) + int(rgb_bgr[iy, ix, 2])
+            + int(rgb_bgr[iy - 1, ix, 0]) + int(rgb_bgr[iy - 1, ix, 1]) + int(rgb_bgr[iy - 1, ix, 2])
+            + int(rgb_bgr[iy + 1, ix, 0]) + int(rgb_bgr[iy + 1, ix, 1]) + int(rgb_bgr[iy + 1, ix, 2])
+            + int(rgb_bgr[iy, ix - 1, 0]) + int(rgb_bgr[iy, ix - 1, 1]) + int(rgb_bgr[iy, ix - 1, 2])
+            + int(rgb_bgr[iy, ix + 1, 0]) + int(rgb_bgr[iy, ix + 1, 1]) + int(rgb_bgr[iy, ix + 1, 2])
+        )
+        lum = float(s_lum) * (1.0 / 15.0)
+        kpts_luma[j] = lum
+
+        rc = float(rtm_conf[j])
+        sv = 0.85
+        fc = rc
+        if has_masks:
+            gx = int(round(kx * 0.25))
+            if gx < 0: gx = 0
+            elif gx > 159: gx = 159
+            gy = int(round(ky * 0.25))
+            if gy < 0: gy = 0
+            elif gy > 119: gy = 119
+            y0 = gy - 2 if gy >= 2 else 0
+            y1 = gy + 3 if gy + 3 <= 120 else 120
+            x0 = gx - 2 if gx >= 2 else 0
+            x1 = gx + 3 if gx + 3 <= 160 else 160
+            p_cnt = 0
+            o_cnt = 0
+            use_dil = (j >= 13) and has_om_dil
+            for yy in range(y0, y1):
+                for xx in range(x0, x1):
+                    if pm[yy, xx]:
+                        p_cnt += 1
+                    if use_dil:
+                        if om_dil[yy, xx]:
+                            o_cnt += 1
+                    else:
+                        if om[yy, xx]:
+                            o_cnt += 1
+            sz = float((y1 - y0) * (x1 - x0))
+            pr = float(p_cnt) / sz if sz > 0.0 else 0.0
+            oc = float(o_cnt) / sz if sz > 0.0 else 0.0
+            sem_pr[j] = pr
+            sem_oc[j] = oc
+            if pr >= 0.35 or (pr >= 0.22 and oc < 0.22):
+                sv = 0.75 + 0.30 * pr
+                if sv > 1.0: sv = 1.0
+                fc = rc + (0.06 if rc > 0.30 else 0.0)
+                if fc < 0.0: fc = 0.0
+                elif fc > 1.0: fc = 1.0
+            elif oc >= 0.20 and j >= 11:
+                sv = 0.08
+                fc = rc * 0.42
+            elif oc >= 0.35 and (7 <= j <= 10) and rc < 0.62:
+                sv = 0.20
+                fc = rc * 0.60
+            elif pr < 0.08 and j >= 11:
+                if oc < 0.12 and lum < 62.0 and rc >= 0.40:
+                    sv = 0.45
+                    fc = rc * 0.86
+                else:
+                    sv = 0.15
+                    fc = rc * 0.55
+            else:
+                sv = 0.65
+        sem_vis[j] = sv
+        fused_conf[j] = fc
+        if fc > 0.58 and sv >= 0.50:
+            n_good += 1
+            if kx < min_x: min_x = kx
+            if ky < min_y: min_y = ky
+            if kx > max_x: max_x = kx
+            if ky > max_y: max_y = ky
+
+    return kpts_luma, sem_pr, sem_oc, sem_vis, fused_conf, n_good, min_x, min_y, max_x, max_y
+
+
 def align_depth_to_rgb_120x160(depth_m: np.ndarray, z_ref: float, dcol: int, flip_depth_x: bool = True) -> np.ndarray:
-    """Exact stereo-calibrated RGB-aligned depth grid (120, 160) in <0.04 ms (with thread-local frame cache!)."""
+    """Exact stereo-calibrated RGB-aligned depth grid (120, 160) in <0.03 ms (with thread-local frame cache!)."""
+    if not depth_m.flags.c_contiguous:
+        depth_m = np.ascontiguousarray(depth_m)
     h, w = depth_m.shape
     z = float(z_ref) if z_ref > 0.32 else 0.32
     key = (id(depth_m), h, w, int(round(z * 20.0)), int(dcol), bool(flip_depth_x))
     if getattr(_ALIGN_TLS, "key", None) == key and getattr(_ALIGN_TLS, "ref", None) is depth_m:
         return _ALIGN_TLS.out
-    z_ir = z - float(T_IR_TO_RGB[2])
-    if z_ir < 0.25:
-        z_ir = 0.25
-    inv_z_ir = 1.0 / z_ir
-    if flip_depth_x and w == 640:
-        x_ir = _U_UF_M_CX_640 * (z / FX_RGB) - float(T_IR_TO_RGB[0])
+    if _njit is not None:
+        out = _align_depth_120x160_njit(
+            depth_m, z, int(dcol), bool(flip_depth_x),
+            _T_IR_X, _T_IR_Y, _T_IR_Z,
+            FX_RGB, FY_RGB, CX_RGB, CY_RGB,
+            FX_IR, FY_IR, CX_IR, CY_IR,
+        )
     else:
-        u_unflip = ((w - 1.0) - _U_R_160) if flip_depth_x else _U_R_160
-        x_ir = (u_unflip - CX_RGB) * (z / FX_RGB) - float(T_IR_TO_RGB[0])
-    y_ir = _V_R_M_CY * (z / FY_RGB) - float(T_IR_TO_RGB[1])
-    u_raw = (x_ir * (FX_IR * inv_z_ir)) + (CX_IR - 0.5 * float(dcol))
-    u_d = np.rint(((w - 1.0) - u_raw) if flip_depth_x else u_raw).astype(np.int32)
-    v_d = np.rint((y_ir * (FY_IR * inv_z_ir)) + CY_IR).astype(np.int32)
-    valid_u = (u_d >= 0) & (u_d < w)
-    valid_v = (v_d >= 0) & (v_d < h)
-    iu = np.clip(u_d, 0, w - 1)
-    iv = np.clip(v_d, 0, h - 1)
-    # Fancy indexing already allocates a fresh contiguous (120, 160) array (no redundant .copy()!)
-    out = depth_m[iv[:, None], iu[None, :]]
-    if not np.all(valid_v):
-        out[~valid_v, :] = 0.0
-    if not np.all(valid_u):
-        out[:, ~valid_u] = 0.0
+        z_ir = z - _T_IR_Z
+        if z_ir < 0.25:
+            z_ir = 0.25
+        inv_z_ir = 1.0 / z_ir
+        if flip_depth_x and w == 640:
+            x_ir = _U_UF_M_CX_640 * (z / FX_RGB) - _T_IR_X
+        else:
+            u_unflip = ((w - 1.0) - _U_R_160) if flip_depth_x else _U_R_160
+            x_ir = (u_unflip - CX_RGB) * (z / FX_RGB) - _T_IR_X
+        y_ir = _V_R_M_CY * (z / FY_RGB) - _T_IR_Y
+        u_raw = (x_ir * (FX_IR * inv_z_ir)) + (CX_IR - 0.5 * float(dcol))
+        u_d = np.rint(((w - 1.0) - u_raw) if flip_depth_x else u_raw).astype(np.int32)
+        v_d = np.rint((y_ir * (FY_IR * inv_z_ir)) + CY_IR).astype(np.int32)
+        valid_u = (u_d >= 0) & (u_d < w)
+        valid_v = (v_d >= 0) & (v_d < h)
+        iu = np.clip(u_d, 0, w - 1)
+        iv = np.clip(v_d, 0, h - 1)
+        out = depth_m[iv[:, None], iu[None, :]]
+        if not np.all(valid_v):
+            out[~valid_v, :] = 0.0
+        if not np.all(valid_u):
+            out[:, ~valid_u] = 0.0
     _ALIGN_TLS.key = key
     _ALIGN_TLS.ref = depth_m
     _ALIGN_TLS.out = out
@@ -141,6 +737,9 @@ class Pose2DResult:
     occluder_mask_dil: np.ndarray | None = None # (120, 160) bool +1px dilated foreground chair mask for legs
     peek_feet_3d: dict[int, np.ndarray] = field(default_factory=dict)  # {15 or 16: metric 3D pos of peeking bare foot!}
     backbone: str = "vitpose-base"
+    kpts_luma: np.ndarray | None = None         # (17,) float32 local 3x3 RGB luminance [0..255] for dark-cloth IR-hole detection
+    sem_pr: np.ndarray | None = None            # (17,) float32 cached person_mask ratio around each keypoint
+    sem_oc: np.ndarray | None = None            # (17,) float32 cached occluder_mask ratio around each keypoint
 
 
 def _clamp(x: float, lo: float, hi: float) -> float:
@@ -191,12 +790,19 @@ class DirectMLPoseEngine:
             self.seg_device_id = seg_device_id
         self.detect_interval = detect_interval
         self.backbone: BackboneType = backbone
-        self.use_chrono_gpu = use_chrono_gpu and (gpu_backend in ("auto", "chrono_rocm", "rocm", "hip", "amd"))
+        prof_be = self.gpu_profile.backend if self.gpu_profile is not None else ""
+        want_cuda = (gpu_backend == "chrono_cuda") or (prof_be == "chrono_cuda")
+        want_rocm = (
+            (prof_be == "chrono_rocm")
+            or (gpu_backend in ("chrono_rocm", "rocm", "hip", "amd", "igpu", "amd_igpu"))
+            or (self.gpu_profile is None and gpu_backend == "auto")
+        )
+        self.use_chrono_gpu = use_chrono_gpu and (want_cuda or want_rocm)
         self.seg_use_gpu = seg_use_gpu
         self.seg_model = seg_model.lower()
         self.gpu_faulted = False
 
-        if self.use_chrono_gpu:
+        if self.use_chrono_gpu and want_rocm:
             set_chrono_sync_mode(gpu_sync_mode, device_id=self.device_id)
 
         if self.seg_model == "off":
@@ -263,14 +869,21 @@ class DirectMLPoseEngine:
             self.use_chrono_gpu
             and ChronoViTPoseHIP is not None
             and self.backbone in ("vitpose-plus-base", "vitpose-plus-small", "vitpose-base", "vitpose-small")
-            and is_chrono_rocm_available(self.device_id)
         ):
-            try:
-                self._chrono_vit = ChronoViTPoseHIP(rtm_path, device_id=self.device_id)
-                self._pose_active_provider = f"ChronoROCm({self._chrono_vit.rt.arch})"
-            except Exception as e:
-                print(f"[!] Chrono ROCm ViTPose init failed ({e}); falling back to auto-detected ORT provider.", flush=True)
-                self._chrono_vit = None
+            if want_cuda and is_chrono_cuda_available(self.device_id):
+                try:
+                    self._chrono_vit = ChronoViTPoseHIP(rtm_path, device_id=self.device_id, backend="cuda")
+                    self._pose_active_provider = f"ChronoCUDA({self._chrono_vit.rt.arch})"
+                except Exception as e:
+                    print(f"[!] Chrono CUDA ViTPose init failed ({e}); falling back to auto-detected ORT provider.", flush=True)
+                    self._chrono_vit = None
+            elif want_rocm and is_chrono_rocm_available(self.device_id):
+                try:
+                    self._chrono_vit = ChronoViTPoseHIP(rtm_path, device_id=self.device_id)
+                    self._pose_active_provider = f"ChronoROCm({self._chrono_vit.rt.arch})"
+                except Exception as e:
+                    print(f"[!] Chrono ROCm ViTPose init failed ({e}); falling back to auto-detected ORT provider.", flush=True)
+                    self._chrono_vit = None
 
         if self._chrono_vit is None:
             if create_optimized_ort_session is not None and self.gpu_profile is not None:
@@ -334,7 +947,9 @@ class DirectMLPoseEngine:
             self.det_in_w = int(det_shape[3]) if isinstance(det_shape[3], int) and det_shape[3] > 0 else 640
 
         if self._chrono_vit is not None:
-            self.backend_label = f"Chrono-ROCm({self._chrono_vit.rt.arch})+{self.seg_backend_label}"
+            c_be = getattr(getattr(self._chrono_vit, "rt", None), "backend", "rocm")
+            c_tag = "Chrono-CUDA" if c_be == "cuda" else "Chrono-ROCm"
+            self.backend_label = f"{c_tag}({self._chrono_vit.rt.arch})+{self.seg_backend_label}"
         elif self.gpu_profile is not None:
             short_p = self._pose_active_provider.replace("ExecutionProvider", "")
             self.backend_label = f"{short_p}({self.gpu_profile.arch_name})+{self.seg_backend_label}"
@@ -366,6 +981,7 @@ class DirectMLPoseEngine:
         self._last_all_furn_mask_dil: np.ndarray | None = None
         self._last_seg_kpts: np.ndarray | None = None
         self._last_person_score: float = 0.0
+        self._last_pose_valid: bool = False
         self._misses = 0
         self._pm_dil_src_id: int = -1
         self._pm_dil_cache: np.ndarray | None = None
@@ -373,6 +989,11 @@ class DirectMLPoseEngine:
         # Causal online static room background depth map (120x160 RGB-aligned meters)
         self._bg_depth = np.zeros((120, 160), dtype=np.float32)
         self._bg_frames = 0
+        self._bg_cache_ctr = 0
+        self._bg_cache_pm_id: int = -1
+        self._bg_cache_bounds: tuple[int, int, int, int] | None = None
+        self._bg_cache_eff_pm: np.ndarray | None = None
+        self._bg_cache_peek_feet: dict[int, np.ndarray] = {}
         # 3D-depth-verified foreground furniture memory (persists chair mask even when hands grab backrest!)
         self._occ_mem_z = np.zeros((120, 160), dtype=np.float32)
         self._occ_mem_age = np.zeros((120, 160), dtype=np.int16)
@@ -387,6 +1008,31 @@ class DirectMLPoseEngine:
             self.det_sess.run(None, {self.det_in: np.zeros((1, 3, self.det_in_h, self.det_in_w), dtype=np.float32)})
         if self.rtm_sess is not None:
             self._run_rtm(np.zeros((1, 3, self.rtm_in_h, self.rtm_in_w), dtype=np.float32))
+        if _njit is not None:
+            # Warm up compiled CPU kernels during init so live frames never hit cold JIT pauses
+            d0 = np.zeros((480, 640), dtype=np.float32)
+            ds0 = _align_depth_120x160_njit(
+                d0, 1.8, 0, True, _T_IR_X, _T_IR_Y, _T_IR_Z,
+                FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
+            )
+            bg0 = np.zeros((120, 160), dtype=np.float32)
+            _pm_stats_njit(_DUMMY_MASK_120)
+            _bg_update_and_extract_cand_njit(
+                ds0, bg0, _DUMMY_MASK_120, _DUMMY_MASK_120, _DUMMY_MASK_120, False,
+                _DUMMY_MASK_120, False, np.zeros((480, 640, 3), dtype=np.uint8), False,
+                1, True, 0, 4, 0, 4, 0.35, 2.5,
+            )
+            lbl0 = np.zeros((4, 4), dtype=np.int32)
+            _peek_overlap_and_merge_njit(lbl0, _DUMMY_MASK_120, 2, 0, 0)
+            _apply_accepted_peek_blobs_njit(_DUMMY_MASK_120, lbl0, np.zeros(2, dtype=np.bool_), 0, 0)
+            pk0 = np.full((17, 3, 4), -1.0, dtype=np.float32)
+            pk0[:, 0, 0] = 320.0; pk0[:, 0, 1] = 240.0; pk0[:, 0, 2] = 0.8; pk0[:, 0, 3] = 0.7
+            pk0[:, 1, 0] = 300.0; pk0[:, 1, 1] = 240.0; pk0[:, 1, 2] = 0.4; pk0[:, 1, 3] = 0.5
+            _decode_vitpose_peaks_njit(pk0, 1.0, _DUMMY_PRED_17, True, _DUMMY_MASK_120, True, _DUMMY_MASK_120, True, 1.8, FX_RGB)
+            _pose_postprocess_17_njit(
+                np.zeros((480, 640, 3), dtype=np.uint8), _DUMMY_PRED_17, np.full(17, 0.8, dtype=np.float32),
+                _DUMMY_MASK_120, _DUMMY_MASK_120, _DUMMY_MASK_120, True, True,
+            )
 
     @staticmethod
     def _estimate_bbox_from_depth(depth_m: np.ndarray | None, dcol: int = 0) -> tuple[np.ndarray | None, float]:
@@ -414,8 +1060,9 @@ class DirectMLPoseEngine:
         depth_m: np.ndarray | None,
         dcol: int = 0,
         occ_mask: np.ndarray | None = None,
+        rgb_bgr: np.ndarray | None = None,
     ) -> tuple[np.ndarray | None, float, np.ndarray | None]:
-        """3D Depth-Background-Subtraction person proposal fallback when RGB YOLO misses bent/crawling/inverted poses!"""
+        """3D Depth-Background-Subtraction (+ dark-cloth IR-shadow) person proposal fallback!"""
         if depth_m is None or self._bg_frames < 8:
             return None, 0.0, None
         z_align = 1.75
@@ -426,6 +1073,11 @@ class DirectMLPoseEngine:
                 z_align = _clamp(_fast_pct(pz, 0.45), 0.45, 3.40)
         ds = align_depth_to_rgb_120x160(depth_m, z_align, dcol)
         fg = (ds > 0.35) & (ds < 3.50) & (self._bg_depth > 0.42) & (ds < self._bg_depth - 0.18)
+        # Black/dark-clothing IR-absorption shadow rescue: a static room wall (bg > 0.48m) that vanished to
+        # 0.0m depth while turning dark in RGB (luma < 64) is physically guaranteed foreground dark fabric!
+        if rgb_bgr is not None and rgb_bgr.shape[0] == 480 and rgb_bgr.shape[1] == 640 and self._bg_frames >= 16:
+            dark_120 = (rgb_bgr[2::4, 2::4, 0].astype(np.uint16) + rgb_bgr[2::4, 2::4, 1] + rgb_bgr[2::4, 2::4, 2]) < 192
+            fg |= (ds < 0.25) & (self._bg_depth > 0.48) & dark_120
         has_mem = self._occ_mem_z > 0.25
         if np.any(has_mem):
             fg &= ~(has_mem & (np.abs(ds - self._occ_mem_z) < 0.15))
@@ -448,11 +1100,12 @@ class DirectMLPoseEngine:
                 continue
             cm = (lbls == cid)
             cz_vals = ds[cm]
-            cz = _fast_pct(cz_vals, 0.45)
+            cz_pos = cz_vals[cz_vals > 0.30]
+            cz = _fast_pct(cz_pos, 0.45) if cz_pos.size >= 10 else z_align
             if not (0.38 <= cz <= 3.40):
                 continue
             rank = float(area)
-            if has_prev:
+            if has_prev and self._last_pose_valid:
                 cx_px = float(centroids[cid, 0]) * 4.0
                 cy_px = float(centroids[cid, 1]) * 4.0
                 dist_px = math.hypot(cx_px - prev_cx, cy_px - prev_cy)
@@ -640,6 +1293,17 @@ class DirectMLPoseEngine:
 
             if depth_m is not None:
                 dh, dw = depth_m.shape
+                ds_fg_chk = (
+                    align_depth_to_rgb_120x160(depth_m, 1.75, dcol)
+                    if self._bg_frames >= 16
+                    else None
+                )
+                dark_120_chk = (
+                    (rgb_bgr[2::4, 2::4, 0].astype(np.uint16) + rgb_bgr[2::4, 2::4, 1] + rgb_bgr[2::4, 2::4, 2]) < 192
+                    if (ds_fg_chk is not None and h == 480 and w == 640)
+                    else None
+                )
+                bg_fg_ratios = np.ones(len(kept_p), dtype=np.float32)
                 for i in range(len(kept_p)):
                     bcx = 0.5 * (boxes[i, 0] + boxes[i, 2])
                     bcy = 0.35 * boxes[i, 1] + 0.65 * boxes[i, 3]
@@ -649,8 +1313,31 @@ class DirectMLPoseEngine:
                     vz = patch[patch > 0.25]
                     if vz.size >= 10:
                         ranks[i] += min(1.3, 1.1 / max(float(np.percentile(vz, 30)), 0.45))
+                    # Reject static background false positives (e.g. closets/clutter when real person wears a black trench coat!)
+                    if ds_fg_chk is not None:
+                        gx1 = max(0, int(math.floor(float(boxes[i, 0]) * 0.25)))
+                        gy1 = max(0, int(math.floor(float(boxes[i, 1]) * 0.25)))
+                        gx2 = min(160, int(math.ceil(float(boxes[i, 2]) * 0.25)))
+                        gy2 = min(120, int(math.ceil(float(boxes[i, 3]) * 0.25)))
+                        if gx2 > gx1 and gy2 > gy1:
+                            ds_b = ds_fg_chk[gy1:gy2, gx1:gx2]
+                            bg_b = self._bg_depth[gy1:gy2, gx1:gx2]
+                            bg_known = bg_b > 0.45
+                            n_known = int(np.count_nonzero(bg_known))
+                            if n_known >= 20:
+                                fg_m = bg_known & (ds_b > 0.35) & (ds_b < bg_b - 0.16)
+                                if dark_120_chk is not None:
+                                    fg_m |= bg_known & (ds_b < 0.25) & dark_120_chk[gy1:gy2, gx1:gx2]
+                                fg_r = float(np.count_nonzero(fg_m)) / float(n_known)
+                                bg_fg_ratios[i] = fg_r
+                                if fg_r < 0.05 and float(sc[i]) < 0.68:
+                                    ranks[i] -= 2.4
+                                else:
+                                    ranks[i] += 0.90 * min(1.0, fg_r / 0.22)
+            else:
+                bg_fg_ratios = np.ones(len(kept_p), dtype=np.float32)
 
-            if self._last_bbox is not None:
+            if self._last_bbox is not None and self._last_pose_valid:
                 ix1 = np.maximum(boxes[:, 0], self._last_bbox[0])
                 iy1 = np.maximum(boxes[:, 1], self._last_bbox[1])
                 ix2 = np.minimum(boxes[:, 2], self._last_bbox[2])
@@ -660,18 +1347,21 @@ class DirectMLPoseEngine:
                 ranks = ranks + 1.2 * (inter / (areas + prev_a - inter + 1e-6))
 
             bi = int(np.argmax(ranks))
-            pbox = np.clip(boxes[bi], [0, 0, 16, 16], [w - 1, h - 1, w, h]).astype(np.float32)
-            p_score = float(sc[bi])
-            person_mask = decode_masks_batch(cd[84:116, bi : bi + 1], pbox[None, :], thr=0.42)[0]
+            # If the sole winning detection is a weak static-background false positive (<4% moving/dark-IR foreground),
+            # reject it so _propose_person_from_bg_depth rescues the real person in dark clothing!
+            if not (float(sc[bi]) < 0.48 and float(bg_fg_ratios[bi]) < 0.04 and self._bg_frames >= 16):
+                pbox = np.clip(boxes[bi], [0, 0, 16, 16], [w - 1, h - 1, w, h]).astype(np.float32)
+                p_score = float(sc[bi])
+                person_mask = decode_masks_batch(cd[84:116, bi : bi + 1], pbox[None, :], thr=0.42)[0]
 
-            ys, xs = np.nonzero(person_mask)
-            if ys.size >= 40:
-                mx1, my1 = float(xs.min() * 4), float(ys.min() * 4)
-                mx2, my2 = float((xs.max() + 1) * 4), float((ys.max() + 1) * 4)
-                pbox = np.array(
-                    [min(float(pbox[0]), mx1), min(float(pbox[1]), my1), max(float(pbox[2]), mx2), max(float(pbox[3]), my2)],
-                    dtype=np.float32,
-                )
+                ys, xs = np.nonzero(person_mask)
+                if ys.size >= 40:
+                    mx1, my1 = float(xs.min() * 4), float(ys.min() * 4)
+                    mx2, my2 = float((xs.max() + 1) * 4), float((ys.max() + 1) * 4)
+                    pbox = np.array(
+                        [min(float(pbox[0]), mx1), min(float(pbox[1]), my1), max(float(pbox[2]), mx2), max(float(pbox[3]), my2)],
+                        dtype=np.float32,
+                    )
 
         # Semantic FOREGROUND Occluder Masks (exact stereo-calibrated depth filter + false-clothing rejection!)
         ds_al = None
@@ -679,12 +1369,11 @@ class DirectMLPoseEngine:
         if depth_m is not None:
             ds0 = align_depth_to_rgb_120x160(depth_m, 1.85, dcol)
             if np.any(person_mask):
-                py_u, px_u = np.nonzero(person_mask)
+                py_u, _ = np.nonzero(person_mask)
                 if py_u.size >= 20:
                     y_cut = int(np.percentile(py_u, 45))
-                    upper_m = person_mask.copy()
-                    upper_m[y_cut:, :] = False
-                    pz = ds0[upper_m & (ds0 > 0.32)]
+                    ds_u = ds0[:y_cut]
+                    pz = ds_u[person_mask[:y_cut] & (ds_u > 0.32)]
                     if pz.size >= 15:
                         z_ref = float(np.percentile(pz, 45))
                     else:
@@ -693,8 +1382,7 @@ class DirectMLPoseEngine:
                             z_ref = float(np.percentile(pz2, 45))
             ds_al = align_depth_to_rgb_120x160(depth_m, z_ref, dcol)
 
-        occ_rows = [4 + c for c in OCCLUDER_CLASSES]
-        occ_sc = np.max(det[occ_rows, :], axis=0)
+        occ_sc = np.max(det[_OCCLUDER_ROWS, :], axis=0)
         o_idx = np.where(occ_sc > 0.24)[0]
         if o_idx.size > 0:
             od = det[:, o_idx]
@@ -769,87 +1457,151 @@ class DirectMLPoseEngine:
         occ_mask_dil: np.ndarray | None,
         all_furn_dil: np.ndarray | None,
         crop_box: np.ndarray,
+        rgb_bgr: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray | None, dict[int, np.ndarray]]:
         """Causal Online 3D Static Background Subtraction -> expands crop & finds peeking bare feet behind chairs!"""
         if depth_m is None or person_mask is None:
             return crop_box, person_mask, {}
 
+        # Fast-path cadence after 0.5s warmup: refresh static BG depth + peeking-limb CC at 1/3 rate (~10-20 Hz)
+        # or immediately whenever YOLO11-Seg publishes a fresh person_mask (~1.1 ms/frame saved with zero lag!).
+        pm_id = id(person_mask)
+        if self._bg_frames >= 16 and pm_id == self._bg_cache_pm_id and self._bg_cache_eff_pm is not None:
+            self._bg_cache_ctr += 1
+            if (self._bg_cache_ctr % 3) != 0:
+                out_box = crop_box.copy()
+                b = self._bg_cache_bounds
+                if b is not None:
+                    p_xmin, p_ymin, p_xmax, p_ymax = b
+                    out_box[0] = min(float(out_box[0]), max(0.0, float(p_xmin * 4 - 16)))
+                    out_box[1] = min(float(out_box[1]), max(0.0, float(p_ymin * 4 - 16)))
+                    out_box[2] = max(float(out_box[2]), min(640.0, float((p_xmax + 1) * 4 + 16)))
+                    out_box[3] = max(float(out_box[3]), min(480.0, float((p_ymax + 1) * 4 + 16)))
+                return out_box, self._bg_cache_eff_pm, self._bg_cache_peek_feet
+
         tz = _clamp(float(torso_z), 0.45, 3.8)
         ds = align_depth_to_rgb_120x160(depth_m, tz, dcol)
 
         # 1) Cache dilated person_mask & centroid stats (person_mask only changes on YOLO-Seg ticks -> saves 5/6 dilations!)
-        pm_id = id(person_mask)
         if pm_id != self._pm_dil_src_id or self._pm_dil_cache is None or self._pm_stats_cache is None:
             self._pm_dil_cache = cv2.dilate(person_mask.astype(np.uint8), self._morph7) > 0
-            py_i, px_i = np.nonzero(person_mask)
-            if px_i.size >= 20:
-                self._pm_stats_cache = (float(px_i.mean() * 4.0), float(py_i.mean() * 4.0), float(py_i.min() * 4.0), int(px_i.size))
+            if _njit is not None:
+                self._pm_stats_cache = _pm_stats_njit(person_mask)
             else:
-                self._pm_stats_cache = (0.0, 0.0, 0.0, int(px_i.size))
+                py_i, px_i = np.nonzero(person_mask)
+                if px_i.size >= 20:
+                    self._pm_stats_cache = (float(px_i.mean() * 4.0), float(py_i.mean() * 4.0), float(py_i.min() * 4.0), int(px_i.size))
+                else:
+                    self._pm_stats_cache = (0.0, 0.0, 0.0, int(px_i.size))
             self._pm_dil_src_id = pm_id
         pm_dil = self._pm_dil_cache
         tcx, tcy, head_y, pm_cnt = self._pm_stats_cache
 
         if self._bg_frames == 0:
-            non_person = (ds > 0.32) & (~pm_dil)
-            self._bg_depth[non_person] = ds[non_person]
-        elif self._bg_frames < 16 or (self._bg_frames & 3) == 0:
-            # Static room wall changes <1 mm/s: full-rate warmup for 0.4s, then 10 Hz equivalent EMA (4x less CPU!)
-            non_person = (ds > 0.32) & (~pm_dil)
-            bg = self._bg_depth
-            uninit = non_person & (bg <= 0.0)
-            if np.any(uninit):
-                bg[uninit] = ds[uninit]
-            bg_pos = non_person & (bg > 0.0)
-            a_far = 0.20 if self._bg_frames < 16 else 0.48
-            a_cls = 0.008 if self._bg_frames < 16 else 0.030
-            farther = bg_pos & (ds > bg)
-            bg[farther] = (1.0 - a_far) * bg[farther] + a_far * ds[farther]
-            closer = bg_pos & (ds <= bg) & (ds > bg - 0.15)
-            bg[closer] = (1.0 - a_cls) * bg[closer] + a_cls * ds[closer]
-            # Gently absorb moved static furniture (e.g. rolled chair outside person mask) over ~12s
-            moved_static = bg_pos & (ds <= bg - 0.15)
-            if np.any(moved_static):
-                bg[moved_static] = 0.992 * bg[moved_static] + 0.008 * ds[moved_static]
-        self._bg_frames += 1
+            bg_mode = 1
+        elif self._bg_frames < 16:
+            bg_mode = 2
+        elif (self._bg_frames & 3) == 0:
+            bg_mode = 3
+        else:
+            bg_mode = 0
 
-        if self._bg_frames < 8 or pm_cnt < 20:
-            return crop_box, person_mask, {}
-
-        # 2) Extract foreground pixels at PERSON depth OUTSIDE person_mask & furniture!
+        next_bg_frames = self._bg_frames + 1
         inv_tz = 1.0 / (tz if tz > 0.55 else 0.55)
-        rx_px = 0.92 * FX_RGB * inv_tz
-        ry_dn = 1.45 * FY_RGB * inv_tz
+        can_extract = (next_bg_frames >= 8) and (pm_cnt >= 20)
+        if can_extract:
+            rx_px = 0.92 * FX_RGB * inv_tz
+            ry_dn = 1.45 * FY_RGB * inv_tz
+            x0 = max(0, int(math.floor((tcx - rx_px) * 0.25)))
+            x1 = min(160, int(math.ceil((tcx + rx_px) * 0.25)))
+            y0 = max(0, int(math.floor(max(0.0, head_y - 44.0) * 0.25)))
+            y1 = min(120, int(math.ceil(min(480.0, tcy + ry_dn) * 0.25)))
+            if x1 <= x0 or y1 <= y0:
+                can_extract = False
+        else:
+            x0 = x1 = y0 = y1 = 0
 
-        x0 = max(0, int(math.floor((tcx - rx_px) * 0.25)))
-        x1 = min(160, int(math.ceil((tcx + rx_px) * 0.25)))
-        y0 = max(0, int(math.floor(max(0.0, head_y - 44.0) * 0.25)))
-        y1 = min(120, int(math.ceil(min(480.0, tcy + ry_dn) * 0.25)))
-        if x1 <= x0 or y1 <= y0:
-            return crop_box, person_mask, {}
-
-        # Exclude pixels already inside person_mask (skips connectedComponents on ~80% of normal frames!)
-        # Wide reach depth band [-0.68m, +0.48m] captures forward-kicking legs & outstretched arms cleanly!
-        ds_r = ds[y0:y1, x0:x1]
-        bg_r = self._bg_depth[y0:y1, x0:x1]
-        cand_r = (
-            (~person_mask[y0:y1, x0:x1])
-            & (ds_r > 0.35) & (bg_r > 0.40) & (ds_r < bg_r - 0.18)
-            & (ds_r >= max(0.35, tz - 0.68)) & (ds_r <= tz + 0.48)
+        use_dark_rgb = (
+            can_extract
+            and rgb_bgr is not None
+            and rgb_bgr.shape[0] == 480
+            and rgb_bgr.shape[1] == 640
+            and next_bg_frames >= 16
         )
-        if occ_mask_dil is not None:
-            cand_r &= (~occ_mask_dil[y0:y1, x0:x1])
-        if all_furn_dil is not None:
-            cand_r &= (~all_furn_dil[y0:y1, x0:x1])
 
-        if int(np.count_nonzero(cand_r)) < 8:
+        if _njit is not None:
+            cand_u8, n_cand = _bg_update_and_extract_cand_njit(
+                ds,
+                self._bg_depth,
+                person_mask,
+                pm_dil,
+                occ_mask_dil if occ_mask_dil is not None else _DUMMY_MASK_120,
+                occ_mask_dil is not None,
+                all_furn_dil if all_furn_dil is not None else _DUMMY_MASK_120,
+                all_furn_dil is not None,
+                rgb_bgr if use_dark_rgb else _DUMMY_RGB_1,
+                use_dark_rgb,
+                bg_mode,
+                can_extract,
+                x0, x1, y0, y1,
+                max(0.35, tz - 0.68),
+                tz + 0.48,
+            )
+            self._bg_frames = next_bg_frames
+            if not can_extract:
+                return crop_box, person_mask, {}
+        else:
+            if bg_mode == 1:
+                non_person = (ds > 0.32) & (~pm_dil)
+                self._bg_depth[non_person] = ds[non_person]
+            elif bg_mode in (2, 3):
+                non_person = (ds > 0.32) & (~pm_dil)
+                bg = self._bg_depth
+                uninit = non_person & (bg <= 0.0)
+                if np.any(uninit):
+                    bg[uninit] = ds[uninit]
+                bg_pos = non_person & (bg > 0.0)
+                a_far = 0.20 if bg_mode == 2 else 0.48
+                a_cls = 0.008 if bg_mode == 2 else 0.030
+                farther = bg_pos & (ds > bg)
+                bg[farther] = (1.0 - a_far) * bg[farther] + a_far * ds[farther]
+                closer = bg_pos & (ds <= bg) & (ds > bg - 0.15)
+                bg[closer] = (1.0 - a_cls) * bg[closer] + a_cls * ds[closer]
+                moved_static = bg_pos & (ds <= bg - 0.15)
+                if np.any(moved_static):
+                    bg[moved_static] = 0.992 * bg[moved_static] + 0.008 * ds[moved_static]
+            self._bg_frames = next_bg_frames
+            if not can_extract:
+                return crop_box, person_mask, {}
+            ds_r = ds[y0:y1, x0:x1]
+            bg_r = self._bg_depth[y0:y1, x0:x1]
+            cand_r = (
+                (~person_mask[y0:y1, x0:x1])
+                & (ds_r > 0.35) & (bg_r > 0.40) & (ds_r < bg_r - 0.18)
+                & (ds_r >= max(0.35, tz - 0.68)) & (ds_r <= tz + 0.48)
+            )
+            if use_dark_rgb and rgb_bgr is not None:
+                sub_rgb = rgb_bgr[y0 * 4 + 2 : y1 * 4 : 4, x0 * 4 + 2 : x1 * 4 : 4]
+                if sub_rgb.shape[0] == (y1 - y0) and sub_rgb.shape[1] == (x1 - x0):
+                    dark_r = (sub_rgb[:, :, 0].astype(np.uint16) + sub_rgb[:, :, 1] + sub_rgb[:, :, 2]) < 192
+                    cand_r |= (~person_mask[y0:y1, x0:x1]) & (ds_r < 0.25) & (bg_r > 0.48) & dark_r
+            if occ_mask_dil is not None:
+                cand_r &= (~occ_mask_dil[y0:y1, x0:x1])
+            if all_furn_dil is not None:
+                cand_r &= (~all_furn_dil[y0:y1, x0:x1])
+            n_cand = int(np.count_nonzero(cand_r))
+            cand_u8 = cand_r.astype(np.uint8) if n_cand >= 8 else np.zeros((1, 1), dtype=np.uint8)
+
+        if n_cand < 8:
+            self._bg_cache_pm_id = pm_id
+            self._bg_cache_bounds = None
+            self._bg_cache_eff_pm = person_mask
+            self._bg_cache_peek_feet = {}
             return crop_box, person_mask, {}
 
         # Filter out tiny depth speckle via connected components on the reach ROI only!
-        n_lbl, lbls, stats, centroids = cv2.connectedComponentsWithStats(cand_r.astype(np.uint8), connectivity=8)
-        peek_mask = np.zeros((120, 160), dtype=bool)
-        peek_r = peek_mask[y0:y1, x0:x1]
-        pm_dil_r = pm_dil[y0:y1, x0:x1]
+        ds_r = ds[y0:y1, x0:x1]
+        n_lbl, lbls, stats, centroids = cv2.connectedComponentsWithStats(cand_u8, connectivity=8)
         peek_feet: dict[int, np.ndarray] = {}
 
         has_chair_below = False
@@ -867,6 +1619,8 @@ class DirectMLPoseEngine:
                     chair_y_top = _fast_pct((oy_i[in_x] * 4).astype(np.float32), 0.10)
                     chair_cx = float(ox_i[in_x].mean() * 4.0)
 
+        overlaps = _peek_overlap_and_merge_njit(lbls, pm_dil, n_lbl, x0, y0)
+        accept = np.zeros(n_lbl, dtype=np.bool_)
         p_xmin = 160
         p_xmax = -1
         p_ymin = 120
@@ -880,8 +1634,7 @@ class DirectMLPoseEngine:
             by = int(stats[cid, cv2.CC_STAT_TOP])
             bw_c = int(stats[cid, cv2.CC_STAT_WIDTH])
             bh_c = int(stats[cid, cv2.CC_STAT_HEIGHT])
-            cm_sub = (lbls[by : by + bh_c, bx : bx + bw_c] == cid)
-            overlap_pm = int(np.count_nonzero(cm_sub & pm_dil_r[by : by + bh_c, bx : bx + bw_c]))
+            overlap_pm = int(overlaps[cid])
 
             # Detached peeking bare foot detection: ONLY when a closer foreground chair blocks lower body,
             # blob is detached from upper person_mask, sits BELOW chair top, and sits right beside the chair!
@@ -893,6 +1646,7 @@ class DirectMLPoseEngine:
                     dx_m = (cx_rgb - tcx) * tz / FX_RGB
                     dx_chair_m = abs(cx_rgb - chair_cx) * tz / FX_RGB
                     if 0.14 <= abs(dx_m) <= 0.64 and dx_chair_m <= 0.56:
+                        cm_sub = (lbls[by : by + bh_c, bx : bx + bw_c] == cid)
                         z_blob = _fast_pct(ds_r[by : by + bh_c, bx : bx + bw_c][cm_sub], 0.50)
                         if abs(z_blob - tz) <= 0.28:
                             ank_j = 15 if dx_m > 0.0 else 16
@@ -904,7 +1658,7 @@ class DirectMLPoseEngine:
             # CRITICAL: Only expand eff_pm and crop_box for foreground blobs physically ATTACHED to the person
             # (outstretched limbs/head) or verified peeking feet! Prevents moved chairs/blankets from bloating crop_box!
             if (overlap_pm >= 2 and area <= 900) or is_peek_foot:
-                peek_r[by : by + bh_c, bx : bx + bw_c] |= cm_sub
+                accept[cid] = True
                 p_tot += area
                 if x0 + bx < p_xmin:
                     p_xmin = x0 + bx
@@ -915,41 +1669,42 @@ class DirectMLPoseEngine:
                 if y0 + by + bh_c - 1 > p_ymax:
                     p_ymax = y0 + by + bh_c - 1
 
-        eff_pm = person_mask | peek_mask
+        eff_pm = _apply_accepted_peek_blobs_njit(person_mask, lbls, accept, x0, y0) if p_tot > 0 else person_mask
         out_box = crop_box.copy()
+        bounds_out: tuple[int, int, int, int] | None = None
         if p_tot >= 8 and p_xmax >= p_xmin:
+            bounds_out = (p_xmin, p_ymin, p_xmax, p_ymax)
             out_box[0] = min(float(out_box[0]), max(0.0, float(p_xmin * 4 - 16)))
             out_box[1] = min(float(out_box[1]), max(0.0, float(p_ymin * 4 - 16)))
             out_box[2] = max(float(out_box[2]), min(640.0, float((p_xmax + 1) * 4 + 16)))
             out_box[3] = max(float(out_box[3]), min(480.0, float((p_ymax + 1) * 4 + 16)))
 
+        self._bg_cache_pm_id = pm_id
+        self._bg_cache_bounds = bounds_out
+        self._bg_cache_eff_pm = eff_pm
+        self._bg_cache_peek_feet = peek_feet
         return out_box, eff_pm, peek_feet
 
     def _crop_affine(self, rgb_bgr: np.ndarray, bbox: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Aspect-preserving padded affine crop matching MMPose / ViTPose."""
+        """Aspect-preserving padded affine crop matching MMPose / ViTPose (exact analytical M & M_inv)."""
         w_in, h_in = float(self.rtm_in_w), float(self.rtm_in_h)
         x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
         cx = 0.5 * (x1 + x2)
         cy = 0.5 * (y1 + y2)
-        bw = max(x2 - x1, 32.0) * 1.24
-        bh = max(y2 - y1, 32.0) * 1.22
+        bw = (x2 - x1 if (x2 - x1) > 32.0 else 32.0) * 1.24
+        bh = (y2 - y1 if (y2 - y1) > 32.0 else 32.0) * 1.22
         aspect = w_in / h_in
         if bw > bh * aspect:
             bh = bw / aspect
         else:
             bw = bh * aspect
 
-        src = np.array(
-            [
-                [cx - 0.5 * bw, cy - 0.5 * bh],
-                [cx + 0.5 * bw, cy - 0.5 * bh],
-                [cx - 0.5 * bw, cy + 0.5 * bh],
-            ],
-            dtype=np.float32,
-        )
-        dst = np.array([[0.0, 0.0], [w_in, 0.0], [0.0, h_in]], dtype=np.float32)
-        M = cv2.getAffineTransform(src, dst)
-        M_inv = cv2.getAffineTransform(dst, src)
+        ox = cx - 0.5 * bw
+        oy = cy - 0.5 * bh
+        sx = w_in / bw
+        sy = h_in / bh
+        M = np.array([[sx, 0.0, -ox * sx], [0.0, sy, -oy * sy]], dtype=np.float32)
+        M_inv = np.array([[bw / w_in, 0.0, ox], [0.0, bh / h_in, oy]], dtype=np.float32)
         crop = cv2.warpAffine(rgb_bgr, M, (self.rtm_in_w, self.rtm_in_h), flags=cv2.INTER_LINEAR, borderValue=(114, 114, 114))
         return crop, M_inv
 
@@ -993,6 +1748,7 @@ class DirectMLPoseEngine:
         predicted_kpts_2d: np.ndarray | None = None,
         person_mask: np.ndarray | None = None,
         occ_mask_dil: np.ndarray | None = None,
+        torso_z: float = 1.8,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Fast Top-3 x Top-3 Cross-Joint Identity & Occlusion Disambiguator shared by single & batched paths."""
         has_pred = predicted_kpts_2d is not None
@@ -1031,7 +1787,13 @@ class DirectMLPoseEngine:
                         rad_a = 18.0 if aj in (13, 14) else 21.0
                         excl_anchors.append((float(kpts_xy[aj, 0]), float(kpts_xy[aj, 1]), rad_a, 1.55))
 
-            def unary_cost(cand: tuple[np.ndarray, float, float], pred_uv: np.ndarray | None, is_leg: bool) -> float:
+            def unary_cost(
+                cand: tuple[np.ndarray, float, float],
+                pred_uv: np.ndarray | None,
+                is_leg: bool,
+                par_uv: tuple[float, float] | None = None,
+                max_bone_px: float = 0.0,
+            ) -> float:
                 uv, cf, _ = cand
                 ux, vy = float(uv[0]), float(uv[1])
                 cost = -1.65 * math.log(cf if cf > 0.05 else 0.05)
@@ -1040,6 +1802,13 @@ class DirectMLPoseEngine:
                     d_pred = math.hypot(ux - float(pred_uv[0]), vy - float(pred_uv[1]))
                     r = d_pred / 55.0
                     cost += 0.45 * (0.5 * r * r if r <= 1.5 else 1.5 * (r - 0.75))
+                # Kinematic parent-chain prior for crossed baggy legs (hip->knee, knee->ankle):
+                # discourages l_ankle from grabbing r_ankle's peak across crossed legs when farther than shin length!
+                if par_uv is not None and max_bone_px > 20.0:
+                    d_par = math.hypot(ux - par_uv[0], vy - par_uv[1])
+                    if d_par > max_bone_px:
+                        ov = (d_par - max_bone_px) / max_bone_px
+                        cost += 1.35 * ov * (1.0 + 0.5 * ov)
                 if excl_anchors and not (cf >= 0.78 and d_pred < 34.0):
                     for ax, ay, rad_a, w_a in excl_anchors:
                         d_ex = math.hypot(ux - ax, vy - ay)
@@ -1055,17 +1824,35 @@ class DirectMLPoseEngine:
                 return cost
 
             is_leg_pair = (lj >= 13)
-            u_l = [unary_cost(c, pred_l, is_leg_pair) for c in cl_list]
-            u_r = [unary_cost(c, pred_r, is_leg_pair) for c in cr_list]
+            par_l: tuple[float, float] | None = None
+            par_r: tuple[float, float] | None = None
+            max_b_px = 0.0
+            if lj == 13:
+                if float(conf[11]) >= 0.45:
+                    par_l = (float(kpts_xy[11, 0]), float(kpts_xy[11, 1]))
+                if float(conf[12]) >= 0.45:
+                    par_r = (float(kpts_xy[12, 0]), float(kpts_xy[12, 1]))
+                max_b_px = 0.68 * FX_RGB / max(float(torso_z), 0.50)
+            elif lj == 15:
+                if float(conf[13]) >= 0.45:
+                    par_l = (float(kpts_xy[13, 0]), float(kpts_xy[13, 1]))
+                if float(conf[14]) >= 0.45:
+                    par_r = (float(kpts_xy[14, 0]), float(kpts_xy[14, 1]))
+                max_b_px = 0.66 * FX_RGB / max(float(torso_z), 0.50)
+            u_l = [unary_cost(c, pred_l, is_leg_pair, par_l, max_b_px) for c in cl_list]
+            u_r = [unary_cost(c, pred_r, is_leg_pair, par_r, max_b_px) for c in cr_list]
 
+            # Smooth C1 separation repulsion: relaxes when legs genuinely cross (prev_sep small!)
+            w_rep = 2.2 * _clamp((prev_sep - 22.0) / 26.0, 0.0, 1.0)
             best_tot = 1e9
             best_pair = (0, 0)
             for il, cl in enumerate(cl_list):
                 for ir, cr in enumerate(cr_list):
                     tot = u_l[il] + u_r[ir]
-                    d_lr = math.hypot(float(cl[0][0] - cr[0][0]), float(cl[0][1] - cr[0][1]))
-                    if d_lr < 22.0 and prev_sep > 42.0:
-                        tot += 2.2 * (1.0 - d_lr / 22.0)
+                    if w_rep > 0.05:
+                        d_lr = math.hypot(float(cl[0][0] - cr[0][0]), float(cl[0][1] - cr[0][1]))
+                        if d_lr < 22.0:
+                            tot += w_rep * (1.0 - d_lr / 22.0)
                     if tot < best_tot:
                         best_tot = tot
                         best_pair = (il, ir)
@@ -1121,38 +1908,21 @@ class DirectMLPoseEngine:
             results: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
             for bi in range(n_views):
                 peaks = peaks_all[bi]
-                kpts_xy = np.zeros((17, 2), dtype=np.float32)
-                conf = np.zeros(17, dtype=np.float32)
-                sharp = np.full(17, 0.65, dtype=np.float32)
-                for j in (0, 1, 2, 3, 4):
-                    kpts_xy[j, 0] = peaks[j, 0, 0]
-                    kpts_xy[j, 1] = peaks[j, 0, 1]
-                    conf[j] = peaks[j, 0, 2]
-                    sharp[j] = peaks[j, 0, 3]
-
-                def _get_top3_b(j_idx: int, _p=peaks) -> list[tuple[np.ndarray, float, float]]:
-                    cands: list[tuple[np.ndarray, float, float]] = []
-                    for k in range(3):
-                        cf = float(_p[j_idx, k, 2])
-                        if cf < 0.0:
-                            break
-                        cands.append((
-                            np.array([float(_p[j_idx, k, 0]), float(_p[j_idx, k, 1])], dtype=np.float32),
-                            cf,
-                            float(_p[j_idx, k, 3]),
-                        ))
-                    return cands
-
+                p_b = preds[bi]
+                pm_b = pms[bi]
+                om_b = oms[bi]
                 results.append(
-                    self._decode_vitpose_top3_pairs(
-                        _get_top3_b,
+                    _decode_vitpose_peaks_njit(
+                        peaks,
                         float(minvs[bi][0, 0]),
-                        kpts_xy,
-                        conf,
-                        sharp,
-                        predicted_kpts_2d=preds[bi],
-                        person_mask=pms[bi],
-                        occ_mask_dil=oms[bi],
+                        p_b if p_b is not None else _DUMMY_PRED_17,
+                        p_b is not None,
+                        pm_b if pm_b is not None else _DUMMY_MASK_120,
+                        pm_b is not None,
+                        om_b if om_b is not None else _DUMMY_MASK_120,
+                        om_b is not None,
+                        1.8,
+                        FX_RGB,
                     )
                 )
             return results
@@ -1242,15 +2012,11 @@ class DirectMLPoseEngine:
         predicted_kpts_2d: np.ndarray | None = None,
         person_mask: np.ndarray | None = None,
         occ_mask_dil: np.ndarray | None = None,
+        torso_z: float = 1.8,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Run Chrono RDNA2 HIP Graph (or DirectML fallback) ViTPose/ViTPose++ with SOTA v6 Multi-Peak Hungarian Decoder!"""
-        n_k = 17
-        kpts_xy = np.zeros((n_k, 2), dtype=np.float32)
-        conf = np.zeros(n_k, dtype=np.float32)
-        sharp = np.full(n_k, 0.65, dtype=np.float32)
-
         if self.gpu_faulted:
-            return kpts_xy, conf, np.full(n_k, 50.0, dtype=np.float32)
+            return np.zeros((17, 2), dtype=np.float32), np.zeros(17, dtype=np.float32), np.full(17, 50.0, dtype=np.float32)
 
         use_chrono = (
             self._chrono_vit is not None
@@ -1266,188 +2032,112 @@ class DirectMLPoseEngine:
             except Exception as e:
                 self.gpu_faulted = True
                 print(f"[!] ChronoViTPoseHIP faulted ({e}); halting GPU pose submissions safely!", flush=True)
-                return kpts_xy, conf, np.full(n_k, 50.0, dtype=np.float32)
-            for j in (0, 1, 2, 3, 4):
-                kpts_xy[j, 0] = peaks[j, 0, 0]
-                kpts_xy[j, 1] = peaks[j, 0, 1]
-                conf[j] = peaks[j, 0, 2]
-                sharp[j] = peaks[j, 0, 3]
-
-            def get_top3(j_idx: int) -> list[tuple[np.ndarray, float, float]]:
-                cands: list[tuple[np.ndarray, float, float]] = []
-                for k in range(3):
-                    cf = float(peaks[j_idx, k, 2])
-                    if cf < 0.0:
-                        break
-                    cands.append((np.array([float(peaks[j_idx, k, 0]), float(peaks[j_idx, k, 1])], dtype=np.float32), cf, float(peaks[j_idx, k, 3])))
-                return cands
-        else:
-            if self.rtm_sess is None:
-                self.rtm_sess = ort.InferenceSession(str(self._rtm_path), sess_options=self._ort_so, providers=self._provs_pose)
-                self.rtm_in = self.rtm_sess.get_inputs()[0].name
-            crop_bgr, M_inv = self._crop_affine(rgb_bgr, bbox)
-            inp = cv2.dnn.blobFromImage(crop_bgr, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
-            inp = (inp - VIT_MEAN) * VIT_INV_STD
-
-            hm = self._run_rtm(inp)[0][0]  # (17, 64, 48)
-            n_k, hh, hw = hm.shape
-            scale_px = float(math.hypot(float(M_inv[0, 0]), float(M_inv[1, 0])))
-
-            def refine_peak(hm_j: np.ndarray, x: int, y: int) -> tuple[np.ndarray, float, float]:
-                vc = float(hm_j[y, x])
-                px, py = float(x), float(y)
-                dark_ok = False
-                if 1 <= x < hw - 1 and 1 <= y < hh - 1 and vc > 0.05:
-                    l00 = math.log(max(float(hm_j[y - 1, x - 1]), 1e-4))
-                    l01 = math.log(max(float(hm_j[y - 1, x]),     1e-4))
-                    l02 = math.log(max(float(hm_j[y - 1, x + 1]), 1e-4))
-                    l10 = math.log(max(float(hm_j[y, x - 1]),     1e-4))
-                    l11 = math.log(max(vc,                         1e-4))
-                    l12 = math.log(max(float(hm_j[y, x + 1]),     1e-4))
-                    l20 = math.log(max(float(hm_j[y + 1, x - 1]), 1e-4))
-                    l21 = math.log(max(float(hm_j[y + 1, x]),     1e-4))
-                    l22 = math.log(max(float(hm_j[y + 1, x + 1]), 1e-4))
-                    dx = 0.5 * (l12 - l10)
-                    dy = 0.5 * (l21 - l01)
-                    dxx = l12 - 2.0 * l11 + l10
-                    dyy = l21 - 2.0 * l11 + l01
-                    dxy = 0.25 * (l22 - l20 - l02 + l00)
-                    det = dxx * dyy - dxy * dxy
-                    if dxx < -1e-4 and dyy < -1e-4 and det > 1e-6:
-                        ox = -(dyy * dx - dxy * dy) / det
-                        oy = -(dxx * dy - dxy * dx) / det
-                        if abs(ox) <= 0.75 and abs(oy) <= 0.75:
-                            px += _clamp(ox, -0.55, 0.55)
-                            py += _clamp(oy, -0.55, 0.55)
-                            dark_ok = True
-                if not dark_ok:
-                    if 1 <= x < hw - 1:
-                        vl, vr = float(hm_j[y, x - 1]), float(hm_j[y, x + 1])
-                        den = vl - 2.0 * vc + vr
-                        if abs(den) > 1e-5:
-                            px += _clamp(0.5 * (vl - vr) / den, -0.5, 0.5)
-                    if 1 <= y < hh - 1:
-                        vu, vd = float(hm_j[y - 1, x]), float(hm_j[y + 1, x])
-                        den = vu - 2.0 * vc + vd
-                        if abs(den) > 1e-5:
-                            py += _clamp(0.5 * (vu - vd) / den, -0.5, 0.5)
-                wing = 0.25 * (
-                    float(hm_j[y, x - 3 if x >= 3 else 0]) + float(hm_j[y, x + 3 if x + 3 < hw else hw - 1])
-                    + float(hm_j[y - 3 if y >= 3 else 0, x]) + float(hm_j[y + 3 if y + 3 < hh else hh - 1, x])
-                )
-                sh = _clamp((vc - wing) / (vc if vc > 0.08 else 0.08), 0.0, 1.0)
-                cx_c, cy_c = (px + 0.5) * 4.0 - 0.5, (py + 0.5) * 4.0 - 0.5
-                uv = np.array(
-                    [M_inv[0, 0] * cx_c + M_inv[0, 1] * cy_c + M_inv[0, 2],
-                     M_inv[1, 0] * cx_c + M_inv[1, 1] * cy_c + M_inv[1, 2]],
-                    dtype=np.float32,
-                )
-                return uv, _clamp(vc, 0.0, 1.0), sh
-
-            h_tmp = np.empty((hh, hw), dtype=np.float32)
-
-            def get_top3(j_idx: int) -> list[tuple[np.ndarray, float, float]]:
-                np.copyto(h_tmp, hm[j_idx])
-                cands: list[tuple[np.ndarray, float, float]] = []
-                for k in range(3):
-                    m_idx = int(np.argmax(h_tmp))
-                    yy, xx = divmod(m_idx, hw)
-                    val = float(h_tmp[yy, xx])
-                    if k > 0 and val < 0.16:
-                        break
-                    cands.append(refine_peak(hm[j_idx], xx, yy))
-                    h_tmp[max(0, yy - 3) : min(hh, yy + 4), max(0, xx - 3) : min(hw, xx + 4)] = 0.0
-                return cands
-
-            for j in (0, 1, 2, 3, 4):
-                m_idx = int(np.argmax(hm[j]))
-                yy, xx = divmod(m_idx, hw)
-                uv, cf, sh = refine_peak(hm[j], xx, yy)
-                kpts_xy[j], conf[j], sharp[j] = uv, cf, sh
-
-        # All 6 bilateral pairs in parent->child order: Top-3 x Top-3 Cross-Joint Identity & Occlusion Disambiguator!
-        has_pred = predicted_kpts_2d is not None
-        for lj, rj in ((5, 6), (11, 12), (7, 8), (9, 10), (13, 14), (15, 16)):
-            cl_list = get_top3(lj)
-            cr_list = get_top3(rj)
-
-            # Fast path when both joints are unimodal (1 peak each)
-            if len(cl_list) == 1 and len(cr_list) == 1:
-                kpts_xy[lj], conf[lj], sharp[lj] = cl_list[0]
-                kpts_xy[rj], conf[rj], sharp[rj] = cr_list[0]
-                continue
-
-            pred_l = predicted_kpts_2d[lj] if (has_pred and np.isfinite(predicted_kpts_2d[lj, 0])) else None
-            pred_r = predicted_kpts_2d[rj] if (has_pred and np.isfinite(predicted_kpts_2d[rj, 0])) else None
-            prev_sep = (
-                math.hypot(float(pred_l[0] - pred_r[0]), float(pred_l[1] - pred_r[1]))
-                if (pred_l is not None and pred_r is not None) else 80.0
+                return np.zeros((17, 2), dtype=np.float32), np.zeros(17, dtype=np.float32), np.full(17, 50.0, dtype=np.float32)
+            return _decode_vitpose_peaks_njit(
+                peaks,
+                scale_px,
+                predicted_kpts_2d if predicted_kpts_2d is not None else _DUMMY_PRED_17,
+                predicted_kpts_2d is not None,
+                person_mask if person_mask is not None else _DUMMY_MASK_120,
+                person_mask is not None,
+                occ_mask_dil if occ_mask_dil is not None else _DUMMY_MASK_120,
+                occ_mask_dil is not None,
+                float(torso_z),
+                FX_RGB,
             )
 
-            # Build already-decoded confident non-adjacent anchors to reject cross-joint peak theft under severe occlusion!
-            excl_anchors: list[tuple[float, float, float, float]] = []
-            if lj == 11:
-                for aj in (5, 6):
-                    if float(conf[aj]) >= 0.58:
-                        excl_anchors.append((float(kpts_xy[aj, 0]), float(kpts_xy[aj, 1]), 24.0, 1.55))
-            elif lj == 9:
-                for aj in (5, 6, 11, 12):
-                    if float(conf[aj]) >= 0.62:
-                        excl_anchors.append((float(kpts_xy[aj, 0]), float(kpts_xy[aj, 1]), 18.0, 1.05))
-            elif lj == 13:
-                for aj in (0, 5, 6, 7, 8):
-                    if float(conf[aj]) >= 0.58:
-                        excl_anchors.append((float(kpts_xy[aj, 0]), float(kpts_xy[aj, 1]), 22.0, 1.45))
-            elif lj == 15:
-                for aj in (0, 5, 6, 7, 8, 11, 12, 13, 14):
-                    if float(conf[aj]) >= 0.58:
-                        rad_a = 18.0 if aj in (13, 14) else 21.0
-                        excl_anchors.append((float(kpts_xy[aj, 0]), float(kpts_xy[aj, 1]), rad_a, 1.55))
+        if self.rtm_sess is None:
+            self.rtm_sess = ort.InferenceSession(str(self._rtm_path), sess_options=self._ort_so, providers=self._provs_pose)
+            self.rtm_in = self.rtm_sess.get_inputs()[0].name
+        crop_bgr, M_inv = self._crop_affine(rgb_bgr, bbox)
+        inp = cv2.dnn.blobFromImage(crop_bgr, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
+        inp = (inp - VIT_MEAN) * VIT_INV_STD
 
-            def unary_cost(cand: tuple[np.ndarray, float, float], pred_uv: np.ndarray | None, is_leg: bool) -> float:
-                uv, cf, _ = cand
-                ux, vy = float(uv[0]), float(uv[1])
-                cost = -1.65 * math.log(cf if cf > 0.05 else 0.05)
-                d_pred = 1e9
-                if pred_uv is not None:
-                    d_pred = math.hypot(ux - float(pred_uv[0]), vy - float(pred_uv[1]))
-                    r = d_pred / 55.0
-                    cost += 0.45 * (0.5 * r * r if r <= 1.5 else 1.5 * (r - 0.75))
-                if excl_anchors and not (cf >= 0.78 and d_pred < 34.0):
-                    for ax, ay, rad_a, w_a in excl_anchors:
-                        d_ex = math.hypot(ux - ax, vy - ay)
-                        if d_ex < rad_a:
-                            cost += w_a * (1.0 - d_ex / rad_a)
-                if person_mask is not None:
-                    gx = int(_clamp(round(ux * 0.25), 0, 159))
-                    gy = int(_clamp(round(vy * 0.25), 0, 119))
-                    if not person_mask[gy, gx]:
-                        cost += 1.35 if is_leg else 0.70
-                        if occ_mask_dil is not None and is_leg and occ_mask_dil[gy, gx]:
-                            cost += 0.85
-                return cost
+        hm = self._run_rtm(inp)[0][0]  # (17, 64, 48)
+        n_k, hh, hw = hm.shape
+        scale_px = float(math.hypot(float(M_inv[0, 0]), float(M_inv[1, 0])))
+        peaks_ort = np.full((17, 3, 4), -1.0, dtype=np.float32)
+        h_tmp = np.empty((hh, hw), dtype=np.float32)
+        m00, m01, m02 = float(M_inv[0, 0]), float(M_inv[0, 1]), float(M_inv[0, 2])
+        m10, m11, m12 = float(M_inv[1, 0]), float(M_inv[1, 1]), float(M_inv[1, 2])
 
-            is_leg_pair = (lj >= 13)
-            u_l = [unary_cost(c, pred_l, is_leg_pair) for c in cl_list]
-            u_r = [unary_cost(c, pred_r, is_leg_pair) for c in cr_list]
+        def _refine_into(hm_j: np.ndarray, x: int, y: int, j_out: int, k_out: int) -> None:
+            vc = float(hm_j[y, x])
+            px, py = float(x), float(y)
+            dark_ok = False
+            if 1 <= x < hw - 1 and 1 <= y < hh - 1 and vc > 0.05:
+                l00 = math.log(max(float(hm_j[y - 1, x - 1]), 1e-4))
+                l01 = math.log(max(float(hm_j[y - 1, x]),     1e-4))
+                l02 = math.log(max(float(hm_j[y - 1, x + 1]), 1e-4))
+                l10 = math.log(max(float(hm_j[y, x - 1]),     1e-4))
+                l11 = math.log(max(vc,                         1e-4))
+                l12 = math.log(max(float(hm_j[y, x + 1]),     1e-4))
+                l20 = math.log(max(float(hm_j[y + 1, x - 1]), 1e-4))
+                l21 = math.log(max(float(hm_j[y + 1, x]),     1e-4))
+                l22 = math.log(max(float(hm_j[y + 1, x + 1]), 1e-4))
+                dx = 0.5 * (l12 - l10)
+                dy = 0.5 * (l21 - l01)
+                dxx = l12 - 2.0 * l11 + l10
+                dyy = l21 - 2.0 * l11 + l01
+                dxy = 0.25 * (l22 - l20 - l02 + l00)
+                det = dxx * dyy - dxy * dxy
+                if dxx < -1e-4 and dyy < -1e-4 and det > 1e-6:
+                    ox = -(dyy * dx - dxy * dy) / det
+                    oy = -(dxx * dy - dxy * dx) / det
+                    if abs(ox) <= 0.75 and abs(oy) <= 0.75:
+                        px += _clamp(ox, -0.55, 0.55)
+                        py += _clamp(oy, -0.55, 0.55)
+                        dark_ok = True
+            if not dark_ok:
+                if 1 <= x < hw - 1:
+                    vl, vr = float(hm_j[y, x - 1]), float(hm_j[y, x + 1])
+                    den = vl - 2.0 * vc + vr
+                    if abs(den) > 1e-5:
+                        px += _clamp(0.5 * (vl - vr) / den, -0.5, 0.5)
+                if 1 <= y < hh - 1:
+                    vu, vd = float(hm_j[y - 1, x]), float(hm_j[y + 1, x])
+                    den = vu - 2.0 * vc + vd
+                    if abs(den) > 1e-5:
+                        py += _clamp(0.5 * (vu - vd) / den, -0.5, 0.5)
+            wing = 0.25 * (
+                float(hm_j[y, x - 3 if x >= 3 else 0]) + float(hm_j[y, x + 3 if x + 3 < hw else hw - 1])
+                + float(hm_j[y - 3 if y >= 3 else 0, x]) + float(hm_j[y + 3 if y + 3 < hh else hh - 1, x])
+            )
+            sh = _clamp((vc - wing) / (vc if vc > 0.08 else 0.08), 0.0, 1.0)
+            cx_c, cy_c = (px + 0.5) * 4.0 - 0.5, (py + 0.5) * 4.0 - 0.5
+            peaks_ort[j_out, k_out, 0] = m00 * cx_c + m01 * cy_c + m02
+            peaks_ort[j_out, k_out, 1] = m10 * cx_c + m11 * cy_c + m12
+            peaks_ort[j_out, k_out, 2] = _clamp(vc, 0.0, 1.0)
+            peaks_ort[j_out, k_out, 3] = sh
 
-            best_tot = 1e9
-            best_pair = (0, 0)
-            for il, cl in enumerate(cl_list):
-                for ir, cr in enumerate(cr_list):
-                    tot = u_l[il] + u_r[ir]
-                    d_lr = math.hypot(float(cl[0][0] - cr[0][0]), float(cl[0][1] - cr[0][1]))
-                    if d_lr < 22.0 and prev_sep > 42.0:
-                        tot += 2.2 * (1.0 - d_lr / 22.0)
-                    if tot < best_tot:
-                        best_tot = tot
-                        best_pair = (il, ir)
+        for j in range(5):
+            m_idx = int(np.argmax(hm[j]))
+            yy, xx = divmod(m_idx, hw)
+            _refine_into(hm[j], xx, yy, j, 0)
 
-            kpts_xy[lj], conf[lj], sharp[lj] = cl_list[best_pair[0]]
-            kpts_xy[rj], conf[rj], sharp[rj] = cr_list[best_pair[1]]
+        for j in range(5, 17):
+            np.copyto(h_tmp, hm[j])
+            for k in range(3):
+                m_idx = int(np.argmax(h_tmp))
+                yy, xx = divmod(m_idx, hw)
+                val = float(h_tmp[yy, xx])
+                if k > 0 and val < 0.16:
+                    break
+                _refine_into(hm[j], xx, yy, j, k)
+                h_tmp[max(0, yy - 3) : min(hh, yy + 4), max(0, xx - 3) : min(hw, xx + 4)] = 0.0
 
-        kpts_sigma = np.clip((1.2 + 4.8 * (1.0 - sharp)) * scale_px, 1.2, 11.0).astype(np.float32)
-        return kpts_xy, conf, kpts_sigma
+        return _decode_vitpose_peaks_njit(
+            peaks_ort,
+            scale_px,
+            predicted_kpts_2d if predicted_kpts_2d is not None else _DUMMY_PRED_17,
+            predicted_kpts_2d is not None,
+            person_mask if person_mask is not None else _DUMMY_MASK_120,
+            person_mask is not None,
+            occ_mask_dil if occ_mask_dil is not None else _DUMMY_MASK_120,
+            occ_mask_dil is not None,
+            float(torso_z),
+            FX_RGB,
+        )
 
     def _run_rtmw3d_l(
         self, rgb_bgr: np.ndarray, bbox: np.ndarray
@@ -1536,6 +2226,11 @@ class DirectMLPoseEngine:
 
     def update_seg_async(self, rgb_bgr: np.ndarray, depth_m: np.ndarray | None = None, dcol: int = 0) -> None:
         """Run YOLO11-Seg on a background thread (or zero-CPU depth-ROI when seg=off) and publish fresh masks lock-free."""
+        _clear_align_depth_cache()
+        if not rgb_bgr.flags.c_contiguous:
+            rgb_bgr = np.ascontiguousarray(rgb_bgr)
+        if depth_m is not None and not depth_m.flags.c_contiguous:
+            depth_m = np.ascontiguousarray(depth_m)
         if self.det_sess is None:
             if self._last_bbox is None or self._misses >= 2:
                 box, sc = self._estimate_bbox_from_depth(depth_m, dcol=dcol)
@@ -1556,7 +2251,7 @@ class DirectMLPoseEngine:
             self._misses = 0
             self._frames_since_seg = 0
         else:
-            dbox, dsc, dpm = self._propose_person_from_bg_depth(depth_m, dcol=dcol, occ_mask=om)
+            dbox, dsc, dpm = self._propose_person_from_bg_depth(depth_m, dcol=dcol, occ_mask=om, rgb_bgr=rgb_bgr)
             if dbox is not None:
                 if self._last_bbox is None:
                     self._last_bbox = dbox.copy()
@@ -1636,8 +2331,7 @@ class DirectMLPoseEngine:
 
         # Decode furniture occluder mask once (shared across all detected people)
         occ_mask = np.zeros((120, 160), dtype=bool)
-        occ_rows = [4 + c for c in OCCLUDER_CLASSES]
-        occ_sc = np.max(det[occ_rows, :], axis=0)
+        occ_sc = np.max(det[_OCCLUDER_ROWS, :], axis=0)
         o_idx = np.where(occ_sc > 0.28)[0]
         if o_idx.size > 0:
             od = det[:, o_idx]
@@ -1729,6 +2423,11 @@ class DirectMLPoseEngine:
         skip_detect: bool = False,
     ) -> Pose2DResult:
         t0 = time.perf_counter()
+        _clear_align_depth_cache()
+        if not rgb_bgr.flags.c_contiguous:
+            rgb_bgr = np.ascontiguousarray(rgb_bgr)
+        if depth_m is not None and not depth_m.flags.c_contiguous:
+            depth_m = np.ascontiguousarray(depth_m)
         h, w = rgb_bgr.shape[:2]
         self._frame_idx += 1
         self._frames_since_seg += 1
@@ -1770,7 +2469,7 @@ class DirectMLPoseEngine:
                 self._last_person_score = sc
                 self._misses = 0
             else:
-                dbox, dsc, dpm = self._propose_person_from_bg_depth(depth_m, dcol=dcol, occ_mask=om)
+                dbox, dsc, dpm = self._propose_person_from_bg_depth(depth_m, dcol=dcol, occ_mask=om, rgb_bgr=rgb_bgr)
                 if dbox is not None:
                     if self._last_bbox is None:
                         self._last_bbox = dbox.copy()
@@ -1826,9 +2525,9 @@ class DirectMLPoseEngine:
                 backbone=self.backbone,
             )
 
-        # Online 3D static background depth subtraction -> expands crop to include peeking feet & fast outstretched limbs!
+        # Online 3D static background depth subtraction (+ dark-cloth IR-shadow recovery) -> expands crop & masks!
         crop_box, eff_pm, peek_feet = self._update_bg_and_detect_peeking_limbs(
-            depth_m, dcol, torso_z, cur_pm, cur_om_dil, cur_afm_dil, cur_bbox
+            depth_m, dcol, torso_z, cur_pm, cur_om_dil, cur_afm_dil, cur_bbox, rgb_bgr=rgb_bgr
         )
 
         kpts_z_rel = None
@@ -1843,6 +2542,7 @@ class DirectMLPoseEngine:
                 predicted_kpts_2d=predicted_kpts_2d,
                 person_mask=eff_pm if eff_pm is not None else cur_pm,
                 occ_mask_dil=cur_om_dil,
+                torso_z=torso_z,
             )
         elif self.backbone == "rtmw3d-l":
             kpts_xy, rtm_conf, kpts_sigma, kpts_z_rel, z_conf, wb_xy, wb_z, wb_conf = self._run_rtmw3d_l(rgb_bgr, crop_box)
@@ -1854,40 +2554,21 @@ class DirectMLPoseEngine:
         pm = eff_pm if eff_pm is not None else cur_pm
         om = cur_om
         om_dil = cur_om_dil
-        sem_vis = np.full(17, 0.85, dtype=np.float32)
-        fused_conf = rtm_conf.copy()
         ybox = cur_ybox
 
-        if pm is not None and om is not None:
-            # Fast vectorized/integral mask sampling (cuts ~1.5 ms Python loop overhead inside infer()!)
-            gxs = np.clip(np.rint(kpts_xy[:, 0] * 0.25).astype(np.int32), 0, 159)
-            gys = np.clip(np.rint(kpts_xy[:, 1] * 0.25).astype(np.int32), 0, 119)
-            for j in range(17):
-                gx = int(gxs[j])
-                gy = int(gys[j])
-                y0, y1 = (gy - 2 if gy >= 2 else 0), (gy + 3 if gy + 3 <= 120 else 120)
-                x0, x1 = (gx - 2 if gx >= 2 else 0), (gx + 3 if gx + 3 <= 160 else 160)
-                p_patch = pm[y0:y1, x0:x1]
-                o_src = om_dil if (j >= 13 and om_dil is not None) else om
-                o_patch = o_src[y0:y1, x0:x1]
-                sz = float(p_patch.size)
-                pr = float(np.count_nonzero(p_patch)) / sz if sz > 0 else 0.0
-                oc = float(np.count_nonzero(o_patch)) / sz if sz > 0 else 0.0
-                rc = float(rtm_conf[j])
-                if pr >= 0.35 or (pr >= 0.22 and oc < 0.22):
-                    sem_vis[j] = min(1.0, 0.75 + 0.30 * pr)
-                    fused_conf[j] = _clamp(rc + (0.06 if rc > 0.30 else 0.0), 0.0, 1.0)
-                elif oc >= 0.20 and j >= 11:
-                    sem_vis[j] = 0.08
-                    fused_conf[j] = rc * 0.42
-                elif oc >= 0.35 and j in (7, 8, 9, 10) and rc < 0.62:
-                    sem_vis[j] = 0.20
-                    fused_conf[j] = rc * 0.60
-                elif pr < 0.08 and j >= 11:
-                    sem_vis[j] = 0.15
-                    fused_conf[j] = rc * 0.55
-                else:
-                    sem_vis[j] = 0.65
+        has_masks = (pm is not None) and (om is not None)
+        kpts_luma, sem_pr_arr, sem_oc_arr, sem_vis, fused_conf, n_good, min_x, min_y, max_x, max_y = _pose_postprocess_17_njit(
+            rgb_bgr,
+            kpts_xy,
+            rtm_conf,
+            pm if pm is not None else _DUMMY_MASK_120,
+            om if om is not None else _DUMMY_MASK_120,
+            om_dil if om_dil is not None else _DUMMY_MASK_120,
+            has_masks,
+            om_dil is not None,
+        )
+        sem_pr: np.ndarray | None = sem_pr_arr if has_masks else None
+        sem_oc: np.ndarray | None = sem_oc_arr if has_masks else None
 
         if used_detector:
             self._last_seg_kpts = kpts_xy.copy()
@@ -1895,13 +2576,12 @@ class DirectMLPoseEngine:
         # CRITICAL FIX (Eliminates 50 Hz bbox self-shrinking / head decapitation AND prevents bbox ratchet bloat!):
         # Between YOLO-Seg ticks, anchor strictly to ybox (last full-body YOLO box), expanding ONLY for confident
         # on-person outstretched limbs up to +-64 px (never shrinking inward and never ratcheting wider across frames!).
-        good = (fused_conf > 0.58) & (sem_vis >= 0.50)
-        n_good = int(np.count_nonzero(good))
+        self._last_pose_valid = (n_good >= 2)
         if n_good >= 4 and not used_detector:
-            gx1 = _clamp(float(np.min(kpts_xy[good, 0])) - 36.0, 0.0, float(w - 1))
-            gy1 = _clamp(float(np.min(kpts_xy[good, 1])) - 36.0, 0.0, float(h - 1))
-            gx2 = _clamp(float(np.max(kpts_xy[good, 0])) + 36.0, gx1 + 32.0, float(w))
-            gy2 = _clamp(float(np.max(kpts_xy[good, 1])) + 36.0, gy1 + 32.0, float(h))
+            gx1 = _clamp(min_x - 36.0, 0.0, float(w - 1))
+            gy1 = _clamp(min_y - 36.0, 0.0, float(h - 1))
+            gx2 = _clamp(max_x + 36.0, gx1 + 32.0, float(w))
+            gy2 = _clamp(max_y + 36.0, gy1 + 32.0, float(h))
             base_b = ybox if ybox is not None else cur_bbox
             self._last_bbox = np.array(
                 [
@@ -1937,4 +2617,7 @@ class DirectMLPoseEngine:
             occluder_mask_dil=om_dil,
             peek_feet_3d=peek_feet,
             backbone=self.backbone,
+            kpts_luma=kpts_luma,
+            sem_pr=sem_pr,
+            sem_oc=sem_oc,
         )

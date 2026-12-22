@@ -14,12 +14,15 @@ with zero ML/GPU runtime dependencies (optional lightweight Tkinter fallback if 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import math
 import os
 import platform
+import struct
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -28,7 +31,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from kinect_turbo_capture import CX_IR, CX_RGB, CY_IR, CY_RGB, FX_IR, FX_RGB, FY_IR, FY_RGB, T_IR_TO_RGB
+from kinect_turbo_capture import CX_IR, CX_RGB, CY_IR, CY_RGB, FX_IR, FX_RGB, FY_IR, FY_RGB, T_IR_TO_RGB, project_3d_to_rgb
 from .kinect_errors import KinectError
 from .multikonnect.sources import CameraNode, KinectNode, discover_all_cameras
 from .multikonnect.types import MultiViewFrame
@@ -58,6 +61,287 @@ STUDIO_LAYOUTS: tuple[str, ...] = (
     "RGB Only",
     "Depth Only",
 )
+
+# Exact 17 anatomical edges of Kononect's 20-joint 3D skeleton (matches occlusion_tracker_3d.SKELETON_EDGES)
+STUDIO_SKELETON_EDGES: tuple[tuple[int, int], ...] = (
+    (18, 19), (19, 17), (17, 0),
+    (17, 5), (5, 7), (7, 9),
+    (17, 6), (6, 8), (8, 10),
+    (18, 11), (11, 13), (13, 15),
+    (18, 12), (12, 14), (14, 16),
+    (5, 6), (11, 12),
+)
+_LEFT_JOINTS = frozenset({1, 3, 5, 7, 9, 11, 13, 15})
+_RIGHT_JOINTS = frozenset({2, 4, 6, 8, 10, 12, 14, 16})
+
+
+@dataclass(frozen=True)
+class StudioSkeletonOverlay:
+    """Lightweight 20-joint 2D + 3D skeleton snapshot for Kononect Studio viewport rendering."""
+
+    joints_3d: np.ndarray  # (20, 3) float32 in right-handed world (X right, Y up, Z forward) meters
+    joints_2d: np.ndarray  # (20, 2) float32 in (640, 480) pixel coordinates
+    states: tuple[str, ...]  # 20 tracking states: VISIBLE / OCCLUDED / PREDICTED / UNSEEN
+    active: bool = False
+    torso_z: float = 0.0
+    infer_ms: float = 0.0
+    backend: str = ""
+    fps: float = 0.0
+
+    @property
+    def visible_count(self) -> int:
+        return sum(1 for s in self.states if s == "VISIBLE")
+
+
+# ----------------------------------------------------------------------------
+# Pure-NumPy / OpenCV Lookup Caches & Precomputed 3D Scene Geometry
+# (Zero ML/JIT/SciPy deps — preserves STUDIO_LIGHTWEIGHT_PURITY_OK!)
+# ----------------------------------------------------------------------------
+
+_DEPTH_LUT_CV_CACHE: dict[int, np.ndarray] = {}
+_DEPTH_LUT_U32_CACHE: dict[int, np.ndarray] = {}
+_IR_RAY_1D_CACHE: dict[tuple[int, int, int, int], tuple[np.ndarray, np.ndarray]] = {}
+_ALIGN_GRID_CACHE: dict[tuple[int, int, int, int], tuple[np.ndarray, np.ndarray, int, int]] = {}
+_TLS = threading.local()
+
+
+def _tls_buf(key: str, shape: tuple[int, ...], dtype: Any) -> np.ndarray:
+    """Thread-local reusable contiguous scratch buffer (zero per-frame heap churn, thread-safe)."""
+    cache: dict[str, np.ndarray] | None = getattr(_TLS, "bufs", None)
+    if cache is None:
+        cache = {}
+        _TLS.bufs = cache
+    arr = cache.get(key)
+    if arr is None or arr.shape != shape or arr.dtype != dtype:
+        arr = np.empty(shape, dtype=dtype)
+        cache[key] = arr
+    return arr
+
+_CLOUD_BG_BGR: tuple[int, int, int] = (24, 21, 18)
+_CLOUD_BG_BGRA: tuple[int, int, int, int] = (24, 21, 18, 255)
+_CLOUD_BG_U32 = np.uint32(24 | (21 << 8) | (18 << 16) | (255 << 24))
+_CLOUD_FRUST_EDGES: tuple[tuple[int, int], ...] = (
+    (0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (2, 3), (3, 4), (4, 1),
+)
+_CLOUD_AXIS_EDGES: tuple[tuple[int, tuple[int, int, int, int]], ...] = (
+    (5, (70, 90, 240, 255)),
+    (6, (90, 225, 120, 255)),
+    (7, (240, 170, 70, 255)),
+)
+
+
+def _build_cloud_static_pts() -> np.ndarray:
+    floor_y = -0.85
+    pts: list[tuple[float, float, float]] = []
+    for gx in np.linspace(-2.0, 2.0, 9):
+        pts.append((float(gx), floor_y, 0.5))
+        pts.append((float(gx), floor_y, 4.0))
+    for gz in np.linspace(0.5, 4.0, 8):
+        pts.append((-2.0, floor_y, float(gz)))
+        pts.append((2.0, floor_y, float(gz)))
+    pts.extend([
+        (0.0, 0.0, 0.0),
+        (-0.28, 0.21, 0.50),
+        (0.28, 0.21, 0.50),
+        (0.28, -0.21, 0.50),
+        (-0.28, -0.21, 0.50),
+        (0.35, 0.0, 0.0),
+        (0.0, 0.35, 0.0),
+        (0.0, 0.0, 0.45),
+    ])
+    return np.asarray(pts, dtype=np.float32)
+
+
+_CLOUD_STATIC_PTS: np.ndarray = _build_cloud_static_pts()
+_CLOUD_GRID_SEGS: int = 17  # first 34 vertices = 17 floor grid segments; last 8 = frustum + axes
+
+
+def _get_depth_lut_cv(cmap: int) -> np.ndarray:
+    """Cached `(256, 1, 3)` uint8 user colormap for `cv2.applyColorMap` (index 0 = dark hole `(20, 22, 28)`)."""
+    key = int(cmap)
+    lut = _DEPTH_LUT_CV_CACHE.get(key)
+    if lut is None:
+        arr = np.empty((256, 1, 3), dtype=np.uint8)
+        arr[0, 0] = (20, 22, 28)
+        ramp = np.rint(np.linspace(0.0, 255.0, 255)).astype(np.uint8).reshape(255, 1)
+        arr[1:] = cv2.applyColorMap(ramp, key)
+        _DEPTH_LUT_CV_CACHE[key] = arr
+        lut = arr
+    return lut
+
+
+def _get_depth_lut_u32(cmap: int) -> np.ndarray:
+    """Cached `(256,)` uint32 packed BGRA colormap for 3D point cloud depth-only splatting."""
+    key = int(cmap)
+    lut = _DEPTH_LUT_U32_CACHE.get(key)
+    if lut is None:
+        bgr = _get_depth_lut_cv(key).reshape(256, 3)
+        bgra = np.empty((256, 4), dtype=np.uint8)
+        bgra[:, :3] = bgr
+        bgra[:, 3] = 255
+        lut = bgra.view(np.uint32).ravel().copy()
+        _DEPTH_LUT_U32_CACHE[key] = lut
+    return lut
+
+
+def _get_ir_ray_1d(dh: int, dw: int, stride: int, dcol: int) -> tuple[np.ndarray, np.ndarray]:
+    """Cached 1D normalized IR camera rays `(u_ray[sw], v_ray_down[sh])` eliminating per-frame `np.mgrid`."""
+    key = (int(dh), int(dw), int(stride), int(dcol))
+    hit = _IR_RAY_1D_CACHE.get(key)
+    if hit is not None:
+        return hit
+    sh = (dh + stride - 1) // stride
+    sw = (dw + stride - 1) // stride
+    u_ir = np.arange(sw, dtype=np.float32) * (float(stride) * 640.0 / float(dw)) + 0.5 * float(dcol)
+    v_ir = np.arange(sh, dtype=np.float32) * (float(stride) * 480.0 / float(dh))
+    u_ray = np.ascontiguousarray((u_ir - float(CX_IR)) / float(FX_IR), dtype=np.float32)
+    v_ray = np.ascontiguousarray((v_ir - float(CY_IR)) / float(FY_IR), dtype=np.float32)
+    if len(_IR_RAY_1D_CACHE) >= 32:
+        _IR_RAY_1D_CACHE.clear()
+    _IR_RAY_1D_CACHE[key] = (u_ray, v_ray)
+    return u_ray, v_ray
+
+
+def _get_align_proj_grid(dh: int, dw: int, dcol: int, stride: int = 2) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Cached flattened pre-scaled IR->RGB stereo ray grids for alignment projection."""
+    st = max(1, int(stride))
+    key = (int(dh), int(dw), int(dcol), st)
+    hit = _ALIGN_GRID_CACHE.get(key)
+    if hit is not None:
+        return hit
+    u_ray, v_ray = _get_ir_ray_1d(dh, dw, st, dcol)
+    sw = int(u_ray.shape[0])
+    sh = int(v_ray.shape[0])
+    fx_s = float(FX_RGB) * (float(sw) / 640.0)
+    fy_s = float(FY_RGB) * (float(sh) / 480.0)
+    u2_fx = np.ascontiguousarray(np.broadcast_to((u_ray * fx_s)[None, :], (sh, sw)).reshape(-1), dtype=np.float32)
+    v2_fy = np.ascontiguousarray(np.broadcast_to((v_ray * fy_s)[:, None], (sh, sw)).reshape(-1), dtype=np.float32)
+    if len(_ALIGN_GRID_CACHE) >= 24:
+        _ALIGN_GRID_CACHE.clear()
+    _ALIGN_GRID_CACHE[key] = (u2_fx, v2_fy, sw, sh)
+    return u2_fx, v2_fy, sw, sh
+
+
+def _fast_depth_colormap_bgr(
+    depth_m: np.ndarray,
+    *,
+    cmap: int = cv2.COLORMAP_TURBO,
+    z_min: float = 0.40,
+    z_max: float = 4.50,
+    out_w: int | None = None,
+    out_h: int | None = None,
+    dst: np.ndarray | None = None,
+) -> tuple[np.ndarray, float]:
+    """AVX2 OpenCV depth colorizer (~10-14x faster than Python-masked applyColorMap) + valid depth %."""
+    d = depth_m if (depth_m.dtype == np.float32 and depth_m.flags.c_contiguous) else np.ascontiguousarray(depth_m, dtype=np.float32)
+    dh, dw = d.shape[:2]
+    resized_first = False
+    if out_w is not None and out_h is not None and (out_w < dw or out_h < dh):
+        d_work = _tls_buf("dep_dwork", (out_h, out_w), np.float32)
+        cv2.resize(d, (out_w, out_h), dst=d_work, interpolation=cv2.INTER_NEAREST)
+        resized_first = True
+    else:
+        d_work = d
+
+    wh, ww = d_work.shape[:2]
+    valid = _tls_buf("dep_valid", (wh, ww), np.uint8)
+    cv2.inRange(d_work, 0.25, 6.5, dst=valid)
+    valid_pct = 100.0 * float(cv2.countNonZero(valid)) / float(max(d_work.size, 1))
+    span = max(float(z_max) - float(z_min), 0.1)
+    tmp = _tls_buf("dep_tmp", (wh, ww), np.float32)
+    cv2.min(d_work, float(z_max), dst=tmp)
+    cv2.max(tmp, float(z_min), dst=tmp)
+    u8 = _tls_buf("dep_u8", (wh, ww), np.uint8)
+    cv2.convertScaleAbs(tmp, dst=u8, alpha=-254.0 / span, beta=float(z_max) * (254.0 / span) + 1.0)
+    cv2.bitwise_and(u8, valid, dst=u8)
+
+    lut_cv = _get_depth_lut_cv(cmap)
+    need_up = (not resized_first) and (out_w is not None) and (out_h is not None) and (ww != out_w or wh != out_h)
+    if need_up:
+        assert out_w is not None and out_h is not None
+        vis_small = _tls_buf("dep_vis_small", (wh, ww, 3), np.uint8)
+        cv2.applyColorMap(u8, lut_cv, dst=vis_small)
+        if dst is not None and dst.shape == (out_h, out_w, 3) and dst.dtype == np.uint8:
+            cv2.resize(vis_small, (out_w, out_h), dst=dst, interpolation=cv2.INTER_NEAREST)
+            return dst, valid_pct
+        return cv2.resize(vis_small, (out_w, out_h), interpolation=cv2.INTER_NEAREST), valid_pct
+
+    if dst is not None and dst.shape == (wh, ww, 3) and dst.dtype == np.uint8:
+        cv2.applyColorMap(u8, lut_cv, dst=dst)
+        return dst, valid_pct
+    return cv2.applyColorMap(u8, lut_cv), valid_pct
+
+
+def _joint_state_bgr(idx: int, state: str) -> tuple[int, int, int]:
+    if state in ("OCCLUDED", "INFERRED"):
+        return (65, 200, 255)  # Warm amber for occluded/inpainted joints
+    if state == "PREDICTED":
+        return (245, 205, 90)  # Sky cyan for Kalman-predicted joints
+    if idx in _LEFT_JOINTS:
+        return (175, 240, 105)  # Kononect mint-green (left side)
+    if idx in _RIGHT_JOINTS:
+        return (255, 195, 95)   # Crisp cool blue-cyan (right side)
+    return (168, 213, 88)       # Spine / head mint
+
+
+def draw_skeleton_2d_overlay(
+    img_bgr: np.ndarray,
+    skeleton: StudioSkeletonOverlay | None,
+    *,
+    mirror: bool = False,
+    in_place: bool = False,
+) -> np.ndarray:
+    """Draw a high-contrast 20-joint 2D skeleton overlay onto RGB, Depth, or Alignment panes."""
+    if skeleton is None or not skeleton.active:
+        return img_bgr
+    out = img_bgr if in_place else img_bgr.copy()
+    ph, pw = out.shape[:2]
+    sx = float(pw) / 640.0
+    sy = float(ph) / 480.0
+    j2 = skeleton.joints_2d
+    j3 = skeleton.joints_3d
+    st = skeleton.states
+
+    pts: list[tuple[int, int] | None] = []
+    for i in range(min(20, len(j2))):
+        if i < len(st) and st[i] == "UNSEEN":
+            pts.append(None)
+            continue
+        if i < len(j3) and float(j3[i, 2]) <= 0.15:
+            pts.append(None)
+            continue
+        u = float(j2[i, 0])
+        v = float(j2[i, 1])
+        if not (math.isfinite(u) and math.isfinite(v)):
+            pts.append(None)
+            continue
+        if mirror:
+            u = 639.0 - u
+        px = int(round(u * sx))
+        py = int(round(v * sy))
+        if -40 <= px < pw + 40 and -40 <= py < ph + 40:
+            pts.append((px, py))
+        else:
+            pts.append(None)
+
+    thick = 2 if pw >= 420 else 1
+    for a, b in STUDIO_SKELETON_EDGES:
+        if a < len(pts) and b < len(pts) and pts[a] is not None and pts[b] is not None:
+            sa = st[a] if a < len(st) else "VISIBLE"
+            sb = st[b] if b < len(st) else "VISIBLE"
+            col = (65, 200, 255) if (sa != "VISIBLE" or sb != "VISIBLE") else _joint_state_bgr(b, sb)
+            cv2.line(out, pts[a], pts[b], (16, 20, 26), thick + 2, cv2.LINE_AA)
+            cv2.line(out, pts[a], pts[b], col, thick, cv2.LINE_AA)
+
+    rad = 4 if pw >= 420 else 3
+    for i, pt in enumerate(pts):
+        if pt is None:
+            continue
+        si = st[i] if i < len(st) else "VISIBLE"
+        col = _joint_state_bgr(i, si)
+        cv2.circle(out, pt, rad + 1, (16, 20, 26), -1, cv2.LINE_AA)
+        cv2.circle(out, pt, rad, col, -1, cv2.LINE_AA)
+    return out
 
 
 # ============================================================================
@@ -98,9 +382,11 @@ def render_depth_histogram_overlay(
     depth_m: np.ndarray,
     z_min: float = 0.40,
     z_max: float = 4.50,
+    *,
+    in_place: bool = False,
 ) -> np.ndarray:
     """Draw a compact translucent live metric depth histogram sparkline in the top-right corner."""
-    out = vis_bgr.copy()
+    out = vis_bgr if in_place else vis_bgr.copy()
     h, w = out.shape[:2]
     box_w, box_h = min(168, w // 3), 56
     x0 = w - box_w - 8
@@ -109,21 +395,27 @@ def render_depth_histogram_overlay(
         return out
 
     d = depth_m[::4, ::4]
-    valid = d[np.isfinite(d) & (d >= z_min) & (d <= z_max)]
+    valid = d[(d >= z_min) & (d <= z_max)]
     sub = out[y0 : y0 + box_h, x0 : x0 + box_w]
-    sub[:] = (sub.astype(np.float32) * 0.35 + np.array([18, 22, 30], dtype=np.float32) * 0.65).astype(np.uint8)
+    cv2.add(cv2.convertScaleAbs(sub, alpha=0.35), (12, 14, 20, 0), dst=sub)
     cv2.rectangle(out, (x0, y0), (x0 + box_w, y0 + box_h), (70, 85, 105), 1)
     if valid.size > 0:
         bins = 32
-        hist, _ = np.histogram(valid, bins=bins, range=(z_min, z_max))
+        span = max(float(z_max) - float(z_min), 1e-4)
+        bi_arr = np.clip(((valid - float(z_min)) * (float(bins) / span)).astype(np.int32), 0, bins - 1)
+        hist = np.bincount(bi_arr, minlength=bins)
         peak = max(int(hist.max()), 1)
         bar_w = max(1, (box_w - 8) // bins)
-        for bi, cnt in enumerate(hist):
-            bh = int(round((float(cnt) / float(peak)) * (box_h - 18)))
-            bx0 = x0 + 4 + bi * bar_w
-            bx1 = min(x0 + box_w - 4, bx0 + max(1, bar_w - 1))
-            if bh > 0:
-                cv2.rectangle(out, (bx0, y0 + box_h - 14 - bh), (bx1, y0 + box_h - 14), (168, 213, 88), -1)
+        scale_h = float(box_h - 18) / float(peak)
+        y_base = y0 + box_h - 14
+        for bi in range(bins):
+            cnt = int(hist[bi])
+            if cnt > 0:
+                bh = int(round(cnt * scale_h))
+                if bh > 0:
+                    bx0 = x0 + 4 + bi * bar_w
+                    bx1 = min(x0 + box_w - 4, bx0 + max(1, bar_w - 1))
+                    cv2.rectangle(out, (bx0, y_base - bh), (bx1, y_base), (168, 213, 88), -1)
     cv2.putText(out, f"{z_min:.1f}m", (x0 + 4, y0 + box_h - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (190, 205, 220), 1, cv2.LINE_AA)
     cv2.putText(out, f"{z_max:.1f}m", (x0 + box_w - 34, y0 + box_h - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (190, 205, 220), 1, cv2.LINE_AA)
     return out
@@ -139,48 +431,75 @@ def render_rgbd_alignment_overlay(
     alpha: float = 0.48,
     out_w: int = 480,
     out_h: int = 360,
+    *,
+    stride: int = 2,
+    _dst: np.ndarray | None = None,
+    _rgb_in_dst: bool = False,
 ) -> np.ndarray:
     """Project metric Kinect depth onto RGB using calibrated stereo extrinsics (`T_IR_TO_RGB` + `dcol`) for alignment QA."""
+    use_dst = _dst is not None and _dst.shape == (out_h, out_w, 3) and _dst.dtype == np.uint8
     if rgb_bgr is None and depth_m is None:
-        blank = np.full((out_h, out_w, 3), 24, dtype=np.uint8)
+        blank = _dst if use_dst else np.empty((out_h, out_w, 3), dtype=np.uint8)
+        assert blank is not None
+        blank.fill(24)
         cv2.putText(blank, "No RGB-D stream", (20, out_h // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (150, 165, 185), 1, cv2.LINE_AA)
         return blank
     if rgb_bgr is None:
         assert depth_m is not None
-        return cv2.resize(render_depth_colormap(depth_m, cmap=cmap, z_min=z_min, z_max=z_max), (out_w, out_h))
-    if depth_m is None:
-        return cv2.resize(rgb_bgr, (out_w, out_h))
+        vis, _ = _fast_depth_colormap_bgr(depth_m, cmap=cmap, z_min=z_min, z_max=z_max, out_w=out_w, out_h=out_h, dst=_dst if use_dst else None)
+        return vis
+    if use_dst:
+        assert _dst is not None
+        rgb_rs = _dst
+        if not _rgb_in_dst:
+            cv2.resize(rgb_bgr, (out_w, out_h), dst=rgb_rs, interpolation=cv2.INTER_LINEAR)
+    else:
+        rgb_rs = cv2.resize(rgb_bgr, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+    if depth_m is None or depth_m.size == 0:
+        return rgb_rs
 
     dh, dw = depth_m.shape[:2]
-    d_sub = depth_m[::2, ::2]
-    sh, sw = d_sub.shape
-    ys, xs = np.mgrid[0:sh, 0:sw]
-    u_ir = (xs.astype(np.float32) * 2.0) * (640.0 / float(dw)) + 0.5 * float(dcol)
-    v_ir = (ys.astype(np.float32) * 2.0) * (480.0 / float(dh))
-    valid = np.isfinite(d_sub) & (d_sub >= z_min) & (d_sub <= z_max)
+    st = max(1, int(stride))
+    d_sub = np.ascontiguousarray(depth_m[::st, ::st], dtype=np.float32)
+    u2_fx, v2_fy, sw, sh = _get_align_proj_grid(dh, dw, dcol, st)
+    valid = _tls_buf("aln_valid", (sh, sw), np.uint8)
+    cv2.inRange(d_sub, float(z_min), float(z_max), dst=valid)
+    idx = np.flatnonzero(valid)
+    if idx.size == 0:
+        return rgb_rs
 
-    aligned_d = np.zeros((sh, sw), dtype=np.float32)
-    if np.any(valid):
-        z = d_sub[valid]
-        x_ir = (u_ir[valid] - CX_IR) * z / FX_IR
-        y_ir = (v_ir[valid] - CY_IR) * z / FY_IR
-        x_rgb = x_ir + float(T_IR_TO_RGB[0])
-        y_rgb = y_ir + float(T_IR_TO_RGB[1])
-        z_rgb = np.maximum(z + float(T_IR_TO_RGB[2]), 0.25)
-        u_r = np.rint(((x_rgb * FX_RGB / z_rgb) + CX_RGB) * (sw / 640.0)).astype(np.int32)
-        v_r = np.rint(((y_rgb * FY_RGB / z_rgb) + CY_RGB) * (sh / 480.0)).astype(np.int32)
-        inb = (u_r >= 0) & (u_r < sw) & (v_r >= 0) & (v_r < sh)
-        aligned_d[v_r[inb], u_r[inb]] = z[inb]
+    # Compute stereo projection strictly on guaranteed-finite valid pixels (zero NaN/Inf warnings!)
+    z_v = d_sub.ravel()[idx]
+    tx_fx = float(T_IR_TO_RGB[0]) * float(FX_RGB) * (float(sw) / 640.0)
+    ty_fy = float(T_IR_TO_RGB[1]) * float(FY_RGB) * (float(sh) / 480.0)
+    tz = float(T_IR_TO_RGB[2])
+    cx_s = float(CX_RGB) * (float(sw) / 640.0) + 0.5
+    cy_s = float(CY_RGB) * (float(sh) / 480.0) + 0.5
 
-    dep_vis = render_depth_colormap(aligned_d, cmap=cmap, z_min=z_min, z_max=z_max, annotate=False)
-    dep_vis = cv2.resize(dep_vis, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
-    rgb_rs = cv2.resize(rgb_bgr, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-    mask = cv2.resize((aligned_d > 0.1).astype(np.uint8), (out_w, out_h), interpolation=cv2.INTER_NEAREST) > 0
-    blended = rgb_rs.copy()
-    blended[mask] = (
-        rgb_rs[mask].astype(np.float32) * (1.0 - alpha) + dep_vis[mask].astype(np.float32) * alpha
-    ).astype(np.uint8)
-    return blended
+    inv_zr = 1.0 / np.maximum(z_v + tz, 0.25)
+    u_r = ((u2_fx[idx] * z_v + tx_fx) * inv_zr + cx_s).astype(np.int32)
+    v_r = ((v2_fy[idx] * z_v + ty_fy) * inv_zr + cy_s).astype(np.int32)
+    inb = (u_r >= 0) & (u_r < sw) & (v_r >= 0) & (v_r < sh)
+    if not np.any(inb):
+        return rgb_rs
+
+    span = max(float(z_max) - float(z_min), 0.1)
+    al_2d = _tls_buf("aln_u8", (sh, sw), np.uint8)
+    al_2d.fill(0)
+    z_u8 = np.clip((float(z_max) - z_v[inb]) * (254.0 / span) + 1.5, 1.0, 255.0).astype(np.uint8)
+    al_2d.ravel()[v_r[inb] * sw + u_r[inb]] = z_u8
+
+    dep_small = _tls_buf("aln_dep_small", (sh, sw, 3), np.uint8)
+    cv2.applyColorMap(al_2d, _get_depth_lut_cv(cmap), dst=dep_small)
+    dep_vis = _tls_buf("aln_dep_vis", (out_h, out_w, 3), np.uint8)
+    cv2.resize(dep_small, (out_w, out_h), dst=dep_vis, interpolation=cv2.INTER_NEAREST)
+    mask_u8 = _tls_buf("aln_mask_u8", (out_h, out_w), np.uint8)
+    cv2.resize(al_2d, (out_w, out_h), dst=mask_u8, interpolation=cv2.INTER_NEAREST)
+    mixed = _tls_buf("aln_mixed", (out_h, out_w, 3), np.uint8)
+    a = float(alpha)
+    cv2.addWeighted(rgb_rs, 1.0 - a, dep_vis, a, 0.0, dst=mixed)
+    cv2.copyTo(mixed, mask_u8, rgb_rs)
+    return rgb_rs
 
 
 def render_point_cloud_view(
@@ -197,19 +516,26 @@ def render_point_cloud_view(
     dcol: int = 0,
     cmap: int = cv2.COLORMAP_TURBO,
     stride: int = 3,
+    skeleton: StudioSkeletonOverlay | None = None,
+    mirror: bool = False,
+    _dst: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fast pure-NumPy/OpenCV interactive 3D Point Cloud renderer (~3 ms!) with floor grid, frustum, & RGB coloring."""
-    canvas = np.full((out_h, out_w, 3), (24, 21, 18), dtype=np.uint8)
+    """Fast pure-NumPy/OpenCV interactive 3D Point Cloud + optional 3D Skeleton renderer with floor grid & frustum."""
+    # Render in thread-local 4-byte BGRA so fill, RGB lookup, and 3-px L-splat execute as scalar uint32 ops!
+    canvas_bgra = _tls_buf("cloud_bgra", (out_h, out_w, 4), np.uint8)
+    canvas_u32 = canvas_bgra.view(np.uint32).ravel()
+    canvas_u32.fill(_CLOUD_BG_U32)
 
     target = np.array([0.0, -0.02, 1.95], dtype=np.float32)
     dist = float(np.clip(2.85 / max(zoom, 0.25), 0.7, 9.0))
     yr = math.radians(yaw_deg)
     pr = math.radians(np.clip(pitch_deg, -80.0, 80.0))
+    cos_p = math.cos(pr)
     cam_pos = target + np.array(
         [
-            dist * math.cos(pr) * math.sin(yr),
+            dist * cos_p * math.sin(yr),
             dist * math.sin(pr),
-            -dist * math.cos(pr) * math.cos(yr),
+            -dist * cos_p * math.cos(yr),
         ],
         dtype=np.float32,
     )
@@ -223,108 +549,154 @@ def render_point_cloud_view(
     f_px = float(min(out_w, out_h)) * 1.05
     cx_o, cy_o = out_w * 0.5, out_h * 0.5
 
-    def project_pts(pts_w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        rel = pts_w - cam_pos[None, :]
-        xc = rel @ right
-        yc = rel @ up
-        zc = rel @ fwd
-        ok = zc > 0.12
-        inv_z = np.where(ok, 1.0 / np.maximum(zc, 0.12), 0.0)
-        u = (xc * inv_z * f_px + cx_o).astype(np.int32)
-        v = (-yc * inv_z * f_px + cy_o).astype(np.int32)
+    r_cam = np.stack([right, up, fwd], axis=0)  # (3, 3) float32
+
+    def project_small(pts_w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cam_c = (pts_w - cam_pos[None, :]) @ r_cam.T
+        zc = cam_c[:, 2]
+        inv_z = np.where(zc > 0.12, f_px / np.maximum(zc, 0.12), 0.0)
+        u = (cam_c[:, 0] * inv_z + cx_o).astype(np.int32)
+        v = (-cam_c[:, 1] * inv_z + cy_o).astype(np.int32)
         return u, v, zc
 
-    # 1) 3D floor grid
-    floor_y = -0.85
-    grid_lines: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
-    for gx in np.linspace(-2.0, 2.0, 9):
-        grid_lines.append(((float(gx), floor_y, 0.5), (float(gx), floor_y, 4.0)))
-    for gz in np.linspace(0.5, 4.0, 8):
-        grid_lines.append(((-2.0, floor_y, float(gz)), (2.0, floor_y, float(gz))))
-    for p0, p1 in grid_lines:
-        seg = np.array([p0, p1], dtype=np.float32)
-        uu, vv, zz = project_pts(seg)
-        if zz[0] > 0.15 and zz[1] > 0.15:
-            cv2.line(canvas, (int(uu[0]), int(vv[0])), (int(uu[1]), int(vv[1])), (52, 46, 40), 1, cv2.LINE_AA)
-
-    # 2) Sensor frustum + XYZ axes at origin
-    frust = np.array(
-        [
-            [0.0, 0.0, 0.0],
-            [-0.28, 0.21, 0.50],
-            [0.28, 0.21, 0.50],
-            [0.28, -0.21, 0.50],
-            [-0.28, -0.21, 0.50],
-            [0.35, 0.0, 0.0],
-            [0.0, 0.35, 0.0],
-            [0.0, 0.0, 0.45],
-        ],
-        dtype=np.float32,
-    )
-    fu, fv, fz = project_pts(frust)
-    for a, b in ((0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (2, 3), (3, 4), (4, 1)):
+    # 1 & 2) Vectorized single-pass projection of 3D floor grid (17 segs) + sensor frustum & XYZ axes
+    su_all, sv_all, sz_all = project_small(_CLOUD_STATIC_PTS)
+    for si in range(_CLOUD_GRID_SEGS):
+        i0 = si * 2
+        i1 = i0 + 1
+        if sz_all[i0] > 0.15 and sz_all[i1] > 0.15:
+            cv2.line(
+                canvas_bgra,
+                (int(su_all[i0]), int(sv_all[i0])),
+                (int(su_all[i1]), int(sv_all[i1])),
+                (52, 46, 40, 255),
+                1,
+                cv2.LINE_AA,
+            )
+    f_off = _CLOUD_GRID_SEGS * 2
+    fu, fv, fz = su_all[f_off:], sv_all[f_off:], sz_all[f_off:]
+    for a, b in _CLOUD_FRUST_EDGES:
         if fz[a] > 0.12 and fz[b] > 0.12:
-            cv2.line(canvas, (int(fu[a]), int(fv[a])), (int(fu[b]), int(fv[b])), (165, 130, 82), 1, cv2.LINE_AA)
-    for idx_ax, col_ax in ((5, (70, 90, 240)), (6, (90, 225, 120)), (7, (240, 170, 70))):
+            cv2.line(canvas_bgra, (int(fu[a]), int(fv[a])), (int(fu[b]), int(fv[b])), (165, 130, 82, 255), 1, cv2.LINE_AA)
+    for idx_ax, col_ax in _CLOUD_AXIS_EDGES:
         if fz[0] > 0.12 and fz[idx_ax] > 0.12:
-            cv2.line(canvas, (int(fu[0]), int(fv[0])), (int(fu[idx_ax]), int(fv[idx_ax])), col_ax, 2, cv2.LINE_AA)
+            cv2.line(canvas_bgra, (int(fu[0]), int(fv[0])), (int(fu[idx_ax]), int(fv[idx_ax])), col_ax, 2, cv2.LINE_AA)
 
     # 3) Back-project and paint far-to-near colored 3D point cloud
     n_pts = 0
     if depth_m is not None and depth_m.size > 0:
         dh, dw = depth_m.shape[:2]
         st = max(1, int(stride))
-        d_sub = depth_m[::st, ::st]
-        sh, sw = d_sub.shape
-        ys, xs = np.mgrid[0:sh, 0:sw]
-        u_ir = xs.astype(np.float32) * float(st) * (640.0 / float(dw)) + 0.5 * float(dcol)
-        v_ir = ys.astype(np.float32) * float(st) * (480.0 / float(dh))
-        valid = np.isfinite(d_sub) & (d_sub >= z_min) & (d_sub <= z_max)
-        if np.any(valid):
-            z = d_sub[valid]
-            x = (u_ir[valid] - CX_IR) * z / FX_IR
-            y = -(v_ir[valid] - CY_IR) * z / FY_IR
-            pts = np.stack([x, y, z], axis=-1)
+        d_sub = np.ascontiguousarray(depth_m[::st, ::st], dtype=np.float32)
+        u_ray, v_ray_dn = _get_ir_ray_1d(dh, dw, st, dcol)
+        valid = (d_sub >= float(z_min)) & (d_sub <= float(z_max))
+        vy, vx = np.nonzero(valid)
+        if vy.size > 0:
+            z = d_sub[vy, vx]
+            x = u_ray[vx] * z
+            y = -v_ray_dn[vy] * z
 
-            if rgb_bgr is not None and rgb_bgr.size > 0:
-                rh, rw = rgb_bgr.shape[:2]
-                x_rgb = x + float(T_IR_TO_RGB[0])
-                y_rgb = -y + float(T_IR_TO_RGB[1])
-                z_rgb = np.maximum(z + float(T_IR_TO_RGB[2]), 0.25)
-                ur = np.clip(np.rint(((x_rgb * FX_RGB / z_rgb) + CX_RGB) * (rw / 640.0)).astype(np.int32), 0, rw - 1)
-                vr = np.clip(np.rint(((y_rgb * FY_RGB / z_rgb) + CY_RGB) * (rh / 480.0)).astype(np.int32), 0, rh - 1)
-                cols = rgb_bgr[vr, ur]
-            else:
-                norm = np.clip((z_max - z) / max(z_max - z_min, 0.1), 0.0, 1.0)
-                u8 = np.rint(norm * 255.0).astype(np.uint8).reshape(-1, 1)
-                cols = cv2.applyColorMap(u8, int(cmap)).reshape(-1, 3)
+            r0, r1, r2 = float(right[0]), float(right[1]), float(right[2])
+            u0, u1, u2 = float(up[0]), float(up[1]), float(up[2])
+            f0, f1, f2 = float(fwd[0]), float(fwd[1]), float(fwd[2])
+            cam_r = float(cam_pos[0]) * r0 + float(cam_pos[1]) * r1 + float(cam_pos[2]) * r2
+            cam_u = float(cam_pos[0]) * u0 + float(cam_pos[1]) * u1 + float(cam_pos[2]) * u2
+            cam_f = float(cam_pos[0]) * f0 + float(cam_pos[1]) * f1 + float(cam_pos[2]) * f2
 
-            pu, pv, pz = project_pts(pts)
+            pz = x * f0 + y * f1 + z * f2 - cam_f
+            xc = x * r0 + y * r1 + z * r2 - cam_r
+            yc = x * u0 + y * u1 + z * u2 - cam_u
+            inv_z = f_px / np.maximum(pz, 0.12)
+            pu = (xc * inv_z + cx_o).astype(np.int32)
+            pv = (-yc * inv_z + cy_o).astype(np.int32)
+
             inb = (pz > 0.15) & (pu >= 1) & (pu < out_w - 1) & (pv >= 1) & (pv < out_h - 1)
             if np.any(inb):
-                pu, pv, pz, cols = pu[inb], pv[inb], pz[inb], cols[inb]
-                order = np.argsort(-pz)
-                pu, pv, cols = pu[order], pv[order], cols[order]
-                canvas[pv, pu] = cols
-                canvas[pv, pu + 1] = cols
-                canvas[pv + 1, pu] = cols
-                n_pts = int(pu.size)
+                pu_i = pu[inb]
+                pv_i = pv[inb]
+                pz_i = pz[inb]
+                z_i = z[inb]
 
-    cv2.rectangle(canvas, (0, out_h - 24), (out_w, out_h), (20, 22, 28), -1)
+                if rgb_bgr is not None and rgb_bgr.size > 0:
+                    rh, rw = rgb_bgr.shape[:2]
+                    x_i = x[inb]
+                    y_i = y[inb]
+                    inv_zr = 1.0 / np.maximum(z_i + float(T_IR_TO_RGB[2]), 0.25)
+                    sx_r = float(rw) / 640.0
+                    sy_r = float(rh) / 480.0
+                    ur = np.clip(
+                        (((x_i + float(T_IR_TO_RGB[0])) * (float(FX_RGB) * sx_r)) * inv_zr + (float(CX_RGB) * sx_r + 0.5)).astype(np.int32),
+                        0,
+                        rw - 1,
+                    )
+                    vr = np.clip(
+                        (((-y_i + float(T_IR_TO_RGB[1])) * (float(FY_RGB) * sy_r)) * inv_zr + (float(CY_RGB) * sy_r + 0.5)).astype(np.int32),
+                        0,
+                        rh - 1,
+                    )
+                    rgb_bgra = _tls_buf("cloud_rgb_bgra", (rh, rw, 4), np.uint8)
+                    cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2BGRA, dst=rgb_bgra)
+                    rgb_u32 = rgb_bgra.view(np.uint32).ravel()
+                    cols_u32 = rgb_u32[vr * rw + ur]
+                else:
+                    span = max(float(z_max) - float(z_min), 0.1)
+                    idx_c = np.clip(((float(z_max) - z_i) * (254.0 / span) + 1.5).astype(np.int32), 1, 255)
+                    cols_u32 = _get_depth_lut_u32(cmap)[idx_c]
+
+                # 0.2 mm quantized uint16 stable sort -> O(N) radix-fast far-to-near occlusion!
+                z_key = np.clip(pz_i * 5000.0, 0.0, 65535.0).astype(np.uint16)
+                order = np.argsort(z_key, kind="stable")[::-1]
+                flat_idx = (pv_i * out_w + pu_i)[order]
+                cols_o = cols_u32[order]
+                canvas_u32[flat_idx] = cols_o
+                canvas_u32[flat_idx + 1] = cols_o
+                canvas_u32[flat_idx + out_w] = cols_o
+                n_pts = int(flat_idx.size)
+
+    # 4) Optional 3D wireframe skeleton orbiting right inside the 3D point cloud!
+    if skeleton is not None and skeleton.active and skeleton.joints_3d.shape == (20, 3):
+        j3 = skeleton.joints_3d.astype(np.float32).copy()
+        if mirror:
+            j3[:, 0] *= -1.0
+        su, sv, sz = project_small(j3)
+        st_s = skeleton.states
+        valid_j = [
+            (i < len(st_s) and st_s[i] != "UNSEEN" and float(j3[i, 2]) > 0.15 and float(sz[i]) > 0.12)
+            for i in range(20)
+        ]
+        for a, b in STUDIO_SKELETON_EDGES:
+            if valid_j[a] and valid_j[b]:
+                pa = (int(su[a]), int(sv[a]))
+                pb = (int(su[b]), int(sv[b]))
+                occ = (st_s[a] != "VISIBLE" or st_s[b] != "VISIBLE")
+                col = (65, 200, 255) if occ else _joint_state_bgr(b, st_s[b])
+                cv2.line(canvas_bgra, pa, pb, (12, 16, 22, 255), 5, cv2.LINE_AA)
+                cv2.line(canvas_bgra, pa, pb, (*col, 255), 3, cv2.LINE_AA)
+        for i in range(20):
+            if valid_j[i]:
+                pt = (int(su[i]), int(sv[i]))
+                col = _joint_state_bgr(i, st_s[i])
+                cv2.circle(canvas_bgra, pt, 6, (12, 16, 22, 255), -1, cv2.LINE_AA)
+                cv2.circle(canvas_bgra, pt, 4, (*col, 255), -1, cv2.LINE_AA)
+
+    cv2.rectangle(canvas_bgra, (0, out_h - 24), (out_w, out_h), (20, 22, 28, 255), -1)
     footer = f"3D Cloud ({n_pts:,} pts) | drag: orbit  wheel: zoom  2x: reset | yaw {yaw_deg:+.0f} pitch {pitch_deg:+.0f}"
     if out_w < 540:
         footer = f"{n_pts:,} pts | drag: orbit  wheel: zoom | {yaw_deg:+.0f}/{pitch_deg:+.0f}"
     cv2.putText(
-        canvas,
+        canvas_bgra,
         footer,
         (10, out_h - 8),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.37,
-        (205, 220, 235),
+        (205, 220, 235, 255),
         1,
         cv2.LINE_AA,
     )
-    return canvas
+    if _dst is not None and _dst.shape == (out_h, out_w, 3) and _dst.dtype == np.uint8:
+        cv2.cvtColor(canvas_bgra, cv2.COLOR_BGRA2BGR, dst=_dst)
+        return _dst
+    return cv2.cvtColor(canvas_bgra, cv2.COLOR_BGRA2BGR)
 
 
 def export_point_cloud_ply(
@@ -340,26 +712,32 @@ def export_point_cloud_ply(
     """Export a standard ASCII `.ply` colored 3D point cloud (opens directly in MeshLab, CloudCompare, Blender!)."""
     dh, dw = depth_m.shape[:2]
     st = max(1, int(stride))
-    d_sub = depth_m[::st, ::st]
-    sh, sw = d_sub.shape
-    ys, xs = np.mgrid[0:sh, 0:sw]
-    u_ir = xs.astype(np.float32) * float(st) * (640.0 / float(dw)) + 0.5 * float(dcol)
-    v_ir = ys.astype(np.float32) * float(st) * (480.0 / float(dh))
-    valid = np.isfinite(d_sub) & (d_sub >= z_min) & (d_sub <= z_max)
-    if not np.any(valid):
+    d_sub = np.ascontiguousarray(depth_m[::st, ::st], dtype=np.float32)
+    u_ray, v_ray_dn = _get_ir_ray_1d(dh, dw, st, dcol)
+    valid = (d_sub >= float(z_min)) & (d_sub <= float(z_max))
+    vy, vx = np.nonzero(valid)
+    if vy.size == 0:
         Path(out_path).write_text("ply\nformat ascii 1.0\nelement vertex 0\nend_header\n", encoding="ascii")
         return 0
 
-    z = d_sub[valid]
-    x = (u_ir[valid] - CX_IR) * z / FX_IR
-    y = -(v_ir[valid] - CY_IR) * z / FY_IR
+    z = d_sub[vy, vx]
+    x = u_ray[vx] * z
+    y = -v_ray_dn[vy] * z
     if rgb_bgr is not None and rgb_bgr.size > 0:
         rh, rw = rgb_bgr.shape[:2]
-        x_rgb = x + float(T_IR_TO_RGB[0])
-        y_rgb = -y + float(T_IR_TO_RGB[1])
-        z_rgb = np.maximum(z + float(T_IR_TO_RGB[2]), 0.25)
-        ur = np.clip(np.rint(((x_rgb * FX_RGB / z_rgb) + CX_RGB) * (rw / 640.0)).astype(np.int32), 0, rw - 1)
-        vr = np.clip(np.rint(((y_rgb * FY_RGB / z_rgb) + CY_RGB) * (rh / 480.0)).astype(np.int32), 0, rh - 1)
+        inv_zr = 1.0 / np.maximum(z + float(T_IR_TO_RGB[2]), 0.25)
+        sx_r = float(rw) / 640.0
+        sy_r = float(rh) / 480.0
+        ur = np.clip(
+            (((x + float(T_IR_TO_RGB[0])) * (float(FX_RGB) * sx_r)) * inv_zr + (float(CX_RGB) * sx_r + 0.5)).astype(np.int32),
+            0,
+            rw - 1,
+        )
+        vr = np.clip(
+            (((-y + float(T_IR_TO_RGB[1])) * (float(FY_RGB) * sy_r)) * inv_zr + (float(CY_RGB) * sy_r + 0.5)).astype(np.int32),
+            0,
+            rh - 1,
+        )
         bgr = rgb_bgr[vr, ur]
         r_c, g_c, b_c = bgr[:, 2], bgr[:, 1], bgr[:, 0]
     else:
@@ -375,8 +753,10 @@ def export_point_cloud_ply(
         "property uchar red\nproperty uchar green\nproperty uchar blue\n"
         "end_header\n"
     )
+    x_l, y_l, z_l = x.tolist(), y.tolist(), z.tolist()
+    r_l, g_l, b_l = r_c.tolist(), g_c.tolist(), b_c.tolist()
     lines = [
-        f"{float(x[i]):.4f} {float(y[i]):.4f} {float(z[i]):.4f} {int(r_c[i])} {int(g_c[i])} {int(b_c[i])}\n"
+        f"{x_l[i]:.4f} {y_l[i]:.4f} {z_l[i]:.4f} {r_l[i]} {g_l[i]} {b_l[i]}\n"
         for i in range(n)
     ]
     with open(out_path, "w", encoding="ascii") as fp:
@@ -385,8 +765,14 @@ def export_point_cloud_ply(
     return n
 
 
-def _stamp_pane_header(img: np.ndarray, title: str, accent_bgr: tuple[int, int, int] = (168, 213, 88)) -> np.ndarray:
-    out = img.copy()
+def _stamp_pane_header(
+    img: np.ndarray,
+    title: str,
+    accent_bgr: tuple[int, int, int] = (168, 213, 88),
+    *,
+    in_place: bool = False,
+) -> np.ndarray:
+    out = img if in_place else img.copy()
     cv2.rectangle(out, (0, 0), (out.shape[1], 28), (28, 25, 22), -1)
     cv2.rectangle(out, (0, 0), (4, 28), accent_bgr, -1)
     cv2.putText(out, title, (12, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (238, 244, 250), 1, cv2.LINE_AA)
@@ -409,41 +795,86 @@ def compose_studio_canvas(
     dcol: int = 0,
     cam_label: str = "kinect0",
     error_banner: str = "",
+    skeleton: StudioSkeletonOverlay | None = None,
+    skel_status: str = "",
     canvas_w: int = 960,
     canvas_h: int = 680,
+    out_buf: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, tuple[int, int, int, int]]]:
-    """Compose the active Kononect Studio viewport image + pane hit-boxes (`rgb`, `depth`, `cloud`, `align`)."""
-    r_in = cv2.flip(rgb_bgr, 1) if (mirror and rgb_bgr is not None) else rgb_bgr
-    d_in = depth_m[:, ::-1] if (mirror and depth_m is not None) else depth_m
-    rects: dict[str, tuple[int, int, int, int]] = {}
+    """Compose the active Kononect Studio viewport image + pane hit-boxes (`rgb`, `depth`, `cloud`, `align`).
 
-    def make_rgb(pw: int, ph: int) -> np.ndarray:
-        if r_in is not None and r_in.size > 0:
-            im = cv2.resize(r_in, (pw, ph), interpolation=cv2.INTER_LINEAR)
+    Pass a preallocated contiguous `(canvas_h, canvas_w, 3)` uint8 `out_buf` to render all panes directly into
+    the destination buffer with zero per-frame full-canvas heap allocations!
+    """
+    # Only prepare/flip streams actually consumed by the active layout!
+    need_rgb = layout != STUDIO_LAYOUTS[5]
+    need_depth = layout != STUDIO_LAYOUTS[4]
+    if need_rgb and rgb_bgr is not None:
+        if mirror:
+            r_in = _tls_buf("compose_rgb_flip", rgb_bgr.shape, rgb_bgr.dtype)
+            cv2.flip(rgb_bgr, 1, dst=r_in)
         else:
-            im = np.full((ph, pw, 3), 26, dtype=np.uint8)
-            cv2.putText(im, "Connect a Kinect or Open a .zip Clip", (20, ph // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (150, 170, 195), 1, cv2.LINE_AA)
-        return _stamp_pane_header(im, f"COLOR RGB  |  {cam_label}", (255, 190, 100))
+            r_in = rgb_bgr
+    else:
+        r_in = None
+    d_in = (depth_m[:, ::-1] if mirror else depth_m) if (need_depth and depth_m is not None) else None
+    rects: dict[str, tuple[int, int, int, int]] = {}
+    skel_on = skeleton is not None and skeleton.active
+    if skel_on:
+        assert skeleton is not None
+        vis_c = skeleton.visible_count
+        sk_tag = f"  |  SKELETON {vis_c}/20" if vis_c > 0 else "  |  SKELETON 2D-RAY"
+    elif skel_status:
+        sk_tag = f"  |  SKEL: {skel_status[:26]}"
+    else:
+        sk_tag = ""
 
-    def make_depth(pw: int, ph: int) -> np.ndarray:
+    def _acquire_out(oh: int, ow: int) -> np.ndarray:
+        if (
+            out_buf is not None
+            and out_buf.shape == (oh, ow, 3)
+            and out_buf.dtype == np.uint8
+            and out_buf.flags.c_contiguous
+        ):
+            return out_buf
+        return np.empty((oh, ow, 3), dtype=np.uint8)
+
+    def render_rgb_into(dst: np.ndarray, *, already_resized: bool = False) -> None:
+        ph, pw = dst.shape[:2]
+        if already_resized:
+            if skel_on:
+                draw_skeleton_2d_overlay(dst, skeleton, mirror=mirror, in_place=True)
+        elif r_in is not None and r_in.size > 0:
+            cv2.resize(r_in, (pw, ph), dst=dst, interpolation=cv2.INTER_LINEAR)
+            if skel_on:
+                draw_skeleton_2d_overlay(dst, skeleton, mirror=mirror, in_place=True)
+        else:
+            dst.fill(26)
+            cv2.putText(dst, "Connect a Kinect or Open a .zip Clip", (20, ph // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (150, 170, 195), 1, cv2.LINE_AA)
+        if (not skel_on) and skel_status and ph >= 80 and pw >= 220:
+            # High-contrast live skeleton startup/searching badge right on the video feed
+            msg_s = f"SKELETON: {skel_status[:48]}"
+            cv2.rectangle(dst, (0, ph - 26), (pw, ph), (22, 34, 38), -1)
+            cv2.rectangle(dst, (0, ph - 26), (4, ph), (88, 213, 168), -1)
+            cv2.putText(dst, msg_s, (10, ph - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (168, 240, 215), 1, cv2.LINE_AA)
+        _stamp_pane_header(dst, f"COLOR RGB  |  {cam_label}{sk_tag}", (255, 190, 100), in_place=True)
+
+    def render_depth_into(dst: np.ndarray) -> None:
+        ph, pw = dst.shape[:2]
         if d_in is not None and d_in.size > 0:
-            im = cv2.resize(
-                render_depth_colormap(d_in, cmap=cmap, z_min=z_min, z_max=z_max, annotate=False),
-                (pw, ph),
-                interpolation=cv2.INTER_NEAREST,
-            )
+            _, pct = _fast_depth_colormap_bgr(d_in, cmap=cmap, z_min=z_min, z_max=z_max, out_w=pw, out_h=ph, dst=dst)
+            if skel_on:
+                draw_skeleton_2d_overlay(dst, skeleton, mirror=mirror, in_place=True)
             if show_hist:
-                im = render_depth_histogram_overlay(im, d_in, z_min=z_min, z_max=z_max)
-            v_ok = np.isfinite(d_in) & (d_in >= 0.25) & (d_in <= 6.5)
-            pct = 100.0 * float(np.mean(v_ok))
+                render_depth_histogram_overlay(dst, d_in, z_min=z_min, z_max=z_max, in_place=True)
             ch, cw = d_in.shape[0] // 2, d_in.shape[1] // 2
             patch = d_in[max(0, ch - 3) : ch + 4, max(0, cw - 3) : cw + 4]
-            p_ok = patch[np.isfinite(patch) & (patch >= 0.25) & (patch <= 6.5)]
+            p_ok = patch[(patch >= 0.25) & (patch <= 6.5)]
             cz = float(np.median(p_ok)) if p_ok.size > 0 else 0.0
-            cv2.rectangle(im, (0, ph - 24), (pw, ph), (20, 22, 28), -1)
+            cv2.rectangle(dst, (0, ph - 24), (pw, ph), (20, 22, 28), -1)
             cz_txt = f"{cz:.2f}m" if cz > 0.15 else "---"
             cv2.putText(
-                im,
+                dst,
                 f"Valid: {pct:4.1f}%  |  Center Z: {cz_txt}",
                 (10, ph - 8),
                 cv2.FONT_HERSHEY_SIMPLEX,
@@ -453,59 +884,94 @@ def compose_studio_canvas(
                 cv2.LINE_AA,
             )
         else:
-            im = np.full((ph, pw, 3), 26, dtype=np.uint8)
-            cv2.putText(im, "No Depth stream", (20, ph // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (150, 170, 195), 1, cv2.LINE_AA)
-        return _stamp_pane_header(im, f"METRIC DEPTH ({z_min:.1f}m - {z_max:.1f}m)", (168, 213, 88))
+            dst.fill(26)
+            cv2.putText(dst, "No Depth stream", (20, ph // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (150, 170, 195), 1, cv2.LINE_AA)
+        _stamp_pane_header(dst, f"METRIC DEPTH ({z_min:.1f}m - {z_max:.1f}m)", (168, 213, 88), in_place=True)
 
-    def make_cloud(pw: int, ph: int) -> np.ndarray:
-        im = render_point_cloud_view(
+    def render_cloud_into(dst: np.ndarray) -> None:
+        ph, pw = dst.shape[:2]
+        # Dense stride=4 in small Quad panes (still ~16k 2x2 splatted points in 504x353 -> 2x faster); stride=3 full-pane!
+        pc_stride = 4 if (pw <= 560 and d_in is not None and d_in.shape[1] >= 640) else 3
+        render_point_cloud_view(
             d_in, r_in, yaw_deg=yaw_deg, pitch_deg=pitch_deg, zoom=zoom,
             out_w=pw, out_h=ph, z_min=z_min, z_max=z_max, dcol=dcol, cmap=cmap,
+            stride=pc_stride, skeleton=skeleton, mirror=mirror, _dst=dst,
         )
-        return _stamp_pane_header(im, "3D POINT CLOUD (Interactive Orbit)", (85, 185, 255))
+        hdr_c = "3D POINT CLOUD + 3D SKELETON" if skel_on else "3D POINT CLOUD (Interactive Orbit)"
+        _stamp_pane_header(dst, hdr_c, (85, 185, 255), in_place=True)
 
-    def make_align(pw: int, ph: int) -> np.ndarray:
-        im = render_rgbd_alignment_overlay(
-            r_in, d_in, dcol=dcol, cmap=cmap, z_min=z_min, z_max=z_max, out_w=pw, out_h=ph
+    def render_align_into(dst: np.ndarray, *, rgb_in_dst: bool = False) -> None:
+        ph, pw = dst.shape[:2]
+        aln_stride = 3 if (pw <= 560 and d_in is not None and d_in.shape[1] >= 640) else 2
+        render_rgbd_alignment_overlay(
+            r_in, d_in, dcol=dcol, cmap=cmap, z_min=z_min, z_max=z_max, out_w=pw, out_h=ph,
+            stride=aln_stride, _dst=dst, _rgb_in_dst=rgb_in_dst,
         )
-        return _stamp_pane_header(im, "RGB-D STEREO ALIGNMENT OVERLAY", (255, 130, 200))
+        if skel_on:
+            draw_skeleton_2d_overlay(dst, skeleton, mirror=mirror, in_place=True)
+        _stamp_pane_header(dst, "RGB-D STEREO ALIGNMENT OVERLAY", (255, 130, 200), in_place=True)
 
     gap = 4
-    if layout == STUDIO_LAYOUTS[0]:  # 2x2 Quad View
-        pw = max(160, (canvas_w - gap) // 2)
-        ph = max(120, (canvas_h - gap) // 2)
-        p_rgb = make_rgb(pw, ph)
-        p_dep = make_depth(pw, ph)
-        p_cld = make_cloud(pw, ph)
-        p_aln = make_align(pw, ph)
-        vgap = np.full((ph, gap, 3), 18, dtype=np.uint8)
-        top = np.hstack([p_rgb, vgap, p_dep])
-        bot = np.hstack([p_cld, vgap, p_aln])
-        hgap = np.full((gap, top.shape[1], 3), 18, dtype=np.uint8)
-        out = np.vstack([top, hgap, bot])
+    if layout == STUDIO_LAYOUTS[0]:  # 2x2 Quad View (direct ROI renders into single preallocated canvas!)
+        pw1 = max(160, (canvas_w - gap) // 2)
+        pw2 = max(160, canvas_w - gap - pw1)
+        ph1 = max(120, (canvas_h - gap) // 2)
+        ph2 = max(120, canvas_h - gap - ph1)
+        out_w = pw1 + gap + pw2
+        out_h = ph1 + gap + ph2
+        out = _acquire_out(out_h, out_w)
+        out[:, pw1 : pw1 + gap] = 18
+        out[ph1 : ph1 + gap, :] = 18
+
+        rgb_roi = out[0:ph1, 0:pw1]
+        dep_roi = out[0:ph1, pw1 + gap : out_w]
+        cld_roi = out[ph1 + gap : out_h, 0:pw1]
+        aln_roi = out[ph1 + gap : out_h, pw1 + gap : out_w]
+
+        rgb_pre = False
+        aln_pre = False
+        if r_in is not None and r_in.size > 0:
+            cv2.resize(r_in, (pw1, ph1), dst=rgb_roi, interpolation=cv2.INTER_LINEAR)
+            rgb_pre = True
+            if pw2 == pw1 and ph2 == ph1:
+                np.copyto(aln_roi, rgb_roi)
+                aln_pre = True
+
+        render_rgb_into(rgb_roi, already_resized=rgb_pre)
+        render_depth_into(dep_roi)
+        render_cloud_into(cld_roi)
+        render_align_into(aln_roi, rgb_in_dst=aln_pre)
         rects = {
-            "rgb": (0, 0, pw, ph),
-            "depth": (pw + gap, 0, pw, ph),
-            "cloud": (0, ph + gap, pw, ph),
-            "align": (pw + gap, ph + gap, pw, ph),
+            "rgb": (0, 0, pw1, ph1),
+            "depth": (pw1 + gap, 0, pw2, ph1),
+            "cloud": (0, ph1 + gap, pw1, ph2),
+            "align": (pw1 + gap, ph1 + gap, pw2, ph2),
         }
-    elif layout == STUDIO_LAYOUTS[1]:  # Split RGB | Depth
-        pw = max(160, (canvas_w - gap) // 2)
+    elif layout == STUDIO_LAYOUTS[1]:  # Split RGB | Depth (direct ROI renders, exact canvas_w x canvas_h)
+        pw1 = max(160, (canvas_w - gap) // 2)
+        pw2 = max(160, canvas_w - gap - pw1)
         ph = max(120, canvas_h)
-        vgap = np.full((ph, gap, 3), 18, dtype=np.uint8)
-        out = np.hstack([make_rgb(pw, ph), vgap, make_depth(pw, ph)])
-        rects = {"rgb": (0, 0, pw, ph), "depth": (pw + gap, 0, pw, ph)}
+        out_w = pw1 + gap + pw2
+        out = _acquire_out(ph, out_w)
+        out[:, pw1 : pw1 + gap] = 18
+        render_rgb_into(out[:, 0:pw1])
+        render_depth_into(out[:, pw1 + gap : out_w])
+        rects = {"rgb": (0, 0, pw1, ph), "depth": (pw1 + gap, 0, pw2, ph)}
     elif layout == STUDIO_LAYOUTS[2]:
-        out = make_cloud(canvas_w, canvas_h)
+        out = _acquire_out(canvas_h, canvas_w)
+        render_cloud_into(out)
         rects = {"cloud": (0, 0, canvas_w, canvas_h)}
     elif layout == STUDIO_LAYOUTS[3]:
-        out = make_align(canvas_w, canvas_h)
+        out = _acquire_out(canvas_h, canvas_w)
+        render_align_into(out)
         rects = {"align": (0, 0, canvas_w, canvas_h)}
     elif layout == STUDIO_LAYOUTS[4]:
-        out = make_rgb(canvas_w, canvas_h)
+        out = _acquire_out(canvas_h, canvas_w)
+        render_rgb_into(out)
         rects = {"rgb": (0, 0, canvas_w, canvas_h)}
     else:
-        out = make_depth(canvas_w, canvas_h)
+        out = _acquire_out(canvas_h, canvas_w)
+        render_depth_into(out)
         rects = {"depth": (0, 0, canvas_w, canvas_h)}
 
     if error_banner:
@@ -522,6 +988,580 @@ def compose_studio_canvas(
             cv2.LINE_AA,
         )
     return out, rects
+
+
+# ============================================================================
+# Lightweight On-Demand Skeleton Worker (In-Process BodyTracker OR External .venv Bridge)
+# ============================================================================
+
+def _has_pose_models(models_dir: Path) -> bool:
+    if not models_dir.is_dir():
+        return False
+    return any(
+        (models_dir / fn).exists()
+        for fn in ("vitpose_plus_small_fp16.onnx", "vitpose_plus_small.onnx", "vitpose_small_fp16.onnx", "vitpose_plus_base_fp16.onnx")
+    )
+
+
+def _discover_external_sdk_worker(preferred_root: Path | None = None) -> tuple[Path, Path] | None:
+    """Locate an installed Kononect SDK `.venv` Python + repo root (keeps standalone `.exe` 100% lightweight!)."""
+    py_rel = Path("Scripts/python.exe") if platform.system() == "Windows" else Path("bin/python")
+    roots: list[Path] = []
+    if preferred_root is not None:
+        roots.append(preferred_root)
+    roots.extend([
+        Path.home() / "Kononect",
+        Path.cwd(),
+        Path(__file__).resolve().parent.parent,
+    ])
+    # Also scan parent/sibling `.venv` folders for developer checkouts
+    for base in (Path.cwd(), Path.cwd().parent, Path(__file__).resolve().parent.parent.parent):
+        if base.exists():
+            roots.append(base)
+    seen: set[Path] = set()
+    repo_cands: list[Path] = []
+    py_cands: list[Path] = []
+    for r in roots:
+        try:
+            rr = r.resolve()
+        except Exception:
+            continue
+        if rr in seen:
+            continue
+        seen.add(rr)
+        if (rr / "kononect" / "tracker.py").exists() and _has_pose_models(rr / "models"):
+            repo_cands.append(rr)
+        vp = rr / ".venv" / py_rel
+        if vp.exists():
+            py_cands.append(vp)
+        # Check direct children (e.g. sibling `kinect_re/.venv` + `kononect_repo/`)
+        try:
+            for child in rr.iterdir():
+                if not child.is_dir():
+                    continue
+                if (child / "kononect" / "tracker.py").exists() and _has_pose_models(child / "models"):
+                    repo_cands.append(child)
+                cvp = child / ".venv" / py_rel
+                if cvp.exists():
+                    py_cands.append(cvp)
+        except Exception:
+            pass
+    for repo in repo_cands:
+        same_py = repo / ".venv" / py_rel
+        if same_py.exists():
+            return same_py, repo
+    if repo_cands and py_cands:
+        return py_cands[0], repo_cands[0]
+    return None
+
+
+def _skeleton_frame_to_overlay(
+    skel: Any,
+    infer_ms: float,
+    backend: str,
+    unmirror_x: bool = True,
+    fps: float = 0.0,
+) -> StudioSkeletonOverlay:
+    """Convert `Skeleton3DFrame` (from mirrored Kinect BodyTracker space) into Studio unmirrored 2D+3D overlay."""
+    j3 = np.asarray(skel.joints_3d, dtype=np.float32).copy()
+    j2 = np.zeros((20, 2), dtype=np.float32)
+    for i in range(20):
+        if float(j3[i, 2]) > 0.15:
+            u_m, v_m = project_3d_to_rgb(j3[i])
+            if unmirror_x:
+                u_u = 639.0 - float(u_m)
+                j2[i, 0], j2[i, 1] = u_u, float(v_m)
+                j3[i, 0] = (u_u - CX_RGB) * float(j3[i, 2]) / FX_RGB
+            else:
+                j2[i, 0], j2[i, 1] = float(u_m), float(v_m)
+    states = tuple(str(s) for s in skel.states[:20])
+    return StudioSkeletonOverlay(
+        joints_3d=j3,
+        joints_2d=j2,
+        states=states,
+        active=bool(skel.active),
+        torso_z=float(skel.torso_z),
+        infer_ms=float(infer_ms),
+        backend=str(backend),
+        fps=float(fps),
+    )
+
+
+_SKEL_SHM_RGB_BYTES = 480 * 640 * 3
+_SKEL_SHM_DEP_BYTES = 480 * 640 * 4
+_SKEL_SHM_TOTAL_BYTES = _SKEL_SHM_RGB_BYTES + _SKEL_SHM_DEP_BYTES
+
+
+def _run_skeleton_worker_stdio(shm_name: str = "") -> int:
+    """Isolated zero-GIL-contention BodyTracker subprocess worker (SharedMemory 0.2ms IPC or stdio binary fallback)."""
+    # Protect JSON protocol on stdout from any stray backend/ORT/Numba prints during init or inference!
+    proto_out = sys.stdout.buffer
+    sys.stdout = sys.stderr
+
+    from kononect.tracker import BodyTracker
+
+    tracker = BodyTracker(quality="balanced", gpu="auto")
+    backend = f"{tracker.gpu_profile.backend}"
+    proto_out.write((json.dumps({"ready": True, "backend": backend}) + "\n").encode("utf-8"))
+    proto_out.flush()
+    stdin_b = sys.stdin.buffer
+    shm = None
+    shm_rgb = None
+    shm_dep = None
+    try:
+        rgb_flip = np.empty((480, 640, 3), dtype=np.uint8)
+        dep_flip = np.empty((480, 640), dtype=np.float32)
+        if shm_name:
+            from multiprocessing.shared_memory import SharedMemory
+
+            shm = SharedMemory(name=shm_name, create=False)
+            shm_rgb = np.ndarray((480, 640, 3), dtype=np.uint8, buffer=shm.buf, offset=0)
+            shm_dep = np.ndarray((480, 640), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_RGB_BYTES)
+            trig_s = struct.Struct("<ii")  # dcol, flags (bit0=unmirror, bit1=has_depth; flags<0 => exit)
+            while True:
+                hdr = stdin_b.read(trig_s.size)
+                if len(hdr) < trig_s.size:
+                    break
+                dcol, flags = trig_s.unpack(hdr)
+                if flags < 0:
+                    break
+                unmirror_in = bool(flags & 1)
+                has_dep = bool(flags & 2)
+                if unmirror_in:
+                    cv2.flip(shm_rgb, 1, dst=rgb_flip)
+                    rgb_in = rgb_flip
+                    if has_dep:
+                        cv2.flip(shm_dep, 1, dst=dep_flip)
+                        dep_in: np.ndarray | None = dep_flip
+                    else:
+                        dep_in = None
+                else:
+                    rgb_in = shm_rgb
+                    dep_in = shm_dep if has_dep else None
+                t0 = time.perf_counter()
+                skel = tracker.process_rgbd(rgb_in, depth_m=dep_in, dcol=int(dcol))
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                ov = _skeleton_frame_to_overlay(skel, dt_ms, backend, unmirror_x=unmirror_in)
+                payload = {
+                    "active": ov.active,
+                    "torso_z": round(ov.torso_z, 3),
+                    "infer_ms": round(ov.infer_ms, 2),
+                    "backend": ov.backend,
+                    "states": list(ov.states),
+                    "j3": np.round(ov.joints_3d, 4).tolist(),
+                    "j2": np.round(ov.joints_2d, 1).tolist(),
+                }
+                proto_out.write((json.dumps(payload) + "\n").encode("utf-8"))
+                proto_out.flush()
+        else:
+            hdr_s = struct.Struct("<IIii")  # rgb_len, dep_len, dcol, unmirror_input
+            while True:
+                hdr = stdin_b.read(hdr_s.size)
+                if len(hdr) < hdr_s.size:
+                    break
+                rgb_len, dep_len, dcol, unmirror_in = hdr_s.unpack(hdr)
+                if rgb_len == 0:
+                    break
+                rgb_raw = stdin_b.read(rgb_len)
+                dep_raw = stdin_b.read(dep_len) if dep_len > 0 else b""
+                if len(rgb_raw) < rgb_len or len(dep_raw) < dep_len:
+                    break
+                rgb = np.frombuffer(rgb_raw, dtype=np.uint8).reshape(480, 640, 3)
+                dep = (np.frombuffer(dep_raw, dtype=np.uint16).reshape(480, 640).astype(np.float32) * 0.001) if dep_len > 0 else None
+                if unmirror_in:
+                    cv2.flip(rgb, 1, dst=rgb_flip)
+                    rgb_in = rgb_flip
+                    if dep is not None:
+                        cv2.flip(dep, 1, dst=dep_flip)
+                        dep_in = dep_flip
+                    else:
+                        dep_in = None
+                else:
+                    rgb_in, dep_in = rgb, dep
+                t0 = time.perf_counter()
+                skel = tracker.process_rgbd(rgb_in, depth_m=dep_in, dcol=int(dcol))
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                ov = _skeleton_frame_to_overlay(skel, dt_ms, backend, unmirror_x=bool(unmirror_in))
+                payload = {
+                    "active": ov.active,
+                    "torso_z": round(ov.torso_z, 3),
+                    "infer_ms": round(ov.infer_ms, 2),
+                    "backend": ov.backend,
+                    "states": list(ov.states),
+                    "j3": np.round(ov.joints_3d, 4).tolist(),
+                    "j2": np.round(ov.joints_2d, 1).tolist(),
+                }
+                proto_out.write((json.dumps(payload) + "\n").encode("utf-8"))
+                proto_out.flush()
+    finally:
+        del shm_rgb, shm_dep
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
+        tracker.close()
+    return 0
+
+
+class _StudioSkeletonRunner:
+    """Async isolated-process skeleton tracker for Kononect Studio (0 GIL freeze, 0 cv2.setNumThreads(1) pollution!)."""
+
+    def __init__(self, preferred_install_dir: Path | None = None) -> None:
+        self._preferred = preferred_install_dir
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._stop = False
+        self._pending: tuple[np.ndarray, np.ndarray | None, int, bool] | None = None
+        self._latest: StudioSkeletonOverlay | None = None
+        self._latest_gen: int = 0
+        self._ready: bool = False
+        self._start_ts: float = 0.0
+        self._status: str = "Loading GPU pose model..."
+        self._error: str = ""
+        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._using_shm: bool = False
+
+    def start(self) -> tuple[bool, str]:
+        """Start the isolated async tracker subprocess (zero GIL/OpenCV contention with Studio UI!)."""
+        worker_env: tuple[Path, Path] | None = None
+        repo_root = Path(__file__).resolve().parent.parent
+        # Prefer isolated subprocess even in-venv so BodyTracker's LLVM/HIPRTC init & cv2.setNumThreads(1)
+        # NEVER stall Studio's 60 Hz UI thread or throttle OpenCV compositing!
+        if not getattr(sys, "frozen", False):
+            try:
+                import importlib.util
+
+                if importlib.util.find_spec("onnxruntime") is not None and _has_pose_models(repo_root / "models"):
+                    worker_env = (Path(sys.executable), repo_root)
+            except Exception:
+                worker_env = None
+
+        if worker_env is None:
+            worker_env = _discover_external_sdk_worker(self._preferred)
+
+        if worker_env is None:
+            return (
+                False,
+                "Skeleton tracking requires the Kononect SDK & FP16 ONNX models (excluded from the lightweight "
+                "standalone .exe to keep it compact).\n\nClick 'Open Install Tab' to run One-Click Install automatically!",
+            )
+
+        self._stop = False
+        self._error = ""
+        self._ready = False
+        self._start_ts = time.perf_counter()
+        self._status = "Loading GPU tracker..."
+        self._thread = threading.Thread(
+            target=self._run_external_worker,
+            args=worker_env,
+            name="StudioSkeletonWorker",
+            daemon=True,
+        )
+        self._thread.start()
+        return True, f"isolated:{worker_env[1].name}"
+
+    def submit(self, rgb_bgr: np.ndarray, depth_m: np.ndarray | None, dcol: int, unmirror_input: bool = True) -> None:
+        with self._cond:
+            self._pending = (rgb_bgr, depth_m, int(dcol), bool(unmirror_input))
+            self._cond.notify()
+
+    def get_latest(self) -> tuple[StudioSkeletonOverlay | None, str, str]:
+        ov, _gen, st, err = self.get_latest_with_gen()
+        return ov, st, err
+
+    def get_latest_with_gen(self) -> tuple[StudioSkeletonOverlay | None, int, str, str]:
+        with self._lock:
+            st = self._status
+            if (not self._ready) and (not self._error) and self._start_ts > 0.0:
+                el = time.perf_counter() - self._start_ts
+                st = f"Loading GPU tracker ({el:.1f}s)..."
+            return self._latest, self._latest_gen, st, self._error
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._cond.notify_all()
+        proc = self._proc
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    if self._using_shm:
+                        proc.stdin.write(struct.pack("<ii", 0, -1))
+                    else:
+                        proc.stdin.write(struct.pack("<IIii", 0, 0, 0, 0))
+                    proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.5)
+            self._thread = None
+        self._proc = None
+
+    def _run_external_worker(self, py_exe: Path, repo_root: Path) -> None:
+        from multiprocessing.shared_memory import SharedMemory
+
+        shm: SharedMemory | None = None
+        shm_rgb: np.ndarray | None = None
+        shm_dep: np.ndarray | None = None
+        proc: subprocess.Popen[bytes] | None = None
+        stderr_tail: list[str] = []
+        stderr_t: threading.Thread | None = None
+        try:
+            try:
+                shm = SharedMemory(create=True, size=_SKEL_SHM_TOTAL_BYTES)
+                shm_rgb = np.ndarray((480, 640, 3), dtype=np.uint8, buffer=shm.buf, offset=0)
+                shm_dep = np.ndarray((480, 640), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_RGB_BYTES)
+                self._using_shm = True
+            except Exception:
+                shm = None
+                self._using_shm = False
+
+            cmd = [str(py_exe), "-m", "kononect.studio", "--skeleton-worker"]
+            if shm is not None:
+                cmd.extend(["--skeleton-shm", shm.name])
+            env = os.environ.copy()
+            # Ensure repo_root is always importable even when Studio was launched from another CWD
+            old_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{old_pp}" if old_pp else str(repo_root)
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(repo_root),
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=creation_flags,
+            )
+            self._proc = proc
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+            def _drain_stderr(pipe: Any) -> None:
+                try:
+                    for raw_ln in pipe:
+                        txt = raw_ln.decode("utf-8", errors="replace").strip()
+                        if txt:
+                            stderr_tail.append(txt)
+                            if len(stderr_tail) > 12:
+                                del stderr_tail[:-12]
+                except Exception:
+                    pass
+
+            stderr_t = threading.Thread(target=_drain_stderr, args=(proc.stderr,), name="SkelWorkerStderr", daemon=True)
+            stderr_t.start()
+
+            ready_line = proc.stdout.readline()
+            if not ready_line:
+                if stderr_t is not None:
+                    stderr_t.join(timeout=0.5)
+                err_hint = " | ".join(stderr_tail[-3:]) if stderr_tail else "process exited during startup"
+                raise RuntimeError(f"Skeleton worker failed to start: {err_hint}")
+            info = json.loads(ready_line.decode("utf-8", errors="replace"))
+            backend = str(info.get("backend", "sdk"))
+            with self._lock:
+                self._ready = True
+                self._status = f"Ready ({backend}) — searching..."
+            trig_s = struct.Struct("<ii")
+            hdr_s = struct.Struct("<IIii")
+            last_done_t = 0.0
+            fps_ewma = 0.0
+            while True:
+                with self._cond:
+                    while not self._stop and self._pending is None:
+                        self._cond.wait(timeout=0.1)
+                    if self._stop:
+                        break
+                    job = self._pending
+                    self._pending = None
+                if job is None:
+                    continue
+                rgb, dep, dcol, unmir = job
+                if shm_rgb is not None and shm_dep is not None:
+                    if rgb.shape[:2] == (480, 640):
+                        np.copyto(shm_rgb, rgb)
+                    else:
+                        cv2.resize(rgb, (640, 480), dst=shm_rgb, interpolation=cv2.INTER_LINEAR)
+                    has_dep = dep is not None and dep.size > 0
+                    if has_dep:
+                        assert dep is not None
+                        if dep.shape[:2] == (480, 640) and dep.dtype == np.float32:
+                            np.copyto(shm_dep, dep)
+                        else:
+                            d_f = dep if dep.dtype == np.float32 else dep.astype(np.float32)
+                            cv2.resize(d_f, (640, 480), dst=shm_dep, interpolation=cv2.INTER_NEAREST)
+                    flags = (1 if unmir else 0) | (2 if has_dep else 0)
+                    proc.stdin.write(trig_s.pack(int(dcol), flags))
+                    proc.stdin.flush()
+                else:
+                    r640 = np.ascontiguousarray(cv2.resize(rgb, (640, 480)) if rgb.shape[:2] != (480, 640) else rgb)
+                    rgb_b = r640.tobytes()
+                    if dep is not None:
+                        d640 = cv2.resize(dep, (640, 480), interpolation=cv2.INTER_NEAREST) if dep.shape[:2] != (480, 640) else dep
+                        dep_b = np.clip(np.rint(d640 * 1000.0), 0.0, 65535.0).astype(np.uint16).tobytes()
+                    else:
+                        dep_b = b""
+                    proc.stdin.write(hdr_s.pack(len(rgb_b), len(dep_b), int(dcol), 1 if unmir else 0))
+                    proc.stdin.write(rgb_b)
+                    if dep_b:
+                        proc.stdin.write(dep_b)
+                    proc.stdin.flush()
+
+                res_line = proc.stdout.readline()
+                if not res_line:
+                    if not self._stop:
+                        err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped unexpectedly"
+                        raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                    break
+                t_done = time.perf_counter()
+                if last_done_t > 0.0:
+                    dt_cad = t_done - last_done_t
+                    if 0.001 <= dt_cad <= 1.0:
+                        inst = 1.0 / dt_cad
+                        fps_ewma = inst if fps_ewma <= 0.0 else (0.8 * fps_ewma + 0.2 * inst)
+                    elif dt_cad > 1.0:
+                        fps_ewma = 0.0
+                last_done_t = t_done
+                res = json.loads(res_line.decode("utf-8", errors="replace"))
+                ov = StudioSkeletonOverlay(
+                    joints_3d=np.asarray(res["j3"], dtype=np.float32),
+                    joints_2d=np.asarray(res["j2"], dtype=np.float32),
+                    states=tuple(res["states"]),
+                    active=bool(res["active"]),
+                    torso_z=float(res["torso_z"]),
+                    infer_ms=float(res["infer_ms"]),
+                    backend=str(res.get("backend", backend)),
+                    fps=fps_ewma,
+                )
+                with self._lock:
+                    self._latest = ov
+                    self._latest_gen += 1
+                    self._status = f"{ov.backend} ({ov.infer_ms:.1f} ms)" if ov.active else f"{ov.backend} (searching...)"
+        except Exception as exc:
+            with self._lock:
+                self._error = str(exc)
+                self._status = "Worker error"
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            self._proc = None
+            del shm_rgb, shm_dep
+            if shm is not None:
+                try:
+                    shm.close()
+                except Exception:
+                    pass
+                try:
+                    shm.unlink()
+                except Exception:
+                    pass
+
+
+class _StudioRenderWorker:
+    """Triple-buffered background compositor so heavy Quad/3D rendering NEVER blocks the Qt GUI thread!"""
+
+    def __init__(self, on_ready: Any = None) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._stop = False
+        self._on_ready = on_ready
+        self._pending: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+        self._bgra_slots: list[np.ndarray | None] = [None, None, None]
+        self._bgr_scratch: np.ndarray | None = None
+        self._front_idx: int = -1  # Currently referenced by Qt QImage paintEvent
+        self._ready_idx: int = -1  # Latest completed BGRA slot waiting for GUI swap
+        self._ready_meta: tuple[dict[str, tuple[int, int, int, int]], float, tuple[Any, ...], float] | None = None
+        self._thread = threading.Thread(target=self._loop, name="StudioRenderWorker", daemon=True)
+        self._thread.start()
+
+    def submit(self, render_key: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        with self._cond:
+            if not self._stop:
+                self._pending = (render_key, kwargs)
+                self._cond.notify()
+
+    def take_ready(self) -> tuple[np.ndarray, dict[str, tuple[int, int, int, int]], float, tuple[Any, ...], float] | None:
+        with self._lock:
+            ri = self._ready_idx
+            meta = self._ready_meta
+            if ri < 0 or meta is None:
+                return None
+            bgra = self._bgra_slots[ri]
+            if bgra is None:
+                return None
+            self._front_idx = ri
+            self._ready_idx = -1
+            self._ready_meta = None
+            rects, ren_ms, key, t_done = meta
+            return bgra, rects, ren_ms, key, t_done
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._cond.notify_all()
+        self._thread.join(timeout=1.5)
+
+    def _loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._stop and self._pending is None:
+                    self._cond.wait(timeout=0.1)
+                if self._stop:
+                    break
+                job = self._pending
+                self._pending = None
+                # Choose the free triple-buffer slot guaranteed NOT used by Qt front or unread ready!
+                busy = {self._front_idx, self._ready_idx}
+                write_idx = 0 if 0 not in busy else (1 if 1 not in busy else 2)
+            if job is None:
+                continue
+            key, kw = job
+            vw = int(kw["canvas_w"])
+            vh = int(kw["canvas_h"])
+            try:
+                t0 = time.perf_counter()
+                if self._bgr_scratch is None or self._bgr_scratch.shape != (vh, vw, 3):
+                    self._bgr_scratch = np.empty((vh, vw, 3), dtype=np.uint8)
+                bgr, rects = compose_studio_canvas(out_buf=self._bgr_scratch, **kw)
+                bh, bw = bgr.shape[:2]
+                slot = self._bgra_slots[write_idx]
+                if slot is None or slot.shape != (bh, bw, 4):
+                    slot = np.empty((bh, bw, 4), dtype=np.uint8)
+                    self._bgra_slots[write_idx] = slot
+                cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA, dst=slot)
+                t1 = time.perf_counter()
+                ren_ms = (t1 - t0) * 1000.0
+                with self._lock:
+                    if not self._stop:
+                        self._ready_idx = write_idx
+                        self._ready_meta = (rects, ren_ms, key, t1)
+                        cb = self._on_ready
+                    else:
+                        cb = None
+                if cb is not None:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
 
 
 # ============================================================================
@@ -544,6 +1584,7 @@ def launch_fluent_studio(
     *,
     _test_rgb: np.ndarray | None = None,
     _test_depth: np.ndarray | None = None,
+    _test_skeleton: StudioSkeletonOverlay | None = None,
     _grab_screenshot: Path | None = None,
     _grab_all_tabs_dir: Path | None = None,
 ) -> int:
@@ -590,6 +1631,7 @@ def launch_fluent_studio(
         SwitchButton,
         Theme,
         TitleLabel,
+        TogglePushButton,
         ToolButton,
         setTheme,
         setThemeColor,
@@ -602,21 +1644,34 @@ def launch_fluent_studio(
         orbited = Signal(float, float)
         zoomed = Signal(float)
         reset_orbit = Signal()
+        resized = Signal()
 
         def __init__(self, parent: QWidget | None = None) -> None:
             super().__init__(parent)
             self.setMouseTracking(True)
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
             self.setMinimumSize(640, 460)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            self._bgr: np.ndarray | None = None
+            self._bgra: np.ndarray | None = None
             self._qimg: QImage | None = None
             self._pane_rects: dict[str, tuple[int, int, int, int]] = {}
             self._drag_last: tuple[int, int] | None = None
 
         def set_frame(self, bgr: np.ndarray, rects: dict[str, tuple[int, int, int, int]]) -> None:
-            self._bgr = np.ascontiguousarray(bgr)
-            h, w = self._bgr.shape[:2]
-            self._qimg = QImage(self._bgr.data, w, h, w * 3, QImage.Format.Format_BGR888)
+            h, w = bgr.shape[:2]
+            if self._bgra is None or self._bgra.shape[0] != h or self._bgra.shape[1] != w:
+                self._bgra = np.empty((h, w, 4), dtype=np.uint8)
+            cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA, dst=self._bgra)
+            # Native 32-bit RGB32 avoids Qt's 24-bit BGR888 software unpack on paintEvent (~8x faster blit!)
+            self._qimg = QImage(self._bgra.data, w, h, w * 4, QImage.Format.Format_RGB32)
+            self._pane_rects = rects
+            self.update()
+
+        def set_bgra_frame(self, bgra: np.ndarray, rects: dict[str, tuple[int, int, int, int]]) -> None:
+            """Zero-copy presentation of a pre-converted BGRA triple-buffer slot from `_StudioRenderWorker`."""
+            h, w = bgra.shape[:2]
+            self._bgra = bgra
+            self._qimg = QImage(bgra.data, w, h, w * 4, QImage.Format.Format_RGB32)
             self._pane_rects = rects
             self.update()
 
@@ -624,11 +1679,20 @@ def launch_fluent_studio(
             r = self._pane_rects.get("cloud")
             return r is not None and (r[0] <= x < r[0] + r[2]) and (r[1] <= y < r[1] + r[3])
 
+        def resizeEvent(self, evt: Any) -> None:
+            super().resizeEvent(evt)
+            self.resized.emit()
+
         def paintEvent(self, _event: Any) -> None:
             p = QPainter(self)
-            p.fillRect(self.rect(), QColor(18, 20, 26))
             if self._qimg is not None:
-                p.drawImage(QRect(0, 0, self.width(), self.height()), self._qimg)
+                if self._qimg.width() == self.width() and self._qimg.height() == self.height():
+                    p.drawImage(0, 0, self._qimg)
+                else:
+                    p.fillRect(self.rect(), QColor(18, 20, 26))
+                    p.drawImage(QRect(0, 0, self.width(), self.height()), self._qimg)
+            else:
+                p.fillRect(self.rect(), QColor(18, 20, 26))
             p.end()
 
         def mouseMoveEvent(self, evt: QMouseEvent) -> None:
@@ -676,6 +1740,8 @@ def launch_fluent_studio(
         return QIcon(pm)
 
     class KononectStudioWindow(MSFluentWindow):
+        _render_ready_sig = Signal()
+
         def __init__(self) -> None:
             super().__init__()
             self.setWindowTitle("Kononect Studio — phystools | Kononect SDK Previewer")
@@ -712,7 +1778,40 @@ def launch_fluent_studio(
             self._last_rgb: np.ndarray | None = _test_rgb
             self._last_depth: np.ndarray | None = _test_depth
             self._last_dcol: int = 0
+            self._frame_gen: int = 1 if (_test_rgb is not None or _test_depth is not None) else 0
+            self._last_kinect_seqs: tuple[int, int] = (-1, -1)
+            self._last_cam_seq: int = -1
+            self._cached_clip_idx: int = -1
+            self._cached_clip_t_rel: float = 0.0
+            self._skel_runner: _StudioSkeletonRunner | None = None
+            self._skel_enabled: bool = _test_skeleton is not None
+            self._last_skeleton: StudioSkeletonOverlay | None = _test_skeleton
+            self._last_skel_gen: int = 0
+            self._last_skel_submitted_gen: int = -1
+            self._skel_ready_announced: bool = False
+            self._skel_err_shown: str = ""
             self._pane_rects: dict[str, tuple[int, int, int, int]] = {}
+            self._canvas_buf: np.ndarray | None = None
+            self._rgb_flip_ring: list[np.ndarray | None] = [None, None, None]
+            self._rgb_flip_idx: int = 0
+            self._render_ready_sig.connect(self._present_ready_frame, Qt.ConnectionType.QueuedConnection)
+            self._render_worker: _StudioRenderWorker = _StudioRenderWorker(on_ready=self._render_ready_sig.emit)
+            self._last_submitted_render_key: tuple[Any, ...] | None = None
+            self._last_render_key: tuple[Any, ...] | None = None
+            self._last_valid_pct: float | None = None
+            self._valid_pct_gen: int = -1
+            self._ui_fps_ewma: float = 0.0
+            self._ui_render_ms_ewma: float = 0.0
+            self._last_render_ts: float = 0.0
+            self._last_telem_push_ts: float = 0.0
+            self._last_tl_txt: str = ""
+            self._redraw_queued: bool = False
+            self._timer_interval_ms: int = 100
+            self._hi_res_timer_on: bool = False
+            self._last_model_line: str = "Model: --- | Transport: ---"
+            self._last_fps_line: str = "Sensor: RGB --- | Dep ---"
+            self._last_skel_line: str = ""
+            self._last_telem_txt: str = ""
             self._shown_error_code: str = ""
             self._yaw_deg: float = -22.0
             self._pitch_deg: float = 16.0
@@ -745,15 +1844,16 @@ def launch_fluent_studio(
             self._rescan_cameras()
             self._refresh_clips_list()
 
+            self._timer = QTimer(self)
+            self._timer.timeout.connect(self._tick)
+
             if initial_zip is not None and initial_zip.exists():
                 self._open_clip_path(initial_zip)
             elif auto_connect and self._cam_specs:
                 self._connect_live()
 
-            self._timer = QTimer(self)
-            self._timer.timeout.connect(self._tick)
-            self._timer.start(30)
-            self._tick()
+            self._update_timer_pacing()
+            self._tick(force_render=True)
 
         # ---------- Page 1: Live Studio ----------
         def _build_live_studio_page(self) -> QWidget:
@@ -770,8 +1870,8 @@ def launch_fluent_studio(
             top_l.setSpacing(8)
 
             self._cam_combo = ComboBox(top_card)
-            self._cam_combo.setMinimumWidth(220)
-            self._cam_combo.setMaximumWidth(320)
+            self._cam_combo.setMinimumWidth(195)
+            self._cam_combo.setMaximumWidth(275)
             top_l.addWidget(self._cam_combo)
 
             btn_rescan = ToolButton(FIF.SYNC, top_card)
@@ -783,7 +1883,7 @@ def launch_fluent_studio(
             self._btn_connect.clicked.connect(self._toggle_connect)
             top_l.addWidget(self._btn_connect)
 
-            self._btn_record = PushButton(FIF.VIDEO, "Record Raw (.zip)", top_card)
+            self._btn_record = PushButton(FIF.VIDEO, "Record (.zip)", top_card)
             self._btn_record.clicked.connect(self._toggle_record)
             top_l.addWidget(self._btn_record)
 
@@ -791,12 +1891,18 @@ def launch_fluent_studio(
             btn_open.clicked.connect(self._on_open_clip)
             top_l.addWidget(btn_open)
 
-            btn_snap = PushButton(FIF.PHOTO, "Snapshot + .PLY", top_card)
+            btn_snap = PushButton(FIF.PHOTO, "Snap + .PLY", top_card)
             btn_snap.clicked.connect(self._on_snapshot)
             top_l.addWidget(btn_snap)
 
-            btn_install = PushButton(FIF.DOWNLOAD, "One-Click Install", top_card)
-            btn_install.setToolTip("Install Kononect SDK, FP16 GPU Tracking Models & Amethyst VR Plugin")
+            self._btn_skeleton = TogglePushButton(FIF.PEOPLE, "Skeleton", top_card)
+            self._btn_skeleton.setToolTip("Toggle real-time 20-joint 2D & 3D Skeleton Tracking (on-demand — zero overhead when OFF)")
+            self._btn_skeleton.setChecked(self._skel_enabled)
+            self._btn_skeleton.toggled.connect(self._toggle_skeleton)
+            top_l.addWidget(self._btn_skeleton)
+
+            btn_install = PushButton(FIF.DOWNLOAD, "Install", top_card)
+            btn_install.setToolTip("One-Click Install Kononect SDK, FP16 GPU Tracking Models & Amethyst VR Plugin")
             btn_install.clicked.connect(lambda: self.switchTo(self._page_diag))
             top_l.addWidget(btn_install)
 
@@ -875,10 +1981,12 @@ def launch_fluent_studio(
 
             self._layout_combo = ComboBox(c_vp)
             self._layout_combo.addItems(list(STUDIO_LAYOUTS))
+            self._layout_combo.currentTextChanged.connect(lambda _t: self._request_redraw())
             vp_l.addWidget(self._layout_combo)
 
             self._cmap_combo = ComboBox(c_vp)
             self._cmap_combo.addItems(list(STUDIO_CMAPS.keys()))
+            self._cmap_combo.currentTextChanged.connect(lambda _t: self._request_redraw())
             vp_l.addWidget(self._cmap_combo)
 
             r_z = QHBoxLayout()
@@ -887,11 +1995,13 @@ def launch_fluent_studio(
             self._zmin_spin.setSingleStep(0.1)
             self._zmin_spin.setValue(0.40)
             self._zmin_spin.setSuffix(" m")
+            self._zmin_spin.valueChanged.connect(lambda _v: self._request_redraw())
             self._zmax_spin = DoubleSpinBox(c_vp)
             self._zmax_spin.setRange(1.0, 6.5)
             self._zmax_spin.setSingleStep(0.2)
             self._zmax_spin.setValue(4.50)
             self._zmax_spin.setSuffix(" m")
+            self._zmax_spin.valueChanged.connect(lambda _v: self._request_redraw())
             r_z.addWidget(self._zmin_spin)
             r_z.addWidget(self._zmax_spin)
             vp_l.addLayout(r_z)
@@ -902,6 +2012,7 @@ def launch_fluent_studio(
             self._mirror_sw = SwitchButton(c_vp)
             self._mirror_sw.setOnText("")
             self._mirror_sw.setOffText("")
+            self._mirror_sw.checkedChanged.connect(lambda _c: self._request_redraw())
             r_mir.addWidget(self._mirror_sw)
             vp_l.addLayout(r_mir)
 
@@ -912,6 +2023,7 @@ def launch_fluent_studio(
             self._hist_sw.setOnText("")
             self._hist_sw.setOffText("")
             self._hist_sw.setChecked(True)
+            self._hist_sw.checkedChanged.connect(lambda _c: self._request_redraw())
             r_hst.addWidget(self._hist_sw)
             vp_l.addLayout(r_hst)
             insp_l.addWidget(c_vp)
@@ -922,7 +2034,7 @@ def launch_fluent_studio(
             tel_l.setContentsMargins(12, 10, 12, 10)
             tel_l.setSpacing(6)
             tel_l.addWidget(StrongBodyLabel("Telemetry & 3D Cursor Probe", c_tel))
-            self._telem_lbl = QLabel("Model: ---\nTransport: ---\nFPS: ---\nValid Depth: ---\nCursor: hover RGB or Depth", c_tel)
+            self._telem_lbl = QLabel("Model: --- | Transport: ---\nSensor: RGB --- | Dep ---\nUI: Idle | Valid Depth: ---\nCursor: hover RGB, Depth, or Align", c_tel)
             self._telem_lbl.setFont(QFont("Consolas", 9))
             self._telem_lbl.setStyleSheet(
                 "color: #8be9c8; background: rgba(12, 15, 22, 0.85); "
@@ -944,6 +2056,7 @@ def launch_fluent_studio(
             self._viewport.orbited.connect(self._on_orbit)
             self._viewport.zoomed.connect(self._on_zoom)
             self._viewport.reset_orbit.connect(self._on_reset_orbit)
+            self._viewport.resized.connect(self._request_redraw)
             vp_card_l.addWidget(self._viewport)
             splitter.addWidget(vp_card)
             splitter.setStretchFactor(1, 1)
@@ -1294,6 +2407,45 @@ def launch_fluent_studio(
             self._cam_hint.setText(hint_txt)
             self._diag_report.setText("\n".join(diag_lines))
 
+        def _toggle_skeleton(self, checked: bool) -> None:
+            if checked:
+                if self._skel_runner is None:
+                    inst_dir = Path(self._inst_dir_edit.text().strip()) if hasattr(self, "_inst_dir_edit") else self._default_install_dir
+                    runner = _StudioSkeletonRunner(preferred_install_dir=inst_dir)
+                    ok, msg = runner.start()
+                    if not ok:
+                        self._btn_skeleton.blockSignals(True)
+                        self._btn_skeleton.setChecked(False)
+                        self._btn_skeleton.blockSignals(False)
+                        self._skel_enabled = False
+                        mb = MessageBox("Skeleton Tracking Requires SDK Models", msg, self)
+                        mb.yesButton.setText("Open Install Tab")
+                        mb.cancelButton.setText("Cancel")
+                        if mb.exec():
+                            self.switchTo(self._page_diag)
+                        return
+                    self._skel_runner = runner
+                self._skel_enabled = True
+                self._skel_err_shown = ""
+                self._skel_ready_announced = False
+                self._last_skel_submitted_gen = -1
+                InfoBar.info(
+                    "Loading Skeleton Tracker...",
+                    "Starting isolated GPU BodyTracker in background (~5-8s first load). Video stays live at full speed!",
+                    duration=5000,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+            else:
+                self._skel_enabled = False
+                self._last_skeleton = None
+                self._last_skel_gen = 0
+                self._skel_ready_announced = False
+                if self._skel_runner is not None:
+                    self._skel_runner.stop()
+                    self._skel_runner = None
+            self._request_redraw()
+
         def _toggle_connect(self) -> None:
             if self._rig is not None:
                 self._disconnect_live()
@@ -1326,6 +2478,8 @@ def launch_fluent_studio(
                 rig.__enter__()
                 self._nodes = [node]
                 self._rig = rig
+                self._last_kinect_seqs = (-1, -1)
+                self._last_cam_seq = -1
                 self._shown_error_code = ""
                 self._laser_sw.blockSignals(True)
                 self._laser_sw.setChecked(True)
@@ -1333,23 +2487,49 @@ def launch_fluent_studio(
                 self._btn_connect.setText("Disconnect")
                 self._btn_connect.setIcon(FIF.PAUSE)
                 if isinstance(node, KinectNode):
+                    cap = node.camera._cap
                     if node.stock_mode:
-                        tr = "STOCK ISO 30Hz"
-                    elif getattr(node.camera._cap, "_no_numba_clamped", False):
-                        tr = "MODDED BULK 87Hz"
+                        tr = "STOCK ISO 30+30 Hz"
+                        pill_tip = "Stock untouched Kinect firmware (USB Isochronous: 30 Hz RGB + 30 Hz Depth = 60 Hz combined)."
+                    elif getattr(cap, "_no_numba_clamped", False):
+                        tr = "MODDED RAW 42+45 Hz"
+                        pill_tip = (
+                            "Standalone lightweight build excludes Numba JIT, so lossless Bayer8Z/Depth16Z is off and "
+                            "uncompressed USB 2.0 is clamped to 42 Hz RGB + 45 Hz Depth (87 Hz combined) to prevent depth drops. "
+                            "Launch via Python SDK (`kononect-studio`) for full 117-129 Hz compressed capture."
+                        )
+                        InfoBar.info(
+                            title="Raw USB Mode (42 RGB + 45 Depth = 87 Hz)",
+                            content=(
+                                "Lightweight build excludes Numba JIT (lossless Bayer8Z/Depth16Z off), so modded capture "
+                                "uses zero-drop raw timing (42+45 Hz). Run `kononect-studio` from the SDK for 117-129 Hz."
+                            ),
+                            duration=7000,
+                            position=InfoBarPosition.TOP,
+                            parent=self,
+                        )
                     else:
-                        tr = "MODDED BULK"
+                        prof_name = getattr(node.camera.profile, "name", "bulk")
+                        tr = f"MODDED BULK ({prof_name})"
+                        pill_tip = (
+                            f"Modded bulk_3072_v3 profile '{prof_name}' "
+                            f"(RGB {'Bayer8Z' if cap.rgb_compressed else 'Raw'} + Depth {'Depth16Z' if cap.depth_compressed else 'Raw'})."
+                        )
                     self._status_lbl.setText(f"LIVE: KINECT {node.kinect_model} ({tr})")
+                    self._status_lbl.setToolTip(pill_tip)
                     self._range_combo.blockSignals(True)
-                    self._range_combo.setCurrentText(node.camera._cap.range_mode)
+                    self._range_combo.setCurrentText(cap.range_mode)
                     self._range_combo.blockSignals(False)
                 else:
                     self._status_lbl.setText(f"LIVE: {node.cam_id}")
+                    self._status_lbl.setToolTip("")
                 self._status_lbl.setStyleSheet(
                     "color: #58d5a8; background: rgba(88,213,168,0.14); border: 1px solid rgba(88,213,168,0.45); "
                     "border-radius: 11px; padding: 3px 12px;"
                 )
                 self._tl_lbl.setText("Live Sensor Stream Active")
+                self._update_timer_pacing()
+                self._request_redraw()
             except KinectError as exc:
                 self._status_lbl.setText(f"ERROR: {exc.code}")
                 self._status_lbl.setStyleSheet(
@@ -1370,14 +2550,19 @@ def launch_fluent_studio(
                     pass
                 self._rig = None
                 self._nodes = []
+            self._last_kinect_seqs = (-1, -1)
+            self._last_cam_seq = -1
             self._btn_connect.setText("Connect Live")
             self._btn_connect.setIcon(FIF.PLAY)
             if self._player is None:
                 self._status_lbl.setText("DISCONNECTED")
+                self._status_lbl.setToolTip("")
                 self._status_lbl.setStyleSheet(
                     "color: #b0bcc9; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); "
                     "border-radius: 11px; padding: 3px 12px;"
                 )
+            self._update_timer_pacing()
+            self._request_redraw()
 
         def _apply_live_range(self, mode_s: str) -> None:
             for n in self._nodes:
@@ -1431,7 +2616,7 @@ def launch_fluent_studio(
             target = self._rec_zip_target
             self._recorder = None
             self._rec_zip_target = None
-            self._btn_record.setText("Record Raw (.zip)")
+            self._btn_record.setText("Record (.zip)")
             if rec.frames_written <= 0 or target is None:
                 rec.finalize_bundle(target)
                 InfoBar.warning("Empty Recording", "0 frames captured.", duration=3500, position=InfoBarPosition.TOP, parent=self)
@@ -1487,6 +2672,8 @@ def launch_fluent_studio(
                 MessageBox("Cannot Open Clip", str(exc), self).exec()
                 return
             self._play_idx = 0
+            self._cached_clip_idx = -1
+            self._cached_clip_t_rel = 0.0
             self._play_paused = False
             self._play_last_t = time.perf_counter()
             self._scrubbing_prog = True
@@ -1495,11 +2682,14 @@ def launch_fluent_studio(
             self._scrubbing_prog = False
             self._btn_play.setIcon(FIF.PAUSE)
             self._status_lbl.setText(f"CLIP: {path.name}")
+            self._status_lbl.setToolTip(str(path))
             self._status_lbl.setStyleSheet(
                 "color: #79c0ff; background: rgba(121,192,255,0.14); border: 1px solid rgba(121,192,255,0.45); "
                 "border-radius: 11px; padding: 3px 12px;"
             )
             self.switchTo(self._page_studio)
+            self._update_timer_pacing()
+            self._request_redraw()
 
         def _close_player(self) -> None:
             if self._player is not None:
@@ -1508,16 +2698,20 @@ def launch_fluent_studio(
                 except Exception:
                     pass
                 self._player = None
+                self._cached_clip_idx = -1
                 self._scrubbing_prog = True
                 self._scrub.setRange(0, 0)
                 self._scrub.setValue(0)
                 self._scrubbing_prog = False
+                self._update_timer_pacing()
 
         def _toggle_play(self) -> None:
             if self._player is not None:
                 self._play_paused = not self._play_paused
                 self._btn_play.setIcon(FIF.PLAY if self._play_paused else FIF.PAUSE)
                 self._play_last_t = time.perf_counter()
+                self._update_timer_pacing()
+                self._request_redraw()
 
         def _step_play(self, delta: int) -> None:
             if self._player is not None and self._player.num_frames > 0:
@@ -1527,10 +2721,13 @@ def launch_fluent_studio(
                 self._scrubbing_prog = True
                 self._scrub.setValue(self._play_idx)
                 self._scrubbing_prog = False
+                self._update_timer_pacing()
+                self._request_redraw()
 
         def _on_scrub(self, val: int) -> None:
             if not self._scrubbing_prog and self._player is not None and self._player.num_frames > 0:
                 self._play_idx = max(0, min(self._player.num_frames - 1, int(val)))
+                self._request_redraw()
 
         def _refresh_clips_list(self) -> None:
             self._clips_list.clear()
@@ -1569,32 +2766,148 @@ def launch_fluent_studio(
             else:
                 webbrowser.open(str(self._save_dir.resolve()))
 
-        # ---------- Viewport Mouse Events ----------
+        # ---------- Viewport Mouse Events & Adaptive Pacing ----------
+        def _set_win_hi_res_timer(self, enabled: bool) -> None:
+            if sys.platform != "win32" or bool(enabled) == self._hi_res_timer_on:
+                return
+            try:
+                import ctypes
+
+                winmm = ctypes.WinDLL("winmm")
+                if enabled:
+                    winmm.timeBeginPeriod(1)
+                    self._hi_res_timer_on = True
+                else:
+                    winmm.timeEndPeriod(1)
+                    self._hi_res_timer_on = False
+            except Exception:
+                pass
+
+        def _update_timer_pacing(self) -> None:
+            if not hasattr(self, "_timer"):
+                return
+            active_stream = (self._rig is not None) or (self._player is not None and not self._play_paused)
+            # 16 ms PreciseTimer (+ Win32 1 ms clock) for locked 60 Hz display cadence; 100 ms CoarseTimer when idle
+            target_ms = 16 if active_stream else 100
+            self._set_win_hi_res_timer(active_stream)
+            if (not self._timer.isActive()) or target_ms != self._timer_interval_ms:
+                self._timer_interval_ms = target_ms
+                self._timer.setTimerType(Qt.TimerType.PreciseTimer if active_stream else Qt.TimerType.CoarseTimer)
+                self._timer.start(target_ms)
+
+        def _request_redraw(self) -> None:
+            if not hasattr(self, "_timer") or self._redraw_queued:
+                return
+            self._redraw_queued = True
+            QTimer.singleShot(0, self._flush_redraw)
+
+        def _flush_redraw(self) -> None:
+            self._redraw_queued = False
+            self._tick()
+
         def _on_hover(self, x: int, y: int) -> None:
             self._hover_xy = (x, y)
+            self._refresh_telemetry_label(time.perf_counter(), force=True)
 
         def _on_orbit(self, dyaw: float, dpitch: float) -> None:
             self._yaw_deg = (self._yaw_deg + dyaw) % 360.0
             if self._yaw_deg > 180.0:
                 self._yaw_deg -= 360.0
             self._pitch_deg = float(np.clip(self._pitch_deg + dpitch, -78.0, 78.0))
+            self._request_redraw()
 
         def _on_zoom(self, factor: float) -> None:
             self._zoom = float(np.clip(self._zoom * factor, 0.35, 3.5))
+            self._request_redraw()
 
         def _on_reset_orbit(self) -> None:
             self._yaw_deg, self._pitch_deg, self._zoom = -22.0, 16.0, 1.0
+            self._request_redraw()
 
-        # ---------- 30 Hz Render Tick ----------
-        def _tick(self) -> None:
+        def _set_tl_text(self, txt: str) -> None:
+            if txt != self._last_tl_txt:
+                self._last_tl_txt = txt
+                self._tl_lbl.setText(txt)
+
+        def _refresh_telemetry_label(self, now: float, *, force: bool = False) -> None:
+            # Throttle QLabel text relayout to 10 Hz during streaming (immediate on hover / force)
+            if (not force) and (now - self._last_telem_push_ts) < 0.10:
+                return
+            self._last_telem_push_ts = now
+            probe_line = "Cursor: hover RGB, Depth, or Align"
+            val_txt = "---"
+            if self._last_depth is not None and self._last_depth.size > 0:
+                if self._valid_pct_gen != self._frame_gen:
+                    d_arr = (
+                        self._last_depth
+                        if (self._last_depth.dtype == np.float32 and self._last_depth.flags.c_contiguous)
+                        else np.ascontiguousarray(self._last_depth, dtype=np.float32)
+                    )
+                    self._last_valid_pct = 100.0 * float(cv2.countNonZero(cv2.inRange(d_arr, 0.25, 6.5))) / float(max(d_arr.size, 1))
+                    self._valid_pct_gen = self._frame_gen
+                if self._last_valid_pct is not None:
+                    val_txt = f"{self._last_valid_pct:4.1f}%"
+                hx, hy = self._hover_xy
+                if hx >= 0 and hy >= 0 and self._pane_rects:
+                    dm = self._last_depth
+                    dh, dw = dm.shape[:2]
+                    mir = bool(self._mirror_sw.isChecked())
+                    for pname in ("depth", "rgb", "align"):
+                        r = self._pane_rects.get(pname)
+                        if r is not None and r[0] <= hx < r[0] + r[2] and r[1] <= hy < r[1] + r[3]:
+                            du = int((hx - r[0]) * dw / max(r[2], 1))
+                            dv = int((hy - r[1]) * dh / max(r[3], 1))
+                            if 0 <= dv < dh and 0 <= du < dw:
+                                zv = float(dm[dv, (dw - 1 - du) if mir else du])
+                                if zv > 0.15:
+                                    wx, wy, wz = pixel_depth_to_world_xyz(du, dv, zv, dw, dh)
+                                    probe_line = f"({du:3d},{dv:3d}) Z={zv:.3f}m\nXYZ=({wx:+.2f}, {wy:+.2f}, {wz:.2f})m"
+                                else:
+                                    probe_line = f"({du:3d},{dv:3d}) Z=--- (shadow)"
+                            break
+
+            if self._last_render_ts > 0.0 and (now - self._last_render_ts) <= 0.65 and self._ui_fps_ewma > 0.1:
+                ui_str = f"UI: {self._ui_fps_ewma:4.1f} Hz ({self._ui_render_ms_ewma:.1f}ms)"
+            elif self._ui_render_ms_ewma > 0.0:
+                ui_str = f"UI: Idle ({self._ui_render_ms_ewma:.1f}ms)"
+            else:
+                ui_str = "UI: Idle"
+
+            txt = f"{self._last_model_line}\n{self._last_fps_line}\n{ui_str} | Valid: {val_txt}{self._last_skel_line}\n{probe_line}"
+            if txt != self._last_telem_txt:
+                self._last_telem_txt = txt
+                self._telem_lbl.setText(txt)
+
+        def _present_ready_frame(self) -> None:
+            ready = self._render_worker.take_ready()
+            if ready is None:
+                return
+            bgra_r, rects_r, ren_ms, key_r, t_done = ready
+            self._pane_rects = rects_r
+            self._viewport.set_bgra_frame(bgra_r, rects_r)
+            self._ui_render_ms_ewma = ren_ms if self._ui_render_ms_ewma <= 0.0 else (0.8 * self._ui_render_ms_ewma + 0.2 * ren_ms)
+            if self._last_render_ts > 0.0:
+                dt_ren = t_done - self._last_render_ts
+                if 0.002 <= dt_ren <= 0.75:
+                    inst_ui = 1.0 / dt_ren
+                    self._ui_fps_ewma = inst_ui if self._ui_fps_ewma <= 0.0 else (0.85 * self._ui_fps_ewma + 0.15 * inst_ui)
+                elif dt_ren > 0.75:
+                    self._ui_fps_ewma = 0.0
+            self._last_render_ts = t_done
+            self._last_render_key = key_r
+
+        # ---------- Adaptive Display-Paced Render Tick (60 Hz live / 10 Hz idle, non-blocking triple-buffered) ----------
+        def _tick(self, force_render: bool = False) -> None:
             now = time.perf_counter()
             cam_label = "Idle"
             err_banner = ""
-            fps_line = "RGB: --- | Depth: ---"
+            fps_line = "Sensor: RGB --- | Dep ---"
             model_line = "Model: --- | Transport: ---"
 
+            # 1) Present any completed triple-buffered BGRA frame from _StudioRenderWorker immediately (<0.15 ms!)
+            self._present_ready_frame()
+
             if self._rig is not None and self._nodes:
-                mv = self._rig.grab_sync()
                 n0 = self._nodes[0]
                 cam_label = n0.cam_id
                 err_n: KinectError | None = getattr(n0, "last_error", None)
@@ -1611,99 +2924,226 @@ def launch_fluent_studio(
                             position=InfoBarPosition.TOP,
                             parent=self,
                         )
+                need_rec = (self._recorder is not None) and (now >= self._rec_next_t)
+                mv: MultiViewFrame | None = None
                 if isinstance(n0, KinectNode):
                     pkt = n0.camera.get_latest()
-                    tr = "STOCK ISO" if n0.stock_mode else "MODDED BULK"
-                    model_line = f"Model: {n0.kinect_model} ({n0.camera.rgb_sensor}) | {tr}"
-                    fps_line = f"RGB: {pkt.rgb_fps:4.1f}fps | Dep: {pkt.depth_fps:4.1f}fps | Lost: {pkt.rgb_lost}/{pkt.depth_lost}"
-                if mv is not None:
-                    o0 = mv.observations.get(n0.cam_id)
-                    if o0 is not None:
-                        self._last_rgb = o0.rgb_bgr
-                        self._last_depth = o0.depth_m
-                        self._last_dcol = int(o0.dcol)
-                        if not isinstance(n0, KinectNode):
+                    cap = n0.camera._cap
+                    if n0.stock_mode:
+                        tr_s = "STOCK ISO (30+30)"
+                    elif getattr(cap, "_no_numba_clamped", False):
+                        tr_s = "MODDED RAW (no-numba 42+45)"
+                    else:
+                        tr_s = f"MODDED BULK ({getattr(n0.camera.profile, 'name', 'bulk')})"
+                    model_line = f"Model: {n0.kinect_model} ({n0.camera.rgb_sensor}) | {tr_s}"
+                    fps_line = f"Sensor: RGB {pkt.rgb_fps:4.1f} Hz | Dep {pkt.depth_fps:4.1f} Hz | Lost {pkt.rgb_lost}/{pkt.depth_lost}"
+                    seqs = (int(pkt.rgb_seq), int(pkt.depth_seq))
+                    if need_rec:
+                        mv = self._rig.grab_sync()
+                        if mv is not None:
+                            o0 = mv.observations.get(n0.cam_id)
+                            if o0 is not None:
+                                self._last_rgb = o0.rgb_bgr
+                                self._last_depth = o0.depth_m
+                                self._last_dcol = int(o0.dcol)
+                                if seqs != self._last_kinect_seqs:
+                                    self._last_kinect_seqs = seqs
+                                    self._frame_gen += 1
+                    elif seqs != self._last_kinect_seqs:
+                        prev_rgb_seq, _ = self._last_kinect_seqs
+                        self._last_kinect_seqs = seqs
+                        self._last_depth = pkt.depth_m
+                        self._last_dcol = int(pkt.dcol)
+                        # Only unmirror RGB when rgb_seq actually advanced; 3-slot ping-pong ring is race-free & zero-alloc!
+                        if pkt.rgb_bgr is not None and (seqs[0] != prev_rgb_seq or self._last_rgb is None):
+                            if n0.unmirror_rgb:
+                                ri = self._rgb_flip_idx
+                                self._rgb_flip_idx = (ri + 1) % 3
+                                slot = self._rgb_flip_ring[ri]
+                                if slot is None or slot.shape != pkt.rgb_bgr.shape:
+                                    slot = np.empty_like(pkt.rgb_bgr)
+                                    self._rgb_flip_ring[ri] = slot
+                                cv2.flip(pkt.rgb_bgr, 1, dst=slot)
+                                self._last_rgb = slot
+                            else:
+                                self._last_rgb = pkt.rgb_bgr
+                        elif pkt.rgb_bgr is None:
+                            self._last_rgb = None
+                        self._frame_gen += 1
+                else:
+                    mv = self._rig.grab_sync()
+                    if mv is not None:
+                        o0 = mv.observations.get(n0.cam_id)
+                        if o0 is not None:
                             model_line = f"Camera: {n0.label} ({o0.modality.value})"
-                            fps_line = f"Stream FPS: {o0.fps:4.1f} fps"
-                    if self._recorder is not None and now >= self._rec_next_t:
-                        self._recorder.write_frame(mv)
-                        self._rec_next_t = now + (1.0 / 30.0)
-                        el = now - self._rec_t0
-                        self._tl_lbl.setText(f"REC {el:5.1f}s | {self._recorder.frames_written} frames")
+                            fps_line = f"Sensor: Stream {o0.fps:4.1f} Hz"
+                            if int(o0.seq) != self._last_cam_seq:
+                                self._last_cam_seq = int(o0.seq)
+                                self._last_rgb = o0.rgb_bgr
+                                self._last_depth = o0.depth_m
+                                self._last_dcol = int(o0.dcol)
+                                self._frame_gen += 1
+                if need_rec and mv is not None and self._recorder is not None:
+                    self._recorder.write_frame(mv)
+                    self._rec_next_t = now + (1.0 / 30.0)
+                    el = now - self._rec_t0
+                    self._set_tl_text(f"REC {el:5.1f}s | {self._recorder.frames_written} frames")
             elif self._player is not None and self._player.num_frames > 0:
                 if not self._play_paused:
                     dt_f = 1.0 / max(self._player.target_fps * self._play_speed, 1.0)
-                    if (now - self._play_last_t) >= dt_f:
-                        self._play_idx = (self._play_idx + 1) % self._player.num_frames
+                    el_p = now - self._play_last_t
+                    if el_p >= dt_f:
+                        steps = min(4, int(el_p / dt_f))
+                        self._play_idx = (self._play_idx + steps) % self._player.num_frames
                         self._scrubbing_prog = True
                         self._scrub.setValue(self._play_idx)
                         self._scrubbing_prog = False
-                        self._play_last_t = now
-                meta, cams = self._player.read_frame(self._play_idx)
+                        self._play_last_t = (self._play_last_t + steps * dt_f) if el_p < (dt_f * 5.0) else now
                 cid0 = self._player.cam_ids[0] if self._player.cam_ids else "kinect0"
                 cam_label = f"{cid0} (clip)"
-                self._last_rgb, self._last_depth = cams.get(cid0, (None, None))
-                self._last_dcol = int(meta.get("cameras", {}).get(cid0, {}).get("dcol", 0))
-                t_rel = float(meta.get("t_rel", 0.0))
+                # Decode clip frame ONLY when frame index changed (zero redundant MJPEG/zlib seeks when paused!)
+                if self._play_idx != self._cached_clip_idx:
+                    meta, cams = self._player.read_frame(self._play_idx)
+                    self._last_rgb, self._last_depth = cams.get(cid0, (None, None))
+                    self._last_dcol = int(meta.get("cameras", {}).get(cid0, {}).get("dcol", 0))
+                    self._cached_clip_t_rel = float(meta.get("t_rel", 0.0))
+                    self._cached_clip_idx = self._play_idx
+                    self._frame_gen += 1
+                t_rel = self._cached_clip_t_rel
+                eff_hz = self._player.target_fps * self._play_speed
                 model_line = f"Clip: {self._player.zip_path.name} ({self._player.privacy_mode})"
-                fps_line = f"Frame {self._play_idx + 1}/{self._player.num_frames} | t={t_rel:5.2f}s"
-                self._tl_lbl.setText(f"{'PAUSED' if self._play_paused else f'PLAY {self._play_speed:.2f}x'} | f {self._play_idx + 1}/{self._player.num_frames} ({t_rel:5.2f}s)")
+                fps_line = f"Clip: f {self._play_idx + 1}/{self._player.num_frames} ({t_rel:5.2f}s) | {eff_hz:4.1f} Hz"
+                self._set_tl_text(f"{'PAUSED' if self._play_paused else f'PLAY {self._play_speed:.2f}x'} | f {self._play_idx + 1}/{self._player.num_frames} ({t_rel:5.2f}s)")
             elif self._last_rgb is not None or self._last_depth is not None:
                 cam_label = "Kinect 1473 (Preview)"
                 model_line = "Model: 1473 (MT9M114) | PREVIEW"
-                fps_line = "RGB: 60.0fps | Dep: 56.0fps | Lost: 0/0"
+                fps_line = "Sensor: RGB 60.0 Hz | Dep 56.0 Hz | Lost 0/0"
 
-            vw = max(640, int(self._viewport.width()))
-            vh = max(460, int(self._viewport.height()))
-            z_min = float(self._zmin_spin.value())
-            z_max = max(z_min + 0.2, float(self._zmax_spin.value()))
-            cmap = STUDIO_CMAPS.get(self._cmap_combo.currentText(), cv2.COLORMAP_TURBO)
+            # Feed isolated async skeleton tracker ONLY on genuinely new frames (0 overhead when OFF or idle!)
+            skel_line = ""
+            skel_badge = ""
+            if self._skel_enabled:
+                if self._skel_runner is not None:
+                    if self._last_rgb is not None and self._frame_gen != self._last_skel_submitted_gen:
+                        self._skel_runner.submit(self._last_rgb, self._last_depth, self._last_dcol, unmirror_input=True)
+                        self._last_skel_submitted_gen = self._frame_gen
+                    ov, sgen, st_txt, sk_err = self._skel_runner.get_latest_with_gen()
+                    if ov is not None:
+                        self._last_skeleton = ov
+                        self._last_skel_gen = sgen
+                    if sk_err and sk_err != self._skel_err_shown:
+                        self._skel_err_shown = sk_err
+                        InfoBar.warning("Skeleton Tracker", sk_err[:160], duration=7000, position=InfoBarPosition.TOP, parent=self)
+                    if self._last_skeleton is not None and self._last_skeleton.active:
+                        if not self._skel_ready_announced:
+                            self._skel_ready_announced = True
+                            InfoBar.success(
+                                "Skeleton Tracking Active!",
+                                f"Tracking on {self._last_skeleton.backend} ({self._last_skeleton.infer_ms:.1f} ms) across all panes.",
+                                duration=3000,
+                                position=InfoBarPosition.TOP,
+                                parent=self,
+                            )
+                        sk_rate = (
+                            f"{self._last_skeleton.fps:4.1f} Hz ({self._last_skeleton.infer_ms:.1f}ms)"
+                            if self._last_skeleton.fps > 0.1
+                            else f"{self._last_skeleton.infer_ms:.1f}ms"
+                        )
+                        skel_line = f"\nSkel: {self._last_skeleton.visible_count}/20 vis | {sk_rate} | {self._last_skeleton.backend}"
+                    else:
+                        skel_badge = f"Error: {sk_err[:40]}" if sk_err else st_txt
+                        skel_line = f"\nSkel: {skel_badge}"
+                elif self._last_skeleton is not None and self._last_skeleton.active:
+                    sk_rate = (
+                        f"{self._last_skeleton.fps:4.1f} Hz ({self._last_skeleton.infer_ms:.1f}ms)"
+                        if self._last_skeleton.fps > 0.1
+                        else f"{self._last_skeleton.infer_ms:.1f}ms"
+                    )
+                    skel_line = f"\nSkel: {self._last_skeleton.visible_count}/20 vis | {sk_rate} | {self._last_skeleton.backend}"
 
-            img, rects = compose_studio_canvas(
-                self._last_rgb,
-                self._last_depth,
-                layout=self._layout_combo.currentText(),
-                cmap=cmap,
-                z_min=z_min,
-                z_max=z_max,
-                mirror=bool(self._mirror_sw.isChecked()),
-                show_hist=bool(self._hist_sw.isChecked()),
-                yaw_deg=self._yaw_deg,
-                pitch_deg=self._pitch_deg,
-                zoom=self._zoom,
-                dcol=self._last_dcol,
-                cam_label=cam_label,
-                error_banner=err_banner,
-                canvas_w=vw,
-                canvas_h=vh,
-            )
-            self._pane_rects = rects
-            self._viewport.set_frame(img, rects)
+            self._last_model_line = model_line
+            self._last_fps_line = fps_line
+            self._last_skel_line = skel_line
 
-            probe_line = "Cursor: hover RGB, Depth, or Align"
-            val_line = "Valid Depth: ---"
-            if self._last_depth is not None and self._last_depth.size > 0:
-                dm = self._last_depth[:, ::-1] if self._mirror_sw.isChecked() else self._last_depth
-                v_ok = np.isfinite(dm) & (dm >= 0.25) & (dm <= 6.5)
-                val_line = f"Valid Depth: {100.0 * float(np.mean(v_ok)):4.1f}%"
-                hx, hy = self._hover_xy
-                for pname in ("depth", "rgb", "align"):
-                    r = rects.get(pname)
-                    if r is not None and r[0] <= hx < r[0] + r[2] and r[1] <= hy < r[1] + r[3]:
-                        du = int((hx - r[0]) * dm.shape[1] / max(r[2], 1))
-                        dv = int((hy - r[1]) * dm.shape[0] / max(r[3], 1))
-                        if 0 <= dv < dm.shape[0] and 0 <= du < dm.shape[1]:
-                            zv = float(dm[dv, du])
-                            if zv > 0.15:
-                                wx, wy, wz = pixel_depth_to_world_xyz(du, dv, zv, dm.shape[1], dm.shape[0])
-                                probe_line = f"({du:3d},{dv:3d}) Z={zv:.3f}m\nXYZ=({wx:+.2f}, {wy:+.2f}, {wz:.2f})m"
-                            else:
-                                probe_line = f"({du:3d},{dv:3d}) Z=--- (shadow)"
-                        break
-            self._telem_lbl.setText(f"{model_line}\n{fps_line}\n{val_line}\n{probe_line}")
+            # Skip heavy viewport compositing when hidden on Clips/Install tab or when nothing changed!
+            vp_visible = force_render or self._viewport.isVisible()
+            if vp_visible:
+                vw = max(640, int(self._viewport.width()))
+                vh = max(460, int(self._viewport.height()))
+                z_min = float(self._zmin_spin.value())
+                z_max = max(z_min + 0.2, float(self._zmax_spin.value()))
+                layout_s = self._layout_combo.currentText()
+                cmap = STUDIO_CMAPS.get(self._cmap_combo.currentText(), cv2.COLORMAP_TURBO)
+                mir_on = bool(self._mirror_sw.isChecked())
+                hist_on = bool(self._hist_sw.isChecked())
+                # Quantize loading badge text to 0.5s ticks so we don't needlessly re-render static frames every 16ms
+                badge_key = skel_badge if (not skel_badge.startswith("Loading GPU tracker")) else f"load:{int(now * 2)}"
+                render_key = (
+                    self._frame_gen,
+                    self._last_skel_gen if self._skel_enabled else -1,
+                    self._skel_enabled,
+                    badge_key,
+                    layout_s,
+                    cmap,
+                    round(z_min, 3),
+                    round(z_max, 3),
+                    mir_on,
+                    hist_on,
+                    round(self._yaw_deg, 2),
+                    round(self._pitch_deg, 2),
+                    round(self._zoom, 3),
+                    self._last_dcol,
+                    cam_label,
+                    err_banner,
+                    vw,
+                    vh,
+                )
+                render_kw: dict[str, Any] = {
+                    "rgb_bgr": self._last_rgb,
+                    "depth_m": self._last_depth,
+                    "layout": layout_s,
+                    "cmap": cmap,
+                    "z_min": z_min,
+                    "z_max": z_max,
+                    "mirror": mir_on,
+                    "show_hist": hist_on,
+                    "yaw_deg": self._yaw_deg,
+                    "pitch_deg": self._pitch_deg,
+                    "zoom": self._zoom,
+                    "dcol": self._last_dcol,
+                    "cam_label": cam_label,
+                    "error_banner": err_banner,
+                    "skeleton": self._last_skeleton if self._skel_enabled else None,
+                    "skel_status": skel_badge,
+                    "canvas_w": vw,
+                    "canvas_h": vh,
+                }
+                if force_render:
+                    t_ren0 = time.perf_counter()
+                    if self._canvas_buf is None or self._canvas_buf.shape != (vh, vw, 3):
+                        self._canvas_buf = np.empty((vh, vw, 3), dtype=np.uint8)
+                    img, rects = compose_studio_canvas(out_buf=self._canvas_buf, **render_kw)
+                    self._pane_rects = rects
+                    self._viewport.set_frame(img, rects)
+                    t_ren1 = time.perf_counter()
+                    ren_ms = (t_ren1 - t_ren0) * 1000.0
+                    self._ui_render_ms_ewma = ren_ms if self._ui_render_ms_ewma <= 0.0 else (0.8 * self._ui_render_ms_ewma + 0.2 * ren_ms)
+                    self._last_render_ts = t_ren1
+                    self._last_render_key = render_key
+                    self._last_submitted_render_key = render_key
+                elif render_key != self._last_submitted_render_key:
+                    self._last_submitted_render_key = render_key
+                    self._render_worker.submit(render_key, render_kw)
+
+            self._refresh_telemetry_label(now, force=force_render)
 
         def closeEvent(self, evt: Any) -> None:
             self._timer.stop()
+            self._set_win_hi_res_timer(False)
+            self._render_worker.stop()
+            if self._skel_runner is not None:
+                self._skel_runner.stop()
+                self._skel_runner = None
             self._disconnect_live()
             self._close_player()
             super().closeEvent(evt)
@@ -1717,7 +3157,7 @@ def launch_fluent_studio(
     if _grab_screenshot is not None or _grab_all_tabs_dir is not None:
         # Process layout + paint frames cleanly, save screenshot(s), and exit for automated visual QA
         app.processEvents()
-        win._tick()
+        win._tick(force_render=True)
         app.processEvents()
         if _grab_screenshot is not None:
             win.grab().save(str(_grab_screenshot))
@@ -1730,7 +3170,7 @@ def launch_fluent_studio(
                     app.processEvents()
                     time.sleep(0.01)
                 if tick:
-                    win._tick()
+                    win._tick(force_render=True)
                     app.processEvents()
                 win.grab().save(str(_grab_all_tabs_dir / fname))
             _settle_and_save(win._page_studio, "tab1_live_studio.png", tick=True)
@@ -1750,9 +3190,14 @@ def main() -> int:
     ap.add_argument("--list", action="store_true", help="List connected Kinects (with driver status), PS3 Eyes & webcams and exit")
     ap.add_argument("--smoke-test", action="store_true", help="Verify Fluent UI + OpenCV + NumPy + libusb startup and exit 0")
     ap.add_argument("--smoke-out", type=Path, default=None, help="Optional file path to write smoke-test status line (for --windowed CI checks)")
+    ap.add_argument("--skeleton-worker", action="store_true", help="Internal lightweight BodyTracker worker bridge for Studio")
+    ap.add_argument("--skeleton-shm", type=str, default="", help="Internal SharedMemory buffer name for zero-copy skeleton worker IPC")
     ap.add_argument("--open", type=Path, default=None, help="Open a recorded kononect_clip_*.zip clip immediately on launch")
     ap.add_argument("--connect", action="store_true", help="Auto-connect to the first detected camera on launch")
     args = ap.parse_args()
+
+    if args.skeleton_worker:
+        return _run_skeleton_worker_stdio(shm_name=args.skeleton_shm)
 
     if args.smoke_test:
         assert is_fluent_ui_available(), "PySide6 / PySide6-Fluent-Widgets missing!"

@@ -1,19 +1,22 @@
 ---
 title: Python SDK & CLI Reference
-description: Complete API reference for phystools-kononect v3.0 Python classes, Multikonnect multi-camera & PS3 Eye APIs, hardware profiles, stock SDK compatibility adapters, and CLI entry points.
+description: Complete API reference for phystools-kononect v3.5.0 Python classes, Chrono GPU/iGPU & training engines, Multikonnect multi-camera & PS3 Eye APIs, hardware profiles, stock SDK compatibility adapters, and CLI entry points.
 ---
 
 ## Python Package (`import kononect`)
 
-### GPU Silicon Auto-Detection (`kononect.gpu_runtime`)
+### GPU & iGPU Silicon Auto-Detection (`kononect.gpu_runtime`)
 
 | Symbol | Signature / Fields | Description |
 |---|---|---|
-| `detect_gpu_profile` | `(preferred_backend="auto", device_id=0) -> GpuProfile` | Probes live NVIDIA CUDA, AMD HIP, Windows DXGI, Apple Metal/CoreML, Intel OpenVINO, and CPU SIMD. |
+| `detect_gpu_profile` | `(preferred_backend="auto", device_id=0) -> GpuProfile` | Probes live NVIDIA CUDA/TRT/Chrono-CUDA, AMD HIP dGPU & Ryzen iGPU (`preferred_backend="igpu"` / `"amd_igpu"` / `"chrono_cuda"` / `"chrono_rocm"`), Windows DXGI, Apple Metal/CoreML (`M1–M6+`), Intel OpenVINO (`Xe`/`Xe2`), and CPU SIMD. |
 | `GpuProfile` | `.vendor`, `.backend`, `.device_name`, `.arch_name`, `.device_id`, `.secondary_igpu_id`, `.vram_gb`, `.has_fp16_tc`, `.has_bf16_tc`, `.has_fp8_tc`, `.has_graph_capture`, `.recommended_quality`, `.summary()` | Immutable hardware profile and auto-tuned execution settings. |
-| `create_optimized_ort_session` | `(model_path, profile=None, role="pose", device_id_override=None, cpu_threads=0, cache_dir=None)` | Builds zero-spin, hardware-tuned ONNX Runtime `InferenceSession` (TensorRT FP16 + cache, CUDA Graphs, OpenVINO FP16, CoreML, DirectML iGPU offload, or CPU). |
-| `AcceleratedORTSession` | `.run_single(x: np.ndarray) -> list[np.ndarray]` | Zero-copy `OrtIoBinding` wrapper for CUDA, TensorRT, and ROCm sessions. |
-| `benchmark_gpu` | `(backbone="vitpose-plus-small", gpu="auto", iters=80, warmup=15) -> dict` | Runs synthetic roofline latency & throughput benchmark on the auto-detected backend. |
+| `GpuArchTuning` | `.arch_tag`, `.is_igpu`, `.recommended_max_batch`, `.prefer_graph`, `.recommended_fp8`, `.sync_yield_ms`, `.l2_cache_bytes` | Chrono silicon registry tuning record across NVIDIA `sm_75..sm_120+`, AMD dGPU & Ryzen APU iGPUs (`gfx1035`/`gfx1103`/`gfx1150`/`gfx1151`), Intel `Xe`/`Xe2`, Apple `M1–M6+`, and CPU SIMD. |
+| `query_arch_tuning` | `(profile: GpuProfile) -> GpuArchTuning` | Returns per-architecture Chrono tuning defaults (batch limits, graph capture, WDDM sync yield, L2 cache size) for a detected `GpuProfile`. |
+| `get_physical_cpu_count` | `() -> int` | Returns true physical CPU core count for zero-spin ORT thread capping. |
+| `create_optimized_ort_session` | `(model_path, profile=None, role="pose", device_id_override=None, cpu_threads=0, cache_dir=None)` | Builds zero-spin, hardware-tuned ONNX Runtime `InferenceSession` (TensorRT FP16 + cache, CUDA IO-Binding, OpenVINO `GPU_FP16` latency mode, CoreML `MLProgram`, DirectML with WDDM dGPU contention guard, or CPU). |
+| `AcceleratedORTSession` | `.run_single(x: np.ndarray) -> list[np.ndarray]` | Zero-copy persistent `OrtValue` IO-Binding wrapper for CUDA, TensorRT, and ROCm sessions. |
+| `benchmark_gpu` | `(backbone="vitpose-plus-small", gpu="auto", iters=80, warmup=15, models_dir=None, batch_size=1, device_id=0) -> dict` | Runs synthetic roofline latency & throughput benchmark for `vitpose-plus-small`, `vitpose-plus-base`, `st-occnet`, `st-occnet-v7`, or `st-occnet-v8` across `gpu="auto"`, `"igpu"`, `"chrono_cuda"`, `"chrono_rocm"`, etc. |
 
 ---
 
@@ -27,8 +30,8 @@ description: Complete API reference for phystools-kononect v3.0 Python classes, 
 | `cam.set_range_mode` | `(mode: "normal" \| "near" \| "ultra_near")` | Hot-switches hardware Optical Near Mode (`MT9M001 Reg 0x02`) live mid-stream. |
 | `cam.set_depth_roi_height` | `(dep_h: int)` | Queues a live **`17 ms`** top-anchored hardware Depth ROI switch (`200..480` rows) without restarting USB. |
 | `HARDWARE_PROFILES` | `worldrecord`, `extreme`, `max`, `ultra`, `roi120`, `turbo260`, `turbo300`, `safe` | Dictionary of verified silicon clock & codec presets. |
-| `decode_bayer8z` | `(buf: uint8[], out_flat: uint8[], max_px: int) -> int` | Bit-exact Numba `@njit(nogil=True)` UYVY-3ch `Bayer8Z` (`0x000C=1`) decoder (`1.07 ms`). |
-| `decode_depth16z_lut` | `(buf, lut, flip_x, out_raw, out_m) -> int` | Bit-exact fused Numba `nogil` `Depth16Z` (`0x0012=1`) + X-flip + meter LUT decoder (`2.31 ms`). |
+| `decode_bayer8z` | `(buf: uint8[], out_flat: uint8[], max_px: int) -> int` | Bit-exact Numba `@njit(nogil=True)` UYVY-3ch `Bayer8Z` (`0x000C=1`) decoder (`0.581 ms` / `1,720 FPS`). |
+| `decode_depth16z_lut` | `(buf, lut, flip_x, out_raw, out_m) -> int` | Bit-exact fused Numba `nogil` `Depth16Z` (`0x0012=1`) + X-flip + meter LUT decoder (`1.304 ms` / `767 FPS`). |
 
 ---
 
@@ -36,16 +39,56 @@ description: Complete API reference for phystools-kononect v3.0 Python classes, 
 
 | Symbol | Signature / Methods | Description |
 |---|---|---|
-| `BodyTracker` | `(quality="auto", gpu="auto", backbone=None, seg_model=None, device_id=0, multi_person=False, max_people=3, smart_st_gate=True)` | Multi-vendor GPU 20-joint 3D pose & severe-occlusion tracker (`ViTPose++` + `DARK-Pose` + Top-3 Hungarian + `KinectST-OccNet v7` + `OneEuroAniso`). |
+| `BodyTracker` | `(quality="auto", gpu="auto", backbone=None, seg_model=None, device_id=0, multi_person=False, max_people=3, smart_st_gate=True, async_seg=True, use_ik_fallback=True, st_model_name=None)` | Multi-vendor GPU/iGPU 20-joint 3D pose & severe-occlusion tracker (`168.5 Hz` on RX 6800S / `95.9 Hz` on Ryzen 680M `gpu="igpu"`; supports `gpu="auto"\|"igpu"\|"chrono_cuda"\|"chrono_rocm"`, 16-ch `KinectST-OccNet v8`, SOTA Limb IK, C-contiguous guards, 12/12 pre-warmed `@njit` kernels, and preserved `cv2.getNumThreads()`). |
 | `tracker.step` | `(packet: FramePacket, camera=None) -> Skeleton3DFrame` | Processes a `KinectCamera` packet (and optionally drives auto Near Mode on `camera`). |
 | `tracker.process_rgbd` | `(rgb_bgr: ndarray, depth_m: ndarray \| None = None, timestamp=None, dcol=0) -> Skeleton3DFrame` | Generic entry point for **any** RGB-D camera (RealSense, Orbbec, Azure Kinect) or RGB webcam (`depth_m=None`). |
-| `tracker.predict` | `(timestamp=None) -> Skeleton3DFrame` | Zero-GPU 120 Hz critically-damped Kalman predictive rollout at arbitrary render timestamps. |
+| `tracker.predict` | `(timestamp=None) -> Skeleton3DFrame` | Zero-GPU 120 Hz critically-damped Kalman predictive rollout at arbitrary render timestamps (`0.04 ms`). |
+
+---
+
+### SOTA Open-Source Limb IK Fallback (`kononect.ik_solver`) & Synthetic VR-HMD Overlay (`kononect.vr_augment`)
+
+Zero-heavy-dependency modules (`numpy` + optional `@njit` / `opencv`) safe for both full GPU tracking and lightweight desktop builds:
+
+| Symbol | Signature / Methods | Description |
+|---|---|---|
+| `solve_2bone_swivel_ik` | `(root, target, l1, l2, pole_hint, min_flex_rad, max_flex_rad) -> (mid, end)` | Closed-form Kallmann (2008) / VRIK-style Law-of-Cosines swivel-angle 2-bone IK for occluded knees (`0–150°` forward hinge) and elbows (`0–152°`). |
+| `solve_constrained_fabrik` | `(joints, lengths, target, pole_hint, ...) -> ndarray` | Aristidou & Lasenby (2011) FABRIK with 3D swing cones, 1-DOF hinge planes, and `floor_y` grounding. |
+| `solve_dls_limb_ik` | `(root, mid, end, target, l1, l2, ...) -> (mid_new, end_new)` | Wampler (1986) / Buss (2004) damped least-squares Jacobian IK with null-space rest-posture regularization. |
+| `resolve_bilateral_capsule_collisions` | `(l_hip, l_knee, l_ankle, r_hip, r_knee, r_ankle, ...) -> tuple` | Z-only anti-interpenetration capsule solver separating crossed baggy thighs/shins while preserving bone lengths. |
+| `apply_sota_limb_ik_fallback` | `(pos, states, conf, bone_lengths, torso_fwd, ...) -> LimbIKReport` | Full-body strictly `OCCLUDED`-only IK fallback (zero `RAY_SOLVED` corruption) invoked automatically by `BodyTracker` (`use_ik_fallback=True`). |
+| `overlay_vr_headset_rgbd` | `(rgb_bgr, depth_m, kpts_2d, kpts_conf, *, kpts_3d=None, style="random", include_controllers=True, ...) -> (rgb_vr, dep_vr, meta)` | Renders physically grounded synthetic VR HMD (`quest3`, `index`, `beyond`, `vive_pro`) + straps + hand controllers into RGB-D frames, including glossy black 830 nm IR-absorption voids. |
+| `augment_dataset_bundle_with_vr_hmd` | `(input_zip, output_zip, *, style="random", include_controllers=True, seed=42, max_frames=None) -> Path` | Offline training-data pipeline converting recorded `.zip` clips into VR-HMD-augmented RGB-D training bundles (`python -m kononect.vr_augment`). |
+
+---
+
+### Chrono GPU Training Engine (`kononect.chrono_trainer`)
+
+100% lazy-imported dual-backend trainer for Multi-Modal 16-ch `KinectST-OccNet v8` (`782,154` params, 28 regimes, 26 corruption modes, 8 physics losses) — safe under `STUDIO_LIGHTWEIGHT_PURITY_OK`:
+
+| Symbol | Signature / Description |
+|---|---|
+| `ChronoTrainConfig` | Dataclass configuring device (`auto`, `chrono_hip`, `cuda`, `rocm`, `mps`, `cpu`), engine (`auto`, `cudagraph`, `compile_graph`, `chrono_hip`, `eager`), AMP, `n_syn`, `batch_size`, `epochs`, `warm_start_path`, `real_bank_path`, and ONNX opset-17 export/verification. |
+| `ChronoNativeHIPTrainer` | **Zero-PyTorch** native `amdhip64` + `hiprtc` local AMD GPU trainer capturing the full step (on-GPU 28-regime gen + 26-mode corruption + `v_dot2c` TC forward/backward + 8 physics losses + fused AdamW + EMA) into a static `hipGraph` (`28.6–30.0 ms/step`, `4,267–4,470 seqs/s`, `25.74 s` warm-start on RX 6800S) with direct zero-PyTorch ONNX opset-17 export. |
+| `ChronoSTOccNetTrainer` | Unified trainer entry point dispatching to `ChronoNativeHIPTrainer` (`chrono_hip`) or the PyTorch full-step static `CUDAGraph` / `torch.compile` backend for NVIDIA (Blackwell G4 / H100 / A100 / L4 / T4), Linux ROCm, Apple MPS, and CPU. |
+| `probe_training_device` | `(preferred="auto", device_id=0) -> ChronoDeviceProfile` — detects native `chrono_hip` / CUDA / ROCm / MPS / CPU and VRAM capacity. |
+| `benchmark_chrono_vs_baseline` | `(device_pref="auto", device_id=0, batch_size=None, steps=40, warmup=8, ...) -> dict` — head-to-head step-time benchmark comparing baseline eager vs. Chrono full-step graph capture. |
+| `gradcheck_chrono_hip` | `(device_id=0, batch_size=4, quiet=False) -> dict` — finite-difference analytical gradcheck across all 20 layers and 8 physics losses on native `chrono_hip`. |
+| `export_state_dict_to_onnx_opset17` | Zero-PyTorch ONNX opset-17 protobuf exporter verified bit-compatible with ONNX Runtime and `ChronoSTOccNetV5HIP`. |
+
+```powershell
+# CLI: scripts/train_st_occnet_chrono.py
+python scripts/train_st_occnet_chrono.py --probe
+python scripts/train_st_occnet_chrono.py --bench --device chrono_hip
+python scripts/train_st_occnet_chrono.py --smoke --device chrono_hip --verify-chrono-hip
+python scripts/train_st_occnet_chrono.py --warm-start models/kinect_st_occnet_v7.onnx --real-bank kinect_3d_train_bank_v8.npz
+```
 
 ---
 
 ### Real-Time Output Sinks (`kononect.sinks`) & Stock SDK Compat (`kononect.compat`)
 
-- **`kononect.AmethystBridge(shm_name="Local\\Kinect1473AmethystV1")`** — Lock-free `< 40 µs` 120.0 Hz Windows Shared Memory publisher for [`phystools/kononectplugin`](https://github.com/phystools/kononectplugin).
+- **`kononect.AmethystBridge(shm_name="Local\\Kinect1473AmethystV1")`** — Lock-free **`112.7 µs`** p50 (`135.4 µs` mean) 120.0 Hz Windows Shared Memory publisher for [`phystools/kononectplugin`](https://github.com/phystools/kononectplugin).
 - **`kononect.OSCSkeletonSink(host="127.0.0.1", port=9000)`** — Zero-dependency pure-Python OSC 1.0 transmitter for VRChat `/tracking/trackers/{1..8}/position`.
 - **`kononect.UDPSkeletonSink(host="127.0.0.1", port=9000)`** — Compact ASCII JSON UDP broadcaster for Unity, Unreal, ROS 2, or robotics.
 - **`kononect.compat`** — 1-line `libfreenect` (`sync_get_video`, `sync_get_depth`, `sync_stop`), Microsoft Kinect SDK 1.8 (`NuiSkeletonPosition`, `NuiTrackingState`, `to_nui_skeleton_frame`), and `OpenNICompatContext`.
@@ -74,9 +117,11 @@ Installed automatically via `pip install -e .`:
 
 | Command | Purpose | Common Flags |
 |---|---|---|
-| **`kononect-track`** | Single-Kinect 120 Hz 3D tracker, viewer, or headless Amethyst daemon | `--amethyst`, `--quality auto\|balanced\|mocap\|eco`, `--hw-profile extreme\|worldrecord\|max\|ultra\|roi120\|turbo260\|turbo300\|safe`, `--dynamic-roi`, `--gpu auto`, `--multi-skeleton` |
-| **`kononect-multikonnect`** | **Multikonnect v3.0** heterogeneous multi-Kinect + PS3 Eye 120 Hz tracker | `--list`, `--cam kinect:0:rgbd:ultra`, `--cam ps3eye:0:640x480@50`, `--calibration multikonnect_rig.json`, `--viewer`, `--amethyst`, `--no-auto-recalibrate`, `--osc host:port`, `--udp host:port` |
+| **`kononect-track`** | Single-Kinect 120 Hz 3D tracker, viewer, or headless Amethyst daemon | `--amethyst`, `--quality auto\|balanced\|mocap\|eco`, `--hw-profile extreme\|worldrecord\|max\|ultra\|roi120\|turbo260\|turbo300\|safe`, `--dynamic-roi`, `--gpu auto\|igpu\|chrono_cuda\|chrono_rocm`, `--multi-skeleton` |
+| **`kononect-multikonnect`** | **Multikonnect v3.5** heterogeneous multi-Kinect + PS3 Eye 120 Hz tracker | `--list`, `--cam kinect:0:rgbd:ultra`, `--cam ps3eye:0:640x480@50`, `--calibration multikonnect_rig.json`, `--viewer`, `--amethyst`, `--no-auto-recalibrate`, `--osc host:port`, `--udp host:port` |
 | **`kononect-calibrate`** | Multi-camera interactive visual calibration (`multikonnect_rig.json`) | `--list`, `--cam ...`, `--mode person\|wand\|checkerboard`, `--samples 180`, `--out multikonnect_rig.json` |
-| **`kononect-bench`** | Live GPU silicon & codec roofline benchmark | `--gpu auto`, `--iters 80`, `--live-kinect`, `--profile extreme` |
+| **`kononect-studio`** | Windows 11 Fluent UI `60+ Hz` zero-freeze SDK previewer + isolated SHM skeleton overlay | `--connect`, `--open <clip.zip>`, `--list`, `--smoke-test` |
+| **`kononect-record`** | True headless **`120.0 Hz`** dataset recorder, live previewer, `.zip` player & Fluent UI | `--fps 120`, `--duration 60`, `--privacy blur-face\|none\|depth-and-pose`, **`--blur-mode during\|after`**, **`--preview-fps 0\|6`**, **`--preview-rec`**, `--no-gui`, `--gui`, `--guided`, `--preview`, `--play <clip.zip>`, `--verify <clip.zip>`, `--list` |
+| **`kononect-bench`** | Live GPU/iGPU silicon & codec roofline benchmark | `--gpu auto\|igpu\|chrono_cuda`, `--iters 80`, `--live-kinect`, `--profile extreme` |
 | **`kononect-flash`** | Brick-proof Bank B `bulk_3072_v3` flasher (`1414` + `1473`) & stock rollback | `--install`, `--restore <backup.bin>`, `--device-index 0` |
 | **`kononect-grab`** | 100% read-only Universal Firmware Grabber (`1517`/other FW) | `--check-only`, `--model-label 1517`, `--device-index 0`, `--out-dir firmware_dumps` |

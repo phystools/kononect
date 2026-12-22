@@ -6,7 +6,11 @@ models/*.onnx
 models/*.pt
 models/.cache/
 models/chrono_hsaco_cache/
+models/chrono_ptx_cache/
+models/chrono_hip_train_cache/
 models/trt_cache/
+models/ov_cache/
+models/coreml_cache/
 *.egg-info/
 website/node_modules/
 website/dist/
@@ -28,6 +32,9 @@ build_recorder/
 build_studio/
 installer/**/bin/
 installer/**/obj/
+studio_avalonia/bin/
+studio_avalonia/obj/
+exported_models/
 *.exe
 *.kdepz
 *.avi

@@ -51,6 +51,82 @@ Pose2DFn = Callable[[CameraObservation, np.ndarray | None], np.ndarray | None]
 _CHILD_TO_BONE_IDX: dict[int, int] = {
     7: 5, 8: 6, 9: 7, 10: 8, 13: 11, 14: 12, 15: 13, 16: 14,
 }
+_BODY_ST_IDXS: tuple[int, ...] = (0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+
+try:
+    from numba import njit as _njit
+except Exception:
+    _njit = None  # type: ignore[assignment]
+
+
+def _maybe_njit(fn):
+    return _njit(nogil=True, cache=True)(fn) if _njit is not None else fn
+
+
+@_maybe_njit
+def _fuse_mask_conf_njit(
+    kpts_xy: np.ndarray,
+    rtm_conf: np.ndarray,
+    pm: np.ndarray,
+    om: np.ndarray,
+    om_dil: np.ndarray,
+    has_om_dil: bool,
+    out_conf: np.ndarray,
+    out_sem: np.ndarray,
+) -> None:
+    """Zero-allocation compiled 17-joint semantic person/occluder mask confidence fusion for batched multi-view pose."""
+    h = pm.shape[0]
+    w = pm.shape[1]
+    for j in range(17):
+        gx = int(round(float(kpts_xy[j, 0]) * 0.25))
+        gy = int(round(float(kpts_xy[j, 1]) * 0.25))
+        if gx < 0:
+            gx = 0
+        elif gx >= w:
+            gx = w - 1
+        if gy < 0:
+            gy = 0
+        elif gy >= h:
+            gy = h - 1
+        y0 = gy - 2 if gy >= 2 else 0
+        y1 = gy + 3 if gy + 3 <= h else h
+        x0 = gx - 2 if gx >= 2 else 0
+        x1 = gx + 3 if gx + 3 <= w else w
+        p_cnt = 0
+        o_cnt = 0
+        tot = (y1 - y0) * (x1 - x0)
+        use_dil = has_om_dil and (j >= 13)
+        for yy in range(y0, y1):
+            for xx in range(x0, x1):
+                if pm[yy, xx]:
+                    p_cnt += 1
+                if use_dil:
+                    if om_dil[yy, xx]:
+                        o_cnt += 1
+                else:
+                    if om[yy, xx]:
+                        o_cnt += 1
+        inv_sz = (1.0 / float(tot)) if tot > 0 else 0.0
+        pr = float(p_cnt) * inv_sz
+        oc = float(o_cnt) * inv_sz
+        rc = float(rtm_conf[j])
+        if pr >= 0.35 or (pr >= 0.22 and oc < 0.22):
+            sv = 0.75 + 0.30 * pr
+            out_sem[j] = 1.0 if sv > 1.0 else sv
+            fc = rc + (0.06 if rc > 0.30 else 0.0)
+            out_conf[j] = 1.0 if fc > 1.0 else (0.0 if fc < 0.0 else fc)
+        elif oc >= 0.20 and j >= 11:
+            out_sem[j] = 0.08
+            out_conf[j] = rc * 0.42
+        elif oc >= 0.35 and (j == 7 or j == 8 or j == 9 or j == 10) and rc < 0.62:
+            out_sem[j] = 0.20
+            out_conf[j] = rc * 0.60
+        elif pr < 0.08 and j >= 11:
+            out_sem[j] = 0.15
+            out_conf[j] = rc * 0.55
+        else:
+            out_sem[j] = 0.65
+            out_conf[j] = rc
 
 
 class MultikonnectRig:
@@ -190,6 +266,7 @@ class MultikonnectTracker:
         sanity_checker: BiomechanicalSanityChecker | None = None,
         sync_coordinator: Any | None = None,
         max_views_per_step: int = 0,
+        st_model_name: str | None = None,
     ) -> None:
         self.rig = rig
         self.solver = solver if solver is not None else MultikonnectSolver3D()
@@ -233,29 +310,42 @@ class MultikonnectTracker:
                 gpu_backend=gpu,
             )
 
-        # Smart-gated KinectST-OccNet v7 causal 48-frame spatio-temporal Graph-Transformer for severe occlusions!
+        # Smart-gated KinectST-OccNet v7/v8 causal 48-frame spatio-temporal Graph-Transformer for severe occlusions!
         st_dev = self.gpu_profile.device_id if self.gpu_profile is not None else device_id
         self._st_sess_info = (
-            _get_st_occnet_session(device_id=st_dev, use_chrono_gpu=use_chrono)
+            _get_st_occnet_session(device_id=st_dev, use_chrono_gpu=use_chrono, model_name=st_model_name)
             if (use_st_occnet and pose_fn is None)
             else None
         )
         self._st_seq_len = self._st_sess_info[2] if self._st_sess_info is not None else 48
+        self._st_in_dim = self._st_sess_info[4] if (self._st_sess_info is not None and len(self._st_sess_info) >= 5) else 12
         self._buf_pos = np.zeros((self._st_seq_len, NUM_JOINTS, 3), dtype=np.float32)
         self._buf_vis = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
         self._buf_conf = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
         self._buf_dt = np.full(self._st_seq_len, 0.033, dtype=np.float32)
-        self._st_feat = np.zeros((1, self._st_seq_len, NUM_JOINTS, 12), dtype=np.float32)
+        self._st_feat = np.zeros((1, self._st_seq_len, NUM_JOINTS, self._st_in_dim), dtype=np.float32)
+        self._st_cur_pos = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+        self._st_cur_vis = np.zeros(NUM_JOINTS, dtype=np.float32)
         self._buf_len = 0
         self._st_pos = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._st_conf = np.zeros(NUM_JOINTS, dtype=np.float32)
         self._st_valid = False
         self._st_cooldown = 0
 
-        # Non-blocking background YOLO11-Seg worker (eliminates 25 ms detector spikes from the live fusion loop!)
+        # Persistent single background YOLO11-Seg worker w/ 2-slot ping-pong RGB staging (zero thread spawn, zero heap copy, zero ORT race!)
         self._async_seg_lock = threading.Lock()
-        self._async_seg_busy: set[str] = set()
-        self._async_seg_ready: dict[str, tuple[np.ndarray | None, float, Any, Any, Any]] = {}
+        self._async_seg_cond = threading.Condition(self._async_seg_lock)
+        self._async_seg_stop = False
+        self._async_seg_busy_cid: str | None = None
+        self._async_seg_busy_slot: int = -1
+        self._async_seg_pending_cid: str | None = None
+        self._async_seg_staging = [np.empty((480, 640, 3), dtype=np.uint8), np.empty((480, 640, 3), dtype=np.uint8)]
+        self._async_seg_pending_slot: int = -1
+        self._async_seg_ready: dict[str, tuple[np.ndarray | None, float, Any, Any, Any, Any]] = {}
+        self._async_seg_thread: threading.Thread | None = None
+        if self.async_seg and self.pose_engine is not None and self.pose_engine.det_sess is not None:
+            self._async_seg_thread = threading.Thread(target=self._async_seg_worker_loop, name="MK-AsyncSegWorker", daemon=True)
+            self._async_seg_thread.start()
 
         # Temporal 120 Hz state (regional optical-mocap OneEuroAniso + velocity + online bilateral bone lengths)
         self._filters: list[OneEuroAniso] = []
@@ -283,8 +373,15 @@ class MultikonnectTracker:
         self._cam_pose_states: dict[str, dict[str, Any]] = {}
         self._step_counter: int = 0
         self._cam_order: list[str] = list(rig.nodes.keys())
+        self._cam_idx_map: dict[str, int] = {cid: idx for idx, cid in enumerate(self._cam_order)}
         self._cam_last_kpts_640: dict[str, np.ndarray] = {}
         self._rr_cursor: int = 0
+        # Reusable scratch buffers for zero-GC batched mask fusion & 120 Hz predict() projection
+        self._fuse_conf_buf = np.empty(17, dtype=np.float32)
+        self._fuse_sem_buf = np.empty(17, dtype=np.float32)
+        self._proj_26_buf = np.empty((NUM_JOINTS + 6, 3), dtype=np.float32)
+        self._j20_sane_buf = np.empty((NUM_JOINTS, 3), dtype=np.float32)
+        self._dummy_mask_u8 = np.zeros((1, 1), dtype=np.bool_)
 
     def _select_active_obs(self, observations: dict[str, CameraObservation]) -> list[CameraObservation]:
         """Select RGB/RGB-D observations for this step (adaptive round-robin when `max_views_per_step > 0`)."""
@@ -346,16 +443,6 @@ class MultikonnectTracker:
 
             rgb = obs.rgb_bgr
             assert rgb is not None
-            h, w = rgb.shape[:2]
-            if w != 640 or h != 480:
-                rgb_in = cv2.resize(rgb, (640, 480), interpolation=cv2.INTER_LINEAR)
-                if pred_2d is not None:
-                    pred_2d = pred_2d.copy()
-                    pred_2d[:, 0] *= 640.0 / float(obs.intrinsics.width)
-                    pred_2d[:, 1] *= 480.0 / float(obs.intrinsics.height)
-            else:
-                rgb_in = rgb
-
             st = self._cam_pose_states.get(cid)
             if st is None:
                 st = {
@@ -370,14 +457,29 @@ class MultikonnectTracker:
                     "_misses": 0,
                     "_last_seg_kpts": None,
                     "_frame_idx": 0,
+                    "_rgb_640_buf": None,
                 }
                 self._cam_pose_states[cid] = st
 
-            # Ingest any finished async YOLO11-Seg result in O(1)
+            h, w = rgb.shape[:2]
+            if w != 640 or h != 480:
+                buf640 = st["_rgb_640_buf"]
+                if buf640 is None:
+                    buf640 = np.empty((480, 640, 3), dtype=np.uint8)
+                    st["_rgb_640_buf"] = buf640
+                cv2.resize(rgb, (640, 480), dst=buf640, interpolation=cv2.INTER_LINEAR)
+                rgb_in = buf640
+                if pred_2d is not None:
+                    pred_2d[:, 0] *= 640.0 / float(obs.intrinsics.width)
+                    pred_2d[:, 1] *= 480.0 / float(obs.intrinsics.height)
+            else:
+                rgb_in = rgb
+
+            # Ingest any finished async YOLO11-Seg result in O(1) (dilation already done on background thread!)
             with self._async_seg_lock:
                 async_res = self._async_seg_ready.pop(cid, None)
             if async_res is not None:
-                box_a, sc_a, pm_a, om_a, afm_a = async_res
+                box_a, sc_a, pm_a, om_a, om_dil_a, afm_dil_a = async_res
                 if box_a is not None:
                     st["_last_yolo_bbox"] = box_a.copy()
                     st["_last_bbox"] = (
@@ -386,14 +488,8 @@ class MultikonnectTracker:
                     )
                     st["_last_person_mask"] = pm_a
                     st["_last_occ_mask"] = om_a
-                    st["_last_occ_mask_dil"] = (
-                        (cv2.dilate(om_a.astype(np.uint8), pe._morph3) > 0)
-                        if (om_a is not None and np.any(om_a)) else om_a
-                    )
-                    st["_last_all_furn_mask_dil"] = (
-                        (cv2.dilate(afm_a.astype(np.uint8), pe._morph3) > 0)
-                        if (afm_a is not None and np.any(afm_a)) else afm_a
-                    )
+                    st["_last_occ_mask_dil"] = om_dil_a
+                    st["_last_all_furn_mask_dil"] = afm_dil_a
                     st["_last_person_score"] = sc_a
                     st["_misses"] = 0
                     st["_frames_since_seg"] = 0
@@ -433,7 +529,7 @@ class MultikonnectTracker:
                 continue
 
             # Staggered non-blocking async YOLO11-Seg refresh (0.0 ms main-loop stall!)
-            cam_idx = self._cam_order.index(cid) if cid in self._cam_order else 0
+            cam_idx = self._cam_idx_map.get(cid, 0)
             stagger_phase = (cam_idx * max(1, self.detect_interval // n_cams)) % self.detect_interval
             if (self._step_counter % self.detect_interval) == stagger_phase and self.async_seg:
                 self._dispatch_async_seg(cid, rgb_in)
@@ -457,42 +553,28 @@ class MultikonnectTracker:
             occ_masks_dil=[m[6] for m in batch_meta],
         )
 
+        fused_conf = self._fuse_conf_buf
+        sem_vis = self._fuse_sem_buf
+        dummy_m = self._dummy_mask_u8
         for meta, (kpts_xy, rtm_conf, _) in zip(batch_meta, batch_outs):
             obs, _, cur_bbox, _, pm, om, om_dil, ybox = meta
             cid = obs.cam_id
             st = self._cam_pose_states[cid]
-            fused_conf = rtm_conf.copy()
-            sem_vis = np.full(17, 0.85, dtype=np.float32)
 
             if pm is not None and om is not None:
-                gxs = np.clip(np.rint(kpts_xy[:, 0] * 0.25).astype(np.int32), 0, 159)
-                gys = np.clip(np.rint(kpts_xy[:, 1] * 0.25).astype(np.int32), 0, 119)
-                for j in range(17):
-                    gx, gy = int(gxs[j]), int(gys[j])
-                    y0, y1 = (gy - 2 if gy >= 2 else 0), (gy + 3 if gy + 3 <= 120 else 120)
-                    x0, x1 = (gx - 2 if gx >= 2 else 0), (gx + 3 if gx + 3 <= 160 else 160)
-                    p_patch = pm[y0:y1, x0:x1]
-                    o_src = om_dil if (j >= 13 and om_dil is not None) else om
-                    o_patch = o_src[y0:y1, x0:x1]
-                    sz = float(p_patch.size)
-                    pr = float(np.count_nonzero(p_patch)) / sz if sz > 0 else 0.0
-                    oc = float(np.count_nonzero(o_patch)) / sz if sz > 0 else 0.0
-                    rc = float(rtm_conf[j])
-                    if pr >= 0.35 or (pr >= 0.22 and oc < 0.22):
-                        sem_vis[j] = min(1.0, 0.75 + 0.30 * pr)
-                        fc = rc + (0.06 if rc > 0.30 else 0.0)
-                        fused_conf[j] = 1.0 if fc > 1.0 else (0.0 if fc < 0.0 else fc)
-                    elif oc >= 0.20 and j >= 11:
-                        sem_vis[j] = 0.08
-                        fused_conf[j] = rc * 0.42
-                    elif oc >= 0.35 and j in (7, 8, 9, 10) and rc < 0.62:
-                        sem_vis[j] = 0.20
-                        fused_conf[j] = rc * 0.60
-                    elif pr < 0.08 and j >= 11:
-                        sem_vis[j] = 0.15
-                        fused_conf[j] = rc * 0.55
-                    else:
-                        sem_vis[j] = 0.65
+                _fuse_mask_conf_njit(
+                    kpts_xy,
+                    rtm_conf,
+                    pm,
+                    om,
+                    om_dil if om_dil is not None else dummy_m,
+                    om_dil is not None,
+                    fused_conf,
+                    sem_vis,
+                )
+            else:
+                fused_conf[:] = rtm_conf[:17]
+                sem_vis.fill(0.85)
 
             # Update non-ratcheting anchor bbox cleanly
             good = (fused_conf > 0.58) & (sem_vis >= 0.50)
@@ -539,21 +621,37 @@ class MultikonnectTracker:
     @staticmethod
     def _bbox_from_2d_points(pts_xy: np.ndarray, w: int = 640, h: int = 480) -> np.ndarray | None:
         """Build a tight padded person crop [x1, y1, x2, y2] from finite 2D joint points (skips YOLO!)."""
-        ok = (
-            np.isfinite(pts_xy[:, 0])
-            & np.isfinite(pts_xy[:, 1])
-            & (pts_xy[:, 0] >= -40)
-            & (pts_xy[:, 0] <= w + 40)
-            & (pts_xy[:, 1] >= -40)
-            & (pts_xy[:, 1] <= h + 40)
-        )
-        if int(np.sum(ok)) < 5:
+        pts_l = pts_xy.tolist()
+        lo_x = -40.0
+        hi_x = float(w) + 40.0
+        lo_y = -40.0
+        hi_y = float(h) + 40.0
+        x1 = 1e9
+        y1 = 1e9
+        x2 = -1e9
+        y2 = -1e9
+        cnt = 0
+        for row in pts_l:
+            x = row[0]
+            y = row[1]
+            if lo_x <= x <= hi_x and lo_y <= y <= hi_y:  # NaN comparisons are False!
+                if x < x1:
+                    x1 = x
+                if x > x2:
+                    x2 = x
+                if y < y1:
+                    y1 = y
+                if y > y2:
+                    y2 = y
+                cnt += 1
+        if cnt < 5:
             return None
-        p = pts_xy[ok]
-        x1, y1 = float(np.min(p[:, 0])), float(np.min(p[:, 1]))
-        x2, y2 = float(np.max(p[:, 0])), float(np.max(p[:, 1]))
-        bw = max(x2 - x1, 60.0)
-        bh = max(y2 - y1, 80.0)
+        bw = x2 - x1
+        if bw < 60.0:
+            bw = 60.0
+        bh = y2 - y1
+        if bh < 80.0:
+            bh = 80.0
         pad_x = 0.24 * bw + 18.0
         pad_y = 0.20 * bh + 18.0
         return np.array(
@@ -577,30 +675,56 @@ class MultikonnectTracker:
         ab = max(1.0, float((b[2] - b[0]) * (b[3] - b[1])))
         return inter / (aa + ab - inter + 1e-6)
 
-    def _dispatch_async_seg(self, cam_id: str, rgb_in: np.ndarray) -> None:
-        """Fire YOLO11-Seg on background iGPU/CPU thread so main Chrono-ROCm pose loop has ZERO detector stalls!"""
-        if self.pose_engine is None or self.pose_engine.det_sess is None:
-            return
-        with self._async_seg_lock:
-            if cam_id in self._async_seg_busy:
-                return
-            self._async_seg_busy.add(cam_id)
-        img_copy = rgb_in.copy()
-
-        def _worker() -> None:
+    def _async_seg_worker_loop(self) -> None:
+        """Persistent serialized background YOLO11-Seg worker (zero OS thread spawn, zero heap copy, zero ORT race)."""
+        while True:
+            with self._async_seg_cond:
+                while not self._async_seg_stop and self._async_seg_pending_cid is None:
+                    self._async_seg_cond.wait(timeout=0.10)
+                if self._async_seg_stop:
+                    return
+                cam_id = self._async_seg_pending_cid
+                slot = self._async_seg_pending_slot
+                self._async_seg_pending_cid = None
+                self._async_seg_pending_slot = -1
+                self._async_seg_busy_cid = cam_id
+                self._async_seg_busy_slot = slot
+            if cam_id is None or slot < 0:
+                continue
             try:
                 pe = self.pose_engine
                 if pe is not None:
-                    res = pe._run_yolo_seg(img_copy, depth_m=None, dcol=0)
+                    box_a, sc_a, pm_a, om_a, afm_a = pe._run_yolo_seg(self._async_seg_staging[slot], depth_m=None, dcol=0)
+                    om_dil_a = (
+                        (cv2.dilate(om_a.astype(np.uint8), pe._morph3) > 0)
+                        if (om_a is not None and np.any(om_a)) else om_a
+                    )
+                    afm_dil_a = (
+                        (cv2.dilate(afm_a.astype(np.uint8), pe._morph3) > 0)
+                        if (afm_a is not None and np.any(afm_a)) else afm_a
+                    )
                     with self._async_seg_lock:
-                        self._async_seg_ready[cam_id] = res
+                        self._async_seg_ready[cam_id] = (box_a, sc_a, pm_a, om_a, om_dil_a, afm_dil_a)
             except Exception:
                 pass
             finally:
                 with self._async_seg_lock:
-                    self._async_seg_busy.discard(cam_id)
+                    self._async_seg_busy_cid = None
+                    self._async_seg_busy_slot = -1
 
-        threading.Thread(target=_worker, name=f"MK-AsyncSeg-{cam_id}", daemon=True).start()
+    def _dispatch_async_seg(self, cam_id: str, rgb_in: np.ndarray) -> None:
+        """Enqueue YOLO11-Seg onto persistent worker using ping-pong staging buffer (zero alloc, zero thread spawn!)."""
+        if self.pose_engine is None or self.pose_engine.det_sess is None or self._async_seg_thread is None:
+            return
+        with self._async_seg_cond:
+            if self._async_seg_stop or self._async_seg_busy_cid == cam_id:
+                return
+            # Always write strictly to the idle slot opposite _async_seg_busy_slot (zero overwrite race across N cams!)
+            slot = (1 - self._async_seg_busy_slot) if self._async_seg_busy_slot >= 0 else 0
+            np.copyto(self._async_seg_staging[slot], rgb_in)
+            self._async_seg_pending_cid = cam_id
+            self._async_seg_pending_slot = slot
+            self._async_seg_cond.notify()
 
     def _swap_pose_engine_state(self, cam_id: str, save: bool = False) -> None:
         assert self.pose_engine is not None
@@ -653,9 +777,15 @@ class MultikonnectTracker:
         rgb = obs.rgb_bgr
         h, w = rgb.shape[:2]
         if w != 640 or h != 480:
-            rgb_in = cv2.resize(rgb, (640, 480), interpolation=cv2.INTER_LINEAR)
+            st_c = self._cam_pose_states.get(obs.cam_id)
+            buf640 = st_c.get("_rgb_640_buf") if st_c is not None else None
+            if buf640 is None:
+                buf640 = np.empty((480, 640, 3), dtype=np.uint8)
+                if st_c is not None:
+                    st_c["_rgb_640_buf"] = buf640
+            cv2.resize(rgb, (640, 480), dst=buf640, interpolation=cv2.INTER_LINEAR)
+            rgb_in = buf640
             if pred_2d is not None:
-                pred_2d = pred_2d.copy()
                 pred_2d[:, 0] *= 640.0 / float(obs.intrinsics.width)
                 pred_2d[:, 1] *= 480.0 / float(obs.intrinsics.height)
         else:
@@ -667,7 +797,7 @@ class MultikonnectTracker:
         with self._async_seg_lock:
             async_res = self._async_seg_ready.pop(obs.cam_id, None)
         if async_res is not None:
-            box_a, sc_a, pm_a, om_a, afm_a = async_res
+            box_a, sc_a, pm_a, om_a, om_dil_a, afm_dil_a = async_res
             if box_a is not None:
                 self.pose_engine._last_yolo_bbox = box_a.copy()
                 self.pose_engine._last_bbox = (
@@ -676,19 +806,13 @@ class MultikonnectTracker:
                 )
                 self.pose_engine._last_person_mask = pm_a
                 self.pose_engine._last_occ_mask = om_a
-                self.pose_engine._last_occ_mask_dil = (
-                    (cv2.dilate(om_a.astype(np.uint8), self.pose_engine._morph3) > 0)
-                    if (om_a is not None and np.any(om_a)) else om_a
-                )
-                self.pose_engine._last_all_furn_mask_dil = (
-                    (cv2.dilate(afm_a.astype(np.uint8), self.pose_engine._morph3) > 0)
-                    if (afm_a is not None and np.any(afm_a)) else afm_a
-                )
+                self.pose_engine._last_occ_mask_dil = om_dil_a
+                self.pose_engine._last_all_furn_mask_dil = afm_dil_a
                 self.pose_engine._last_person_score = sc_a
                 self.pose_engine._misses = 0
                 self.pose_engine._frames_since_seg = 0
 
-        cam_idx = self._cam_order.index(obs.cam_id) if obs.cam_id in self._cam_order else 0
+        cam_idx = self._cam_idx_map.get(obs.cam_id, 0)
         n_cams = max(len(self._cam_order), 1)
         stagger_phase = (cam_idx * max(1, self.detect_interval // n_cams)) % self.detect_interval
         is_det_tick = (self._step_counter % self.detect_interval) == stagger_phase
@@ -766,8 +890,10 @@ class MultikonnectTracker:
             self._st_valid = False
             return
 
-        cur_pos = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
-        cur_vis = np.zeros(NUM_JOINTS, dtype=np.float32)
+        cur_pos = self._st_cur_pos
+        cur_vis = self._st_cur_vis
+        cur_pos.fill(0.0)
+        cur_vis.fill(0.0)
         for j in range(NUM_JOINTS):
             if v20[j] and not sanity_bad[j]:
                 cur_pos[j] = j20_obs[j]
@@ -844,8 +970,15 @@ class MultikonnectTracker:
         feat[0, :, :, 6] = self._buf_vis
         feat[0, :, :, 7] = self._buf_conf
         feat[0, :, :, 11] = np.clip(self._buf_dt * (1.0 / 0.033), 0.2, 3.0)[:, None]
+        if self._st_in_dim >= 16:
+            z_safe = np.maximum(self._buf_pos[:, :, 2], 0.45)
+            vis_m = (self._buf_vis > 0.1).astype(np.float32)
+            feat[0, :, :, 12] = np.clip(self._buf_pos[:, :, 0] / z_safe, -1.2, 1.2) * vis_m
+            feat[0, :, :, 13] = np.clip(self._buf_pos[:, :, 1] / z_safe, -1.2, 1.2) * vis_m
+            feat[0, :, :, 14] = 0.50
+            feat[0, :, :, 15] = self._buf_vis
 
-        sess, in_name, _, n_outs = self._st_sess_info
+        sess, in_name, _, n_outs = self._st_sess_info[:4]
         try:
             outs = sess.infer(feat) if in_name == "__chrono_hip__" else sess.run(None, {in_name: feat})  # type: ignore[attr-defined]
             p_world = pelv_now[None, :] + outs[0][0] * l_torso
@@ -860,19 +993,29 @@ class MultikonnectTracker:
         self._st_valid = False
 
     def _update_bone_lengths(self, j20: np.ndarray, c20: np.ndarray, v20: np.ndarray) -> None:
+        j_l = j20.tolist()
+        c_l = c20.tolist()
+        v_l = v20.tolist()
+        bl = self._bone_lengths
+        bs = self._bone_samples
         for bi, (p_idx, c_idx, default_len) in enumerate(BONES):
-            if v20[p_idx] and v20[c_idx] and c20[p_idx] >= 0.72 and c20[c_idx] >= 0.72:
-                d = float(np.linalg.norm(j20[c_idx] - j20[p_idx]))
+            if v_l[p_idx] and v_l[c_idx] and c_l[p_idx] >= 0.72 and c_l[c_idx] >= 0.72:
+                pp = j_l[p_idx]
+                cc = j_l[c_idx]
+                dx = cc[0] - pp[0]
+                dy = cc[1] - pp[1]
+                dz = cc[2] - pp[2]
+                d = math.sqrt(dx * dx + dy * dy + dz * dz)
                 if 0.55 * default_len <= d <= 1.55 * default_len:
-                    n = int(self._bone_samples[bi])
+                    n = int(bs[bi])
                     alpha = 0.22 if n < 15 else 0.025
-                    self._bone_lengths[bi] = (1.0 - alpha) * self._bone_lengths[bi] + alpha * d
-                    self._bone_samples[bi] = min(n + 1, 10000)
+                    bl[bi] = (1.0 - alpha) * float(bl[bi]) + alpha * d
+                    bs[bi] = n + 1 if n < 10000 else 10000
         for a, b in BILATERAL_BONE_PAIRS:
-            if self._bone_samples[a] > 3 and self._bone_samples[b] > 3:
-                avg = 0.5 * (self._bone_lengths[a] + self._bone_lengths[b])
-                self._bone_lengths[a] = avg
-                self._bone_lengths[b] = avg
+            if bs[a] > 3 and bs[b] > 3:
+                avg = 0.5 * (float(bl[a]) + float(bl[b]))
+                bl[a] = avg
+                bl[b] = avg
 
     def _learned_bone_dict(self) -> dict[int, float]:
         return {ch: float(self._bone_lengths[bi]) for ch, bi in _CHILD_TO_BONE_IDX.items()}
@@ -938,9 +1081,10 @@ class MultikonnectTracker:
             self._update_bone_lengths(j20, c20, clean_v20)
 
             # 3) Repair ONLY genuinely implausible structural body joints with ST-OccNet (zero lag on fast visible kicks!)
-            j20_sane = j20.copy()
+            j20_sane = self._j20_sane_buf
+            np.copyto(j20_sane, j20)
             if self._st_valid:
-                for j in (0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16):
+                for j in _BODY_ST_IDXS:
                     if sanity_bad[j] and float(self._st_conf[j]) >= 0.40:
                         w_st = min(0.65, 0.25 + 0.20 * float(pre_rep.joint_penalties[j]))
                         j20_sane[j] = (1.0 - w_st) * j20_sane[j] + w_st * self._st_pos[j]
@@ -958,57 +1102,112 @@ class MultikonnectTracker:
             )
             self.last_sanity_report = post_rep
 
-            # 4) Regional OneEuroAniso temporal filtering + C1 foot-plant anti-skate + ST-OccNet occlusion hold
-            for j in range(NUM_JOINTS):
-                if v20[j]:
-                    prev_p = self._pos[j].copy()
-                    target_p = j20_sane[j]
-                    # C1 smooth ground-contact foot-plant stabilization (eliminates VRChat foot-skate!)
-                    if self._active and j in (15, 16) and self._floor_y is not None:
-                        h_above = float(target_p[1]) - (self._floor_y + 0.055)
-                        horiz_spd = math.hypot(float(target_p[0] - prev_p[0]), float(target_p[2] - prev_p[2])) / max(dt, 0.012)
-                        if h_above < 0.09 and horiz_spd < 0.26:
-                            sh = max(0.0, min(1.0, (0.09 - h_above) / 0.09))
-                            sv = max(0.0, min(1.0, (0.26 - horiz_spd) / 0.22))
-                            w_plant = 0.72 * (sh * sh * (3.0 - 2.0 * sh)) * (sv * sv * (3.0 - 2.0 * sv))
-                            target_p = target_p.copy()
-                            target_p[0] = (1.0 - w_plant) * target_p[0] + w_plant * prev_p[0]
-                            target_p[2] = (1.0 - w_plant) * target_p[2] + w_plant * prev_p[2]
+            # 4) Regional OneEuroAniso temporal filtering + C1 foot-plant anti-skate + ST-OccNet occlusion hold (0 heap allocs!)
+            pos_arr = self._pos
+            vel_arr = self._vel
+            conf_arr = self._conf
+            obs_ts = self._last_obs_ts
+            states = self._states
+            filters = self._filters
+            sane_l = j20_sane.tolist()
+            pos_l = pos_arr.tolist()
+            vel_l = vel_arr.tolist()
+            v20_l = v20.tolist()
+            c20_l = c20.tolist()
+            sbad_l = sanity_bad.tolist()
+            n_rays_l = sol.n_rays_used.tolist()
+            n_dep_l = sol.n_depth_used.tolist()
+            inv_dt = 1.0 / dt
+            dt_plant_inv = 1.0 / (dt if dt > 0.012 else 0.012)
+            vel_decay = math.exp(-6.5 * dt)
+            conf_decay = math.exp(-2.5 * dt)
+            dt_occ = dt if dt < 0.04 else 0.04
+            floor_y = self._floor_y
+            active_now = self._active
+            st_valid = self._st_valid
+            st_pos_l = self._st_pos.tolist() if st_valid else None
+            st_conf_l = self._st_conf.tolist() if st_valid else None
 
-                    if not self._active or self._last_obs_ts[j] <= -1e8:
-                        self._filters[j].reset()
-                        fx, fy, fz = self._filters[j].filter_xyz(
-                            float(target_p[0]), float(target_p[1]), float(target_p[2]), dt
-                        )
-                        filt_p = np.array([fx, fy, fz], dtype=np.float32)
-                        vel = np.zeros(3, dtype=np.float32)
+            for j in range(NUM_JOINTS):
+                if v20_l[j]:
+                    pp = pos_l[j]
+                    ppx, ppy, ppz = pp[0], pp[1], pp[2]
+                    tp = sane_l[j]
+                    tpx, tpy, tpz = tp[0], tp[1], tp[2]
+                    # C1 smooth ground-contact foot-plant stabilization (eliminates VRChat foot-skate!)
+                    if active_now and (j == 15 or j == 16) and floor_y is not None:
+                        h_above = tpy - (floor_y + 0.055)
+                        horiz_spd = math.hypot(tpx - ppx, tpz - ppz) * dt_plant_inv
+                        if h_above < 0.09 and horiz_spd < 0.26:
+                            sh = (0.09 - h_above) * (1.0 / 0.09)
+                            if sh < 0.0:
+                                sh = 0.0
+                            elif sh > 1.0:
+                                sh = 1.0
+                            sv = (0.26 - horiz_spd) * (1.0 / 0.22)
+                            if sv < 0.0:
+                                sv = 0.0
+                            elif sv > 1.0:
+                                sv = 1.0
+                            w_plant = 0.72 * (sh * sh * (3.0 - 2.0 * sh)) * (sv * sv * (3.0 - 2.0 * sv))
+                            om_p = 1.0 - w_plant
+                            tpx = om_p * tpx + w_plant * ppx
+                            tpz = om_p * tpz + w_plant * ppz
+
+                    if not active_now or obs_ts[j] <= -1e8:
+                        filters[j].reset()
+                        fx, fy, fz = filters[j].filter_xyz(tpx, tpy, tpz, dt)
+                        vx = vy = vz = 0.0
                     else:
-                        fx, fy, fz = self._filters[j].filter_xyz(
-                            float(target_p[0]), float(target_p[1]), float(target_p[2]), dt, occluded=bool(sanity_bad[j])
-                        )
-                        filt_p = np.array([fx, fy, fz], dtype=np.float32)
-                        raw_v = (filt_p - prev_p) / dt
-                        vn = float(np.linalg.norm(raw_v))
-                        if vn > 5.5:
-                            raw_v *= 5.5 / vn
-                        vel = 0.55 * self._vel[j] + 0.45 * raw_v
-                    self._pos[j] = filt_p
-                    self._vel[j] = vel
-                    self._conf[j] = float(c20[j])
-                    self._last_obs_ts[j] = now
-                    if j < 17 and (sol.n_rays_used[j] >= 2 or sol.n_depth_used[j] >= 1):
-                        self._states[j] = "VISIBLE"
+                        fx, fy, fz = filters[j].filter_xyz(tpx, tpy, tpz, dt, occluded=bool(sbad_l[j]))
+                        rvx = (fx - ppx) * inv_dt
+                        rvy = (fy - ppy) * inv_dt
+                        rvz = (fz - ppz) * inv_dt
+                        vn2 = rvx * rvx + rvy * rvy + rvz * rvz
+                        if vn2 > 30.25:  # 5.5^2
+                            s_v = 5.5 / math.sqrt(vn2)
+                            rvx *= s_v
+                            rvy *= s_v
+                            rvz *= s_v
+                        ov = vel_l[j]
+                        vx = 0.55 * ov[0] + 0.45 * rvx
+                        vy = 0.55 * ov[1] + 0.45 * rvy
+                        vz = 0.55 * ov[2] + 0.45 * rvz
+                    pos_arr[j, 0] = fx
+                    pos_arr[j, 1] = fy
+                    pos_arr[j, 2] = fz
+                    vel_arr[j, 0] = vx
+                    vel_arr[j, 1] = vy
+                    vel_arr[j, 2] = vz
+                    conf_arr[j] = c20_l[j]
+                    obs_ts[j] = now
+                    if j < 17 and (n_rays_l[j] >= 2 or n_dep_l[j] >= 1):
+                        states[j] = "VISIBLE"
                     else:
-                        self._states[j] = "RAY_SOLVED"
+                        states[j] = "RAY_SOLVED"
                 else:
-                    self._vel[j] *= math.exp(-6.5 * dt)
-                    pred_occ = self._pos[j] + self._vel[j] * min(dt, 0.04)
-                    if self._st_valid and float(self._st_conf[j]) >= 0.30:
-                        self._pos[j] = 0.65 * pred_occ + 0.35 * self._st_pos[j]
+                    ov = vel_l[j]
+                    nvx = ov[0] * vel_decay
+                    nvy = ov[1] * vel_decay
+                    nvz = ov[2] * vel_decay
+                    vel_arr[j, 0] = nvx
+                    vel_arr[j, 1] = nvy
+                    vel_arr[j, 2] = nvz
+                    pp = pos_l[j]
+                    ox = pp[0] + nvx * dt_occ
+                    oy = pp[1] + nvy * dt_occ
+                    oz = pp[2] + nvz * dt_occ
+                    if st_valid and st_conf_l is not None and st_pos_l is not None and st_conf_l[j] >= 0.30:
+                        sp = st_pos_l[j]
+                        pos_arr[j, 0] = 0.65 * ox + 0.35 * sp[0]
+                        pos_arr[j, 1] = 0.65 * oy + 0.35 * sp[1]
+                        pos_arr[j, 2] = 0.65 * oz + 0.35 * sp[2]
                     else:
-                        self._pos[j] = pred_occ
-                    self._conf[j] *= math.exp(-2.5 * dt)
-                    self._states[j] = "OCCLUDED"
+                        pos_arr[j, 0] = ox
+                        pos_arr[j, 1] = oy
+                        pos_arr[j, 2] = oz
+                    conf_arr[j] = float(conf_arr[j]) * conf_decay
+                    states[j] = "OCCLUDED"
 
             # Final fast biomechanical pass guarantees output skeleton NEVER violates human anatomy (reuses pre_rep!)
             self._pos, _ = self.sanity_checker.repair_pose(
@@ -1038,52 +1237,91 @@ class MultikonnectTracker:
         return self.predict(now, observations=frame.observations)
 
     def _compute_extra_feet_and_hands(self, pos: np.ndarray, conf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Compute 3D `[l_toe, l_heel, r_toe, r_heel, l_hand, r_hand]` (`extra_3d`) for true 6-DOF Amethyst feet & hands."""
-        extra_3d = np.zeros((6, 3), dtype=np.float32)
-        extra_c = np.zeros(6, dtype=np.float32)
+        """Compute 3D `[l_toe, l_heel, r_toe, r_heel, l_hand, r_hand]` (`extra_3d`) in pure scalar math (120 Hz hot path!)."""
+        extra_3d = np.empty((6, 3), dtype=np.float32)
+        extra_c = np.empty(6, dtype=np.float32)
 
         _, _, fwd_u = estimate_body_forward(pos, conf > 0.10)
-        fwd_h = np.array([float(fwd_u[0]), 0.0, float(fwd_u[2])], dtype=np.float32)
-        fhn = float(np.linalg.norm(fwd_h))
-        fwd_h = (fwd_h / fhn) if fhn > 0.05 else np.array([0.0, 0.0, -1.0], dtype=np.float32)
+        fhx = float(fwd_u[0])
+        fhz = float(fwd_u[2])
+        fhn = math.hypot(fhx, fhz)
+        if fhn > 0.05:
+            inv_f = 1.0 / fhn
+            fhx *= inv_f
+            fhz *= inv_f
+        else:
+            fhx, fhz = 0.0, -1.0
+
+        p_l = pos.tolist()
+        c_l = conf.tolist()
+        floor_y = self._floor_y
 
         for hip_j, knee_j, ank_j, toe_slot, heel_slot in (
             (11, 13, 15, 0, 1),
             (12, 14, 16, 2, 3),
         ):
-            p_ank = pos[ank_j]
-            u_thigh = pos[knee_j] - pos[hip_j]
-            u_shin = p_ank - pos[knee_j]
-            tn, sn = float(np.linalg.norm(u_thigh)), float(np.linalg.norm(u_shin))
-            foot_dir = fwd_h.copy()
+            ph = p_l[hip_j]
+            pk = p_l[knee_j]
+            pa = p_l[ank_j]
+            utx, uty, utz = pk[0] - ph[0], pk[1] - ph[1], pk[2] - ph[2]
+            usx, usy, usz = pa[0] - pk[0], pa[1] - pk[1], pa[2] - pk[2]
+            tn = math.sqrt(utx * utx + uty * uty + utz * utz)
+            sn = math.sqrt(usx * usx + usy * usy + usz * usz)
+            fdx, fdz = fhx, fhz
             if tn > 0.10 and sn > 0.10:
-                u1 = u_thigh / tn
-                u2 = u_shin / sn
-                bend = u1 - u2
-                bend_h = np.array([bend[0], 0.0, bend[2]], dtype=np.float32)
-                bn = float(np.linalg.norm(bend_h))
-                if bn > 0.18 and float(np.dot(bend_h, fwd_h)) > 0.0:
-                    w_b = min(0.75, (bn - 0.18) / 0.35)
-                    mix = (1.0 - w_b) * fwd_h + w_b * (bend_h / bn)
-                    mn = float(np.linalg.norm(mix))
+                inv_t = 1.0 / tn
+                inv_s = 1.0 / sn
+                bx = utx * inv_t - usx * inv_s
+                bz = utz * inv_t - usz * inv_s
+                bn = math.hypot(bx, bz)
+                if bn > 0.18 and (bx * fhx + bz * fhz) > 0.0:
+                    w_b = (bn - 0.18) * (1.0 / 0.35)
+                    if w_b > 0.75:
+                        w_b = 0.75
+                    om_b = 1.0 - w_b
+                    inv_b = 1.0 / bn
+                    mx = om_b * fhx + w_b * (bx * inv_b)
+                    mz = om_b * fhz + w_b * (bz * inv_b)
+                    mn = math.hypot(mx, mz)
                     if mn > 1e-4:
-                        foot_dir = mix / mn
+                        inv_m = 1.0 / mn
+                        fdx = mx * inv_m
+                        fdz = mz * inv_m
 
-            toe_y = float(p_ank[1]) - 0.035
-            heel_y = float(p_ank[1]) - 0.045
-            if self._floor_y is not None:
-                toe_y = max(toe_y, self._floor_y)
-                heel_y = max(heel_y, self._floor_y)
-            extra_3d[toe_slot] = np.array([p_ank[0] + 0.15 * foot_dir[0], toe_y, p_ank[2] + 0.15 * foot_dir[2]], dtype=np.float32)
-            extra_3d[heel_slot] = np.array([p_ank[0] - 0.05 * foot_dir[0], heel_y, p_ank[2] - 0.05 * foot_dir[2]], dtype=np.float32)
-            extra_c[toe_slot] = float(conf[ank_j])
-            extra_c[heel_slot] = float(conf[ank_j])
+            toe_y = pa[1] - 0.035
+            heel_y = pa[1] - 0.045
+            if floor_y is not None:
+                if toe_y < floor_y:
+                    toe_y = floor_y
+                if heel_y < floor_y:
+                    heel_y = floor_y
+            extra_3d[toe_slot, 0] = pa[0] + 0.15 * fdx
+            extra_3d[toe_slot, 1] = toe_y
+            extra_3d[toe_slot, 2] = pa[2] + 0.15 * fdz
+            extra_3d[heel_slot, 0] = pa[0] - 0.05 * fdx
+            extra_3d[heel_slot, 1] = heel_y
+            extra_3d[heel_slot, 2] = pa[2] - 0.05 * fdz
+            ca = c_l[ank_j]
+            extra_c[toe_slot] = ca
+            extra_c[heel_slot] = ca
 
         for elb_j, wr_j, h_slot in ((7, 9, 4), (8, 10, 5)):
-            dv = pos[wr_j] - pos[elb_j]
-            dn = float(np.linalg.norm(dv))
-            extra_3d[h_slot] = (pos[wr_j] + 0.08 * (dv / dn)) if dn > 0.05 else pos[wr_j]
-            extra_c[h_slot] = float(conf[wr_j])
+            pe_j = p_l[elb_j]
+            pw_j = p_l[wr_j]
+            dx = pw_j[0] - pe_j[0]
+            dy = pw_j[1] - pe_j[1]
+            dz = pw_j[2] - pe_j[2]
+            dn = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dn > 0.05:
+                s_h = 0.08 / dn
+                extra_3d[h_slot, 0] = pw_j[0] + s_h * dx
+                extra_3d[h_slot, 1] = pw_j[1] + s_h * dy
+                extra_3d[h_slot, 2] = pw_j[2] + s_h * dz
+            else:
+                extra_3d[h_slot, 0] = pw_j[0]
+                extra_3d[h_slot, 1] = pw_j[1]
+                extra_3d[h_slot, 2] = pw_j[2]
+            extra_c[h_slot] = c_l[wr_j]
 
         return extra_3d, extra_c
 
@@ -1094,31 +1332,45 @@ class MultikonnectTracker:
     ) -> Skeleton3DFrame:
         """Zero-GPU 120.0 Hz critically-damped rollout emitting `Skeleton3DFrame` for Amethyst / OSC / UDP."""
         ts = time.perf_counter() if timestamp is None else float(timestamp)
-        dt = float(np.clip(ts - self._last_meas_ts, 0.0, 0.05)) if self._last_meas_ts > -1e8 else 0.0
-        tau = 0.06
-        lead = tau * (1.0 - math.exp(-dt / tau))
-        pos = (self._pos + self._vel * lead).astype(np.float32)
-        vel = (self._vel * math.exp(-dt / tau)).astype(np.float32)
+        if self._last_meas_ts > -1e8:
+            dt = ts - self._last_meas_ts
+            if dt < 0.0:
+                dt = 0.0
+            elif dt > 0.05:
+                dt = 0.05
+        else:
+            dt = 0.0
+        exp_decay = math.exp(-dt * (1.0 / 0.06))
+        lead = np.float32(0.06 * (1.0 - exp_decay))
+        pos = self._pos + self._vel * lead
+        vel = self._vel * np.float32(exp_decay)
         extra_3d, extra_conf = self._compute_extra_feet_and_hands(pos, self._conf)
 
-        j20_2d = np.zeros((NUM_JOINTS, 2), dtype=np.float32)
-        extra_2d = np.zeros((6, 2), dtype=np.float32)
         ref_obs = next(iter(observations.values())) if observations else None
         if ref_obs is not None:
-            uv, _ = ref_obs.extrinsics.project_world(pos, ref_obs.intrinsics)
-            j20_2d = uv.astype(np.float32)
-            uv_e, _ = ref_obs.extrinsics.project_world(extra_3d, ref_obs.intrinsics)
-            extra_2d = uv_e.astype(np.float32)
+            p26 = self._proj_26_buf
+            p26[:NUM_JOINTS] = pos
+            p26[NUM_JOINTS:] = extra_3d
+            uv26, _ = ref_obs.extrinsics.project_world(p26, ref_obs.intrinsics)
+            uv26_f32 = uv26.astype(np.float32)
+            j20_2d = uv26_f32[:NUM_JOINTS]
+            extra_2d = uv26_f32[NUM_JOINTS:]
         elif self.rig.nodes:
             ref_node = next(iter(self.rig.nodes.values()))
-            uv, _ = ref_node.extrinsics.project_world(pos, ref_node.intrinsics)
-            j20_2d = uv.astype(np.float32)
-            uv_e, _ = ref_node.extrinsics.project_world(extra_3d, ref_node.intrinsics)
-            extra_2d = uv_e.astype(np.float32)
+            p26 = self._proj_26_buf
+            p26[:NUM_JOINTS] = pos
+            p26[NUM_JOINTS:] = extra_3d
+            uv26, _ = ref_node.extrinsics.project_world(p26, ref_node.intrinsics)
+            uv26_f32 = uv26.astype(np.float32)
+            j20_2d = uv26_f32[:NUM_JOINTS]
+            extra_2d = uv26_f32[NUM_JOINTS:]
+        else:
+            j20_2d = np.zeros((NUM_JOINTS, 2), dtype=np.float32)
+            extra_2d = np.zeros((6, 2), dtype=np.float32)
 
         occ_time = np.where(self._last_obs_ts > -1e8, np.maximum(0.0, ts - self._last_obs_ts), 9.9).astype(np.float32)
         unc = np.clip(0.015 + 0.08 * (1.0 - self._conf), 0.01, 0.30).astype(np.float32)
-        torso_z = float(pos[18, 2]) if self._active and pos[18, 2] > 0.2 else 1.8
+        torso_z = float(pos[18, 2]) if self._active and float(pos[18, 2]) > 0.2 else 1.8
 
         return Skeleton3DFrame(
             timestamp=ts,
@@ -1140,6 +1392,12 @@ class MultikonnectTracker:
         )
 
     def close(self) -> None:
+        with self._async_seg_cond:
+            self._async_seg_stop = True
+            self._async_seg_cond.notify_all()
+        if self._async_seg_thread is not None:
+            self._async_seg_thread.join(timeout=1.5)
+            self._async_seg_thread = None
         if self.pose_engine is not None:
             self.pose_engine.close()
 

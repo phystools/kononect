@@ -9,6 +9,7 @@ Works seamlessly with:
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -45,18 +46,19 @@ class BodyTracker:
         smart_st_gate: bool = True,
         auto_near_mode: bool = True,
         gpu_sync_mode: str | None = None,
+        async_seg: bool = True,
+        use_ik_fallback: bool = True,
+        st_model_name: str | None = None,
     ) -> None:
-        try:
-            cv2.setNumThreads(1)
-        except Exception:
-            pass
         self.gpu_profile: GpuProfile = detect_gpu_profile(preferred_backend=gpu, device_id=device_id)
         q = self.gpu_profile.recommended_quality if quality == "auto" else quality
         self.quality = q
         bb = backbone if backbone is not None else ("vitpose-plus-base" if q == "mocap" else "vitpose-plus-small")
         sm = seg_model if seg_model is not None else ("s" if q == "mocap" else "n")
         sync = gpu_sync_mode if gpu_sync_mode is not None else self.gpu_profile.recommended_sync_mode
-        use_chrono = gpu in ("auto", "chrono_rocm", "rocm", "hip", "amd")
+        use_chrono = self.gpu_profile.backend in ("chrono_rocm", "chrono_cuda") or gpu in (
+            "chrono_rocm", "rocm", "hip", "amd", "igpu", "amd_igpu", "chrono_cuda",
+        )
         seg_use_gpu = self.gpu_profile.secondary_igpu_id is not None or self.gpu_profile.backend in ("tensorrt", "cuda", "coreml")
 
         self.pose_engine = DirectMLPoseEngine(
@@ -77,6 +79,9 @@ class BodyTracker:
             device_id=self.gpu_profile.device_id,
             use_chrono_gpu=use_chrono,
             smart_st_gate=smart_st_gate,
+            use_ik_fallback=use_ik_fallback,
+            st_model_name=st_model_name,
+            gpu_backend=self.gpu_profile.backend,
         )
         self.multi_tracker = (
             MultiPersonTracker3D(
@@ -84,11 +89,72 @@ class BodyTracker:
                 auto_near_mode=auto_near_mode,
                 device_id=self.gpu_profile.device_id,
                 use_chrono_gpu=use_chrono,
+                gpu_backend=self.gpu_profile.backend,
             )
             if self.multi_person
             else None
         )
         self.last_pose: Pose2DResult | None = None
+        self.async_seg = bool(async_seg) and (self.pose_engine.det_sess is not None) and (not self.multi_person)
+        self._seg_stop = threading.Event()
+        self._seg_cond = threading.Condition(threading.Lock())
+        self._seg_pending: tuple[np.ndarray, np.ndarray | None, int] | None = None
+        self._seg_busy = False
+        self._seg_last_submit_t = 0.0
+        self._seg_frame_ctr = 0
+        self._seg_rgb_buf: np.ndarray | None = None
+        self._seg_dep_buf: np.ndarray | None = None
+        self._seg_thread: threading.Thread | None = None
+        if self.async_seg:
+            self._seg_thread = threading.Thread(target=self._seg_worker, name="BodyTrackerAsyncSeg", daemon=True)
+            self._seg_thread.start()
+
+    def _seg_worker(self) -> None:
+        while not self._seg_stop.is_set():
+            with self._seg_cond:
+                while not self._seg_stop.is_set() and self._seg_pending is None:
+                    self._seg_cond.wait(timeout=0.10)
+                if self._seg_stop.is_set():
+                    break
+                job = self._seg_pending
+                self._seg_pending = None
+                self._seg_busy = True
+            if job is not None:
+                rgb_s, dep_s, dcol_s = job
+                try:
+                    self.pose_engine.update_seg_async(rgb_s, depth_m=dep_s, dcol=dcol_s)
+                except Exception:
+                    pass
+            with self._seg_cond:
+                self._seg_busy = False
+
+    def _maybe_submit_async_seg(self, rgb_in: np.ndarray, dep_in: np.ndarray | None, dcol: int) -> None:
+        if not self.async_seg or self._seg_thread is None:
+            return
+        self._seg_frame_ctr += 1
+        now_s = time.perf_counter()
+        if self._seg_frame_ctr < self.pose_engine.detect_interval and (now_s - self._seg_last_submit_t) < 0.16:
+            return
+        # Fast lock-free skip while background seg worker is still running on iGPU/CPU
+        if self._seg_busy or self._seg_pending is not None:
+            return
+        with self._seg_cond:
+            if self._seg_busy or self._seg_pending is not None:
+                return
+            # Reuse persistent staging buffers (eliminates 2.15 MB OS VirtualAlloc/page-fault churn every 6 frames!)
+            if self._seg_rgb_buf is None or self._seg_rgb_buf.shape != rgb_in.shape or self._seg_rgb_buf.dtype != rgb_in.dtype:
+                self._seg_rgb_buf = np.empty_like(rgb_in)
+            np.copyto(self._seg_rgb_buf, rgb_in)
+            dep_ref: np.ndarray | None = None
+            if dep_in is not None:
+                if self._seg_dep_buf is None or self._seg_dep_buf.shape != dep_in.shape or self._seg_dep_buf.dtype != dep_in.dtype:
+                    self._seg_dep_buf = np.empty_like(dep_in)
+                np.copyto(self._seg_dep_buf, dep_in)
+                dep_ref = self._seg_dep_buf
+            self._seg_pending = (self._seg_rgb_buf, dep_ref, int(dcol))
+            self._seg_frame_ctr = 0
+            self._seg_last_submit_t = now_s
+            self._seg_cond.notify()
 
     def process_rgbd(
         self,
@@ -101,20 +167,30 @@ class BodyTracker:
         ts = time.perf_counter() if timestamp is None else float(timestamp)
         if rgb_bgr.shape[0] != 480 or rgb_bgr.shape[1] != 640:
             rgb_in = cv2.resize(rgb_bgr, (640, 480), interpolation=cv2.INTER_LINEAR)
+        elif not rgb_bgr.flags.c_contiguous:
+            rgb_in = np.ascontiguousarray(rgb_bgr)
         else:
             rgb_in = rgb_bgr
         dep_in = depth_m
-        if dep_in is not None and (dep_in.shape[0] != 480 or dep_in.shape[1] != 640):
-            dep_in = cv2.resize(dep_in, (640, 480), interpolation=cv2.INTER_NEAREST)
+        if dep_in is not None:
+            if dep_in.shape[0] != 480 or dep_in.shape[1] != 640:
+                dep_in = cv2.resize(dep_in, (640, 480), interpolation=cv2.INTER_NEAREST)
+            elif not dep_in.flags.c_contiguous:
+                dep_in = np.ascontiguousarray(dep_in)
 
         pred_2d = self.tracker.get_predicted_coco17_2d()
+        # Synchronous Frame-1 bootstrap guarantees deterministic first-frame detection, then offload YOLO11-Seg
+        # to the idle iGPU background worker so process_rgbd() never stalls 20-40ms on segmentation ticks!
+        use_skip_det = self.async_seg and (self.pose_engine._last_bbox is not None)
+        if use_skip_det:
+            self._maybe_submit_async_seg(rgb_in, dep_in, dcol)
         pose = self.pose_engine.infer(
             rgb_in,
             predicted_kpts_2d=pred_2d,
             depth_m=dep_in,
             dcol=dcol,
             torso_z=self.tracker.torso_z,
-            skip_detect=False,
+            skip_detect=use_skip_det,
         )
         self.last_pose = pose
         self.tracker.ingest_measurement(pose, dep_in, dcol, ts)
@@ -136,6 +212,13 @@ class BodyTracker:
         return self.tracker.predict_at_120hz(time.perf_counter() if timestamp is None else float(timestamp))
 
     def close(self) -> None:
+        self._seg_stop.set()
+        with self._seg_cond:
+            self._seg_pending = None
+            self._seg_cond.notify_all()
+        if self._seg_thread is not None:
+            self._seg_thread.join(timeout=1.5)
+            self._seg_thread = None
         self.pose_engine.close()
 
     def __enter__(self) -> "BodyTracker":

@@ -1,0 +1,38 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="KononectStudioHw.App"
+             RequestedThemeVariant="Dark">
+  <Application.Styles>
+    <FluentTheme>
+      <FluentTheme.Palettes>
+        <ColorPaletteResources x:Key="Dark"
+                               Accent="#FF58D5A8"
+                               AltHigh="#FF181B22"
+                               AltLow="#FF181B22"
+                               AltMedium="#FF20242E"
+                               AltMediumHigh="#FF242936"
+                               AltMediumLow="#FF1E222B"
+                               BaseHigh="#FFF0F6FC"
+                               BaseLow="#FF303746"
+                               BaseMedium="#FF9BA7B4"
+                               BaseMediumHigh="#FFC9D1D9"
+                               BaseMediumLow="#FF6E7785"
+                               ChromeAltLow="#FFC9D1D9"
+                               ChromeBlackHigh="#FF101318"
+                               ChromeBlackLow="#FF2B313F"
+                               ChromeBlackMedium="#FF1B1F27"
+                               ChromeBlackMediumLow="#FF232833"
+                               ChromeDisabledHigh="#FF303746"
+                               ChromeDisabledLow="#FF6E7785"
+                               ChromeHigh="#FF3B4354"
+                               ChromeLow="#FF1D212A"
+                               ChromeMedium="#FF232834"
+                               ChromeMediumLow="#FF282E3C"
+                               ChromeWhite="#FFFFFFFF"
+                               ListLow="#FF222733"
+                               ListMedium="#FF2D3444"
+                               RegionColor="#FF181B22" />
+      </FluentTheme.Palettes>
+    </FluentTheme>
+  </Application.Styles>
+</Application>

@@ -294,7 +294,7 @@ def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
     assert err_mm < 20.0, f"End-to-end MultikonnectTracker error too high: {err_mm:.2f} mm"
     roll = tracker.predict(100.0 + 7 * (1.0 / 60.0) + 0.008)
     assert roll.active and roll.joints_3d.shape == (20, 3)
-    assert kononect.__version__ == "3.4.1"
+    assert kononect.__version__ == "3.5.0"
 
 
 def test_auto_recalibrator_recovers_from_physical_camera_bump(tmp_path: Path) -> None:
@@ -650,8 +650,11 @@ def test_kononect_studio_and_fluent_recorder_core(tmp_path: Path) -> None:
     from kononect.recorder import resolve_recorder_privacy
     from kononect.studio import (
         STUDIO_LAYOUTS,
+        STUDIO_SKELETON_EDGES,
+        StudioSkeletonOverlay,
         bgr_to_tk_ppm,
         compose_studio_canvas,
+        draw_skeleton_2d_overlay,
         export_point_cloud_ply,
         pixel_depth_to_world_xyz,
         render_depth_histogram_overlay,
@@ -698,6 +701,139 @@ def test_kononect_studio_and_fluent_recorder_core(tmp_path: Path) -> None:
 
     ppm = bgr_to_tk_ppm(rgb[:16, :16])
     assert ppm.startswith(b"P6 16 16 255\n") and len(ppm) == len(b"P6 16 16 255\n") + 16 * 16 * 3
+
+    # 5) 2D + 3D Studio skeleton overlay rendering
+    assert len(STUDIO_SKELETON_EDGES) == 17
+    j3_s = np.zeros((20, 3), dtype=np.float32)
+    j3_s[:, 2] = 2.0
+    j3_s[:, 1] = np.linspace(0.6, -0.8, 20, dtype=np.float32)
+    j2_s = np.column_stack([np.full(20, 320.0, dtype=np.float32), np.linspace(80.0, 420.0, 20, dtype=np.float32)])
+    sk = StudioSkeletonOverlay(
+        joints_3d=j3_s,
+        joints_2d=j2_s,
+        states=tuple("VISIBLE" for _ in range(20)),
+        active=True,
+        torso_z=2.0,
+        infer_ms=3.5,
+        backend="test",
+    )
+    ov_im = draw_skeleton_2d_overlay(rgb, sk, mirror=False)
+    assert ov_im.shape == rgb.shape and not np.array_equal(ov_im, rgb)
+    c_sk, _ = compose_studio_canvas(rgb, depth, layout=STUDIO_LAYOUTS[0], skeleton=sk, canvas_w=640, canvas_h=480)
+    assert c_sk.shape[2] == 3
+
+
+def test_vr_headset_rgbd_overlay_all_styles() -> None:
+    """Verify synthetic 3D VR HMD + controller RGB-D training overlay produces valid protrusion & IR absorption holes."""
+    from kononect.vr_augment import HMD_SPECS, overlay_vr_headset_rgbd
+
+    rgb = np.full((480, 640, 3), 140, dtype=np.uint8)
+    depth = np.full((480, 640), 1.85, dtype=np.float32)
+    k2d = np.zeros((17, 2), dtype=np.float32)
+    kcf = np.full(17, 0.90, dtype=np.float32)
+    # Upright front-facing head + shoulders + wrists
+    k2d[0] = (320.0, 120.0)   # nose
+    k2d[1] = (330.0, 112.0)   # l_eye
+    k2d[2] = (310.0, 112.0)   # r_eye
+    k2d[3] = (344.0, 115.0)   # l_ear
+    k2d[4] = (296.0, 115.0)   # r_ear
+    k2d[5] = (365.0, 190.0)   # l_shoulder
+    k2d[6] = (275.0, 190.0)   # r_shoulder
+    k2d[7] = (385.0, 260.0)   # l_elbow
+    k2d[8] = (255.0, 260.0)   # r_elbow
+    k2d[9] = (395.0, 320.0)   # l_wrist
+    k2d[10] = (245.0, 320.0)  # r_wrist
+
+    rng = np.random.default_rng(99)
+    for style_name in HMD_SPECS:
+        aug_rgb, aug_dep, meta = overlay_vr_headset_rgbd(
+            rgb, depth, k2d, kcf, style=style_name, include_controllers=True, rng=rng
+        )
+        assert meta["applied"] is True and meta["visor_pixels"] > 300
+        assert meta["controllers_drawn"] == 2
+        assert aug_rgb.shape == rgb.shape and not np.array_equal(aug_rgb, rgb)
+        assert aug_dep is not None and aug_dep.shape == depth.shape
+        if style_name == "index":
+            # Glossy black Index visor must induce measurable 830nm IR absorption holes (0.0m)
+            assert meta["ir_drop_pixels"] > 200 and int(np.count_nonzero(aug_dep == 0.0)) > 200
+        elif style_name == "quest3":
+            # Matte white Quest 3 visor must protrude closer in front of the 1.85m face
+            assert float(aug_dep[(aug_dep > 0.35) & (aug_dep < 1.82)].size) > 200
+
+
+def test_sota_ik_fallback_solvers() -> None:
+    """Verify Analytical Swivel-Angle 2-Bone IK, Constrained FABRIK, DLS IK, and Bilateral Capsule Anti-Collision."""
+    from kononect.ik_solver import (
+        apply_sota_limb_ik_fallback,
+        resolve_bilateral_capsule_collisions,
+        solve_2bone_swivel_ik,
+        solve_constrained_fabrik,
+        solve_dls_limb_ik,
+    )
+
+    # 1) Analytical 2-bone knee IK: hip at (0, 0, 2.0), ankle lifted forward/up -> knee bends strictly forward (-Z)!
+    hip = np.array([0.0, 0.0, 2.0], dtype=np.float32)
+    ank = np.array([0.0, -0.58, 1.85], dtype=np.float32)
+    l_th, l_sh = 0.42, 0.41
+    pole_fwd = np.array([0.0, 0.0, -1.0], dtype=np.float32)
+    kn, ank_c = solve_2bone_swivel_ik(hip, ank, l_th, l_sh, pole_fwd)
+    assert abs(float(np.linalg.norm(kn - hip)) - l_th) < 1e-3
+    assert abs(float(np.linalg.norm(ank_c - kn)) - l_sh) < 1e-3
+    assert float(kn[2]) < float(hip[2])  # knee bends strictly forward toward camera (-Z), never backward!
+
+    # 2) Constrained FABRIK with floor contact clamping (never penetrates floor_y!)
+    kn_f, ank_f = solve_constrained_fabrik(
+        hip,
+        np.array([0.0, -0.40, 1.95], dtype=np.float32),
+        np.array([0.0, -0.90, 2.00], dtype=np.float32),
+        np.array([0.0, -0.95, 1.95], dtype=np.float32),
+        l_th, l_sh,
+        pole_dir=pole_fwd,
+        floor_y=-0.75,
+        iters=5,
+    )
+    assert float(ank_f[1]) >= -0.751
+    assert abs(float(np.linalg.norm(kn_f - hip)) - l_th) < 2e-3
+
+    # 3) DLS Null-Space Elbow IK (singularity-free near full reach!)
+    sh = np.array([0.19, 0.45, 2.0], dtype=np.float32)
+    wr = np.array([0.22, 0.02, 1.80], dtype=np.float32)
+    el, wr_c = solve_dls_limb_ik(sh, wr, 0.30, 0.26, pole_dir=np.array([0.5, -0.5, 0.7], dtype=np.float32))
+    assert abs(float(np.linalg.norm(el - sh)) - 0.30) < 1e-3
+    assert abs(float(np.linalg.norm(wr_c - el)) - 0.26) < 1e-3
+
+    # 4) Bilateral leg-capsule anti-interpenetration pushes overlapping soft legs apart
+    j3 = np.zeros((20, 3), dtype=np.float32)
+    j3[11] = [-0.11, 0.0, 2.0]; j3[12] = [0.11, 0.0, 2.0]
+    j3[13] = [0.0, -0.40, 1.95]; j3[14] = [0.0, -0.40, 1.95]  # collapsed knees!
+    j3[15] = [0.0, -0.80, 1.98]; j3[16] = [0.0, -0.80, 1.98]
+    sts = ["VISIBLE"] * 20
+    sts[13] = "OCCLUDED"; sts[15] = "OCCLUDED"
+    n_rep = resolve_bilateral_capsule_collisions(j3, sts, min_leg_clearance_m=0.08)
+    assert n_rep >= 1 and float(np.linalg.norm(j3[13] - j3[14])) > 0.02
+
+    # 5) Full apply_sota_limb_ik_fallback solves hidden knee when ankle is visible
+    j3[5] = [-0.19, 0.48, 2.0]; j3[6] = [0.19, 0.48, 2.0]
+    j3[7] = [-0.22, 0.18, 2.0]; j3[8] = [0.22, 0.18, 2.0]
+    j3[9] = [-0.20, -0.05, 1.9]; j3[10] = [0.20, -0.05, 1.9]
+    sts[13] = "OCCLUDED"; sts[15] = "VISIBLE"
+    j3[15] = [-0.10, -0.60, 1.85]
+    cf = np.full(20, 0.85, dtype=np.float32)
+    cf[13] = 0.15
+    bl = np.array([0.24, 0.25, 0.19, 0.19, 0.19, 0.30, 0.30, 0.26, 0.26, 0.11, 0.11, 0.42, 0.42, 0.41, 0.41, 0.05, 0.05, 0.08, 0.08], dtype=np.float32)
+    rep = apply_sota_limb_ik_fallback(
+        j3, sts, cf, bl,
+        torso_right=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        torso_up=np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        torso_fwd=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        leg_right=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        pelv_up=np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        leg_fwd=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        floor_y=-0.85,
+    )
+    assert rep.knees_solved >= 1
+
+
 
 
 

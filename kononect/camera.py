@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -191,26 +190,27 @@ class KinectCamera:
         self._cap.set_depth_roi_height(dep_h)
 
     def stream(self, wait_for: str = "rgb", poll_s: float = 0.001) -> Iterator[FramePacket]:
-        """Yield fresh `FramePacket`s as they arrive from the USB 2.0 Bulk capture thread."""
+        """Yield fresh `FramePacket`s immediately as they arrive (event-driven, zero 15.6 ms sleep jitter!)."""
         last_rgb = -1
         last_dep = -1
-        while True:
-            pkt = self._cap.get_latest()
-            if wait_for == "rgb" and pkt.rgb_bgr is not None and pkt.rgb_seq != last_rgb:
+        wait_to = max(0.02, float(poll_s) * 20.0)
+        while not self._cap._stop_evt.is_set():
+            pkt = self._cap.wait_latest(
+                wait_for=wait_for,
+                last_rgb_seq=last_rgb,
+                last_depth_seq=last_dep,
+                timeout=wait_to,
+            )
+            if pkt is None:
+                continue
+            if wait_for == "rgb":
                 last_rgb = pkt.rgb_seq
-                yield pkt
-            elif wait_for == "depth" and pkt.depth_m is not None and pkt.depth_seq != last_dep:
+            elif wait_for == "depth":
                 last_dep = pkt.depth_seq
-                yield pkt
-            elif wait_for == "any" and (
-                (pkt.rgb_bgr is not None and pkt.rgb_seq != last_rgb)
-                or (pkt.depth_m is not None and pkt.depth_seq != last_dep)
-            ):
-                last_rgb = pkt.rgb_seq
-                last_dep = pkt.depth_seq
-                yield pkt
             else:
-                time.sleep(poll_s)
+                last_rgb = pkt.rgb_seq
+                last_dep = pkt.depth_seq
+            yield pkt
 
 
 __all__ = [

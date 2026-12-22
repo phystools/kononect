@@ -81,6 +81,7 @@ export default defineConfig({
           items: [
             { label: 'Benchmarks & Silicon Roofline', link: '/benchmarks/' },
             { label: 'Python SDK & CLI Reference', link: '/reference/sdk/' },
+            { label: 'Credits & Research Citations', link: '/credits/' },
             { label: 'License (MITNC-1.0)', link: '/license/' },
           ],
         },

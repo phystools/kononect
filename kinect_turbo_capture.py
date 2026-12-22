@@ -8,6 +8,7 @@ and supports multi-Kinect USB device selection (`device_index`, `bus`, `address`
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 import struct
 import threading
@@ -100,19 +101,113 @@ def build_disparity_to_meters_lut(d_shift: int) -> np.ndarray:
     return lut
 
 
-def unpack_11bit_fast(raw: bytes) -> np.ndarray:
-    """Fast vectorized 11-bit little-endian depth unpacker -> (480, 640) uint16."""
-    b = np.frombuffer(raw[:422400], dtype=np.uint8).reshape(38400, 11).astype(np.uint16)
-    out = np.empty((38400, 8), dtype=np.uint16)
-    out[:, 0] = (b[:, 0] << 3) | (b[:, 1] >> 5)
-    out[:, 1] = ((b[:, 1] & 0x1F) << 6) | (b[:, 2] >> 2)
-    out[:, 2] = ((b[:, 2] & 0x03) << 9) | (b[:, 3] << 1) | (b[:, 4] >> 7)
-    out[:, 3] = ((b[:, 4] & 0x7F) << 4) | (b[:, 5] >> 4)
-    out[:, 4] = ((b[:, 5] & 0x0F) << 7) | (b[:, 6] >> 1)
-    out[:, 5] = ((b[:, 6] & 0x01) << 10) | (b[:, 7] << 2) | (b[:, 8] >> 6)
-    out[:, 6] = ((b[:, 8] & 0x3F) << 5) | (b[:, 9] >> 3)
-    out[:, 7] = ((b[:, 9] & 0x07) << 8) | b[:, 10]
-    return out.reshape(480, 640)
+def unpack_11bit_fast(raw: bytes, out: np.ndarray | None = None) -> np.ndarray:
+    """Fast vectorized 11-bit little-endian depth unpacker -> (480, 640) uint16 (zero slice copy!)."""
+    b = np.frombuffer(raw, dtype=np.uint8, count=422400).reshape(38400, 11).astype(np.uint16)
+    out_2d = np.empty((38400, 8), dtype=np.uint16) if out is None else out.reshape(38400, 8)
+    out_2d[:, 0] = (b[:, 0] << 3) | (b[:, 1] >> 5)
+    out_2d[:, 1] = ((b[:, 1] & 0x1F) << 6) | (b[:, 2] >> 2)
+    out_2d[:, 2] = ((b[:, 2] & 0x03) << 9) | (b[:, 3] << 1) | (b[:, 4] >> 7)
+    out_2d[:, 3] = ((b[:, 4] & 0x7F) << 4) | (b[:, 5] >> 4)
+    out_2d[:, 4] = ((b[:, 5] & 0x0F) << 7) | (b[:, 6] >> 1)
+    out_2d[:, 5] = ((b[:, 6] & 0x01) << 10) | (b[:, 7] << 2) | (b[:, 8] >> 6)
+    out_2d[:, 6] = ((b[:, 8] & 0x3F) << 5) | (b[:, 9] >> 3)
+    out_2d[:, 7] = ((b[:, 9] & 0x07) << 8) | b[:, 10]
+    return out_2d.reshape(480, 640)
+
+
+def _unpack_11bit_lut_impl(
+    buf_u8: np.ndarray, lut: np.ndarray, flip_x: bool, out_raw: np.ndarray, out_m: np.ndarray
+) -> None:
+    """Fused zero-allocation 11-bit depth unpack + optional X-flip + meter LUT (~0.7 ms @njit!)."""
+    raw_f = out_raw.reshape(-1)
+    m_f = out_m.reshape(-1)
+    if not flip_x:
+        bi = 0
+        oi = 0
+        for _ in range(38400):
+            b0 = np.int64(buf_u8[bi])
+            b1 = np.int64(buf_u8[bi + 1])
+            b2 = np.int64(buf_u8[bi + 2])
+            b3 = np.int64(buf_u8[bi + 3])
+            b4 = np.int64(buf_u8[bi + 4])
+            b5 = np.int64(buf_u8[bi + 5])
+            b6 = np.int64(buf_u8[bi + 6])
+            b7 = np.int64(buf_u8[bi + 7])
+            b8 = np.int64(buf_u8[bi + 8])
+            b9 = np.int64(buf_u8[bi + 9])
+            b10 = np.int64(buf_u8[bi + 10])
+            bi += 11
+            v0 = (b0 << 3) | (b1 >> 5)
+            v1 = ((b1 & 0x1F) << 6) | (b2 >> 2)
+            v2 = ((b2 & 0x03) << 9) | (b3 << 1) | (b4 >> 7)
+            v3 = ((b4 & 0x7F) << 4) | (b5 >> 4)
+            v4 = ((b5 & 0x0F) << 7) | (b6 >> 1)
+            v5 = ((b6 & 0x01) << 10) | (b7 << 2) | (b8 >> 6)
+            v6 = ((b8 & 0x3F) << 5) | (b9 >> 3)
+            v7 = ((b9 & 0x07) << 8) | b10
+            raw_f[oi] = v0
+            m_f[oi] = lut[v0]
+            raw_f[oi + 1] = v1
+            m_f[oi + 1] = lut[v1]
+            raw_f[oi + 2] = v2
+            m_f[oi + 2] = lut[v2]
+            raw_f[oi + 3] = v3
+            m_f[oi + 3] = lut[v3]
+            raw_f[oi + 4] = v4
+            m_f[oi + 4] = lut[v4]
+            raw_f[oi + 5] = v5
+            m_f[oi + 5] = lut[v5]
+            raw_f[oi + 6] = v6
+            m_f[oi + 6] = lut[v6]
+            raw_f[oi + 7] = v7
+            m_f[oi + 7] = lut[v7]
+            oi += 8
+    else:
+        bi = 0
+        for r in range(480):
+            base = r * 640 + 639
+            for g in range(80):
+                b0 = np.int64(buf_u8[bi])
+                b1 = np.int64(buf_u8[bi + 1])
+                b2 = np.int64(buf_u8[bi + 2])
+                b3 = np.int64(buf_u8[bi + 3])
+                b4 = np.int64(buf_u8[bi + 4])
+                b5 = np.int64(buf_u8[bi + 5])
+                b6 = np.int64(buf_u8[bi + 6])
+                b7 = np.int64(buf_u8[bi + 7])
+                b8 = np.int64(buf_u8[bi + 8])
+                b9 = np.int64(buf_u8[bi + 9])
+                b10 = np.int64(buf_u8[bi + 10])
+                bi += 11
+                p = base - (g << 3)
+                v0 = (b0 << 3) | (b1 >> 5)
+                v1 = ((b1 & 0x1F) << 6) | (b2 >> 2)
+                v2 = ((b2 & 0x03) << 9) | (b3 << 1) | (b4 >> 7)
+                v3 = ((b4 & 0x7F) << 4) | (b5 >> 4)
+                v4 = ((b5 & 0x0F) << 7) | (b6 >> 1)
+                v5 = ((b6 & 0x01) << 10) | (b7 << 2) | (b8 >> 6)
+                v6 = ((b8 & 0x3F) << 5) | (b9 >> 3)
+                v7 = ((b9 & 0x07) << 8) | b10
+                raw_f[p] = v0
+                m_f[p] = lut[v0]
+                raw_f[p - 1] = v1
+                m_f[p - 1] = lut[v1]
+                raw_f[p - 2] = v2
+                m_f[p - 2] = lut[v2]
+                raw_f[p - 3] = v3
+                m_f[p - 3] = lut[v3]
+                raw_f[p - 4] = v4
+                m_f[p - 4] = lut[v4]
+                raw_f[p - 5] = v5
+                m_f[p - 5] = lut[v5]
+                raw_f[p - 6] = v6
+                m_f[p - 6] = lut[v6]
+                raw_f[p - 7] = v7
+                m_f[p - 7] = lut[v7]
+
+
+_unpack_11bit_lut_njit = njit(nogil=True, cache=True)(_unpack_11bit_lut_impl) if njit is not None else None
 
 
 def _decode_depth16z_impl(
@@ -126,96 +221,186 @@ def _decode_depth16z_impl(
       - 0xE + n  : RLE repeat of last pixel (n + 1 times, 2..16)
       - 0xF + n1 : if n1 < 8 -> 4-nibble raw 11-bit value; else -> 2-nibble big delta ((n1<<4|n2) - 0xC0)
     """
-    n_nibs = np.int32(buf.shape[0] * 2)
-    i = np.int32(0)
-    r = np.int32(0)
-    col = np.int32(639) if flip_x else np.int32(0)
-    oi = np.int32(0)
-    last = np.int32(0)
-    while i < n_nibs and oi < 307200:
-        b = np.int32(buf[i >> 1])
-        c = (b >> 4) if ((i & 1) == 0) else (b & 0x0F)
-        i += 1
-        if c <= 0xC:
-            last = (last + c - np.int32(6)) & np.int32(0x7FF)
-            out_raw[r, col] = last
-            out_m[r, col] = lut[last]
-            oi += 1
-            if flip_x:
-                col -= 1
-                if col < 0:
-                    col = np.int32(639)
-                    r += 1
-            else:
-                col += 1
-                if col == 640:
-                    col = np.int32(0)
-                    r += 1
-        elif c == 0xE:
-            if i >= n_nibs:
-                break
-            b1 = np.int32(buf[i >> 1])
-            cnt = ((b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)) + np.int32(1)
+    raw_f = out_raw.reshape(-1)
+    m_f = out_m.reshape(-1)
+    n_bytes = buf.shape[0]
+    n_nibs = n_bytes * 2
+    i = 0
+    oi = 0
+    last = 0
+    if not flip_x:
+        while i < n_nibs and oi < 307200:
+            if (i & 1) == 0:
+                bi = i >> 1
+                while bi < n_bytes and oi + 2 <= 307200:
+                    b = np.int64(buf[bi])
+                    if b < 0xD0 and (b & 0x0F) <= 0x0C:
+                        last = (last + (b >> 4) - 6) & 0x7FF
+                        raw_f[oi] = last
+                        m_f[oi] = lut[last]
+                        last = (last + (b & 0x0F) - 6) & 0x7FF
+                        raw_f[oi + 1] = last
+                        m_f[oi + 1] = lut[last]
+                        bi += 1
+                        oi += 2
+                    else:
+                        break
+                i = bi << 1
+                if i >= n_nibs or oi >= 307200:
+                    break
+            b = np.int64(buf[i >> 1])
+            c = (b >> 4) if ((i & 1) == 0) else (b & 0x0F)
             i += 1
-            z_val = lut[last]
-            rem = np.int32(307200) - oi
-            if cnt > rem:
-                cnt = rem
-            oi += cnt
-            if flip_x:
-                while cnt > 0:
-                    out_raw[r, col] = last
-                    out_m[r, col] = z_val
-                    col -= 1
-                    if col < 0:
-                        col = np.int32(639)
-                        r += 1
-                    cnt -= 1
-            else:
-                while cnt > 0:
-                    out_raw[r, col] = last
-                    out_m[r, col] = z_val
-                    col += 1
-                    if col == 640:
-                        col = np.int32(0)
-                        r += 1
-                    cnt -= 1
-        elif c == 0xF:
-            if i >= n_nibs:
-                break
-            b1 = np.int32(buf[i >> 1])
-            n1 = (b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)
-            if n1 < 0x8:
-                if i + 4 > n_nibs:
+            if c <= 0xC:
+                last = (last + c - 6) & 0x7FF
+                raw_f[oi] = last
+                m_f[oi] = lut[last]
+                oi += 1
+            elif c == 0xE:
+                if i >= n_nibs:
                     break
-                b2 = np.int32(buf[(i + 1) >> 1])
-                n2 = (b2 >> 4) if (((i + 1) & 1) == 0) else (b2 & 0x0F)
-                b3 = np.int32(buf[(i + 2) >> 1])
-                n3 = (b3 >> 4) if (((i + 2) & 1) == 0) else (b3 & 0x0F)
-                b4 = np.int32(buf[(i + 3) >> 1])
-                n4 = (b4 >> 4) if (((i + 3) & 1) == 0) else (b4 & 0x0F)
-                last = ((n1 << 12) | (n2 << 8) | (n3 << 4) | n4) & np.int32(0x7FF)
-                i += 4
-            else:
-                if i + 2 > n_nibs:
+                b1 = np.int64(buf[i >> 1])
+                cnt = ((b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)) + 1
+                i += 1
+                z_val = lut[last]
+                rem = 307200 - oi
+                if cnt > rem:
+                    cnt = rem
+                end = oi + cnt
+                while oi < end:
+                    raw_f[oi] = last
+                    m_f[oi] = z_val
+                    oi += 1
+            elif c == 0xF:
+                if i >= n_nibs:
                     break
-                b2 = np.int32(buf[(i + 1) >> 1])
-                n2 = (b2 >> 4) if (((i + 1) & 1) == 0) else (b2 & 0x0F)
-                last = (last + ((n1 << 4) | n2) - np.int32(0xC0)) & np.int32(0x7FF)
-                i += 2
-            out_raw[r, col] = last
-            out_m[r, col] = lut[last]
-            oi += 1
-            if flip_x:
+                b1 = np.int64(buf[i >> 1])
+                n1 = (b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)
+                if n1 < 0x8:
+                    if i + 4 > n_nibs:
+                        break
+                    if (i & 1) == 0:
+                        b2 = np.int64(buf[(i >> 1) + 1])
+                        last = ((b1 << 8) | b2) & 0x7FF
+                    else:
+                        b2 = np.int64(buf[(i + 1) >> 1])
+                        b3 = np.int64(buf[(i + 3) >> 1])
+                        last = ((n1 << 12) | (b2 << 4) | (b3 >> 4)) & 0x7FF
+                    i += 4
+                else:
+                    if i + 2 > n_nibs:
+                        break
+                    if (i & 1) == 0:
+                        bv = b1
+                    else:
+                        b2 = np.int64(buf[(i + 1) >> 1])
+                        bv = (n1 << 4) | (b2 >> 4)
+                    last = (last + bv - 0xC0) & 0x7FF
+                    i += 2
+                raw_f[oi] = last
+                m_f[oi] = lut[last]
+                oi += 1
+    else:
+        col = 639
+        pos = 639
+        while i < n_nibs and oi < 307200:
+            if (i & 1) == 0:
+                bi = i >> 1
+                while bi < n_bytes and col >= 1 and oi + 2 <= 307200:
+                    b = np.int64(buf[bi])
+                    if b < 0xD0 and (b & 0x0F) <= 0x0C:
+                        last = (last + (b >> 4) - 6) & 0x7FF
+                        raw_f[pos] = last
+                        m_f[pos] = lut[last]
+                        last = (last + (b & 0x0F) - 6) & 0x7FF
+                        raw_f[pos - 1] = last
+                        m_f[pos - 1] = lut[last]
+                        bi += 1
+                        oi += 2
+                        col -= 2
+                        pos -= 2
+                        if col < 0:
+                            col = 639
+                            pos += 1280
+                    else:
+                        break
+                i = bi << 1
+                if i >= n_nibs or oi >= 307200:
+                    break
+            b = np.int64(buf[i >> 1])
+            c = (b >> 4) if ((i & 1) == 0) else (b & 0x0F)
+            i += 1
+            if c <= 0xC:
+                last = (last + c - 6) & 0x7FF
+                raw_f[pos] = last
+                m_f[pos] = lut[last]
+                oi += 1
                 col -= 1
+                pos -= 1
                 if col < 0:
-                    col = np.int32(639)
-                    r += 1
-            else:
-                col += 1
-                if col == 640:
-                    col = np.int32(0)
-                    r += 1
+                    col = 639
+                    pos += 1280
+            elif c == 0xE:
+                if i >= n_nibs:
+                    break
+                b1 = np.int64(buf[i >> 1])
+                cnt = ((b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)) + 1
+                i += 1
+                z_val = lut[last]
+                rem = 307200 - oi
+                if cnt > rem:
+                    cnt = rem
+                oi += cnt
+                if cnt <= col:
+                    for _ in range(cnt):
+                        raw_f[pos] = last
+                        m_f[pos] = z_val
+                        pos -= 1
+                    col -= cnt
+                else:
+                    while cnt > 0:
+                        raw_f[pos] = last
+                        m_f[pos] = z_val
+                        col -= 1
+                        pos -= 1
+                        if col < 0:
+                            col = 639
+                            pos += 1280
+                        cnt -= 1
+            elif c == 0xF:
+                if i >= n_nibs:
+                    break
+                b1 = np.int64(buf[i >> 1])
+                n1 = (b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)
+                if n1 < 0x8:
+                    if i + 4 > n_nibs:
+                        break
+                    if (i & 1) == 0:
+                        b2 = np.int64(buf[(i >> 1) + 1])
+                        last = ((b1 << 8) | b2) & 0x7FF
+                    else:
+                        b2 = np.int64(buf[(i + 1) >> 1])
+                        b3 = np.int64(buf[(i + 3) >> 1])
+                        last = ((n1 << 12) | (b2 << 4) | (b3 >> 4)) & 0x7FF
+                    i += 4
+                else:
+                    if i + 2 > n_nibs:
+                        break
+                    if (i & 1) == 0:
+                        bv = b1
+                    else:
+                        b2 = np.int64(buf[(i + 1) >> 1])
+                        bv = (n1 << 4) | (b2 >> 4)
+                    last = (last + bv - 0xC0) & 0x7FF
+                    i += 2
+                raw_f[pos] = last
+                m_f[pos] = lut[last]
+                oi += 1
+                col -= 1
+                pos -= 1
+                if col < 0:
+                    col = 639
+                    pos += 1280
     return int(oi)
 
 
@@ -225,7 +410,7 @@ decode_depth16z_lut = (
 
 
 def _decode_bayer8z_impl(buf: np.ndarray, out_flat: np.ndarray, max_px: int) -> int:
-    """Bit-exact PS1080 Hardware Lossless Image8Z / Bayer8Z (0x000C=1) nibble decoder (~1.2 ms for 640x480!).
+    """Bit-exact PS1080 Hardware Lossless Image8Z / Bayer8Z (0x000C=1) nibble decoder (~0.7–1.3 ms for 640x480!).
 
     PS1080's hardware 8Z compressor uses a 3-channel UYVY-stride predictor (0->ch0, 1->ch1, 2->ch2, 3->ch1):
       - 0x0..0xC      : 4-bit signed delta (c - 6 in [-6..+6], mod 256)
@@ -233,52 +418,156 @@ def _decode_bayer8z_impl(buf: np.ndarray, out_flat: np.ndarray, max_px: int) -> 
       - 0xE + n       : RLE repeat (n + 1 pixels)
       - 0xF + n1 + n2 : raw 8-bit pixel value ((n1 << 4) | n2)
     """
-    n_nibs = np.int32(buf.shape[0] * 2)
-    i = np.int32(0)
-    oi = np.int32(0)
-    last0 = np.int32(0)
-    last1 = np.int32(0)
-    last2 = np.int32(0)
-    lim = np.int32(max_px)
+    n_bytes = buf.shape[0]
+    n_nibs = n_bytes * 2
+    i = 0
+    oi = 0
+    last0 = 0
+    last1 = 0
+    last2 = 0
+    lim = np.int64(max_px)
     while i < n_nibs and oi < lim:
-        b = np.int32(buf[i >> 1])
+        if (i & 1) == 0:
+            bi = i >> 1
+            m4_a = oi & 3
+            if m4_a == 0:
+                while bi + 1 < n_bytes and oi + 4 <= lim:
+                    b0 = np.int64(buf[bi])
+                    b1 = np.int64(buf[bi + 1])
+                    if b0 < 0xD0 and (b0 & 0x0F) <= 0x0C and b1 < 0xD0 and (b1 & 0x0F) <= 0x0C:
+                        last0 = (last0 + (b0 >> 4) - 6) & 0xFF
+                        out_flat[oi] = last0
+                        last1 = (last1 + (b0 & 0x0F) - 6) & 0xFF
+                        out_flat[oi + 1] = last1
+                        last2 = (last2 + (b1 >> 4) - 6) & 0xFF
+                        out_flat[oi + 2] = last2
+                        last1 = (last1 + (b1 & 0x0F) - 6) & 0xFF
+                        out_flat[oi + 3] = last1
+                        bi += 2
+                        oi += 4
+                    else:
+                        break
+            elif m4_a == 2:
+                while bi + 1 < n_bytes and oi + 4 <= lim:
+                    b0 = np.int64(buf[bi])
+                    b1 = np.int64(buf[bi + 1])
+                    if b0 < 0xD0 and (b0 & 0x0F) <= 0x0C and b1 < 0xD0 and (b1 & 0x0F) <= 0x0C:
+                        last2 = (last2 + (b0 >> 4) - 6) & 0xFF
+                        out_flat[oi] = last2
+                        last1 = (last1 + (b0 & 0x0F) - 6) & 0xFF
+                        out_flat[oi + 1] = last1
+                        last0 = (last0 + (b1 >> 4) - 6) & 0xFF
+                        out_flat[oi + 2] = last0
+                        last1 = (last1 + (b1 & 0x0F) - 6) & 0xFF
+                        out_flat[oi + 3] = last1
+                        bi += 2
+                        oi += 4
+                    else:
+                        break
+            elif m4_a == 1:
+                while bi + 1 < n_bytes and oi + 4 <= lim:
+                    b0 = np.int64(buf[bi])
+                    b1 = np.int64(buf[bi + 1])
+                    if b0 < 0xD0 and (b0 & 0x0F) <= 0x0C and b1 < 0xD0 and (b1 & 0x0F) <= 0x0C:
+                        last1 = (last1 + (b0 >> 4) - 6) & 0xFF
+                        out_flat[oi] = last1
+                        last2 = (last2 + (b0 & 0x0F) - 6) & 0xFF
+                        out_flat[oi + 1] = last2
+                        last1 = (last1 + (b1 >> 4) - 6) & 0xFF
+                        out_flat[oi + 2] = last1
+                        last0 = (last0 + (b1 & 0x0F) - 6) & 0xFF
+                        out_flat[oi + 3] = last0
+                        bi += 2
+                        oi += 4
+                    else:
+                        break
+            else:
+                while bi + 1 < n_bytes and oi + 4 <= lim:
+                    b0 = np.int64(buf[bi])
+                    b1 = np.int64(buf[bi + 1])
+                    if b0 < 0xD0 and (b0 & 0x0F) <= 0x0C and b1 < 0xD0 and (b1 & 0x0F) <= 0x0C:
+                        last1 = (last1 + (b0 >> 4) - 6) & 0xFF
+                        out_flat[oi] = last1
+                        last0 = (last0 + (b0 & 0x0F) - 6) & 0xFF
+                        out_flat[oi + 1] = last0
+                        last1 = (last1 + (b1 >> 4) - 6) & 0xFF
+                        out_flat[oi + 2] = last1
+                        last2 = (last2 + (b1 & 0x0F) - 6) & 0xFF
+                        out_flat[oi + 3] = last2
+                        bi += 2
+                        oi += 4
+                    else:
+                        break
+            if bi < n_bytes and oi + 2 <= lim:
+                b0 = np.int64(buf[bi])
+                if b0 < 0xD0 and (b0 & 0x0F) <= 0x0C:
+                    hi = b0 >> 4
+                    lo = b0 & 0x0F
+                    if m4_a == 0:
+                        last0 = (last0 + hi - 6) & 0xFF
+                        out_flat[oi] = last0
+                        last1 = (last1 + lo - 6) & 0xFF
+                        out_flat[oi + 1] = last1
+                    elif m4_a == 2:
+                        last2 = (last2 + hi - 6) & 0xFF
+                        out_flat[oi] = last2
+                        last1 = (last1 + lo - 6) & 0xFF
+                        out_flat[oi + 1] = last1
+                    elif m4_a == 1:
+                        last1 = (last1 + hi - 6) & 0xFF
+                        out_flat[oi] = last1
+                        last2 = (last2 + lo - 6) & 0xFF
+                        out_flat[oi + 1] = last2
+                    else:
+                        last1 = (last1 + hi - 6) & 0xFF
+                        out_flat[oi] = last1
+                        last0 = (last0 + lo - 6) & 0xFF
+                        out_flat[oi + 1] = last0
+                    bi += 1
+                    oi += 2
+            i = bi << 1
+            if i >= n_nibs or oi >= lim:
+                break
+        b = np.int64(buf[i >> 1])
         c = (b >> 4) if ((i & 1) == 0) else (b & 0x0F)
         i += 1
         m4 = oi & 3
         if c <= 0xC:
-            d = c - np.int32(6)
+            d = c - 6
             if m4 == 0:
-                last0 = (last0 + d) & np.int32(0xFF)
+                last0 = (last0 + d) & 0xFF
                 out_flat[oi] = last0
             elif m4 == 2:
-                last2 = (last2 + d) & np.int32(0xFF)
+                last2 = (last2 + d) & 0xFF
                 out_flat[oi] = last2
             else:
-                last1 = (last1 + d) & np.int32(0xFF)
+                last1 = (last1 + d) & 0xFF
                 out_flat[oi] = last1
             oi += 1
         elif c == 0xE:
             if i >= n_nibs:
                 break
-            b1 = np.int32(buf[i >> 1])
-            cnt = ((b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)) + np.int32(1)
+            b1 = np.int64(buf[i >> 1])
+            cnt = ((b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)) + 1
             i += 1
             rem = lim - oi
             if cnt > rem:
                 cnt = rem
-            for _ in range(cnt):
+            end = oi + cnt
+            while oi < end:
                 mm = oi & 3
                 out_flat[oi] = last0 if mm == 0 else (last2 if mm == 2 else last1)
                 oi += 1
         elif c == 0xF:
             if i + 2 > n_nibs:
                 break
-            b1 = np.int32(buf[i >> 1])
-            n1 = (b1 >> 4) if ((i & 1) == 0) else (b1 & 0x0F)
-            b2 = np.int32(buf[(i + 1) >> 1])
-            n2 = (b2 >> 4) if (((i + 1) & 1) == 0) else (b2 & 0x0F)
+            if (i & 1) == 0:
+                v = np.int64(buf[i >> 1])
+            else:
+                b1 = np.int64(buf[i >> 1])
+                b2 = np.int64(buf[(i + 1) >> 1])
+                v = ((b1 & 0x0F) << 4) | (b2 >> 4)
             i += 2
-            v = (n1 << 4) | n2
             if m4 == 0:
                 last0 = v
             elif m4 == 2:
@@ -500,10 +789,14 @@ class KinectTurboCapture:
         self._cur_n = 0x13
 
         self._lock = threading.Lock()
+        self._frame_cond = threading.Condition(self._lock)
         self._cmd_lock = threading.Lock()
         self._decode_cond = threading.Condition()
-        self._pending_rgb: tuple[bytes, float, float, int] | None = None
-        self._pending_depth: tuple[bytes, float, float, int] | None = None
+        self._pending_rgb: tuple[bytearray | bytes, float, float, int] | None = None
+        self._pending_depth: tuple[bytearray | bytes, float, float, int] | None = None
+        # Zero-copy 3-buffer bytearray recycle pools (eliminates ~35-40 MB/s per-frame bytes() copies!)
+        self._free_rgb_bufs: list[bytearray] = [bytearray(), bytearray()]
+        self._free_dep_bufs: list[bytearray] = [bytearray(), bytearray()]
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
         self._decode_thread: threading.Thread | None = None
@@ -525,13 +818,23 @@ class KinectTurboCapture:
         self._laser_enabled: bool = True
         self._orig_vblank_hw: int | None = None
 
-        # Pre-allocated 4-slot ping-pong rings -> eliminates ~130 MB/s per-frame NumPy heap allocation & GC churn!
-        self._ring_n = 4
+        # Pre-allocated 6-slot ping-pong rings -> eliminates ~130 MB/s per-frame NumPy heap allocation & GC churn
+        # while giving consumers (Studio, Recorder, Tracker) ~83 ms tear-free read window without needing .copy()!
+        self._ring_n = 6
         self._rgb_ring = [np.zeros((480, 640, 3), dtype=np.uint8) for _ in range(self._ring_n)]
         self._rgb_ring_idx = 0
         self._dep_raw_ring = [np.zeros((480, 640), dtype=np.uint16) for _ in range(self._ring_n)]
         self._dep_m_ring = [np.zeros((480, 640), dtype=np.float32) for _ in range(self._ring_n)]
         self._dep_ring_idx = 0
+        self._unpack_scratch = np.empty((480, 640), dtype=np.uint16)
+        if (not self.depth_compressed) and self.stream_depth and _unpack_11bit_lut_njit is not None:
+            _unpack_11bit_lut_njit(
+                np.zeros(422400, dtype=np.uint8),
+                self._luts[range_mode],
+                flip_depth_x,
+                self._dep_raw_ring[0],
+                self._dep_m_ring[0],
+            )
 
     def _set_pll(self, n: int) -> None:
         assert self._b is not None
@@ -927,112 +1230,140 @@ class KinectTurboCapture:
         self._thread = threading.Thread(target=cap_target, name=cap_name, daemon=True)
         self._thread.start()
 
-    def _feed_rb_bytes(self, ep: int, st: dict, raw: bytes, now: float, is_iso_packet: bool = False) -> None:
+    def _submit_frame_buf(self, ep: int, st: dict, now: float) -> None:
+        """Zero-copy handoff of assembled bytearray from USB thread to `_decode_loop` + rolling 30-frame FPS."""
+        win = st["ts_win"]
+        win.append(now)
+        if not isinstance(win, deque) and len(win) > 30:
+            del win[:-30]
+        fps = (len(win) - 1) / (win[-1] - win[0]) if len(win) >= 2 and win[-1] > win[0] else 0.0
+        ready_buf = st["cur"]
+        with self._decode_cond:
+            if ep == 0x81:
+                prev = self._pending_rgb
+                self._pending_rgb = (ready_buf, now, fps, st["lost"])
+                if prev is not None and isinstance(prev[0], bytearray) and len(self._free_rgb_bufs) < 3:
+                    self._free_rgb_bufs.append(prev[0])
+                nxt = self._free_rgb_bufs.pop() if self._free_rgb_bufs else bytearray()
+            else:
+                prev = self._pending_depth
+                self._pending_depth = (ready_buf, now, fps, st["lost"])
+                if prev is not None and isinstance(prev[0], bytearray) and len(self._free_dep_bufs) < 3:
+                    self._free_dep_bufs.append(prev[0])
+                nxt = self._free_dep_bufs.pop() if self._free_dep_bufs else bytearray()
+            self._decode_cond.notify()
+        nxt.clear()
+        st["cur"] = nxt
+
+    def _feed_rb_bytes(
+        self,
+        ep: int,
+        st: dict,
+        raw: bytes | bytearray,
+        now: float,
+        is_iso_packet: bool = False,
+        raw_start: int = 0,
+        raw_len: int | None = None,
+    ) -> None:
         """Assemble PS1080 `RB` framing (`0x81/0x82/0x85` RGB, `0x71/0x72/0x75` Depth) from BULK or ISO transfers."""
         st["xfers"] += 1
+        end_in = len(raw) if raw_len is None else (raw_start + raw_len)
+        carry: bytearray = st["carry"]
+        using_carry = False
         if is_iso_packet:
-            st["carry"].clear()
-            buf_in = raw
-        elif st["carry"]:
-            buf_in = bytes(st["carry"]) + raw
-            st["carry"].clear()
+            if carry:
+                carry.clear()
+            buf_in: bytes | bytearray = raw
+            off = raw_start
+            al = end_in
+        elif carry:
+            if raw_start == 0 and end_in == len(raw):
+                carry.extend(raw)
+            else:
+                with memoryview(raw) as mv_r:
+                    with mv_r[raw_start:end_in] as sl_r:
+                        carry.extend(sl_r)
+            buf_in = carry
+            off = 0
+            al = len(carry)
+            using_carry = True
         else:
             buf_in = raw
-        al = len(buf_in)
-        mv_in = memoryview(buf_in)
-        off = 0
+            off = raw_start
+            al = end_in
         mhi = st["magic_hi"]
-        while off + 12 <= al:
-            if (
-                buf_in[off] == 0x52
-                and buf_in[off + 1] == 0x42
-                and (buf_in[off + 3] & 0xF0) == mhi
-                and (buf_in[off + 3] & 0x0F) in (1, 2, 5)
-            ):
-                plen = (buf_in[off + 6] << 8) | buf_in[off + 7]
-                if plen < 12 or plen > 3072:
-                    off += 2
-                    continue
-                if off + plen > al:
-                    if not is_iso_packet:
-                        st["carry"].extend(mv_in[off:])
-                    break
-                seq = buf_in[off + 5]
-                fl = buf_in[off + 3]
-                sub = fl & 0x0F
-                if st["last_seq"] >= 0 and st["xfers"] > 4 and ((st["last_seq"] + 1) & 0xFF) != seq:
-                    st["lost"] += (seq - st["last_seq"] - 1) & 0xFF
-                    # On cropped ROI (<480 rows), PS1080 omits the EOF packet slot so seq jumps at the NEXT sub==1;
-                    # only mid-frame (sub != 1) sequence gaps indicate actual missing payload inside the current frame!
-                    if sub != 1 or self.depth_height >= 480 or ep != 0x82:
-                        st["corrupt"] = True
-                st["last_seq"] = seq
-                payload = mv_in[off + 12 : off + plen]
-                if sub == 1:
-                    if (
-                        ep == 0x82
-                        and self.depth_height < 480
-                        and st["in_f"]
-                        and not st.get("corrupt", False)
-                        and len(st["cur"]) >= 1000
-                    ):
-                        buf = bytes(st["cur"])
-                        win: list[float] = st["ts_win"]
-                        win.append(now)
-                        if len(win) > 30:
-                            del win[:-30]
-                        fps = (len(win) - 1) / (win[-1] - win[0]) if len(win) >= 2 and win[-1] > win[0] else 0.0
-                        with self._decode_cond:
-                            self._pending_depth = (buf, now, fps, st["lost"])
-                            self._decode_cond.notify()
-                    elif (
-                        ep == 0x81
-                        and (self.rgb_height < 480 or self.rgb_width < 640)
-                        and st["in_f"]
-                        and not st.get("corrupt", False)
-                        and len(st["cur"]) >= (self.rgb_width * self.rgb_height // 2)
-                    ):
-                        buf = bytes(st["cur"])
-                        win_r: list[float] = st["ts_win"]
-                        win_r.append(now)
-                        if len(win_r) > 30:
-                            del win_r[:-30]
-                        fps_r = (len(win_r) - 1) / (win_r[-1] - win_r[0]) if len(win_r) >= 2 and win_r[-1] > win_r[0] else 0.0
-                        with self._decode_cond:
-                            self._pending_rgb = (buf, now, fps_r, st["lost"])
-                            self._decode_cond.notify()
-                    cur_b = st["cur"]
-                    cur_b.clear()
-                    cur_b.extend(payload)
-                    st["in_f"] = True
-                    st["corrupt"] = False
-                elif sub == 2 and st["in_f"]:
-                    st["cur"].extend(payload)
-                elif sub == 5 and st["in_f"]:
-                    st["cur"].extend(payload)
-                    st["in_f"] = False
-                    if not st.get("corrupt", False):
-                        buf = bytes(st["cur"])
-                        win_e: list[float] = st["ts_win"]
-                        win_e.append(now)
-                        if len(win_e) > 30:
-                            del win_e[:-30]
-                        fps_e = (len(win_e) - 1) / (win_e[-1] - win_e[0]) if len(win_e) >= 2 and win_e[-1] > win_e[0] else 0.0
-                        with self._decode_cond:
-                            if ep == 0x81:
-                                self._pending_rgb = (buf, now, fps_e, st["lost"])
-                            else:
-                                self._pending_depth = (buf, now, fps_e, st["lost"])
-                            self._decode_cond.notify()
-                off += plen
-            else:
-                nxt = buf_in.find(b"RB", off + 1)
+        rem_start = al
+        with memoryview(buf_in) as mv_in:
+            while off + 12 <= al:
+                if buf_in[off] == 0x52 and buf_in[off + 1] == 0x42:
+                    fl = buf_in[off + 3]
+                    sub = fl & 0x0F
+                    if (fl & 0xF0) == mhi and (sub == 2 or sub == 1 or sub == 5):
+                        plen = (buf_in[off + 6] << 8) | buf_in[off + 7]
+                        if plen < 12 or plen > 3072:
+                            off += 2
+                            continue
+                        if off + plen > al:
+                            rem_start = off
+                            break
+                        seq = buf_in[off + 5]
+                        if st["last_seq"] >= 0 and st["xfers"] > 4 and ((st["last_seq"] + 1) & 0xFF) != seq:
+                            st["lost"] += (seq - st["last_seq"] - 1) & 0xFF
+                            # On cropped ROI (<480 rows), PS1080 omits the EOF packet slot so seq jumps at the NEXT sub==1;
+                            # only mid-frame (sub != 1) sequence gaps indicate actual missing payload inside the current frame!
+                            if sub != 1 or self.depth_height >= 480 or ep != 0x82:
+                                st["corrupt"] = True
+                        st["last_seq"] = seq
+                        with mv_in[off + 12 : off + plen] as payload:
+                            if sub == 2:
+                                if st["in_f"]:
+                                    st["cur"].extend(payload)
+                            elif sub == 1:
+                                if (
+                                    ep == 0x82
+                                    and self.depth_height < 480
+                                    and st["in_f"]
+                                    and not st.get("corrupt", False)
+                                    and len(st["cur"]) >= 1000
+                                ):
+                                    self._submit_frame_buf(0x82, st, now)
+                                elif (
+                                    ep == 0x81
+                                    and (self.rgb_height < 480 or self.rgb_width < 640)
+                                    and st["in_f"]
+                                    and not st.get("corrupt", False)
+                                    and len(st["cur"]) >= (self.rgb_width * self.rgb_height // 2)
+                                ):
+                                    self._submit_frame_buf(0x81, st, now)
+                                cur_b = st["cur"]
+                                cur_b.clear()
+                                cur_b.extend(payload)
+                                st["in_f"] = True
+                                st["corrupt"] = False
+                            elif st["in_f"]:  # sub == 5
+                                st["cur"].extend(payload)
+                                st["in_f"] = False
+                                if not st.get("corrupt", False):
+                                    self._submit_frame_buf(ep, st, now)
+                        off += plen
+                        continue
+                nxt = buf_in.find(b"RB", off + 1, al)
                 if nxt < 0:
                     off = al
                     break
                 off = nxt
-        if not is_iso_packet and off < al and not st["carry"]:
-            st["carry"].extend(mv_in[off:])
+            if rem_start == al and off < al:
+                rem_start = off
+        if not is_iso_packet:
+            if using_carry:
+                if rem_start >= al:
+                    carry.clear()
+                elif rem_start > 0:
+                    del carry[:rem_start]
+            elif rem_start < al:
+                with memoryview(raw) as mv_rem:
+                    with mv_rem[rem_start:al] as sl_rem:
+                        carry.extend(sl_rem)
 
     def _capture_loop_iso(self) -> None:
         """Async USB 2.0 Isochronous capture loop for 100% untouched stock Microsoft Kinect 1414 & 1473 firmware!"""
@@ -1042,13 +1373,15 @@ class KinectTurboCapture:
         num_xfers_per_ep = 16
 
         ep_state = {
-            0x81: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": [], "magic_hi": 0x80},
-            0x82: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": [], "magic_hi": 0x70},
+            0x81: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": deque(maxlen=30), "magic_hi": 0x80},
+            0x82: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": deque(maxlen=30), "magic_hi": 0x70},
         }
         active = [0]
         stopping = [False]
         consec_err = [0]
         last_bad_status: list[int | None] = [None]
+        buf_map: dict[int, tuple[bytearray, ctypes.Array, ctypes.POINTER(ctypes.c_ubyte)]] = {}
+        ep_spare: dict[int, tuple[bytearray, ctypes.Array, ctypes.POINTER(ctypes.c_ubyte)]] = {}
 
         def on_transfer(xp) -> None:
             x = xp.contents
@@ -1056,18 +1389,21 @@ class KinectTurboCapture:
             ep = x.endpoint
             st = ep_state[ep]
             pkt_sz = self.ep_max_pkt.get(ep, 1920)
-            pkts_out: list[bytes] = []
+            pkt_spans: list[tuple[int, int]] = []
+            done_entry = None
             if x.status == LIBUSB_TRANSFER_COMPLETED:
                 consec_err[0] = 0
                 descs = ctypes.cast(
                     ctypes.addressof(x.iso_packet_desc),
                     ctypes.POINTER(LibusbIsoPacketDesc * x.num_iso_packets),
                 ).contents
-                buf_addr = ctypes.addressof(x.buffer.contents)
                 for i in range(x.num_iso_packets):
                     alen = descs[i].actual_length
                     if descs[i].status == 0 and alen >= 12:
-                        pkts_out.append(ctypes.string_at(buf_addr + i * pkt_sz, alen))
+                        pkt_spans.append((i * pkt_sz, alen))
+                if pkt_spans:
+                    ptr_val = ctypes.cast(x.buffer, ctypes.c_void_p).value
+                    done_entry = buf_map.get(int(ptr_val or 0))
             elif not stopping[0] and x.status != 3:  # Ignore CANCELLED during shutdown
                 consec_err[0] += 1
                 last_bad_status[0] = int(x.status)
@@ -1085,7 +1421,12 @@ class KinectTurboCapture:
                         )
                     )
 
+            # Swap x.buffer to spare bytearray & re-submit URB immediately -> ZERO ctypes.string_at copies!
             if not stopping[0]:
+                if done_entry is not None:
+                    spare = ep_spare[ep]
+                    x.buffer = spare[2]
+                    ep_spare[ep] = done_entry
                 rc_re = int(b.lib.libusb_submit_transfer(xp))
                 if rc_re != 0:
                     active[0] -= 1
@@ -1096,8 +1437,10 @@ class KinectTurboCapture:
             else:
                 active[0] -= 1
 
-            for pbytes in pkts_out:
-                self._feed_rb_bytes(ep, st, pbytes, now, is_iso_packet=True)
+            if done_entry is not None:
+                done_ba = done_entry[0]
+                for p_off, p_len in pkt_spans:
+                    self._feed_rb_bytes(ep, st, done_ba, now, is_iso_packet=True, raw_start=p_off, raw_len=p_len)
 
         cb_ref = TRANSFER_CB(on_transfer)
         xfers, bufs = [], []
@@ -1109,17 +1452,30 @@ class KinectTurboCapture:
         first_submit_err: tuple[int, int] | None = None
         for ep in active_eps:
             pkt_sz = max(512, int(self.ep_max_pkt.get(ep, 1920)))
+            tot_sz = pkt_sz * pkts_per_xfer
+            # Allocate 1 extra zero-copy spare buffer per EP for lock-free buffer swap on URB completion
+            s_ba = bytearray(tot_sz)
+            s_arr = (ctypes.c_ubyte * tot_sz).from_buffer(s_ba)
+            s_ptr = ctypes.cast(s_arr, ctypes.POINTER(ctypes.c_ubyte))
+            s_entry = (s_ba, s_arr, s_ptr)
+            bufs.append(s_entry)
+            buf_map[ctypes.addressof(s_arr)] = s_entry
+            ep_spare[ep] = s_entry
             for _ in range(num_xfers_per_ep):
-                buf = (ctypes.c_ubyte * (pkt_sz * pkts_per_xfer))()
-                bufs.append(buf)
+                ba = bytearray(tot_sz)
+                c_arr = (ctypes.c_ubyte * tot_sz).from_buffer(ba)
+                c_ptr = ctypes.cast(c_arr, ctypes.POINTER(ctypes.c_ubyte))
+                entry = (ba, c_arr, c_ptr)
+                bufs.append(entry)
+                buf_map[ctypes.addressof(c_arr)] = entry
                 xp = b.lib.libusb_alloc_transfer(pkts_per_xfer)
                 x = xp.contents
                 x.dev_handle = b.handle
                 x.endpoint = ep
                 x.type = LIBUSB_TRANSFER_TYPE_ISOCHRONOUS
                 x.timeout = 1000
-                x.buffer = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
-                x.length = pkt_sz * pkts_per_xfer
+                x.buffer = c_ptr
+                x.length = tot_sz
                 x.num_iso_packets = pkts_per_xfer
                 x.callback = cb_ref
                 descs = ctypes.cast(
@@ -1182,23 +1538,28 @@ class KinectTurboCapture:
         num_xfers_per_ep = 16
 
         ep_state = {
-            0x81: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": [], "magic_hi": 0x80},
-            0x82: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": [], "magic_hi": 0x70},
+            0x81: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": deque(maxlen=30), "magic_hi": 0x80},
+            0x82: {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": deque(maxlen=30), "magic_hi": 0x70},
         }
         active = [0]
         stopping = [False]
         consec_err = [0]
         last_bad_status: list[int | None] = [None]
+        buf_map: dict[int, tuple[bytearray, ctypes.Array, ctypes.POINTER(ctypes.c_ubyte)]] = {}
+        ep_spare: dict[int, tuple[bytearray, ctypes.Array, ctypes.POINTER(ctypes.c_ubyte)]] = {}
 
         def on_transfer(xp) -> None:
             x = xp.contents
             now = time.perf_counter()
             ep = x.endpoint
             st = ep_state[ep]
-            raw = None
+            done_entry = None
+            alen = 0
             if x.status == LIBUSB_TRANSFER_COMPLETED and x.actual_length > 0:
                 consec_err[0] = 0
-                raw = ctypes.string_at(ctypes.addressof(x.buffer.contents), x.actual_length)
+                alen = int(x.actual_length)
+                ptr_val = ctypes.cast(x.buffer, ctypes.c_void_p).value
+                done_entry = buf_map.get(int(ptr_val or 0))
             elif not stopping[0] and x.status not in (LIBUSB_TRANSFER_COMPLETED, 3):
                 consec_err[0] += 1
                 last_bad_status[0] = int(x.status)
@@ -1216,8 +1577,12 @@ class KinectTurboCapture:
                         )
                     )
 
-            # Re-submit URB to xHCI immediately before packet parsing so the host queue never starves!
+            # Swap x.buffer with spare bytearray & re-submit URB immediately -> ZERO ~38 MB/s ctypes.string_at memcpy!
             if not stopping[0]:
+                if done_entry is not None:
+                    spare = ep_spare[ep]
+                    x.buffer = spare[2]
+                    ep_spare[ep] = done_entry
                 rc_re = int(b.lib.libusb_submit_transfer(xp))
                 if rc_re != 0:
                     active[0] -= 1
@@ -1228,8 +1593,8 @@ class KinectTurboCapture:
             else:
                 active[0] -= 1
 
-            if raw is not None:
-                self._feed_rb_bytes(ep, st, raw, now, is_iso_packet=False)
+            if done_entry is not None and alen > 0:
+                self._feed_rb_bytes(ep, st, done_entry[0], now, is_iso_packet=False, raw_start=0, raw_len=alen)
 
         cb_ref = TRANSFER_CB(on_transfer)
         xfers, bufs = [], []
@@ -1240,16 +1605,27 @@ class KinectTurboCapture:
             active_eps.append(0x82)
         first_submit_err: tuple[int, int] | None = None
         for ep in active_eps:
+            s_ba = bytearray(xfer_size)
+            s_arr = (ctypes.c_ubyte * xfer_size).from_buffer(s_ba)
+            s_ptr = ctypes.cast(s_arr, ctypes.POINTER(ctypes.c_ubyte))
+            s_entry = (s_ba, s_arr, s_ptr)
+            bufs.append(s_entry)
+            buf_map[ctypes.addressof(s_arr)] = s_entry
+            ep_spare[ep] = s_entry
             for _ in range(num_xfers_per_ep):
-                buf = (ctypes.c_ubyte * xfer_size)()
-                bufs.append(buf)
+                ba = bytearray(xfer_size)
+                c_arr = (ctypes.c_ubyte * xfer_size).from_buffer(ba)
+                c_ptr = ctypes.cast(c_arr, ctypes.POINTER(ctypes.c_ubyte))
+                entry = (ba, c_arr, c_ptr)
+                bufs.append(entry)
+                buf_map[ctypes.addressof(c_arr)] = entry
                 xp = b.lib.libusb_alloc_transfer(0)
                 x = xp.contents
                 x.dev_handle = b.handle
                 x.endpoint = ep
                 x.type = LIBUSB_TRANSFER_TYPE_BULK
                 x.timeout = 1000
-                x.buffer = buf
+                x.buffer = c_ptr
                 x.length = xfer_size
                 x.num_iso_packets = 0
                 x.callback = cb_ref
@@ -1326,106 +1702,170 @@ class KinectTurboCapture:
 
             if rgb_job is not None:
                 buf, ts, fps, lost = rgb_job
-                rw, rh = self.rgb_width, self.rgb_height
-                if rw == 640 and rh == 480:
-                    bayer = None
-                    if self.rgb_compressed:
-                        if len(buf) >= 60000:
-                            npx_r = decode_bayer8z(np.frombuffer(buf, dtype=np.uint8), self._bayer8z_scratch, 307200)
-                            if npx_r == 307200:
-                                bayer = self._bayer8z_scratch.reshape(480, 640)
-                    elif len(buf) >= 307200:
-                        bayer = np.frombuffer(buf, dtype=np.uint8, count=307200).reshape(480, 640)
-                    if bayer is not None:
-                        ri = self._rgb_ring_idx
-                        self._rgb_ring_idx = (ri + 1) % self._ring_n
-                        bgr = self._rgb_ring[ri]
-                        cv2.cvtColor(bayer, self.bayer_code, dst=bgr)
-                        with self._lock:
-                            self._rgb_bgr = bgr
-                            self._rgb_ts = ts
-                            self._rgb_seq += 1
-                            self._rgb_fps = fps
-                            self._rgb_lost = lost
-                else:
-                    got_h = min(rh, len(buf) // rw)
-                    if got_h >= rh // 2:
-                        bayer = np.frombuffer(buf, dtype=np.uint8, count=got_h * rw).reshape(got_h, rw)
-                        ri = self._rgb_ring_idx
-                        self._rgb_ring_idx = (ri + 1) % self._ring_n
-                        canvas = self._rgb_ring[ri]
-                        x0 = (640 - rw) // 2
-                        cv2.cvtColor(bayer, self.bayer_code, dst=canvas[:got_h, x0 : x0 + rw])
-                        with self._lock:
-                            self._rgb_bgr = canvas
-                            self._rgb_ts = ts
-                            self._rgb_seq += 1
-                            self._rgb_fps = fps
-                            self._rgb_lost = lost
+                try:
+                    rw, rh = self.rgb_width, self.rgb_height
+                    if rw == 640 and rh == 480:
+                        bayer = None
+                        if self.rgb_compressed:
+                            if len(buf) >= 60000:
+                                npx_r = decode_bayer8z(np.frombuffer(buf, dtype=np.uint8), self._bayer8z_scratch, 307200)
+                                if npx_r == 307200:
+                                    bayer = self._bayer8z_scratch.reshape(480, 640)
+                        elif len(buf) >= 307200:
+                            bayer = np.frombuffer(buf, dtype=np.uint8, count=307200).reshape(480, 640)
+                        if bayer is not None:
+                            ri = self._rgb_ring_idx
+                            self._rgb_ring_idx = (ri + 1) % self._ring_n
+                            bgr = self._rgb_ring[ri]
+                            cv2.cvtColor(bayer, self.bayer_code, dst=bgr)
+                            with self._lock:
+                                self._rgb_bgr = bgr
+                                self._rgb_ts = ts
+                                self._rgb_seq += 1
+                                self._rgb_fps = fps
+                                self._rgb_lost = lost
+                                self._frame_cond.notify_all()
+                    else:
+                        got_h = min(rh, len(buf) // rw)
+                        if got_h >= rh // 2:
+                            bayer = np.frombuffer(buf, dtype=np.uint8, count=got_h * rw).reshape(got_h, rw)
+                            ri = self._rgb_ring_idx
+                            self._rgb_ring_idx = (ri + 1) % self._ring_n
+                            canvas = self._rgb_ring[ri]
+                            x0 = (640 - rw) // 2
+                            cv2.cvtColor(bayer, self.bayer_code, dst=canvas[:got_h, x0 : x0 + rw])
+                            with self._lock:
+                                self._rgb_bgr = canvas
+                                self._rgb_ts = ts
+                                self._rgb_seq += 1
+                                self._rgb_fps = fps
+                                self._rgb_lost = lost
+                                self._frame_cond.notify_all()
+                finally:
+                    if isinstance(buf, bytearray):
+                        with self._decode_cond:
+                            if len(self._free_rgb_bufs) < 3:
+                                self._free_rgb_bufs.append(buf)
 
             if dep_job is not None:
                 buf, ts, fps, lost = dep_job
-                lut = self._luts[self.range_mode]
-                raw11 = None
-                z_m = None
-                if self.depth_compressed:
-                    dh_now = self.depth_height
-                    min_b = 16000 if dh_now >= 480 else 1000
-                    if len(buf) >= min_b:
-                        di = self._dep_ring_idx
-                        raw11 = self._dep_raw_ring[di]
-                        z_m = self._dep_m_ring[di]
-                        n_px = decode_depth16z_lut(np.frombuffer(buf, dtype=np.uint8), lut, self.flip_depth_x, raw11, z_m)
-                        min_px = 307200 if dh_now >= 480 else int(dh_now * 640 * 0.80)
-                        if n_px < min_px:
-                            raw11 = None
-                            z_m = None
-                        else:
-                            if dh_now < 480:
-                                raw11[dh_now:, :] = 0
-                                z_m[dh_now:, :] = 0.0
+                try:
+                    lut = self._luts[self.range_mode]
+                    raw11 = None
+                    z_m = None
+                    if self.depth_compressed:
+                        dh_now = self.depth_height
+                        min_b = 16000 if dh_now >= 480 else 1000
+                        if len(buf) >= min_b:
+                            di = self._dep_ring_idx
+                            raw11 = self._dep_raw_ring[di]
+                            z_m = self._dep_m_ring[di]
+                            n_px = decode_depth16z_lut(np.frombuffer(buf, dtype=np.uint8), lut, self.flip_depth_x, raw11, z_m)
+                            min_px = 307200 if dh_now >= 480 else int(dh_now * 640 * 0.80)
+                            if n_px < min_px:
+                                raw11 = None
+                                z_m = None
+                            else:
+                                if dh_now < 480:
+                                    raw11[dh_now:, :] = 0
+                                    z_m[dh_now:, :] = 0.0
+                                self._dep_ring_idx = (di + 1) % self._ring_n
+                    else:
+                        if len(buf) >= 422400:
+                            di = self._dep_ring_idx
+                            raw11 = self._dep_raw_ring[di]
+                            z_m = self._dep_m_ring[di]
+                            if _unpack_11bit_lut_njit is not None:
+                                _unpack_11bit_lut_njit(
+                                    np.frombuffer(buf, dtype=np.uint8, count=422400),
+                                    lut,
+                                    self.flip_depth_x,
+                                    raw11,
+                                    z_m,
+                                )
+                            else:
+                                if self.flip_depth_x:
+                                    unpack_11bit_fast(buf, out=self._unpack_scratch)
+                                    cv2.flip(self._unpack_scratch, 1, dst=raw11)
+                                else:
+                                    unpack_11bit_fast(buf, out=raw11)
+                                z_m[:] = lut[raw11]
                             self._dep_ring_idx = (di + 1) % self._ring_n
-                else:
-                    if len(buf) >= 422400:
-                        raw11 = unpack_11bit_fast(buf)
-                        if self.flip_depth_x:
-                            raw11 = raw11[:, ::-1]
-                        z_m = lut[raw11]
-                if raw11 is not None and z_m is not None:
-                    with self._lock:
-                        self._depth_raw = raw11
-                        self._depth_m = z_m
-                        self._depth_ts = ts
-                        self._depth_seq += 1
-                        self._depth_fps = fps
-                        self._depth_lost = lost
+                    if raw11 is not None and z_m is not None:
+                        with self._lock:
+                            self._depth_raw = raw11
+                            self._depth_m = z_m
+                            self._depth_ts = ts
+                            self._depth_seq += 1
+                            self._depth_fps = fps
+                            self._depth_lost = lost
+                            self._frame_cond.notify_all()
+                finally:
+                    if isinstance(buf, bytearray):
+                        with self._decode_cond:
+                            if len(self._free_dep_bufs) < 3:
+                                self._free_dep_bufs.append(buf)
+
+    def _snapshot_locked(self) -> FramePacket:
+        mode = self.range_mode
+        return FramePacket(
+            rgb_bgr=self._rgb_bgr,
+            rgb_ts=self._rgb_ts,
+            rgb_seq=self._rgb_seq,
+            depth_m=self._depth_m,
+            depth_raw=self._depth_raw,
+            depth_ts=self._depth_ts,
+            depth_seq=self._depth_seq,
+            range_mode=mode,
+            dcol=int(RANGE_PRESETS[mode]["dcol"]),
+            rgb_fps=self._rgb_fps,
+            depth_fps=self._depth_fps,
+            rgb_lost=self._rgb_lost,
+            depth_lost=self._depth_lost,
+            depth_roi_h=self.depth_height,
+            rgb_compressed=self.rgb_compressed,
+            error_message=self.last_error.short_banner() if self.last_error is not None else "",
+        )
 
     def get_latest(self) -> FramePacket:
         with self._lock:
-            mode = self.range_mode
-            return FramePacket(
-                rgb_bgr=self._rgb_bgr,
-                rgb_ts=self._rgb_ts,
-                rgb_seq=self._rgb_seq,
-                depth_m=self._depth_m,
-                depth_raw=self._depth_raw,
-                depth_ts=self._depth_ts,
-                depth_seq=self._depth_seq,
-                range_mode=mode,
-                dcol=int(RANGE_PRESETS[mode]["dcol"]),
-                rgb_fps=self._rgb_fps,
-                depth_fps=self._depth_fps,
-                rgb_lost=self._rgb_lost,
-                depth_lost=self._depth_lost,
-                depth_roi_h=self.depth_height,
-                rgb_compressed=self.rgb_compressed,
-                error_message=self.last_error.short_banner() if self.last_error is not None else "",
-            )
+            return self._snapshot_locked()
+
+    def wait_latest(
+        self,
+        wait_for: str = "rgb",
+        last_rgb_seq: int = -1,
+        last_depth_seq: int = -1,
+        timeout: float = 0.05,
+    ) -> FramePacket | None:
+        """Event-driven wait for a fresh RGB / Depth / any frame (eliminates Windows 15.6 ms sleep quantization!)."""
+        deadline = time.perf_counter() + max(0.001, float(timeout))
+        with self._lock:
+            while True:
+                if wait_for == "rgb":
+                    ready = (self._rgb_bgr is not None) and (self._rgb_seq != last_rgb_seq)
+                elif wait_for == "depth":
+                    ready = (self._depth_m is not None) and (self._depth_seq != last_depth_seq)
+                else:
+                    ready = (
+                        ((self._rgb_bgr is not None) and (self._rgb_seq != last_rgb_seq))
+                        or ((self._depth_m is not None) and (self._depth_seq != last_depth_seq))
+                    )
+                if ready:
+                    return self._snapshot_locked()
+                if self._stop_evt.is_set():
+                    return None
+                rem = deadline - time.perf_counter()
+                if rem <= 0.0:
+                    return None
+                self._frame_cond.wait(timeout=rem)
 
     def stop(self) -> None:
         self._stop_evt.set()
         with self._decode_cond:
             self._decode_cond.notify_all()
+        with self._lock:
+            self._frame_cond.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=2.5)
             self._thread = None

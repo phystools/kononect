@@ -16,12 +16,13 @@ It works right out of the box with:
 > **Download Single-File Executable:** **[KononectRecorder-Windows-x64.exe (Latest Release)](https://github.com/phystools/kononect/releases/latest)**
 
 1. **Double-click `KononectRecorder-Windows-x64.exe`** — opens the dark **Windows 11 Fluent UI Data Collector** and auto-scans every connected **Xbox 360 Kinect (`1414`/`1473`, Stock ISO or Modded BULK)** with live driver/12 V power badges, **PlayStation 3 Eyes**, and optional **USB webcams**.
-2. Choose **Kinect Hardware Mode: `auto`** *(default — Stock 30 Hz ISO on un-modded Kinects or 60+ Hz BULK on modded Kinects!)* and configure the **Privacy checkboxes**:
-   - **`☑ Blur faces automatically before saving`** *(**ON by default** — blurs faces before encoding while keeping body, hands, feet & lossless 16-bit depth crisp; uncheck for Full Raw unblurred RGB + 16-bit depth!)*
+2. Choose **Kinect Hardware Mode: `auto`** *(default — Stock 30 Hz ISO on un-modded Kinects or 60–129 Hz BULK on modded Kinects!)*, **Target FPS (`30 / 60 / 90 / 120`)**, and configure the **Privacy & Face Blur Timing controls**:
+   - **`☑ Blur faces automatically before saving`** *(**ON by default** — keeps body, hands, feet & lossless 16-bit depth crisp; uncheck for Full Raw unblurred RGB + 16-bit depth!)*
+   - **`Face Blur Timing`:** Choose **`Standard (Blur During — Default)`** to blur faces live before frames hit disk, or **`Fast (Blur After Recording)`** to skip capture-time face detection for peak high-Hz throughput and automatically run a fast parallel post-recording face-blur pass before `.zip` packaging (unconditionally deleting raw temp files!).
    - **`☐ Depth-Only mode`** *(zero RGB video — saves lossless 16-bit metric depth `.kdepz` + timestamps only)*
 3. Use any of the three built-in modes:
-   - **`Live Camera Previewer`:** Real-time side-by-side **RGB + Colorized Metric Depth** (with live valid-depth %, center-crosshair distance in meters, transport badge `STOCK ISO` / `MODDED BULK`, mirror toggle, snapshots, and **`[R]` instant raw recording**!).
-   - **`Start Guided Recording`:** 60-second guided choreography recording -> automatically compresses depth **8–12× losslessly** (`~100–140 MB` `.zip` instead of `1.1+ GB`) and SHA-256 verifies every file!
+   - **`Live Camera Previewer`:** Real-time side-by-side **RGB + Colorized Metric Depth** (with live valid-depth %, center-crosshair distance in meters, transport badge `STOCK ISO` / `MODDED BULK`, mirror toggle, snapshots, and **`[R]` instant raw recording** with throttled `<= 6 Hz` compact preview or `[P]` minimal text HUD so preview never slows capture!).
+   - **`Start Guided Recording`:** 60-second guided choreography recording (with optional `<= 6 Hz` embedded zero-swizzle `QImage.Format_BGR888` preview in Fluent UI) -> bounded async multi-worker `.kdepz` compression **8–12× losslessly** (`~100–140 MB` `.zip` instead of `1.1+ GB`) and SHA-256 verification!
    - **`Preview Saved Clip (.zip)`:** Opens any recorded `kononect_clip_*.zip` to scrub and inspect **RGB + Colorized Lossless 16-bit Depth** side-by-side with live mouse-hover meter readouts (`Z = 1.842 m`)!
 
 ### Built-In Live Previewer & Clip Player Hotkeys
@@ -31,37 +32,49 @@ It works right out of the box with:
 | **Live Previewer (`--preview`)** | **`[R]`** | Start / Stop **Raw Data Recording** straight into a verified `.zip` bundle |
 | **Live Previewer (`--preview`)** | **`[D]`** | Cycle view: `Side-by-Side (RGB + Depth)` → `Depth Overlay` → `RGB Only` → `Depth Only` |
 | **Live Previewer (`--preview`)** | **`[C]`** / **`[M]`** | Cycle depth colormap (`TURBO` / `INFERNO` / `BONE`) / Toggle horizontal mirror |
+| **Live Previewer (`--preview`)** | **`[P]`** | Toggle compact `<= 6 Hz` recording thumbnail vs. `< 0.2 ms` minimal text-only HUD during recording |
 | **Live Previewer (`--preview`)** | **`[S]`** / **`[Q]`** | Save RGB `.png` + raw 16-bit depth `.png` snapshot / Quit cleanly |
 | **Clip Player (`--play clip.zip`)** | **`[SPACE]`** / **`[A]` `[D]`** | Pause / Resume, or step 1 frame backward / forward |
 | **Clip Player (`--play clip.zip`)** | **`[J]` `[L]`** / **`[1]` `[2]` `[3]`** | Jump `±1 s` / Switch playback speed (`0.5×`, `1×`, `2×`) |
 | **Clip Player (`--play clip.zip`)** | **Mouse Hover** / **`[V]`** / **`[C]`** | Inspect exact metric depth (`Z` in meters) under cursor / Switch view / Colormap |
 
-### Prefer CLI? (`kononect-record` or `KononectRecorder-Windows-x64.exe`)
+### Prefer CLI? True Headless `120.0 Hz` Recording (`kononect-record`)
+
+In Kononect v3.5.0+, the desktop GUI opens **only** when launched with zero arguments or `--gui`. Passing **any** CLI recording flag (`--fps`, `--duration`, `--privacy`, `--blur-mode`, `--out`, `--cam`, etc.) stays **strictly headless (`0 Hz` preview)** and auto-discovers cameras when `--cam` is omitted — sustaining **`120.0 Hz` with `0` dropped frames** via bounded async parallel `.kdepz` + per-camera RGB encoding (`write_frame` `0.991 ms` mean)!
+
 ```powershell
-# 1. Open Live RGB + Depth Previewer (works with Stock or Modded Kinect — no webcam needed!):
+# 1. Headless 120 Hz raw RGB + lossless 16-bit depth 1-liner (0 Hz preview, 0 drops!):
+kononect-record --fps 120 --duration 60 --privacy none --out clip_120hz.zip
+
+# 2. Headless 120 Hz face-blurred recording with Fast post-recording blur (--blur-mode after):
+kononect-record --fps 120 --duration 60 --privacy blur-face --blur-mode after --out clip_120hz_blurred.zip
+
+# 3. Guided 60s recording with compact <= 6 Hz debug preview thumbnail (--preview-rec / --preview-fps):
+kononect-record --fps 60 --duration 60 --guided --privacy blur-face --blur-mode during --preview-fps 6
+
+# 4. Open Live RGB + Depth Previewer (Stock or Modded Kinect — no webcam needed!):
 kononect-record --preview --privacy none
 
-# 2. Preview & scrub any recorded .zip clip with live depth-meter hover readout:
+# 5. Preview & scrub any recorded .zip clip with live depth-meter hover readout:
 kononect-record --play kononect_clip_20261221_140000.zip
 
-# 3. Record a 60s raw RGB + lossless 16-bit depth clip from a single Kinect (Stock or Modded):
-kononect-record --cam kinect:0:rgbd:auto --guided --privacy none --duration 60
-
-# 4. Multikonnect multi-camera recording (Kinect + PlayStation 3 Eye or USB Webcam):
-kononect-record --cam kinect:0:rgbd:auto --cam ps3eye:0:640x480@50 --calibration multikonnect_rig.json --guided --privacy blur-face
+# 6. Multikonnect multi-camera recording (Kinect + PlayStation 3 Eye or USB Webcam):
+kononect-record --cam kinect:0:rgbd:auto --cam ps3eye:0:640x480@50 --calibration multikonnect_rig.json --guided --privacy blur-face --blur-mode after
 ```
 
-> **Want to see all connected cameras first?** Run `kononect-record --list` to list every connected Kinect (`1414`/`1473`), PlayStation 3 Eye, and USB webcam automatically!
+> **Want to see all connected cameras first?** Run `kononect-record --list` to list every connected Kinect (`1414`/`1473`), PlayStation 3 Eye, and USB webcam automatically! Pass `--no-gui` to force strict `0 Hz` preview even with `--guided`, or `--preview-rec` / `--preview-fps 6` for a compact `<= 6 Hz` `320×240` (`0.78 ms`) debug thumbnail during CLI recording.
 
 ---
 
-## 2. Privacy & Raw Data Modes (`--privacy`)
+## 2. Privacy (`--privacy`) & Face Blur Timing (`--blur-mode`)
 
-Choose the mode that best fits what you are recording:
+Choose the privacy and face-blurring mode that best fits what you are recording:
 
-| Flag | What Gets Saved | Best For |
+| Flag | What Gets Saved / Behavior | Best For |
 |---|---|---|
-| `--privacy blur-face` *(Default)* | Blurs detected faces on every RGB frame **before** writing to disk; keeps body, hands, feet, and lossless 16-bit depth intact | Community dataset submissions — great for 2D/3D pose + severe occlusion training |
+| `--privacy blur-face` *(Default)* | Blurs detected faces on every RGB frame; keeps body, hands, feet, and lossless 16-bit depth crisp | Community dataset submissions — great for 2D/3D pose + severe occlusion training |
+| `--blur-mode during` *(Default — Standard)* | Blurs faces live **before** RGB frames are written to disk (zero temporary files created) | Default privacy-first capture in CLI, Fluent UI, and Tkinter |
+| `--blur-mode after` *(Fast Post-Blur)* | Skips face detection during high-Hz capture (`0` capture-time detections), runs parallel multi-camera post-recording face blur in `finalize_bundle()`, and **unconditionally deletes** all raw temp files (even on cancel/error) so the final `.zip` is 100% face-blurred | Peak `120.0 Hz` multi-camera recording with full face privacy |
 | `--privacy none` *(Full Raw Data)* | Unblurred RGB + bit-exact lossless 16-bit metric depth (`.kdepz`) + exact timestamps | Raw data recording, local previewing, and head/micro-expression training |
 | `--privacy depth-and-pose` | **ZERO RGB video saved!** Only lossless 16-bit metric depth (`.kdepz`), timestamps, and calibration | Maximum privacy — completely anonymous depth/silhouette training |
 

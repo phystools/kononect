@@ -11,8 +11,8 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
   <img class="kononect-banner-logo kononect-fig-light" src="/kononect/assets/kononect-lockup-light.svg" alt="phystools | Kononect" />
   <img class="kononect-banner-logo kononect-fig-dark" src="/kononect/assets/kononect-lockup-dark.svg" alt="phystools | Kononect" />
   <p>
-    <strong>Hardware-roofline 129&nbsp;Hz modded Xbox 360 Kinect <code>1414</code> &amp; <code>1473</code> capture, Multikonnect multi-camera (<code>241+&nbsp;Hz</code> Kinect + PS3 Eye), &amp; multi-vendor GPU 3D mocap SDK.</strong><br />
-    Decoupled <code>588–600&nbsp;MHz</code> PS1080 overclocking, bit-exact dual lossless compression (<code>Bayer8Z</code> + <code>Depth16Z</code>), live <code>17&nbsp;ms</code> dynamic Depth ROI, native <code>60–187&nbsp;Hz</code> WinUSB PlayStation 3 Eye fusion, and auto-detected acceleration across <strong>NVIDIA TensorRT/CUDA</strong>, <strong>AMD Chrono-ROCm HIP Graphs</strong>, <strong>Windows DirectML (w/ iGPU offload)</strong>, <strong>Intel OpenVINO</strong>, and <strong>Apple CoreML</strong>.
+    <strong>Hardware-roofline 129&nbsp;Hz modded Xbox 360 Kinect <code>1414</code> &amp; <code>1473</code> capture, <code>168.5&nbsp;Hz</code> end-to-end 3D tracking, Multikonnect multi-camera (<code>241+&nbsp;Hz</code>), &amp; multi-vendor GPU/iGPU mocap SDK (v3.5.0).</strong><br />
+    Decoupled <code>588–600&nbsp;MHz</code> PS1080 overclocking, bit-exact dual lossless compression (<code>Bayer8Z</code> + <code>Depth16Z</code>), live <code>17&nbsp;ms</code> dynamic Depth ROI, 16-ch <code>KinectST-OccNet v8</code> + physics-guarded Limb IK, local zero-PyTorch <code>hipGraph</code> Chrono training, and auto-detected acceleration across <strong>NVIDIA TensorRT/Chrono-CUDA</strong>, <strong>AMD Chrono-ROCm HIP Graphs (dGPU + first-class Ryzen iGPU)</strong>, <strong>Windows DirectML</strong>, <strong>Intel OpenVINO</strong>, and <strong>Apple CoreML</strong>.
   </p>
   <div class="kononect-cta-row">
     <a class="kononect-btn kononect-btn--primary" href="/kononect/studio/">Kononect Studio &amp; 1-Click Installer &rarr;</a>
@@ -31,20 +31,20 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
   <Card title="Kinect 1414 & 1473 — 129.2 Hz Full-VGA" icon="rocket">
     Brick-proof Bank B USB 2.0 BULK (<code>bulk_3072_v3</code>) for both <strong>Model <code>1414</code></strong> (<code>0xF899 → 0x7F80</code>, auto-detected <code>MT9M112</code>) and <strong>Model <code>1473</code></strong> (<code>0xC155 → 0x34A6</code>, <code>MT9M114</code>) streams up to <strong><code>129.2 Hz</code> full-VGA</strong> &amp; <strong><code>127–184+ Hz</code></strong> live <code>17 ms</code> Dynamic Depth ROI.
   </Card>
-  <Card title="Multikonnect v3.3 — 4–12+ Cams & Zero-Drop Laser Gating" icon="magnifier">
-    Batched multi-view GPU inference (<code>B=1..8</code> in 1 HIP Graph, <code>0.0000 px</code> parity) + <code>@njit</code> N-cam RANSAC/consensus solver runs <strong>4 cams at <code>104.2 Hz</code></strong>, <strong>12 cams at <code>101.6 Hz</code></strong> (<code>--max-views 4</code>), and <strong>$0 zero-drop <code>OP 0x1F</code> multi-Kinect laser gating</strong> alongside <code>187 Hz</code> PS3 Eyes &amp; any webcam!
+  <Card title="Multikonnect v3.5 — 4–12+ Cams & 0.374 ms Solver" icon="magnifier">
+    Batched multi-view GPU inference (<code>B=1..8</code> in 1 HIP Graph, <code>553.5 v/s</code>, <code>0.0000 px</code> parity) + zero-malloc <code>@njit</code> N-cam RANSAC/consensus solver (<strong><code>0.374 ms</code> at 12 cameras!</strong>) + <strong>$0 zero-drop <code>OP 0x1F</code> multi-Kinect laser gating</strong> alongside <code>187 Hz</code> PS3 Eyes &amp; any webcam!
   </Card>
-  <Card title="Auto-Detected Multi-Vendor Modern GPUs" icon="laptop">
-    Live silicon probing selects <strong>TensorRT / CUDA Graphs</strong> (NVIDIA <code>sm_75..sm_120+</code>), <strong>Chrono-ROCm Wave32 HIP Graphs</strong> (AMD <code>gfx103x..gfx120x</code>, <strong><code>3.50 ms</code> / <code>8.01×</code> vs. DirectML</strong>), <strong>OpenVINO</strong> (Intel Arc), <strong>CoreML</strong> (Apple Silicon), plus automatic DXGI secondary iGPU segmentation offload.
+  <Card title="Chrono Multi-Vendor GPU + First-Class iGPU" icon="laptop">
+    Live silicon probing selects <strong>TensorRT / Chrono-CUDA</strong> (NVIDIA <code>sm_75..sm_120+</code>), <strong>Chrono-ROCm HIP Graphs</strong> (RX 6800S <strong><code>3.34 ms / 299 Hz</code></strong> Small &amp; <strong><code>0.63 ms / 1,588 Hz</code></strong> 16-ch v8; <strong>Ryzen 680M iGPU <code>6.91–7.15 ms / 4.80×</code> vs DirectML &amp; <code>95.9 Hz</code> full tracker</strong>), <strong>OpenVINO <code>GPU_FP16</code></strong> (Intel Xe/Xe2), and <strong>CoreML <code>MLProgram</code></strong> (Apple <code>M1–M6+</code>).
   </Card>
-  <Card title="Mocap-Grade Severe-Occlusion 3D Tracking" icon="approve-check">
-    <code>DARK-Pose</code> sub-pixel peaks + Two-Stage Top-3 Hungarian disambiguation + 48-frame <code>KinectST-OccNet v7</code> deliver <strong><code>0.37 mm</code> quiet 3D jitter</strong>, <strong><code>-98.7%</code> L/R collapses</strong>, and <strong><code>-90.5%</code> background Z-spikes</strong> across <code>8,765</code> strict-blind real Kinect frames.
+  <Card title="168.5 Hz BodyTracker · 16-Ch ST-OccNet v8 · Limb IK" icon="approve-check">
+    <code>168.5 Hz</code> end-to-end <code>BodyTracker</code> (<code>5.94 ms</code> mean / <code>5.08 ms</code> hot path, <code>7.34×</code> faster CPU stages) pairing 16-ch <code>KinectST-OccNet v8</code> (<code>-35.7 mm</code> blind trenchcoat ankles, <code>0.0%</code> swap) with physics-guarded Limb IK, VR-HMD RGB-D augmentation, and a <strong><code>25.7s</code> local zero-PyTorch <code>hipGraph</code> Chrono trainer</strong>.
   </Card>
   <Card title="Drop-In Stock SDK Conversion" icon="puzzle">
     1-line <code>kononect.compat</code> adapter replaces <code>libfreenect</code>, Microsoft Kinect SDK 1.8 (<code>NuiSkeletonFrame</code>), and OpenNI — while camera-agnostic <code>BodyTracker</code> also ingests RealSense, Azure Kinect, Orbbec, or plain webcams.
   </Card>
-  <Card title="Kononect Studio, Data Collector & Avalonia Installer" icon="setting">
-    Three standalone Windows desktop apps — **Avalonia 11 One-Click Installer**, **Fluent UI Kononect Studio** (2×2 Quad View, interactive 3D Point Cloud + <code>.ply</code> export, built-in One-Click Install &amp; Kinect USB diagnostics), and **Fluent UI Data Collector** (Face Blur checkbox ON by default)!
+  <Card title="60+ Hz Studio, 120 Hz Recorder & Avalonia GPU" icon="setting">
+    <strong>Fluent UI Kononect Studio</strong> (<code>60.3–62.7 Hz</code> zero-freeze triple-buffered Quad + isolated <code>SharedMemory</code> skeleton), <strong>Avalonia 11 1-Copy GPU Shader prototype</strong> (<code>171 FPS</code> Quad+Skel, <code>0</code> GC), <strong>Avalonia One-Click Installer</strong>, and <strong>true headless <code>120.0 Hz</code> Recorder</strong> with Standard/Fast post-recording Face Blur!
   </Card>
 </CardGrid>
 
@@ -56,11 +56,11 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 <img class="kononect-fig-light" src="/kononect/figures/chart2_gpu_backends_and_overhead.png" alt="Kononect v2.0 Chrono-ROCm HIP Graph vs DirectML and Live VR Overhead" />
 <img class="kononect-fig-dark" src="/kononect/figures/chart2_gpu_backends_and_overhead_dark.png" alt="Kononect v2.0 Chrono-ROCm HIP Graph vs DirectML and Live VR Overhead" />
 
-:::tip[Headline Verified Measurements (v3.3.0 — Live Kinect 1473, PS3 Eye & RX 6800S)]
-- **Multikonnect v3.3 Multi-Camera Scaling (`2–12` Cams):** **`86.5 Hz` (`11.56 ms`)** real 60s dual-cam fusion (`2.66×` faster than v3.0, `15.8 mm` bone rigidity, `0` false bumps); **`104.2 Hz`** @ 4 cams (`10.06 mm`), **`75.8 Hz`** @ 6 cams (`8.47 mm`), **`59.0 Hz`** @ 8 cams (`7.04 mm`), **`101.6 Hz`** @ 12 cams (`--max-views 4`, `5.56 mm` all-views MPJPE), with `< 1.12 ms` total `@njit` CPU overhead!
-- **$0 Zero-Drop Multi-Kinect IR Laser Gating (`--kinect-sync laser_gate`):** Live-verified PS1080 `OP 0x1F` laser gating (`0` dropped USB packets, `91.6% → 0.0% → 91.6%` valid depth) + `MT9M001 Reg 0x06` `+8.3 ms` zero-drop VBlank phase-lock nudges.
-- **`129.21 Hz` full `640×480` RGB + Depth (`worldrecord`, `600 MHz` PLL):** `72.52 FPS` Bayer8Z + `56.69 FPS` Depth16Z (`lost = 0` depth); **`126.93 Hz`** (`extreme`, `588 MHz`, `84.6%` peak IR validity); **`121.40 Hz`** literal `0`-drop (`max`).
-- **`3.46 ms` (`289.2 Hz`) `ViTPose++-Small`** (`B=1`) and **`15.75 ms` (`1.97 ms/cam`, `B=8`, `0.0000 px` parity)** via Chrono-ROCm Wave32 HIP Graph — **`8.01×` faster** than ONNX DirectML (`28.03 ms`); **`4.94%` host CPU** at `120.00 Hz` lock-free Amethyst SHM output.
+:::tip[Headline Verified Measurements (v3.5.0 — Primary-Source Live Hardware, Multi-GPU, Studio & Recorder)]
+- **Chrono Multi-Vendor GPU & First-Class iGPU:** RX 6800S `ViTPose++-Small` **`3.34 ms` (`299.1 Hz`)** / `B=8` **`14.45 ms` (`553.5 v/s`)** & 16-ch `ST-OccNet v8` **`0.63–0.77 ms` (`1,300–1,588 Hz`)**; **AMD Ryzen 680M iGPU (`gpu="igpu"`) `6.91–7.15 ms` (`140–145 Hz`, `4.80×` vs DirectML)** & **`95.9 Hz`** full `BodyTracker`; standalone **Chrono-CUDA** (`sm_120 -> compute_90` PTX), **14/14 AMD HIPRTC** targets, Intel `GPU_FP16`, Apple `M1–M6+` CoreML `MLProgram`.
+- **`168.5 Hz` End-to-End `BodyTracker` (`5.94 ms` mean / `5.08 ms` hot path = `196.7 Hz`):** `async_seg=True` + zero-shift circular ST ring + 12/12 pre-warmed `@njit` kernels + **`7.34×` faster pure CPU stages** (`6.998 → 0.954 ms`).
+- **16-ch `KinectST-OccNet v8` + Physics-Guarded Limb IK + Local `25.7s` Zero-PyTorch `hipGraph` Trainer:** Colab Blackwell G4 (`325,384` windows, `BLACK/GLITCH=3.78 cm`), **`-6.8 mm` all / `-35.7 mm` blind trenchcoat ankles** (`0.0%` swap), zero `RAY_SOLVED` corruption; local RX 6800S `hipGraph` trains at **`28.6–30.0 ms/step` (`4,267–4,470 seqs/s`)** with zero PyTorch!
+- **`60+ Hz` Zero-Freeze Studio, `171 FPS` Avalonia GPU Prototype & `120.0 Hz` Headless Recorder:** Isolated `SharedMemory` skeleton + triple-buffered compositor (**`0.29 ms`** GUI tick, **`60.3–62.7 Hz`** Quad+Skel); Avalonia 11 SkiaSharp + `SKRuntimeEffect` (**`171 FPS` Quad+Skel**, `0` GC across 2,400 fr); headless CLI recorder **`120.0 Hz`** (`0` drops) + `--blur-mode during|after`; 12-cam solver **`0.374 ms`** & Amethyst SHM **`112.7 µs`**.
 :::
 
 ## 30-Second Quickstart

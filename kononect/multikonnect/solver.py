@@ -104,13 +104,14 @@ _TZ_IR = float(T_IR_TO_RGB[2])
 # ============================================================================
 
 @_maybe_njit
-def _sample_depth_patch_njit(
+def _sample_depth_patch_buf_njit(
     depth_m: np.ndarray,
     u_d: float,
     v_d: float,
     radius: int,
     z_min: float,
     z_max: float,
+    buf: np.ndarray,
 ) -> float:
     """Zero-allocation foreground-biased 25th-percentile metric depth patch sampler (returns -1.0 if empty)."""
     h = depth_m.shape[0]
@@ -132,8 +133,6 @@ def _sample_depth_patch_njit(
     if y1 > h:
         y1 = h
 
-    # Stack-allocated buffer (radius <= 6 -> max 169 elements)
-    buf = np.empty(169, dtype=np.float32)
     n = 0
     for y in range(y0, y1):
         for x in range(x0, x1):
@@ -163,7 +162,21 @@ def _sample_depth_patch_njit(
 
 
 @_maybe_njit
-def _sample_kinect_rgbd_z_njit(
+def _sample_depth_patch_njit(
+    depth_m: np.ndarray,
+    u_d: float,
+    v_d: float,
+    radius: int,
+    z_min: float,
+    z_max: float,
+) -> float:
+    """Zero-allocation foreground-biased 25th-percentile metric depth patch sampler (returns -1.0 if empty)."""
+    buf = np.empty(169, dtype=np.float32)
+    return _sample_depth_patch_buf_njit(depth_m, u_d, v_d, radius, z_min, z_max, buf)
+
+
+@_maybe_njit
+def _sample_kinect_rgbd_z_buf_njit(
     depth_m: np.ndarray,
     u: float,
     v: float,
@@ -173,8 +186,9 @@ def _sample_kinect_rgbd_z_njit(
     intr_w: float,
     intr_h: float,
     joint_radius: float,
+    buf: np.ndarray,
 ) -> float:
-    """Fast stereo-registered metric Z sampler (returns -1.0 if unavailable)."""
+    """Fast stereo-registered metric Z sampler reusing caller's patch scratch buffer (returns -1.0 if unavailable)."""
     dh = depth_m.shape[0]
     dw = depth_m.shape[1]
     z_out = -1.0
@@ -193,9 +207,9 @@ def _sample_kinect_rgbd_z_njit(
             u_raw = (x_ir * FX_IR / z_ir) + CX_IR - 0.5 * float(dcol)
             v_ir = (y_ir * FY_IR / z_ir) + CY_IR
             u_d = (dw - 1.0 - u_raw) if flip_depth_x else u_raw
-            z_hit = _sample_depth_patch_njit(depth_m, u_d, v_ir, 5, 0.30, 5.5)
+            z_hit = _sample_depth_patch_buf_njit(depth_m, u_d, v_ir, 5, 0.30, 5.5, buf)
             if z_hit < 0.0:
-                z_hit = _sample_depth_patch_njit(depth_m, u, v, 5, 0.30, 5.5)
+                z_hit = _sample_depth_patch_buf_njit(depth_m, u, v, 5, 0.30, 5.5, buf)
                 if z_hit < 0.0:
                     return -1.0
             z_est = z_hit
@@ -205,8 +219,27 @@ def _sample_kinect_rgbd_z_njit(
     else:
         sx = float(dw) / intr_w
         sy = float(dh) / intr_h
-        z_out = _sample_depth_patch_njit(depth_m, u * sx, v * sy, 4, 0.30, 5.5)
+        z_out = _sample_depth_patch_buf_njit(depth_m, u * sx, v * sy, 4, 0.30, 5.5, buf)
     return z_out
+
+
+@_maybe_njit
+def _sample_kinect_rgbd_z_njit(
+    depth_m: np.ndarray,
+    u: float,
+    v: float,
+    dcol: int,
+    flip_depth_x: bool,
+    is_kinect_ir: bool,
+    intr_w: float,
+    intr_h: float,
+    joint_radius: float,
+) -> float:
+    """Fast stereo-registered metric Z sampler (returns -1.0 if unavailable)."""
+    buf = np.empty(169, dtype=np.float32)
+    return _sample_kinect_rgbd_z_buf_njit(
+        depth_m, u, v, dcol, flip_depth_x, is_kinect_ir, intr_w, intr_h, joint_radius, buf
+    )
 
 
 @_maybe_njit
@@ -295,7 +328,7 @@ def _ray_pt_dist_njit(
 
 
 @_maybe_njit
-def _solve_joint_irls_njit(
+def _solve_joint_irls_buf_njit(
     ray_o: np.ndarray,      # (R, 3)
     ray_d: np.ndarray,      # (R, 3)
     ray_w: np.ndarray,      # (R,)
@@ -311,17 +344,22 @@ def _solve_joint_irls_njit(
     depth_bleed_gate_m: float,
     huber_delta_m: float,
     irls_iters: int,
-) -> tuple[float, float, float, np.ndarray, np.ndarray, int]:
-    """Compiled 2-Ray RANSAC Initialized + Depth-Bleed-Gated Huber IRLS 3D Joint Solver (<0.004 ms/joint!).
+    h_ray: np.ndarray,
+    h_anc: np.ndarray,
+    anc_keep: np.ndarray,
+    p00: np.ndarray, p01: np.ndarray, p02: np.ndarray,
+    p11: np.ndarray, p12: np.ndarray, p22: np.ndarray,
+    po0: np.ndarray, po1: np.ndarray, po2: np.ndarray,
+    rw_s: np.ndarray,
+) -> tuple[float, float, float, int]:
+    """Zero-allocation compiled 2-Ray RANSAC Initialized + Depth-Bleed-Gated Huber IRLS 3D Joint Solver."""
+    for k in range(n_rays):
+        h_ray[k] = 1.0
+    for m in range(n_anc):
+        h_anc[m] = 1.0
+        anc_keep[m] = True
 
-    For N >= 3 rays, initializes Huber weights from the highest-consensus ray-pair midpoint (exact 2-ray RANSAC)
-    so even 2 simultaneous 150+ px outlier cameras cannot pull triangulation into a bad local minimum!
-    """
-    h_ray = np.ones(max(n_rays, 1), dtype=np.float64)
-    h_anc = np.ones(max(n_anc, 1), dtype=np.float64)
-    anc_keep = np.ones(max(n_anc, 1), dtype=np.bool_)
-
-    # Step 1: Find best-consensus 2-ray intersection (and RANSAC score when n_rays >= 3!)
+    # Step 1: Find best-consensus 2-ray intersection (exact branch-and-bound RANSAC when n_rays >= 3!)
     eff_depth_sigma = depth_sigma_m
     best_found = False
     best_sep = 9.9
@@ -343,26 +381,48 @@ def _solve_joint_irls_njit(
                 )
                 if s_ang < 0.22 or sep > 0.35:
                     continue
-                # Truncated MLESAC consensus cost across ALL R rays + metric depth anchors!
-                c_tot = 0.0
+                # Truncated MLESAC consensus cost across ALL R rays + metric depth anchors with exact branch-and-bound!
+                half_sep = 0.5 * sep
+                rk_ab = half_sep if half_sep < 0.16 else 0.16
+                c_tot = rk_ab * (ray_w[a_i] + ray_w[b_i])
+                if c_tot >= best_cost:
+                    continue
+                pruned = False
                 for k in range(n_rays):
-                    rk = _ray_pt_dist_njit(
-                        ray_o[k, 0], ray_o[k, 1], ray_o[k, 2],
-                        ray_d[k, 0], ray_d[k, 1], ray_d[k, 2],
-                        mx, my, mz,
-                    )
-                    if rk > 0.16:
+                    if k == a_i or k == b_i:
+                        continue
+                    vx = mx - ray_o[k, 0]
+                    vy = my - ray_o[k, 1]
+                    vz = mz - ray_o[k, 2]
+                    rdk0 = ray_d[k, 0]
+                    rdk1 = ray_d[k, 1]
+                    rdk2 = ray_d[k, 2]
+                    tk = vx * rdk0 + vy * rdk1 + vz * rdk2
+                    if tk <= 0.15:
                         rk = 0.16
+                    else:
+                        ex = vx - tk * rdk0
+                        ey = vy - tk * rdk1
+                        ez = vz - tk * rdk2
+                        e2 = ex * ex + ey * ey + ez * ez
+                        rk = math.sqrt(e2) if e2 < 0.0256 else 0.16
                     c_tot += rk * ray_w[k]
+                    if c_tot >= best_cost:
+                        pruned = True
+                        break
+                if pruned:
+                    continue
                 for m in range(n_anc):
                     dx = mx - anc_p[m, 0]
                     dy = my - anc_p[m, 1]
                     dz = mz - anc_p[m, 2]
-                    da = math.sqrt(dx * dx + dy * dy + dz * dz)
-                    if da > 0.20:
-                        da = 0.20
+                    d2 = dx * dx + dy * dy + dz * dz
+                    da = math.sqrt(d2) if d2 < 0.04 else 0.20
                     c_tot += 0.45 * da * anc_w[m]
-                if c_tot < best_cost:
+                    if c_tot >= best_cost:
+                        pruned = True
+                        break
+                if (not pruned) and c_tot < best_cost:
                     best_cost = c_tot
                     best_found = True
                     best_sep = sep
@@ -394,12 +454,13 @@ def _solve_joint_irls_njit(
     n_anc_kept = n_anc
     if best_found and best_sep <= 0.15 and best_sin >= 0.26 and n_anc > 0:
         eff_depth_sigma = depth_2ray_sigma_m
+        gate_sq = depth_bleed_gate_m * depth_bleed_gate_m
         n_anc_kept = 0
         for m in range(n_anc):
             dx = anc_p[m, 0] - best_mx
             dy = anc_p[m, 1] - best_my
             dz = anc_p[m, 2] - best_mz
-            if math.sqrt(dx * dx + dy * dy + dz * dz) <= depth_bleed_gate_m:
+            if (dx * dx + dy * dy + dz * dz) <= gate_sq:
                 anc_keep[m] = True
                 n_anc_kept += 1
             else:
@@ -410,17 +471,7 @@ def _solve_joint_irls_njit(
     inv_d2 = 1.0 / (eff_depth_sigma * eff_depth_sigma)
     wp = 16.0 if has_prior else 1e-6
 
-    # Precompute ray Plucker matrices P = I - d d^T & Po = P @ o into flat arrays
-    p00 = np.empty(max(n_rays, 1), dtype=np.float64)
-    p01 = np.empty(max(n_rays, 1), dtype=np.float64)
-    p02 = np.empty(max(n_rays, 1), dtype=np.float64)
-    p11 = np.empty(max(n_rays, 1), dtype=np.float64)
-    p12 = np.empty(max(n_rays, 1), dtype=np.float64)
-    p22 = np.empty(max(n_rays, 1), dtype=np.float64)
-    po0 = np.empty(max(n_rays, 1), dtype=np.float64)
-    po1 = np.empty(max(n_rays, 1), dtype=np.float64)
-    po2 = np.empty(max(n_rays, 1), dtype=np.float64)
-    rw_s = np.empty(max(n_rays, 1), dtype=np.float64)
+    # Precompute ray Plucker matrices P = I - d d^T & Po = P @ o into caller scratch arrays
     for k in range(n_rays):
         ox, oy, oz = ray_o[k, 0], ray_o[k, 1], ray_o[k, 2]
         dx, dy, dz = ray_d[k, 0], ray_d[k, 1], ray_d[k, 2]
@@ -442,6 +493,7 @@ def _solve_joint_irls_njit(
         rw_s[k] = ray_w[k] * inv_r2
 
     x0 = x1 = x2 = 0.0
+    huber_sq = huber_delta_m * huber_delta_m
     for it in range(irls_iters):
         a00 = a11 = a22 = wp
         a01 = a02 = a12 = 0.0
@@ -479,16 +531,23 @@ def _solve_joint_irls_njit(
                 vx = x0 - ray_o[k, 0]
                 vy = x1 - ray_o[k, 1]
                 vz = x2 - ray_o[k, 2]
-                along = vx * ray_d[k, 0] + vy * ray_d[k, 1] + vz * ray_d[k, 2]
-                ex = vx - along * ray_d[k, 0]
-                ey = vy - along * ray_d[k, 1]
-                ez = vz - along * ray_d[k, 2]
-                err = math.sqrt(ex * ex + ey * ey + ez * ez) + (0.5 if along <= 0.15 else 0.0)
-                if err <= huber_delta_m:
+                rdk0 = ray_d[k, 0]
+                rdk1 = ray_d[k, 1]
+                rdk2 = ray_d[k, 2]
+                along = vx * rdk0 + vy * rdk1 + vz * rdk2
+                ex = vx - along * rdk0
+                ey = vy - along * rdk1
+                ez = vz - along * rdk2
+                e2 = ex * ex + ey * ey + ez * ez
+                if along > 0.15 and e2 <= huber_sq:
                     h_ray[k] = 1.0
                 else:
-                    rr = huber_delta_m / (err if err > 1e-6 else 1e-6)
-                    h_ray[k] = rr * rr
+                    err = math.sqrt(e2) + (0.5 if along <= 0.15 else 0.0)
+                    if err <= huber_delta_m:
+                        h_ray[k] = 1.0
+                    else:
+                        rr = huber_delta_m / (err if err > 1e-6 else 1e-6)
+                        h_ray[k] = rr * rr
             for m in range(n_anc):
                 if not anc_keep[m]:
                     h_anc[m] = 0.0
@@ -496,64 +555,109 @@ def _solve_joint_irls_njit(
                 ex = x0 - anc_p[m, 0]
                 ey = x1 - anc_p[m, 1]
                 ez = x2 - anc_p[m, 2]
-                err = math.sqrt(ex * ex + ey * ey + ez * ez)
-                if err <= huber_delta_m:
+                e2 = ex * ex + ey * ey + ez * ez
+                if e2 <= huber_sq:
                     h_anc[m] = 1.0
                 else:
+                    err = math.sqrt(e2)
                     rr = huber_delta_m / (err if err > 1e-6 else 1e-6)
                     h_anc[m] = rr * rr
 
+    return x0, x1, x2, n_anc_kept
+
+
+@_maybe_njit
+def _solve_joint_irls_njit(
+    ray_o: np.ndarray,      # (R, 3)
+    ray_d: np.ndarray,      # (R, 3)
+    ray_w: np.ndarray,      # (R,)
+    n_rays: int,
+    anc_p: np.ndarray,      # (A, 3)
+    anc_w: np.ndarray,      # (A,)
+    n_anc: int,
+    has_prior: bool,
+    px_pr: float, py_pr: float, pz_pr: float,
+    ray_sigma_m: float,
+    depth_sigma_m: float,
+    depth_2ray_sigma_m: float,
+    depth_bleed_gate_m: float,
+    huber_delta_m: float,
+    irls_iters: int,
+) -> tuple[float, float, float, np.ndarray, np.ndarray, int]:
+    """Compiled 2-Ray RANSAC Initialized + Depth-Bleed-Gated Huber IRLS 3D Joint Solver (<0.004 ms/joint!)."""
+    nr_cap = n_rays if n_rays > 1 else 1
+    na_cap = n_anc if n_anc > 1 else 1
+    h_ray = np.ones(nr_cap, dtype=np.float64)
+    h_anc = np.ones(na_cap, dtype=np.float64)
+    anc_keep = np.ones(na_cap, dtype=np.bool_)
+    p00 = np.empty(nr_cap, dtype=np.float64)
+    p01 = np.empty(nr_cap, dtype=np.float64)
+    p02 = np.empty(nr_cap, dtype=np.float64)
+    p11 = np.empty(nr_cap, dtype=np.float64)
+    p12 = np.empty(nr_cap, dtype=np.float64)
+    p22 = np.empty(nr_cap, dtype=np.float64)
+    po0 = np.empty(nr_cap, dtype=np.float64)
+    po1 = np.empty(nr_cap, dtype=np.float64)
+    po2 = np.empty(nr_cap, dtype=np.float64)
+    rw_s = np.empty(nr_cap, dtype=np.float64)
+    x0, x1, x2, n_anc_kept = _solve_joint_irls_buf_njit(
+        ray_o, ray_d, ray_w, n_rays,
+        anc_p, anc_w, n_anc,
+        has_prior, px_pr, py_pr, pz_pr,
+        ray_sigma_m, depth_sigma_m, depth_2ray_sigma_m,
+        depth_bleed_gate_m, huber_delta_m, irls_iters,
+        h_ray, h_anc, anc_keep,
+        p00, p01, p02, p11, p12, p22, po0, po1, po2, rw_s,
+    )
     return x0, x1, x2, h_ray, h_anc, n_anc_kept
 
 
 @_maybe_njit
-def _n_cam_lr_consensus_njit(
+def _n_cam_lr_consensus_buf_njit(
+    n: int,
     o_l: np.ndarray, d_l: np.ndarray,
     o_r: np.ndarray, d_r: np.ndarray,
     cam_w: np.ndarray,
     has_prior: bool,
     plx: float, ply: float, plz: float,
     prx: float, pry: float, prz: float,
-) -> np.ndarray:
-    """True N-Camera (`N >= 3..12`) Pairwise Epipolar Majority-Consensus L/R Disambiguator!
-
-    Computes the `N x N` signed pairwise epipolar agreement matrix `M[a, b] = cost_swap(a,b) - cost_norm(a,b)`
-    and solves for the binary assignment `flip[i] in {0, 1}` maximizing total pairwise consistency + temporal prior!
-    Even if BOTH the primary Kinect AND another camera swap L/R simultaneously in a 6-cam rig, the remaining
-    4 cameras form a unanimous consensus clique and flip BOTH swapped cameras cleanly back to ground truth!
-    """
-    n = o_l.shape[0]
-    flip = np.zeros(n, dtype=np.int32)
+    vote: np.ndarray,
+    unary: np.ndarray,
+    best_sign: np.ndarray,
+    cand: np.ndarray,
+    flip: np.ndarray,
+) -> None:
+    """Zero-allocation N-Camera Pairwise Epipolar Majority-Consensus L/R Disambiguator (halved clique scoring!)."""
+    for i in range(n):
+        flip[i] = 0
+        unary[i] = 0.0
+        best_sign[i] = 1
+        for j in range(n):
+            vote[i, j] = 0.0
     if n < 3:
-        return flip
+        return
 
-    # Pairwise vote matrix: +1 => (a, b) agree on same L/R orientation; -1 => (a, b) are swapped relative to each other!
-    vote = np.zeros((n, n), dtype=np.float64)
     for a in range(n):
+        ola0, ola1, ola2 = o_l[a, 0], o_l[a, 1], o_l[a, 2]
+        dla0, dla1, dla2 = d_l[a, 0], d_l[a, 1], d_l[a, 2]
+        ora0, ora1, ora2 = o_r[a, 0], o_r[a, 1], o_r[a, 2]
+        dra0, dra1, dra2 = d_r[a, 0], d_r[a, 1], d_r[a, 2]
+        wa = cam_w[a]
         for b in range(a + 1, n):
-            dn_l, _, _, _, sin_l = _ray_ray_dist_mid_njit(
-                o_l[a, 0], o_l[a, 1], o_l[a, 2], d_l[a, 0], d_l[a, 1], d_l[a, 2],
-                o_l[b, 0], o_l[b, 1], o_l[b, 2], d_l[b, 0], d_l[b, 1], d_l[b, 2],
-            )
-            dn_r, _, _, _, sin_r = _ray_ray_dist_mid_njit(
-                o_r[a, 0], o_r[a, 1], o_r[a, 2], d_r[a, 0], d_r[a, 1], d_r[a, 2],
-                o_r[b, 0], o_r[b, 1], o_r[b, 2], d_r[b, 0], d_r[b, 1], d_r[b, 2],
-            )
+            olb0, olb1, olb2 = o_l[b, 0], o_l[b, 1], o_l[b, 2]
+            dlb0, dlb1, dlb2 = d_l[b, 0], d_l[b, 1], d_l[b, 2]
+            orb0, orb1, orb2 = o_r[b, 0], o_r[b, 1], o_r[b, 2]
+            drb0, drb1, drb2 = d_r[b, 0], d_r[b, 1], d_r[b, 2]
+            dn_l, _, _, _, sin_l = _ray_ray_dist_mid_njit(ola0, ola1, ola2, dla0, dla1, dla2, olb0, olb1, olb2, dlb0, dlb1, dlb2)
+            dn_r, _, _, _, sin_r = _ray_ray_dist_mid_njit(ora0, ora1, ora2, dra0, dra1, dra2, orb0, orb1, orb2, drb0, drb1, drb2)
             if sin_l < 0.18 or sin_r < 0.18:
                 continue
-            ds_lr, _, _, _, _ = _ray_ray_dist_mid_njit(
-                o_l[a, 0], o_l[a, 1], o_l[a, 2], d_l[a, 0], d_l[a, 1], d_l[a, 2],
-                o_r[b, 0], o_r[b, 1], o_r[b, 2], d_r[b, 0], d_r[b, 1], d_r[b, 2],
-            )
-            ds_rl, _, _, _, _ = _ray_ray_dist_mid_njit(
-                o_r[a, 0], o_r[a, 1], o_r[a, 2], d_r[a, 0], d_r[a, 1], d_r[a, 2],
-                o_l[b, 0], o_l[b, 1], o_l[b, 2], d_l[b, 0], d_l[b, 1], d_l[b, 2],
-            )
+            ds_lr, _, _, _, _ = _ray_ray_dist_mid_njit(ola0, ola1, ola2, dla0, dla1, dla2, orb0, orb1, orb2, drb0, drb1, drb2)
+            ds_rl, _, _, _, _ = _ray_ray_dist_mid_njit(ora0, ora1, ora2, dra0, dra1, dra2, olb0, olb1, olb2, dlb0, dlb1, dlb2)
             e_norm = dn_l + dn_r
             e_swap = ds_lr + ds_rl
-            diff = e_swap - e_norm  # >0: agree; <0: one of (a,b) is swapped!
-            # Only cast a decisive vote when one assignment is clean (<0.26 m) and clearly better (>0.06 m gain)!
-            w_ab = cam_w[a] * cam_w[b]
+            diff = e_swap - e_norm
+            w_ab = wa * cam_w[b]
             if diff > 0.06 and e_norm < 0.26:
                 v_s = (diff if diff < 0.50 else 0.50) * w_ab
                 vote[a, b] = v_s
@@ -563,8 +667,6 @@ def _n_cam_lr_consensus_njit(
                 vote[a, b] = v_s
                 vote[b, a] = v_s
 
-    # Unary prior preference per camera (+ => unswapped preferred, - => swapped preferred)
-    unary = np.zeros(n, dtype=np.float64)
     if has_prior:
         for i in range(n):
             p_norm = (
@@ -581,42 +683,38 @@ def _n_cam_lr_consensus_njit(
             elif ud < -0.08:
                 unary[i] = 0.40 * (ud if ud > -0.45 else -0.45) * cam_w[i]
 
-    # Exact spectral/clique partitioning: try every camera `seed` as the unflipped reference (+1),
-    # assign each camera `i` by `sign(vote[seed, i])`, and pick the partition maximizing total energy!
-    # Also test global sign flip so temporal prior (or majority unflipped cameras) locks global L/R orientation!
+    # Pairwise sum vote[i,j] * si * sj is invariant to global sign flip pol -> -pol! Compute O(n^2) ONCE per seed!
     best_score = -1e18
-    best_sign = np.ones(n, dtype=np.int32)
-    cand = np.ones(n, dtype=np.int32)
-
     for seed in range(n):
+        n_pos = 0
+        unary_pos = 0.0
         for i in range(n):
-            if i == seed:
+            if i == seed or vote[seed, i] >= 0.0:
                 cand[i] = 1
-            elif vote[seed, i] < 0.0:
-                cand[i] = -1
+                n_pos += 1
+                unary_pos += unary[i]
             else:
-                cand[i] = 1
-        # Evaluate BOTH global polarities (+cand and -cand)
-        for pol in (1, -1):
-            sc = 0.0
-            n_keep = 0
-            for i in range(n):
-                si = cand[i] * pol
-                if si > 0:
-                    n_keep += 1
-                sc += unary[i] * float(si)
-                for j in range(i + 1, n):
-                    sj = cand[j] * pol
-                    sc += vote[i, j] * float(si * sj)
-            # Gentle majority tie-breaker toward keeping >=50% cameras unswapped when no prior is present
-            if not has_prior:
-                sc += 0.02 * float(2 * n_keep - n)
-            if sc > best_score:
-                best_score = sc
+                cand[i] = -1
+                unary_pos -= unary[i]
+        pair_sc = 0.0
+        for i in range(n):
+            ci = cand[i]
+            for j in range(i + 1, n):
+                pair_sc += vote[i, j] * float(ci * cand[j])
+        tie = 0.0 if has_prior else (0.02 * float(2 * n_pos - n))
+        sc_pos = pair_sc + unary_pos + tie
+        sc_neg = pair_sc - unary_pos - tie
+        if sc_pos >= sc_neg:
+            if sc_pos > best_score:
+                best_score = sc_pos
                 for i in range(n):
-                    best_sign[i] = cand[i] * pol
+                    best_sign[i] = cand[i]
+        else:
+            if sc_neg > best_score:
+                best_score = sc_neg
+                for i in range(n):
+                    best_sign[i] = -cand[i]
 
-    # Refine with 2 rounds of greedy coordinate ascent (exact convergence for N <= 16!)
     for _ in range(2):
         changed = False
         for i in range(n):
@@ -633,7 +731,314 @@ def _n_cam_lr_consensus_njit(
 
     for i in range(n):
         flip[i] = 1 if best_sign[i] < 0 else 0
+
+
+@_maybe_njit
+def _n_cam_lr_consensus_njit(
+    o_l: np.ndarray, d_l: np.ndarray,
+    o_r: np.ndarray, d_r: np.ndarray,
+    cam_w: np.ndarray,
+    has_prior: bool,
+    plx: float, ply: float, plz: float,
+    prx: float, pry: float, prz: float,
+) -> np.ndarray:
+    """True N-Camera (`N >= 3..12`) Pairwise Epipolar Majority-Consensus L/R Disambiguator!"""
+    n = o_l.shape[0]
+    flip = np.zeros(n, dtype=np.int32)
+    if n < 3:
+        return flip
+    vote = np.empty((n, n), dtype=np.float64)
+    unary = np.empty(n, dtype=np.float64)
+    best_sign = np.empty(n, dtype=np.int32)
+    cand = np.empty(n, dtype=np.int32)
+    _n_cam_lr_consensus_buf_njit(
+        n, o_l, d_l, o_r, d_r, cam_w,
+        has_prior, plx, ply, plz, prx, pry, prz,
+        vote, unary, best_sign, cand, flip,
+    )
     return flip
+
+
+@_maybe_njit
+def _unproject_all_cams_njit(
+    M: int,
+    cam_kpts: np.ndarray,      # (M, 17, 3) float64
+    cam_intr: np.ndarray,      # (M, 9) float64 [fx, fy, cx, cy, k1, k2, p1, p2, k3]
+    cam_has_dist: np.ndarray,  # (M,) bool
+    cam_Rt: np.ndarray,        # (M, 3, 3) float64
+    out_xy_n: np.ndarray,      # (M, 17, 2) float64
+    out_ray_d: np.ndarray,     # (M, 17, 3) float64
+) -> None:
+    """Single-call zero-allocation batch unprojection of all 17 keypoints across all M cameras!"""
+    for m in range(M):
+        inv_fx = 1.0 / cam_intr[m, 0]
+        inv_fy = 1.0 / cam_intr[m, 1]
+        cx = cam_intr[m, 2]
+        cy = cam_intr[m, 3]
+        has_d = cam_has_dist[m]
+        k1 = cam_intr[m, 4]
+        k2 = cam_intr[m, 5]
+        p1 = cam_intr[m, 6]
+        p2 = cam_intr[m, 7]
+        k3 = cam_intr[m, 8]
+        r00, r01, r02 = cam_Rt[m, 0, 0], cam_Rt[m, 0, 1], cam_Rt[m, 0, 2]
+        r10, r11, r12 = cam_Rt[m, 1, 0], cam_Rt[m, 1, 1], cam_Rt[m, 1, 2]
+        r20, r21, r22 = cam_Rt[m, 2, 0], cam_Rt[m, 2, 1], cam_Rt[m, 2, 2]
+        for j in range(17):
+            if cam_kpts[m, j, 2] <= 0.01:
+                out_xy_n[m, j, 0] = 0.0
+                out_xy_n[m, j, 1] = 0.0
+                out_ray_d[m, j, 0] = 0.0
+                out_ray_d[m, j, 1] = 0.0
+                out_ray_d[m, j, 2] = 0.0
+                continue
+            x0 = (cam_kpts[m, j, 0] - cx) * inv_fx
+            y0 = (cam_kpts[m, j, 1] - cy) * inv_fy
+            x = x0
+            y = y0
+            if has_d:
+                for _ in range(5):
+                    r2 = x * x + y * y
+                    denom = 1.0 + ((k3 * r2 + k2) * r2 + k1) * r2
+                    if denom < 1e-6:
+                        denom = 1e-6
+                    icdist = 1.0 / denom
+                    dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+                    dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+                    x = (x0 - dx) * icdist
+                    y = (y0 - dy) * icdist
+            out_xy_n[m, j, 0] = x
+            out_xy_n[m, j, 1] = y
+            inv_n = 1.0 / math.sqrt(x * x + y * y + 1.0)
+            dxc = x * inv_n
+            dyc = y * inv_n
+            dzc = inv_n
+            wx = r00 * dxc + r01 * dyc + r02 * dzc
+            wy = -(r10 * dxc + r11 * dyc + r12 * dzc)
+            wz = r20 * dxc + r21 * dyc + r22 * dzc
+            wn = math.sqrt(wx * wx + wy * wy + wz * wz)
+            inv_w = 1.0 / (wn if wn > 1e-12 else 1e-12)
+            out_ray_d[m, j, 0] = wx * inv_w
+            out_ray_d[m, j, 1] = wy * inv_w
+            out_ray_d[m, j, 2] = wz * inv_w
+
+
+@_maybe_njit
+def _disambiguate_all_pairs_njit(
+    M: int,
+    ref_m: int,
+    bilateral_pairs: np.ndarray,  # (6, 2) int32
+    cam_orig: np.ndarray,         # (M, 3) float64
+    cam_ray_d: np.ndarray,        # (M, 17, 3) float64 in-place
+    cam_xy_n: np.ndarray,         # (M, 17, 2) float64 in-place
+    cam_kpts: np.ndarray,         # (M, 17, 3) float64 in-place
+    cam_w: np.ndarray,            # (M,) float64
+    has_prior_all: bool,
+    prior_w: np.ndarray,          # (17, 3) float64
+    min_2d_conf: float,
+    min_foot_conf: float,
+) -> int:
+    """Single-call compiled 6-pair L/R disambiguator + duplicate-collapse guard (0 Python->Numba micro-crossings!)."""
+    if M < 2:
+        return 0
+    cap = M if M > 1 else 1
+    pair_m = np.empty(cap, dtype=np.int32)
+    pair_sep = np.empty(cap, dtype=np.float64)
+    o_l = np.empty((cap, 3), dtype=np.float64)
+    d_l = np.empty((cap, 3), dtype=np.float64)
+    o_r = np.empty((cap, 3), dtype=np.float64)
+    d_r = np.empty((cap, 3), dtype=np.float64)
+    cw_arr = np.empty(cap, dtype=np.float64)
+    vote = np.empty((cap, cap), dtype=np.float64)
+    unary = np.empty(cap, dtype=np.float64)
+    best_sign = np.empty(cap, dtype=np.int32)
+    cand = np.empty(cap, dtype=np.int32)
+    flips = np.empty(cap, dtype=np.int32)
+    swaps_fixed = 0
+
+    for pi in range(6):
+        lj = bilateral_pairs[pi, 0]
+        rj = bilateral_pairs[pi, 1]
+        conf_thr = min_foot_conf if lj >= 13 else min_2d_conf
+
+        has_pl = False
+        has_pr = False
+        plx = ply = plz = 0.0
+        prx = pry = prz = 0.0
+        if has_prior_all:
+            plx, ply, plz = prior_w[lj, 0], prior_w[lj, 1], prior_w[lj, 2]
+            if (plx * plx + ply * ply + plz * plz) > 0.01:
+                has_pl = True
+            prx, pry, prz = prior_w[rj, 0], prior_w[rj, 1], prior_w[rj, 2]
+            if (prx * prx + pry * pry + prz * prz) > 0.01:
+                has_pr = True
+        has_p_pair = has_pl and has_pr
+
+        n_p = 0
+        max_sep = -1.0
+        anchor_i = 0
+        for m in range(M):
+            if cam_w[m] <= 0.25:
+                continue
+            cl = cam_kpts[m, lj, 2]
+            cr = cam_kpts[m, rj, 2]
+            if cl >= conf_thr and cr >= conf_thr:
+                pair_m[n_p] = m
+                du = cam_kpts[m, lj, 0] - cam_kpts[m, rj, 0]
+                dv = cam_kpts[m, lj, 1] - cam_kpts[m, rj, 1]
+                sep_px = math.sqrt(du * du + dv * dv)
+                pair_sep[n_p] = sep_px
+                if sep_px > max_sep:
+                    max_sep = sep_px
+                    anchor_i = n_p
+                o_l[n_p, 0] = cam_orig[m, 0]; o_l[n_p, 1] = cam_orig[m, 1]; o_l[n_p, 2] = cam_orig[m, 2]
+                o_r[n_p, 0] = cam_orig[m, 0]; o_r[n_p, 1] = cam_orig[m, 1]; o_r[n_p, 2] = cam_orig[m, 2]
+                d_l[n_p, 0] = cam_ray_d[m, lj, 0]; d_l[n_p, 1] = cam_ray_d[m, lj, 1]; d_l[n_p, 2] = cam_ray_d[m, lj, 2]
+                d_r[n_p, 0] = cam_ray_d[m, rj, 0]; d_r[n_p, 1] = cam_ray_d[m, rj, 1]; d_r[n_p, 2] = cam_ray_d[m, rj, 2]
+                cw_arr[n_p] = cam_w[m] * 0.5 * (cl + cr)
+                n_p += 1
+        if n_p < 2:
+            continue
+
+        # Bidirectional Duplicate-Collapse Guard
+        if max_sep > 40.0:
+            collapsed_any = False
+            for idx_c in range(n_p):
+                if idx_c == anchor_i or pair_sep[idx_c] >= 18.0:
+                    continue
+                el = _ray_ray_dist_mid_njit(
+                    o_l[anchor_i, 0], o_l[anchor_i, 1], o_l[anchor_i, 2],
+                    d_l[anchor_i, 0], d_l[anchor_i, 1], d_l[anchor_i, 2],
+                    o_l[idx_c, 0], o_l[idx_c, 1], o_l[idx_c, 2],
+                    d_l[idx_c, 0], d_l[idx_c, 1], d_l[idx_c, 2],
+                )[0]
+                er = _ray_ray_dist_mid_njit(
+                    o_r[anchor_i, 0], o_r[anchor_i, 1], o_r[anchor_i, 2],
+                    d_r[anchor_i, 0], d_r[anchor_i, 1], d_r[anchor_i, 2],
+                    o_r[idx_c, 0], o_r[idx_c, 1], o_r[idx_c, 2],
+                    d_r[idx_c, 0], d_r[idx_c, 1], d_r[idx_c, 2],
+                )[0]
+                mc = pair_m[idx_c]
+                if el + 0.04 < er:
+                    cam_kpts[mc, rj, 2] = 0.0
+                    collapsed_any = True
+                elif er + 0.04 < el:
+                    cam_kpts[mc, lj, 2] = 0.0
+                    collapsed_any = True
+            if collapsed_any and n_p == 2:
+                continue
+
+        # Branch A: True N >= 3 Camera Pairwise Majority-Consensus L/R Disambiguation
+        if n_p >= 3:
+            _n_cam_lr_consensus_buf_njit(
+                n_p, o_l, d_l, o_r, d_r, cw_arr,
+                has_p_pair, plx, ply, plz, prx, pry, prz,
+                vote, unary, best_sign, cand, flips,
+            )
+            for idx_c in range(n_p):
+                if flips[idx_c] != 0:
+                    mc = pair_m[idx_c]
+                    for c_i in range(3):
+                        tk = cam_kpts[mc, lj, c_i]
+                        cam_kpts[mc, lj, c_i] = cam_kpts[mc, rj, c_i]
+                        cam_kpts[mc, rj, c_i] = tk
+                        tr = cam_ray_d[mc, lj, c_i]
+                        cam_ray_d[mc, lj, c_i] = cam_ray_d[mc, rj, c_i]
+                        cam_ray_d[mc, rj, c_i] = tr
+                    for c_i in range(2):
+                        tx = cam_xy_n[mc, lj, c_i]
+                        cam_xy_n[mc, lj, c_i] = cam_xy_n[mc, rj, c_i]
+                        cam_xy_n[mc, rj, c_i] = tx
+                    swaps_fixed += 1
+            continue
+
+        # Branch B: Fast 2-camera epipolar + temporal disambiguation (zero Python->Numba micro-crossings!)
+        i0 = 0 if pair_m[0] == ref_m else (1 if pair_m[1] == ref_m else 0)
+        i1 = 1 - i0
+        ref_swapped = False
+
+        if has_p_pair:
+            ref_p_norm = (
+                _ray_pt_dist_njit(o_l[i0, 0], o_l[i0, 1], o_l[i0, 2], d_l[i0, 0], d_l[i0, 1], d_l[i0, 2], plx, ply, plz)
+                + _ray_pt_dist_njit(o_r[i0, 0], o_r[i0, 1], o_r[i0, 2], d_r[i0, 0], d_r[i0, 1], d_r[i0, 2], prx, pry, prz)
+            )
+            ref_p_swap = (
+                _ray_pt_dist_njit(o_l[i0, 0], o_l[i0, 1], o_l[i0, 2], d_l[i0, 0], d_l[i0, 1], d_l[i0, 2], prx, pry, prz)
+                + _ray_pt_dist_njit(o_r[i0, 0], o_r[i0, 1], o_r[i0, 2], d_r[i0, 0], d_r[i0, 1], d_r[i0, 2], plx, ply, plz)
+            )
+            if ref_p_swap + 0.10 < ref_p_norm:
+                sec_p_norm = (
+                    _ray_pt_dist_njit(o_l[i1, 0], o_l[i1, 1], o_l[i1, 2], d_l[i1, 0], d_l[i1, 1], d_l[i1, 2], plx, ply, plz)
+                    + _ray_pt_dist_njit(o_r[i1, 0], o_r[i1, 1], o_r[i1, 2], d_r[i1, 0], d_r[i1, 1], d_r[i1, 2], prx, pry, prz)
+                )
+                e_n = (
+                    _ray_ray_dist_mid_njit(o_l[i0, 0], o_l[i0, 1], o_l[i0, 2], d_l[i0, 0], d_l[i0, 1], d_l[i0, 2],
+                                           o_l[i1, 0], o_l[i1, 1], o_l[i1, 2], d_l[i1, 0], d_l[i1, 1], d_l[i1, 2])[0]
+                    + _ray_ray_dist_mid_njit(o_r[i0, 0], o_r[i0, 1], o_r[i0, 2], d_r[i0, 0], d_r[i0, 1], d_r[i0, 2],
+                                             o_r[i1, 0], o_r[i1, 1], o_r[i1, 2], d_r[i1, 0], d_r[i1, 1], d_r[i1, 2])[0]
+                )
+                e_s = (
+                    _ray_ray_dist_mid_njit(o_r[i0, 0], o_r[i0, 1], o_r[i0, 2], d_r[i0, 0], d_r[i0, 1], d_r[i0, 2],
+                                           o_l[i1, 0], o_l[i1, 1], o_l[i1, 2], d_l[i1, 0], d_l[i1, 1], d_l[i1, 2])[0]
+                    + _ray_ray_dist_mid_njit(o_l[i0, 0], o_l[i0, 1], o_l[i0, 2], d_l[i0, 0], d_l[i0, 1], d_l[i0, 2],
+                                             o_r[i1, 0], o_r[i1, 1], o_r[i1, 2], d_r[i1, 0], d_r[i1, 1], d_r[i1, 2])[0]
+                )
+                if sec_p_norm < 0.30 and e_s + 0.08 < e_n:
+                    mc = pair_m[i0]
+                    for c_i in range(3):
+                        tk = cam_kpts[mc, lj, c_i]; cam_kpts[mc, lj, c_i] = cam_kpts[mc, rj, c_i]; cam_kpts[mc, rj, c_i] = tk
+                        tr = cam_ray_d[mc, lj, c_i]; cam_ray_d[mc, lj, c_i] = cam_ray_d[mc, rj, c_i]; cam_ray_d[mc, rj, c_i] = tr
+                    for c_i in range(2):
+                        tx = cam_xy_n[mc, lj, c_i]; cam_xy_n[mc, lj, c_i] = cam_xy_n[mc, rj, c_i]; cam_xy_n[mc, rj, c_i] = tx
+                    swaps_fixed += 1
+                    ref_swapped = True
+
+        if ref_swapped:
+            continue
+
+        dn_l, mnlx, mnly, mnlz, sin_l = _ray_ray_dist_mid_njit(
+            o_l[i0, 0], o_l[i0, 1], o_l[i0, 2], d_l[i0, 0], d_l[i0, 1], d_l[i0, 2],
+            o_l[i1, 0], o_l[i1, 1], o_l[i1, 2], d_l[i1, 0], d_l[i1, 1], d_l[i1, 2],
+        )
+        dn_r, mnrx, mnry, mnrz, sin_r = _ray_ray_dist_mid_njit(
+            o_r[i0, 0], o_r[i0, 1], o_r[i0, 2], d_r[i0, 0], d_r[i0, 1], d_r[i0, 2],
+            o_r[i1, 0], o_r[i1, 1], o_r[i1, 2], d_r[i1, 0], d_r[i1, 1], d_r[i1, 2],
+        )
+        if sin_l < 0.20 or sin_r < 0.20:
+            continue
+        ds_lr, mslx, msly, mslz, _ = _ray_ray_dist_mid_njit(
+            o_l[i0, 0], o_l[i0, 1], o_l[i0, 2], d_l[i0, 0], d_l[i0, 1], d_l[i0, 2],
+            o_r[i1, 0], o_r[i1, 1], o_r[i1, 2], d_r[i1, 0], d_r[i1, 1], d_r[i1, 2],
+        )
+        ds_rl, msrx, msry, msrz, _ = _ray_ray_dist_mid_njit(
+            o_r[i0, 0], o_r[i0, 1], o_r[i0, 2], d_r[i0, 0], d_r[i0, 1], d_r[i0, 2],
+            o_l[i1, 0], o_l[i1, 1], o_l[i1, 2], d_l[i1, 0], d_l[i1, 1], d_l[i1, 2],
+        )
+
+        cost_norm = dn_l + dn_r
+        cost_swap = ds_lr + ds_rl
+        if has_p_pair:
+            if dn_l < 1.0 and dn_r < 1.0:
+                cost_norm += 0.35 * (
+                    math.sqrt((mnlx - plx) ** 2 + (mnly - ply) ** 2 + (mnlz - plz) ** 2)
+                    + math.sqrt((mnrx - prx) ** 2 + (mnry - pry) ** 2 + (mnrz - prz) ** 2)
+                )
+            if ds_lr < 1.0 and ds_rl < 1.0:
+                cost_swap += 0.35 * (
+                    math.sqrt((mslx - plx) ** 2 + (msly - ply) ** 2 + (mslz - plz) ** 2)
+                    + math.sqrt((msrx - prx) ** 2 + (msry - pry) ** 2 + (msrz - prz) ** 2)
+                )
+
+        if cost_swap + 0.07 < cost_norm and (ds_lr + ds_rl) < 0.26:
+            mc = pair_m[i1]
+            for c_i in range(3):
+                tk = cam_kpts[mc, lj, c_i]; cam_kpts[mc, lj, c_i] = cam_kpts[mc, rj, c_i]; cam_kpts[mc, rj, c_i] = tk
+                tr = cam_ray_d[mc, lj, c_i]; cam_ray_d[mc, lj, c_i] = cam_ray_d[mc, rj, c_i]; cam_ray_d[mc, rj, c_i] = tr
+            for c_i in range(2):
+                tx = cam_xy_n[mc, lj, c_i]; cam_xy_n[mc, lj, c_i] = cam_xy_n[mc, rj, c_i]; cam_xy_n[mc, rj, c_i] = tx
+            swaps_fixed += 1
+
+    return swaps_fixed
 
 
 @_maybe_njit
@@ -690,6 +1095,81 @@ def _unproject_cam_kpts_njit(
 
 
 @_maybe_njit
+def _sample_rgbd_cam_anchors_into_njit(
+    depth_m: np.ndarray,
+    kpts: np.ndarray,
+    xy_n: np.ndarray,
+    Rt: np.ndarray,
+    t_w2c: np.ndarray,
+    dcol: int,
+    flip_depth_x: bool,
+    is_kinect_ir: bool,
+    intr_w: float,
+    intr_h: float,
+    apply_jrad: bool,
+    jrad_arr: np.ndarray,
+    min_2d_conf: float,
+    min_foot_conf: float,
+    torso_z_band_m: float,
+    anc_p: np.ndarray,
+    anc_ok: np.ndarray,
+    patch_buf: np.ndarray,
+) -> None:
+    """Zero-allocation sampler for all 17 metric 3D world depth anchors of one RGB-D camera."""
+    for j in range(17):
+        anc_ok[j] = False
+
+    # Estimate torso Z median across shoulders & hips (5, 6, 11, 12)
+    tz_buf = np.empty(4, dtype=np.float64)
+    n_tz = 0
+    for tj in (5, 6, 11, 12):
+        if float(kpts[tj, 2]) >= 0.45:
+            jr = jrad_arr[tj] if (apply_jrad and is_kinect_ir) else 0.0
+            zm = _sample_kinect_rgbd_z_buf_njit(
+                depth_m, float(kpts[tj, 0]), float(kpts[tj, 1]),
+                dcol, flip_depth_x, is_kinect_ir, intr_w, intr_h, jr, patch_buf,
+            )
+            if 0.40 <= zm <= 4.8:
+                tz_buf[n_tz] = zm
+                n_tz += 1
+    has_tz = n_tz > 0
+    tz_med = 0.0
+    if has_tz:
+        for i in range(n_tz):
+            for k in range(i + 1, n_tz):
+                if tz_buf[k] < tz_buf[i]:
+                    tmp = tz_buf[i]
+                    tz_buf[i] = tz_buf[k]
+                    tz_buf[k] = tmp
+        tz_med = tz_buf[n_tz // 2]
+
+    t0, t1, t2 = t_w2c[0], t_w2c[1], t_w2c[2]
+    r00, r01, r02 = Rt[0, 0], Rt[0, 1], Rt[0, 2]
+    r10, r11, r12 = Rt[1, 0], Rt[1, 1], Rt[1, 2]
+    r20, r21, r22 = Rt[2, 0], Rt[2, 1], Rt[2, 2]
+    for j in range(17):
+        cthr = min_foot_conf if j >= 13 else min_2d_conf
+        if float(kpts[j, 2]) < cthr:
+            continue
+        jr = jrad_arr[j] if (apply_jrad and is_kinect_ir) else 0.0
+        zm = _sample_kinect_rgbd_z_buf_njit(
+            depth_m, float(kpts[j, 0]), float(kpts[j, 1]),
+            dcol, flip_depth_x, is_kinect_ir, intr_w, intr_h, jr, patch_buf,
+        )
+        if zm < 0.0:
+            continue
+        if has_tz and abs(zm - tz_med) > torso_z_band_m:
+            continue
+        dx = xy_n[j, 0] * zm - t0
+        dy = xy_n[j, 1] * zm - t1
+        dz = zm - t2
+        anc_p[j, 0] = r00 * dx + r01 * dy + r02 * dz
+        anc_p[j, 1] = -(r10 * dx + r11 * dy + r12 * dz)
+        anc_p[j, 2] = r20 * dx + r21 * dy + r22 * dz
+        anc_ok[j] = True
+
+
+@_maybe_njit
 def _sample_rgbd_cam_anchors_njit(
     depth_m: np.ndarray,
     kpts: np.ndarray,
@@ -710,52 +1190,13 @@ def _sample_rgbd_cam_anchors_njit(
     """Sample all 17 metric 3D world depth anchors for one RGB-D camera in a single `@njit` pass."""
     anc_p = np.zeros((17, 3), dtype=np.float64)
     anc_ok = np.zeros(17, dtype=np.bool_)
-
-    # Estimate torso Z median across shoulders & hips (5, 6, 11, 12)
-    tz_buf = np.empty(4, dtype=np.float64)
-    n_tz = 0
-    for tj in (5, 6, 11, 12):
-        if float(kpts[tj, 2]) >= 0.45:
-            jr = jrad_arr[tj] if (apply_jrad and is_kinect_ir) else 0.0
-            zm = _sample_kinect_rgbd_z_njit(
-                depth_m, float(kpts[tj, 0]), float(kpts[tj, 1]),
-                dcol, flip_depth_x, is_kinect_ir, intr_w, intr_h, jr,
-            )
-            if 0.40 <= zm <= 4.8:
-                tz_buf[n_tz] = zm
-                n_tz += 1
-    has_tz = n_tz > 0
-    tz_med = 0.0
-    if has_tz:
-        for i in range(n_tz):
-            for k in range(i + 1, n_tz):
-                if tz_buf[k] < tz_buf[i]:
-                    tmp = tz_buf[i]
-                    tz_buf[i] = tz_buf[k]
-                    tz_buf[k] = tmp
-        tz_med = tz_buf[n_tz // 2]
-
-    t0, t1, t2 = t_w2c[0], t_w2c[1], t_w2c[2]
-    for j in range(17):
-        cthr = min_foot_conf if j >= 13 else min_2d_conf
-        if float(kpts[j, 2]) < cthr:
-            continue
-        jr = jrad_arr[j] if (apply_jrad and is_kinect_ir) else 0.0
-        zm = _sample_kinect_rgbd_z_njit(
-            depth_m, float(kpts[j, 0]), float(kpts[j, 1]),
-            dcol, flip_depth_x, is_kinect_ir, intr_w, intr_h, jr,
-        )
-        if zm < 0.0:
-            continue
-        if has_tz and abs(zm - tz_med) > torso_z_band_m:
-            continue
-        dx = xy_n[j, 0] * zm - t0
-        dy = xy_n[j, 1] * zm - t1
-        dz = zm - t2
-        anc_p[j, 0] = Rt[0, 0] * dx + Rt[0, 1] * dy + Rt[0, 2] * dz
-        anc_p[j, 1] = -(Rt[1, 0] * dx + Rt[1, 1] * dy + Rt[1, 2] * dz)
-        anc_p[j, 2] = Rt[2, 0] * dx + Rt[2, 1] * dy + Rt[2, 2] * dz
-        anc_ok[j] = True
+    patch_buf = np.empty(169, dtype=np.float32)
+    _sample_rgbd_cam_anchors_into_njit(
+        depth_m, kpts, xy_n, Rt, t_w2c,
+        dcol, flip_depth_x, is_kinect_ir, intr_w, intr_h,
+        apply_jrad, jrad_arr, min_2d_conf, min_foot_conf, torso_z_band_m,
+        anc_p, anc_ok, patch_buf,
+    )
     return anc_p, anc_ok
 
 
@@ -848,6 +1289,20 @@ def _fuse_all_joints_njit(
     ray_cid = np.empty(cap, dtype=np.int32)
     anc_p = np.empty((cap, 3), dtype=np.float64)
     anc_w = np.empty(cap, dtype=np.float64)
+    # Single-allocation IRLS scratch arrays reused across all 17 joints (eliminates 221 malloc/free pairs/frame!)
+    h_ray = np.empty(cap, dtype=np.float64)
+    h_anc = np.empty(cap, dtype=np.float64)
+    anc_keep = np.empty(cap, dtype=np.bool_)
+    p00 = np.empty(cap, dtype=np.float64)
+    p01 = np.empty(cap, dtype=np.float64)
+    p02 = np.empty(cap, dtype=np.float64)
+    p11 = np.empty(cap, dtype=np.float64)
+    p12 = np.empty(cap, dtype=np.float64)
+    p22 = np.empty(cap, dtype=np.float64)
+    po0 = np.empty(cap, dtype=np.float64)
+    po1 = np.empty(cap, dtype=np.float64)
+    po2 = np.empty(cap, dtype=np.float64)
+    rw_s = np.empty(cap, dtype=np.float64)
 
     for oi in range(17):
         j = solve_order[oi]
@@ -930,12 +1385,14 @@ def _fuse_all_joints_njit(
             valid[j] = True
             continue
 
-        x0, x1, x2, h_ray, h_anc, _ = _solve_joint_irls_njit(
+        x0, x1, x2, _ = _solve_joint_irls_buf_njit(
             ray_o, ray_d, ray_w, nr,
             anc_p, anc_w, na,
             has_pr, prx, pry, prz,
             ray_sigma_m, depth_sigma_m, depth_2ray_sigma_m,
             depth_bleed_gate_m, huber_delta_m, irls_iters,
+            h_ray, h_anc, anc_keep,
+            p00, p01, p02, p11, p12, p22, po0, po1, po2, rw_s,
         )
         joints_w[j, 0] = x0
         joints_w[j, 1] = x1
@@ -1009,6 +1466,7 @@ def _refine_depth_only_njit(
 ) -> None:
     """Fast `@njit` depth-only view surface refinement + free-space occlusion check."""
     t0, t1, t2 = t_w2c[0], t_w2c[1], t_w2c[2]
+    patch_buf = np.empty(169, dtype=np.float32)
     for j in range(17):
         if not valid[j]:
             continue
@@ -1024,7 +1482,7 @@ def _refine_depth_only_njit(
         yn = yc / zc
         u = xn * fx + cx
         v = yn * fy + cy
-        z_obs = _sample_depth_patch_njit(depth_m, u * sx, v * sy, 5, 0.30, 5.5)
+        z_obs = _sample_depth_patch_buf_njit(depth_m, u * sx, v * sy, 5, 0.30, 5.5, patch_buf)
         if z_obs < 0.0:
             continue
         if apply_jrad and is_kinect_ir:
@@ -1055,6 +1513,7 @@ def _refine_depth_only_njit(
 
 
 _SOLVE_ORDER_ARR = np.array(_COCO_SOLVE_ORDER, dtype=np.int32)
+_BILATERAL_PAIRS_ARR = np.array(_BILATERAL_PAIRS, dtype=np.int32)
 _PARENT_IDX_ARR = np.array(
     [_COCO_KINEMATIC_PARENT[j][0] if j in _COCO_KINEMATIC_PARENT else -1 for j in range(17)],
     dtype=np.int32,
@@ -1196,12 +1655,35 @@ class MultikonnectSolver3D:
         self.enable_lr_disambiguation = bool(enable_lr_disambiguation)
         self.apply_joint_radius_offset = bool(apply_joint_radius_offset)
 
-        # Reusable scratch buffers for zero-GC per-joint IRLS solving (supports up to 32 simultaneous cameras!)
+        # Reusable scratch buffers for zero-GC per-frame multi-camera solving (auto-grows above 16 cameras!)
         self._ray_o_buf = np.empty((32, 3), dtype=np.float64)
         self._ray_d_buf = np.empty((32, 3), dtype=np.float64)
         self._ray_w_buf = np.empty(32, dtype=np.float64)
         self._anc_p_buf = np.empty((32, 3), dtype=np.float64)
         self._anc_w_buf = np.empty(32, dtype=np.float64)
+        self._depth_patch_buf = np.empty(169, dtype=np.float32)
+        self._prior_buf = np.zeros((17, 3), dtype=np.float64)
+        self._bl_buf = _DEFAULT_BONE_LENS_ARR.copy()
+        self._cam_cap = 0
+        self._ensure_cam_capacity(16)
+
+    def _ensure_cam_capacity(self, m_need: int) -> None:
+        if m_need <= self._cam_cap:
+            return
+        cap = max(m_need, self._cam_cap * 2, 16)
+        self._cam_cap = cap
+        self._cam_orig = np.empty((cap, 3), dtype=np.float64)
+        self._cam_ray_d = np.empty((cap, 17, 3), dtype=np.float64)
+        self._cam_xy_n = np.empty((cap, 17, 2), dtype=np.float64)
+        self._cam_kpts = np.empty((cap, 17, 3), dtype=np.float64)
+        self._cam_w = np.empty(cap, dtype=np.float64)
+        self._cam_anc_p = np.zeros((cap, 17, 3), dtype=np.float64)
+        self._cam_anc_ok = np.zeros((cap, 17), dtype=np.bool_)
+        self._cam_R = np.empty((cap, 3, 3), dtype=np.float64)
+        self._cam_Rt = np.empty((cap, 3, 3), dtype=np.float64)
+        self._cam_t = np.empty((cap, 3), dtype=np.float64)
+        self._cam_intr = np.empty((cap, 9), dtype=np.float64)
+        self._cam_has_dist = np.empty(cap, dtype=np.bool_)
 
     def _disambiguate_lr_swaps(
         self,
@@ -1544,36 +2026,11 @@ class MultikonnectSolver3D:
         depth_clean_mask: dict[str, bool] | None = None,
     ) -> MultiViewJointSolution:
         """Fuse per-camera 2D COCO-17 poses `(17, 3)` (`[u, v, conf]`) + all clean metric depth streams into 3D World."""
-        # 1) Pre-unproject ALL active RGB/RGB-D cameras ONCE in `@njit` (~2 us/camera!)
-        ray_cids = [
-            cid for cid, obs in observations.items()
+        ray_obs_list: list[tuple[str, CameraObservation]] = [
+            (cid, obs) for cid, obs in observations.items()
             if obs.modality != CameraModality.DEPTH and cid in poses_2d
         ]
-        pre_orig: dict[str, np.ndarray] = {}
-        pre_ray_d: dict[str, np.ndarray] = {}
-        pre_xy_n: dict[str, np.ndarray] = {}
-        for cid in ray_cids:
-            obs = observations[cid]
-            intr = obs.intrinsics
-            kp_f64 = np.asarray(poses_2d[cid][:17], dtype=np.float64)
-            xy_n_c, ray_d_c = _unproject_cam_kpts_njit(
-                kp_f64,
-                float(intr.fx), float(intr.fy), float(intr.cx), float(intr.cy),
-                intr.dist_coeffs, bool(intr._has_dist), obs.extrinsics._Rt,
-            )
-            pre_orig[cid] = obs.extrinsics._center_world
-            pre_ray_d[cid] = ray_d_c
-            pre_xy_n[cid] = xy_n_c
-
-        # 2) N-camera pairwise majority-consensus (or 2-cam epipolar) L/R swap & collapse disambiguation!
-        swaps_fixed = 0
-        if self.enable_lr_disambiguation and len(ray_cids) >= 2:
-            poses_2d, swaps_fixed = self._disambiguate_lr_swaps(
-                observations, poses_2d, prior_joints_world, cam_weights,
-                pre_orig=pre_orig, pre_ray_d=pre_ray_d, pre_xy_n=pre_xy_n,
-            )
-
-        M = len(ray_cids)
+        M = len(ray_obs_list)
         if M == 0:
             return MultiViewJointSolution(
                 joints_world=np.zeros((17, 3), dtype=np.float32),
@@ -1585,47 +2042,91 @@ class MultikonnectSolver3D:
                 swaps_fixed=0,
             )
 
-        # 3) Pack compact contiguous camera buffers + sample clean RGB-D metric anchors in `@njit`
-        cam_orig = np.empty((M, 3), dtype=np.float64)
-        cam_ray_d = np.empty((M, 17, 3), dtype=np.float64)
-        cam_kpts = np.empty((M, 17, 3), dtype=np.float64)
-        cam_w = np.empty(M, dtype=np.float64)
-        cam_anc_p = np.zeros((M, 17, 3), dtype=np.float64)
-        cam_anc_ok = np.zeros((M, 17), dtype=np.bool_)
-        cam_R = np.empty((M, 3, 3), dtype=np.float64)
-        cam_t = np.empty((M, 3), dtype=np.float64)
-        cam_intr = np.empty((M, 9), dtype=np.float64)
-        cam_has_dist = np.empty(M, dtype=np.bool_)
+        self._ensure_cam_capacity(M)
+        cam_orig = self._cam_orig[:M]
+        cam_ray_d = self._cam_ray_d[:M]
+        cam_xy_n = self._cam_xy_n[:M]
+        cam_kpts = self._cam_kpts[:M]
+        cam_w = self._cam_w[:M]
+        cam_anc_p = self._cam_anc_p[:M]
+        cam_anc_ok = self._cam_anc_ok[:M]
+        cam_R = self._cam_R[:M]
+        cam_Rt = self._cam_Rt[:M]
+        cam_t = self._cam_t[:M]
+        cam_intr = self._cam_intr[:M]
+        cam_has_dist = self._cam_has_dist[:M]
 
-        for m, cid in enumerate(ray_cids):
-            obs = observations[cid]
+        # 1) Pack all active cameras into pre-allocated contiguous scratch buffers (0 heap allocations!)
+        ref_m = -1
+        first_active_m = -1
+        for m, (cid, obs) in enumerate(ray_obs_list):
             intr = obs.intrinsics
             ext = obs.extrinsics
-            kp_c = np.asarray(poses_2d[cid][:17], dtype=np.float64)
-            cam_orig[m] = pre_orig[cid]
-            cam_ray_d[m] = pre_ray_d[cid]
-            cam_kpts[m] = kp_c
-            cam_w[m] = 1.0 if cam_weights is None else float(cam_weights.get(cid, 1.0))
+            cam_orig[m] = ext._center_world
+            cam_kpts[m] = poses_2d[cid][:17]
+            cw_m = 1.0 if cam_weights is None else float(cam_weights.get(cid, 1.0))
+            cam_w[m] = cw_m
+            if cw_m > 0.25:
+                if first_active_m < 0:
+                    first_active_m = m
+                if ref_m < 0 and obs.modality == CameraModality.RGBD:
+                    ref_m = m
             cam_R[m] = ext.R_world_to_cam
+            cam_Rt[m] = ext._Rt
             cam_t[m] = ext.t_world_to_cam
-            cam_intr[m, 0] = float(intr.fx)
-            cam_intr[m, 1] = float(intr.fy)
-            cam_intr[m, 2] = float(intr.cx)
-            cam_intr[m, 3] = float(intr.cy)
+            cam_intr[m, 0] = intr.fx
+            cam_intr[m, 1] = intr.fy
+            cam_intr[m, 2] = intr.cx
+            cam_intr[m, 3] = intr.cy
             cam_intr[m, 4:9] = intr.dist_coeffs[:5]
-            cam_has_dist[m] = bool(intr._has_dist)
+            cam_has_dist[m] = intr._has_dist
+            cam_anc_ok[m] = False
+        if ref_m < 0:
+            ref_m = first_active_m if first_active_m >= 0 else 0
 
+        # 2) Batch-unproject ALL M cameras in ONE single `@njit` call!
+        _unproject_all_cams_njit(M, cam_kpts, cam_intr, cam_has_dist, cam_Rt, cam_xy_n, cam_ray_d)
+
+        has_pr_all = prior_joints_world is not None
+        pr_arr = self._prior_buf
+        if has_pr_all:
+            pr_arr[:] = prior_joints_world[:17]  # type: ignore[index]
+
+        # 3) Single-call compiled 6-pair L/R disambiguation + bidirectional collapse guard!
+        swaps_fixed = 0
+        if self.enable_lr_disambiguation and M >= 2:
+            swaps_fixed = int(
+                _disambiguate_all_pairs_njit(
+                    M,
+                    ref_m,
+                    _BILATERAL_PAIRS_ARR,
+                    cam_orig,
+                    cam_ray_d,
+                    cam_xy_n,
+                    cam_kpts,
+                    cam_w,
+                    has_pr_all,
+                    pr_arr,
+                    self.min_2d_conf,
+                    self.min_foot_conf,
+                )
+            )
+
+        # 4) Sample clean RGB-D metric anchors into pre-allocated buffers (0 heap allocations!)
+        patch_buf = self._depth_patch_buf
+        for m, (cid, obs) in enumerate(ray_obs_list):
             if (
                 obs.modality == CameraModality.RGBD
                 and obs.depth_m is not None
                 and (depth_clean_mask is None or depth_clean_mask.get(cid, True))
             ):
-                ap, aok = _sample_rgbd_cam_anchors_njit(
+                intr = obs.intrinsics
+                _sample_rgbd_cam_anchors_into_njit(
                     obs.depth_m,
-                    kp_c,
-                    pre_xy_n[cid],
-                    ext._Rt,
-                    ext.t_world_to_cam,
+                    cam_kpts[m],
+                    cam_xy_n[m],
+                    cam_Rt[m],
+                    cam_t[m],
                     int(obs.dcol),
                     bool(obs.flip_depth_x),
                     bool(obs.depth_is_kinect_ir),
@@ -1636,21 +2137,22 @@ class MultikonnectSolver3D:
                     self.min_2d_conf,
                     self.min_foot_conf,
                     self.torso_z_band_m,
+                    cam_anc_p[m],
+                    cam_anc_ok[m],
+                    patch_buf,
                 )
-                cam_anc_p[m] = ap
-                cam_anc_ok[m] = aok
 
-        bl_arr = _DEFAULT_BONE_LENS_ARR
         if bone_lengths is not None:
-            bl_arr = _DEFAULT_BONE_LENS_ARR.copy()
+            bl_arr = self._bl_buf
+            bl_arr[:] = _DEFAULT_BONE_LENS_ARR
             for j_k, b_v in bone_lengths.items():
-                if 0 <= int(j_k) < 17:
-                    bl_arr[int(j_k)] = float(b_v)
+                ji = int(j_k)
+                if 0 <= ji < 17:
+                    bl_arr[ji] = float(b_v)
+        else:
+            bl_arr = _DEFAULT_BONE_LENS_ARR
 
-        has_pr_all = prior_joints_world is not None
-        pr_arr = np.asarray(prior_joints_world[:17], dtype=np.float64) if has_pr_all else np.zeros((17, 3), dtype=np.float64)
-
-        # 4) Solve ALL 17 joints in ONE single compiled `@njit` call (<0.15 ms even at 12 cameras!)
+        # 5) Solve ALL 17 joints in ONE single compiled `@njit` call!
         joints_w, confs, n_rays, n_depth, reproj_px, valid = _fuse_all_joints_njit(
             _SOLVE_ORDER_ARR,
             _PARENT_IDX_ARR,

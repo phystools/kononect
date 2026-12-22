@@ -9,7 +9,7 @@ sanity checking, multi-Kinect IR sync, and `kononect-record` community dataset c
 
 from __future__ import annotations
 
-__version__ = "3.4.1"
+__version__ = "3.5.0"
 
 from . import multikonnect
 from .camera import (
@@ -83,17 +83,35 @@ from .recorder import (
     verify_dataset_bundle,
 )
 from .studio import (
+    STUDIO_SKELETON_EDGES,
+    StudioSkeletonOverlay,
     compose_studio_canvas,
+    draw_skeleton_2d_overlay,
     export_point_cloud_ply,
     is_fluent_ui_available,
     pixel_depth_to_world_xyz,
     render_point_cloud_view,
     render_rgbd_alignment_overlay,
 )
+from .vr_augment import (
+    HMD_SPECS,
+    augment_dataset_bundle_with_vr_hmd,
+    overlay_vr_headset_rgbd,
+)
+from .ik_solver import (
+    LimbIKReport,
+    apply_sota_limb_ik_fallback,
+    resolve_bilateral_capsule_collisions,
+    solve_2bone_swivel_ik,
+    solve_constrained_fabrik,
+    solve_dls_limb_ik,
+)
 
 __all__ = [
     "__version__",
     "HARDWARE_PROFILES",
+    "HMD_SPECS",
+    "STUDIO_SKELETON_EDGES",
     "compat",
     "multikonnect",
     "AcceleratedORTSession",
@@ -119,6 +137,7 @@ __all__ = [
     "KinectNode",
     "KinectNotFoundError",
     "KinectStreamError",
+    "LimbIKReport",
     "KononectBundlePlayer",
     "KononectDatasetRecorder",
     "MultiKinectSyncCoordinator",
@@ -132,9 +151,12 @@ __all__ = [
     "PoseSanityReport",
     "RigCalibration",
     "Skeleton3DFrame",
+    "StudioSkeletonOverlay",
     "UDPSkeletonSink",
     "UVCCameraNode",
     "analyze_kinect_ir_overlap",
+    "apply_sota_limb_ik_fallback",
+    "augment_dataset_bundle_with_vr_hmd",
     "benchmark_gpu",
     "build_ort_providers",
     "compose_camera_panel",
@@ -144,17 +166,23 @@ __all__ = [
     "decode_depth16z_lut",
     "detect_gpu_profile",
     "discover_all_cameras",
+    "draw_skeleton_2d_overlay",
     "enumerate_dxgi_adapters",
     "export_point_cloud_ply",
     "is_fluent_ui_available",
     "list_kinect_devices",
     "list_ps3_eye_devices",
     "list_uvc_cameras",
+    "overlay_vr_headset_rgbd",
     "pixel_depth_to_world_xyz",
     "preview_dataset_bundle",
     "render_depth_colormap",
     "render_point_cloud_view",
     "render_rgbd_alignment_overlay",
+    "resolve_bilateral_capsule_collisions",
     "run_live_preview",
+    "solve_2bone_swivel_ik",
+    "solve_constrained_fabrik",
+    "solve_dls_limb_ik",
     "verify_dataset_bundle",
 ]

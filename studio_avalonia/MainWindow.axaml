@@ -1,0 +1,145 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:KononectStudioHw.Controls"
+        x:Class="KononectStudioHw.MainWindow"
+        Title="Kononect Studio HW — Avalonia 11 Zero-Copy SkiaSharp GPU Viewer"
+        Width="1280"
+        Height="820"
+        MinWidth="960"
+        MinHeight="640"
+        Background="#181B22"
+        WindowStartupLocation="CenterScreen">
+
+  <Window.Styles>
+    <Style Selector="Border.panel-card">
+      <Setter Property="Background" Value="#202531" />
+      <Setter Property="BorderBrush" Value="#31394A" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="10,8" />
+    </Style>
+    <Style Selector="Border.pill">
+      <Setter Property="Background" Value="#1B302C" />
+      <Setter Property="BorderBrush" Value="#4058D5A8" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="11" />
+      <Setter Property="Padding" Value="9,3" />
+    </Style>
+    <Style Selector="Button.primary">
+      <Setter Property="Background" Value="#58D5A8" />
+      <Setter Property="Foreground" Value="#0E1419" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="CornerRadius" Value="7" />
+      <Setter Property="Padding" Value="12,6" />
+    </Style>
+    <Style Selector="Button.secondary">
+      <Setter Property="Background" Value="#2A3140" />
+      <Setter Property="Foreground" Value="#E6EDF3" />
+      <Setter Property="BorderBrush" Value="#3C465A" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="7" />
+      <Setter Property="Padding" Value="10,6" />
+    </Style>
+  </Window.Styles>
+
+  <Grid RowDefinitions="Auto,*,Auto" Margin="12,10">
+
+    <!-- Top Header & Controls Bar -->
+    <Border Grid.Row="0" Classes="panel-card" Margin="0,0,0,8">
+      <StackPanel Spacing="8">
+        <Grid ColumnDefinitions="*,Auto">
+          <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <Border Background="#1D2C2B" BorderBrush="#58D5A8" BorderThickness="1.5" CornerRadius="7" Width="30" Height="30">
+              <TextBlock Text="K" Foreground="#58D5A8" FontSize="17" FontWeight="Bold"
+                         HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+            <TextBlock Text="Kononect Studio · Avalonia 11 HW Panel"
+                       FontSize="17" FontWeight="Bold" Foreground="#F0F6FC" VerticalAlignment="Center" />
+            <Border Classes="pill" VerticalAlignment="Center">
+              <TextBlock x:Name="TxtBackendBadge" Text="Initializing GPU..." Foreground="#58D5A8" FontSize="11.5" FontWeight="SemiBold" />
+            </Border>
+            <Border Background="#192333" BorderBrush="#354A69" BorderThickness="1" CornerRadius="11" Padding="9,3" VerticalAlignment="Center">
+              <TextBlock x:Name="TxtShmBadge" Text="SHM: Local\KononectVideoShmV1" Foreground="#A5D8FF" FontFamily="Consolas" FontSize="11" />
+            </Border>
+          </StackPanel>
+
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Button x:Name="BtnToggleRec" Classes="secondary" Content="Sim REC: OFF" Click="OnToggleRecClick" />
+            <Button x:Name="BtnRunBench" Classes="primary" Content="Run GPU Benchmark" Click="OnRunBenchmarkClick" />
+          </StackPanel>
+        </Grid>
+
+        <!-- Shader / Layout / Source Controls -->
+        <WrapPanel Orientation="Horizontal" ItemHeight="32">
+          <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,0,14,0" VerticalAlignment="Center">
+            <TextBlock Text="Layout:" Foreground="#9BA7B4" VerticalAlignment="Center" FontSize="12" />
+            <ComboBox x:Name="CmbLayout" SelectedIndex="0" Width="210" SelectionChanged="OnControlChanged">
+              <ComboBoxItem Content="Quad (RGB | Depth | 3D | Align)" />
+              <ComboBoxItem Content="Split (RGB | Depth)" />
+              <ComboBoxItem Content="3D Point Cloud + Skeleton" />
+              <ComboBoxItem Content="RGB-D Stereo Align Overlay" />
+              <ComboBoxItem Content="Depth Only (614 KB GPU)" />
+              <ComboBoxItem Content="Recorder Mini (15 Hz Debug)" />
+              <ComboBoxItem Content="Recorder Preview Off (0 Copy)" />
+            </ComboBox>
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,0,14,0" VerticalAlignment="Center">
+            <TextBlock Text="GPU Colormap:" Foreground="#9BA7B4" VerticalAlignment="Center" FontSize="12" />
+            <ComboBox x:Name="CmbColormap" SelectedIndex="0" Width="105" SelectionChanged="OnControlChanged">
+              <ComboBoxItem Content="Turbo" />
+              <ComboBoxItem Content="Inferno" />
+              <ComboBoxItem Content="Viridis" />
+              <ComboBoxItem Content="Bone" />
+            </ComboBox>
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,0,14,0" VerticalAlignment="Center">
+            <TextBlock Text="Feed:" Foreground="#9BA7B4" VerticalAlignment="Center" FontSize="12" />
+            <ComboBox x:Name="CmbFeed" SelectedIndex="0" Width="170" SelectionChanged="OnFeedModeChanged">
+              <ComboBoxItem Content="Synthetic 120 Hz -> SHM" />
+              <ComboBoxItem Content="Synthetic 60 Hz -> SHM" />
+              <ComboBoxItem Content="External SHM Only" />
+            </ComboBox>
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal" Spacing="5" Margin="0,0,14,0" VerticalAlignment="Center">
+            <TextBlock x:Name="TxtZRange" Text="Z: 0.40-4.50m" Foreground="#9BA7B4" VerticalAlignment="Center" FontFamily="Consolas" FontSize="11.5" Width="96" />
+            <Slider x:Name="SldZMin" Minimum="0.25" Maximum="2.50" Value="0.40" Width="72" ValueChanged="OnSliderChanged" />
+            <Slider x:Name="SldZMax" Minimum="1.20" Maximum="6.00" Value="4.50" Width="72" ValueChanged="OnSliderChanged" />
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal" Spacing="5" Margin="0,0,14,0" VerticalAlignment="Center">
+            <TextBlock Text="Alpha:" Foreground="#9BA7B4" VerticalAlignment="Center" FontSize="12" />
+            <Slider x:Name="SldAlpha" Minimum="0.0" Maximum="1.0" Value="0.50" Width="68" ValueChanged="OnSliderChanged" />
+          </StackPanel>
+
+          <CheckBox x:Name="ChkMirror" Content="Mirror" IsChecked="False" Margin="0,0,10,0" VerticalAlignment="Center" IsCheckedChanged="OnControlChanged" />
+          <CheckBox x:Name="ChkSkeleton" Content="Skeleton" IsChecked="True" Margin="0,0,10,0" VerticalAlignment="Center" IsCheckedChanged="OnControlChanged" />
+          <CheckBox x:Name="ChkHud" Content="HUD" IsChecked="True" VerticalAlignment="Center" IsCheckedChanged="OnControlChanged" />
+        </WrapPanel>
+      </StackPanel>
+    </Border>
+
+    <!-- Hardware-Accelerated SkiaSharp + SKRuntimeEffect GPU Viewport -->
+    <Border Grid.Row="1" Background="#121518" BorderBrush="#31394A" BorderThickness="1" CornerRadius="8" ClipToBounds="True">
+      <controls:RgbdHardwarePanel x:Name="HwViewport" />
+    </Border>
+
+    <!-- Bottom Telemetry & Benchmark Output Bar -->
+    <Border Grid.Row="2" Classes="panel-card" Margin="0,8,0,0">
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBlock x:Name="TxtStatusLine"
+                   Text="Ready — Drag on viewport to orbit 3D point cloud, scroll to zoom."
+                   FontFamily="Consolas" FontSize="12" Foreground="#C9D1D9"
+                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        <TextBlock x:Name="TxtCopySummary"
+                   Grid.Column="1"
+                   Text="Pipeline: SHM Pointer -> SKPixmap (0 copy) -> GPU VRAM (1 DMA copy) -> SKRuntimeEffect Shader"
+                   FontFamily="Consolas" FontSize="11.5" Foreground="#58D5A8"
+                   VerticalAlignment="Center" Margin="16,0,0,0" />
+      </Grid>
+    </Border>
+
+  </Grid>
+</Window>

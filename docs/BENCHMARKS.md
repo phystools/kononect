@@ -1,6 +1,6 @@
-# Kononect v2.0 — Benchmarks & Hardware Roofline Analysis
+# Kononect v3.5.0 — Benchmarks & Hardware Roofline Analysis
 
-Every measurement reported below was captured directly from live **Xbox 360 Kinect 1473 (`PS1080A6`, FW `5.1.4` + Bank B `bulk_3072_v3` `CRC 0x34A6`)** hardware and **strictly unseen temporal holdouts (`8,765` real RGB-D frames)** on **AMD Ryzen 9 6900HS + AMD Radeon RX 6800S (`gfx1032`) + Radeon 680M iGPU**.
+Every measurement reported below was captured directly from live **Xbox 360 Kinect 1473 (`PS1080A6`, FW `5.1.4` + Bank B `bulk_3072_v3` `CRC 0x34A6`)** hardware, **strictly unseen temporal holdouts (`8,765` real RGB-D frames + trenchcoat/baggy blind-25% clips)**, and live GPU/Studio/Recorder benchmarks on **AMD Ryzen 9 6900HS + AMD Radeon RX 6800S (`gfx1032`) + Radeon 680M iGPU (`gfx1035`)** (with 16-ch `KinectST-OccNet v8` trained on **NVIDIA Colab Blackwell G4**).
 
 ---
 
@@ -127,3 +127,109 @@ Measured live on RX 6800S (`ViTPose++-Small` batched) + `@njit` `MultikonnectSol
 | **12 Cameras (All Views, `B=8+4`)** | `25.15 ms` | `1.021 ms` | `0.095 ms` | **`26.27 ms`** | **`38.1 Hz`** | **`5.56 mm`** |
 | **12 Cameras (`--max-views 6`)** | `12.64 ms` | `0.794 ms` | `0.098 ms` | **`13.53 ms`** | **`73.9 Hz`** | **`7.16 mm`** |
 | **12 Cameras (`--max-views 4`)** | `9.08 ms` | `0.679 ms` | `0.086 ms` | **`9.84 ms`** | **`101.6 Hz`** | **`9.54 mm`** |
+
+---
+
+## 6. v3.5.0 Chrono Multi-Vendor GPU & First-Class iGPU Acceleration
+
+Verified live with **0 WDDM stalls** on **AMD Radeon RX 6800S (`HIP[0] gfx1032`, 32 CUs @ 1975 MHz)** and **AMD Ryzen 680M iGPU (`HIP[1] gfx1035`, 12 CUs @ 2400 MHz)**, plus **14/14 AMD HIPRTC** cross-compile targets (`gfx1010, gfx1030, gfx1032, gfx1035, gfx1100, gfx1103, gfx1150, gfx1151, gfx1200, gfx1201, gfx90a, gfx942, gfx950, gfx90c`) and standalone **Chrono-CUDA** (`nvrtc` + `cuGraphLaunch` with Blackwell `sm_120 -> compute_90` PTX fallback):
+
+| Device & Workload | Prior / DirectML Baseline | **v3.5.0 Chrono Graph** | Speedup / Throughput | Numerical Parity |
+|---|---:|---:|---:|---|
+| **RX 6800S `ViTPose++-Small` (`B=1`, yield/fast)** | `28.03 ms` (DML) / `3.80 ms` (v3.3) | **`3.34 ms` (yield) / `3.37 ms` (fast)** | **`299.1 Hz`** (`8.38×` vs DML) | `max_diff=2.96e-4` vs ORT-CPU |
+| **RX 6800S `ViTPose++-Small` (`B=2 / 4 / 8`)** | `5.91 / 9.25 / 17.38 ms` | **`5.15 / 8.14 / 14.45 ms`** | **`388.6 / 491.2 / 553.5 v/s`** | **`0.000000 px`** vs `B=1` |
+| **RX 6800S `ViTPose++-Base` (`B=1 / 2 / 4`)** | `8.54 / 13.34 / 23.08 ms` | **`7.16 / 11.49 / 20.16 ms`** | **`139.7 Hz` / `174.1` / `198.5 v/s`** | `max_diff=4.77e-4` / `0.000000 px` |
+| **RX 6800S `KinectST-OccNet v7` (12-ch)** | `3.55 ms` (ORT-CPU) / `1.60–1.92 ms` | **`0.668–0.734 ms`** | **`1,360–1,497 Hz`** (`2.2–2.7×`) | `pos=7.15e-7` vs ORT-CPU |
+| **RX 6800S `KinectST-OccNet v8` (16-ch)** | — | **`0.630–0.652 ms`** (`0.769 ms` verifier) | **`1,300–1,588 Hz`** | `max_diff=1.55e-6..4.11e-6` |
+| **Ryzen 680M iGPU `ViTPose++-Small` (`gpu="igpu"`)** | `34.29 ms` (`29.2 Hz`, `DML-1`) | **`6.91 ms` (bench) / `7.15 ms` (`B=1`)** | **`139.8–144.7 Hz` (`4.80×` vs DML!)** | **`0.0000000`** vs RX 6800S |
+| **Ryzen 680M iGPU `ViTPose++-Small` (`B=2 / 4`)** | — | **`11.03 ms` / `20.44 ms`** | **`181.3 / 195.7 v/s`** | **`0.000000 px`** vs `B=1` |
+| **Ryzen 680M iGPU `ST-OccNet v8` (16-ch)** | `0.90 ms` (`v7` DML-1) | **`0.773 ms`** (`0.902 ms` verifier) | **`1,294 Hz`** | `max_diff=4.53e-6` vs ORT-CPU |
+| **Ryzen 680M iGPU Full `BodyTracker(gpu="igpu")`** | — | **`10.43 ms` mean (`10.26 ms` p50)** | **`95.9 Hz` full end-to-end!** | `Chrono-ROCm(gfx1035)` |
+
+---
+
+## 7. v3.5.0 End-to-End `BodyTracker`, Zero-Copy Capture, Codecs, 12-Cam Solver & Amethyst SHM
+
+### 7.1 `BodyTracker` End-to-End & Pure CPU Sub-Stage Speedup (`640×480` Real Trenchcoat Clip, RX 6800S + 16-ch `v8.onnx`)
+
+| Metric | Pre-v3.5 Baseline | **v3.5.0 Optimized** | Speedup / Notes |
+|---|---:|---:|---|
+| **`BodyTracker` E2E (`async_seg=True`, 100 fr)** | `16.06 ms` warm (`62.3 Hz`, `p95=33.8 ms`) | **`5.94 ms` mean (`5.86 ms` p50, `7.01 ms` p95)** | **`168.5 Hz`** (`2.70×` vs warm; `12/12` pre-warmed `@njit` kernels) |
+| **`BodyTracker` Hot Path (`pose + ingest + st + pred`)** | `11.90 ms` (`84.1 Hz`) | **`5.08 ms` mean (`4.98 ms` p50)** | **`196.7 Hz`** (`pose 3.61` + `ingest 1.44` + `st 1.04` + `pred 0.04 ms`) |
+| **Pure CPU Sub-Stages (`micro_bench.py`)** | `6.998 ms` | **`0.954 ms`** (`-6.044 ms/frame`) | **`7.34×` faster** (`ingest_body 1.97→0.29`, `occ_kin+IK 1.95→0.13`, `pred 0.53→0.04 ms`) |
+| **Negative-Stride Input (`rgb[:, ::-1]`, `depth[:, ::-1]`)** | `2,537 ms` (Numba layout recompile) | **`5.03–5.49 ms`** | **`~460×` stall eliminated** via C-contiguous guards; `cv2.getNumThreads()` preserved (`16→16`) |
+| **Exact A/B Trajectory Parity (`v8` & `v7`, `async_seg=False`)** | Reference | **`0.0000 mm` mean / `0.0010 mm` max** | **`100.00%`** state match (`njit` vs pure-Python `0.0000 mm`) |
+
+### 7.2 Zero-Copy Capture, Codecs, `MultikonnectSolver3D` (`2–12` Cams) & `AmethystBridge` (`0.00e+00` Bit-Exact Parity)
+
+| Subsystem / Kernel | Pre-v3.5 | **v3.5.0 Zero-Copy / Vectorized** | Speedup |
+|---|---:|---:|---:|
+| **`Bayer8Z` Decoder (`640×480`, Numba `@njit`)** | `2.279 ms` | **`0.581 ms` (`1,720 FPS`)** (`0.415 ms` all-`0x66`) | **`3.92×`** |
+| **`Depth16Z` + X-Flip + LUT (`640×480`, Numba `@njit`)** | `3.189 ms` | **`1.304 ms` (`767 FPS`)** | **`2.45×`** |
+| **Fused 11-Bit Raw Unpack + Flip + LUT (`@njit` / NumPy)** | `6.306 ms` | **`0.695 ms`** (`@njit`) / **`3.866 ms`** (in-place NumPy) | **`9.1×`** / `1.63×` |
+| **`KinectCamera.stream()` Event Wakeup (`wait_latest`)** | `~15,600 µs` (Windows sleep) | **`78.2 µs` median** (`threading.Condition`) | **`200×`** |
+| **`MultikonnectSolver3D.fuse()` (2 / 4 / 6 / 8 / 12 Cams)** | `1.105 / 0.736 / 0.929 / 1.069 / 0.951 ms` | **`0.167 / 0.188 / 0.304 / 0.319 / 0.374 ms`** | **`2.5× – 6.6×`** |
+| **`MultikonnectTracker` 120 Hz `predict()`** | `375.3 µs` | **`147.6 µs` mean (`124.1 µs` p50)** | **`2.54×`** |
+| **`AmethystSharedMemoryBridge.publish()`** | `370.5 µs` (`309.9 µs` p50) | **`135.4 µs` mean (`112.7 µs` p50)** | **`2.74×`** (`0.00e+00` quat diff) |
+
+---
+
+## 8. v3.5.0 Multi-Modal 16-Ch `KinectST-OccNet v8` + Physics-Guarded Limb IK & Local `hipGraph` Chrono Trainer
+
+### 8.1 Strict-Blind Holdout Accuracy (`eval_blind_v8_ik.py`, Last-25% Unseen Frames)
+
+Multi-Modal 16-ch `KinectST-OccNet v8` (`782,154` params, `3.175 MB` ONNX) trained on **Colab Blackwell G4** (`325,384` windows across 28 regimes & 26 corruption modes: **`Val VIS = 1.04 cm`**, **`OCC = 7.06 cm`**, **`BLACK/GLITCH = 3.78 cm`**, **`BONE = 0.81 cm`**) paired with physics-guarded SOTA Limb IK (`kononect.ik_solver`, strictly `OCCLUDED`-only with zero `RAY_SOLVED` corruption and Z-only bilateral crossed-leg capsule separation):
+
+| Blind Holdout Clip (Last 25% Unseen) | Model / Mode | All Joints (`mm`) | Lower Body (`mm`) | Knees (`mm`) | Ankles (`mm`) | L/R Swap | Delta vs. `v7_IK` |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Black Trenchcoat (`clipB_trench`)** | Pre-v3.5 `v7_IK` (12-ch) | `169.6` | `213.7` | — | `330.4` | — | Baseline |
+| **Black Trenchcoat (`clipB_trench`)** | **`v8_IK` (16-ch + Limb IK)** | **`162.8`** | **`207.4`** | **`235.3`** | **`294.7`** | **`0.0%`** | **`-6.8 mm` all / `-6.3 mm` lower / `-35.7 mm` blind ankles** |
+| **Baggy Clothing (`clipA_baggy`)** | **`v8_noIK` (16-ch)** | **`159.5`** | **`209.5`** | **`231.5`** | `327.3` | `0.0%` | Beats `v7_IK` (`159.6 / 211.4`), eliminates `DML1-Seg` boundary sensitivity (`-75.0 mm` ankles vs `v7_noIK`) |
+| **Baggy Clothing (`clipA_baggy`)** | **`v8_IK` (16-ch + Limb IK)** | `161.2` | `214.3` | `241.3` | `331.4` | `0.0%` | Zero `RAY_SOLVED` corruption; `HIP[0]` vs ORT `4.11e-6` |
+
+### 8.2 Local Zero-PyTorch RX 6800S `hipGraph` Chrono Trainer (`kononect/chrono_trainer.py`)
+
+Verified live on local **AMD Radeon RX 6800S (`gfx1032`, 8 GB VRAM)** in `kinect_re\.venv` with **zero PyTorch installed** (20/20 layers finite-difference analytical gradcheck PASS, 0 WDDM TDR stalls, direct opset-17 ONNX export verified against ORT `max_diff ≤ 5.30e-6` and live `ChronoSTOccNetV5HIP` `max_diff ≤ 3.93e-6`):
+
+| Trainer Configuration (`B=128`, 16-ch `KinectST-OccNet v8`) | Step Time | Throughput | Convergence / Notes |
+|---|---:|---:|---|
+| **RX 6800S FP32 Ungraphed (`chrono_hip`)** | `36.88 ms/step` | `3,470 seqs/s` | Baseline native HIP kernels |
+| **RX 6800S RDNA2 `v_dot2c` TC (`chrono_hip`)** | `31.54 ms/step` | `4,058 seqs/s` | `1.17×` via Wave32 FP16/FP32 GEMMs |
+| **RX 6800S Chrono Full-Step `hipGraph` (`--bench`)** | **`28.64 ms/step`** | **`4,470 seqs/s`** | **`1.29×`**, `14 ms` graph capture, 0 WDDM stalls |
+| **RX 6800S Real Warm-Start (`v7.onnx → v8`, 16K syn + real, 6 ep)** | **`30.00 ms/step`** | **`4,267 seqs/s`** | **`25.74 s` total** (`Val VIS 1.30→1.08 cm`, `OCC 7.89→7.24 cm`, `BLACK/GLITCH 7.56→5.42 cm`, `BONE 0.98→0.90 cm`) |
+| **PyTorch Full-Step `CUDAGraph` (Projected 260K Full Train)** | — | — | Blackwell G4 **`6.0 s` scratch / `3.6 s` warm** (`13.3×`), H100 `5.3 s / 3.2 s`, A100 `10.6 s / 6.4 s`, L4 `29.0 s / 17.4 s`, T4 `83.5 s / 50.1 s`, Linux ROCm `49.6 s / 29.8 s` |
+
+---
+
+## 9. v3.5.0 Kononect Studio (`60+ Hz` Zero-Freeze), Avalonia 11 GPU Prototype (`171 FPS`) & `120.0 Hz` Headless Recorder
+
+### 9.1 Kononect Studio (`kononect/studio.py`) — Live Smoothness & Canvas Composition (`1013×711` Real Trenchcoat Clip)
+
+| Benchmark Scenario | Pre-v3.5 | **v3.5.0 Triple-Buffered + SHM Skeleton** | Gain |
+|---|---:|---:|---|
+| **Live Window: Quad Pre-Skeleton** | `12–16 Hz` | **`60.3 Hz`** (GUI `_tick` **`0.23 ms`** mean / `0.59 ms` p95) | **`4–5×`** smooth 60 Hz |
+| **Live Window: During `BodyTracker` Init (`7.5 s`)** | **`0.0 Hz` (`630.7 ms` GIL freeze)** | **`58.9 Hz`** (**ZERO freeze**, GUI `_tick` **`0.27 ms`** mean) | **Isolated `SharedMemory` subprocess** |
+| **Live Window: Quad + Active Skeleton** | Timeout (`>16.3 s`) / `13.6 Hz` | **`62.7 Hz`** (GUI `_tick` **`0.29 ms`**, `16/20` skel @ `61.8 Hz`) | **`4.6×`** + live on-pane countdown badge |
+| **`compose_studio_canvas` Quad / Quad+Skel** | `69.64 ms` / `73.39 ms` | **`7.83 ms` (`127.7 Hz`) / `12.38 ms` (`80.8 Hz`)** | **`8.9×` / `5.9×`** |
+| **`compose_studio_canvas` Stereo Align / Split / Depth / RGB** | `113.56 / 21.59 / 15.27 / 1.69 ms` | **`4.30 / 2.38 / 2.09 / 0.51 ms`** (`232–1,975 Hz`) | **`26.4× / 9.1× / 7.3× / 3.3×`** |
+
+### 9.2 Avalonia 11 1-Copy GPU Shader Prototype (`studio_avalonia/`, `1280×720` GPU-Synced, 300 fr/scenario, `0/0/0` GC Across 2,400 fr)
+
+| Scenario (SkiaSharp `ISkiaSharpApiLeaseFeature` + `SKRuntimeEffect` SkSL) | Copies/fr | Upload/CPU | Total Mean (`P95`) | Achievable FPS | Traffic/fr |
+|---|---:|---:|---:|---:|---:|
+| **GPU 1-Copy: Depth Only (`Rg88 -> GPU Turbo`)** | **1** | `0.12 ms` | **`1.77 ms`** (`2.42 ms`) | **`566 FPS`** | **`0.59 MiB`** |
+| **GPU 1-Copy: RGB-D Stereo Align (GPU Parallax Shader)** | **1** | `0.25 ms` | **`2.19 ms`** (`2.71 ms`) | **`456 FPS`** | **`1.76 MiB`** |
+| **GPU 1-Copy: Split (`RGB BGRA + Depth Rg88`)** | **1** | `0.28 ms` | **`2.93 ms`** (`3.94 ms`) | **`341 FPS`** | **`1.76 MiB`** |
+| **GPU 1-Copy: 3D Point Cloud + 20-Joint Skeleton** | **1** | `0.17 ms` | **`3.22 ms`** (`4.08 ms`) | **`311 FPS`** | **`0.42 MiB`** |
+| **GPU 1-Copy: Full Studio Quad (All 4 Panes + Skel)** | **1** | `0.40 ms` | **`5.84 ms`** (`6.73 ms`) | **`171 FPS`** | **`2.18 MiB`** |
+| **GPU 1-Copy: Recorder Mini (15 Hz Decoupled) / Preview Off** | **1 / 0** | `0.27 / 0.00 ms` | **`1.65 / 0.56 ms`** | **`608 / 1,803 FPS`** | **`1.76 / 0.00 MiB`** (`0.2% CPU@15Hz`) |
+| *Naive CPU Baseline (5-copy C# JIT Colorize+Align+Staging)* | *5* | *3.73 ms* | *5.60 ms (7.55 ms)* | *179 FPS* | *11.13 MiB* (`6.3–18.9×` more traffic) |
+
+### 9.3 Headless `120.0 Hz` Recorder & Fast Post-Blur (`kononect/recorder.py`, Noisy `640×480` Kinect RGB-D)
+
+| Recorder Benchmark | Pre-v3.5 | **v3.5.0 Async Parallel Writer** | Speedup / Notes |
+|---|---:|---:|---|
+| **Headless 120 Hz (`none` / `blur-face` / `depth-and-pose`)** | `39.0 / 39.0 / 53.5 Hz` | **`120.0 / 120.0 / 120.0 Hz`** (`240/240f`, **`0` drops**) | **`3.08×`** (`0 Hz` preview by default for CLI) |
+| **2-Cam `Kinect + PS3 Eye` @ 120 Hz (ring-clobber safe)** | — | **`120.4 Hz`** (`write_frame` **`0.991 ms`** mean, `0` drops) | `240/240` bit-exact `.kdepz` + `.zip` verified |
+| **Fast Post-Blur (`--blur-mode after`, 2-cam 60 fr)** | — | **0 capture-time face detections → `0.31 s` parallel post-blur** | Face sharpness `127.5→0.5`, body crisp `126.0`, 0 temp leaks |
+| **`depth_m → uint16` / Compact Preview Panel (`320×240`)** | `1.537 ms` / `8.875 ms` | **`0.304 ms`** (`5.1×`) / **`0.78 ms`** (**`11.4×`**) | Zero-swizzle `QImage.Format_BGR888` (`0.37 ms`) |
