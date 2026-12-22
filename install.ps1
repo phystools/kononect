@@ -3,7 +3,10 @@
     [string]$Preset = "balanced",
     [switch]$SkipModels,
     [switch]$SkipFirmware,
-    [switch]$SkipPlugin
+    [switch]$SkipPlugin,
+    [switch]$NonInteractive,
+    [switch]$FlashFirmware,
+    [switch]$InstallPlugin
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,7 +16,7 @@ $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 $PluginZipUrl = "https://github.com/phystools/kononectplugin/releases/download/v1.0.0/plugin_Kinect1473Turbo-v1.0.0-win-x64.zip"
 
 Write-Host "========================================================================" -ForegroundColor Cyan
-Write-Host "  KONONECT v2.0 — One-Click Installer (129 Hz Kinect SDK + Auto Multi-GPU)" -ForegroundColor Cyan
+Write-Host "  KONONECT v3.4 — One-Click Installer (129 Hz Kinect SDK + Auto Multi-GPU)" -ForegroundColor Cyan
 Write-Host "  https://github.com/phystools/kononect" -ForegroundColor DarkCyan
 Write-Host "========================================================================" -ForegroundColor Cyan
 
@@ -83,24 +86,34 @@ if (-not $SkipFirmware) {
     if ($fwCode -eq 1) {
         Write-Host ""
         Write-Host "[*] Kinect not yet accessible over WinUSB (or not plugged in)." -ForegroundColor Yellow
-        $openZadig = Read-Host "    Open Zadig website (https://zadig.akeo.ie/) to bind WinUSB to 'Xbox NUI Camera'? [y/N]"
-        if ($openZadig.Trim().ToLower() -eq "y") { Start-Process "https://zadig.akeo.ie/" }
+        if (-not $NonInteractive) {
+            $openZadig = Read-Host "    Open Zadig website (https://zadig.akeo.ie/) to bind WinUSB to 'Xbox NUI Camera'? [y/N]"
+            if ($openZadig.Trim().ToLower() -eq "y") { Start-Process "https://zadig.akeo.ie/" }
+        }
     } elseif ($fwCode -eq 2) {
         Write-Host ""
         Write-Host "[!] Unsupported Kinect model / firmware revision detected!" -ForegroundColor Yellow
-        $grab = Read-Host "    Run the read-only Universal Firmware Grabber now to generate a support bundle for GitHub? [Y/n]"
-        if ($grab.Trim().ToLower() -ne "n") {
-            $mdl = Read-Host "    Enter 4-digit model number on bottom of your Kinect (e.g. 1414, 1517, or Enter to skip)"
-            if ($mdl.Trim() -ne "") {
-                & $VenvPy (Join-Path $Root "firmware\grab_kinect_firmware.py") --out-dir (Join-Path $Root "firmware_dumps") --model-label $mdl.Trim()
-            } else {
-                & $VenvPy (Join-Path $Root "firmware\grab_kinect_firmware.py") --out-dir (Join-Path $Root "firmware_dumps")
+        if (-not $NonInteractive) {
+            $grab = Read-Host "    Run the read-only Universal Firmware Grabber now to generate a support bundle for GitHub? [Y/n]"
+            if ($grab.Trim().ToLower() -ne "n") {
+                $mdl = Read-Host "    Enter 4-digit model number on bottom of your Kinect (e.g. 1414, 1517, or Enter to skip)"
+                if ($mdl.Trim() -ne "") {
+                    & $VenvPy (Join-Path $Root "firmware\grab_kinect_firmware.py") --out-dir (Join-Path $Root "firmware_dumps") --model-label $mdl.Trim()
+                } else {
+                    & $VenvPy (Join-Path $Root "firmware\grab_kinect_firmware.py") --out-dir (Join-Path $Root "firmware_dumps")
+                }
             }
         }
     } elseif ($fwCode -eq 0) {
         Write-Host ""
-        $doFlash = Read-Host "[?] If your Kinect 1473 is still on stock ISO firmware, upgrade Bank B to 129 Hz bulk_3072_v3 now (with automatic 1 MiB backup)? [y/N]"
-        if ($doFlash.Trim().ToLower() -eq "y") {
+        $shouldFlash = $false
+        if ($FlashFirmware) {
+            $shouldFlash = $true
+        } elseif (-not $NonInteractive) {
+            $doFlash = Read-Host "[?] If your Kinect 1414/1473 is still on stock ISO firmware, upgrade Bank B to 129 Hz bulk_3072_v3 now (with automatic 1 MiB backup)? [y/N]"
+            $shouldFlash = ($doFlash.Trim().ToLower() -eq "y")
+        }
+        if ($shouldFlash) {
             & $VenvPy (Join-Path $Root "firmware\kononect_flasher.py") --install --backup-dir (Join-Path $Root "firmware_backups")
         }
     }
@@ -113,15 +126,27 @@ if (-not $SkipPlugin) {
     Write-Host ""
     Write-Host "[5/5] Checking for Amethyst installation..." -ForegroundColor Cyan
     $AmethystPlugins = $null
-    foreach ($cand in @(
+    $amCandidates = @(
         (Join-Path $env:LOCALAPPDATA "Amethyst\Plugins"),
+        (Join-Path $env:APPDATA "Amethyst\Plugins"),
         (Join-Path $env:ProgramFiles "Amethyst\Plugins")
-    )) {
+    )
+    $pkgRoot = Join-Path $env:LOCALAPPDATA "Packages"
+    if (Test-Path $pkgRoot) {
+        Get-ChildItem -Path $pkgRoot -Filter "*Amethyst*" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $amCandidates += (Join-Path $_.FullName "LocalState\Plugins")
+        }
+    }
+    foreach ($cand in $amCandidates) {
         if (Test-Path $cand) { $AmethystPlugins = $cand; break }
     }
     if ($null -ne $AmethystPlugins) {
-        $instPlug = Read-Host "    Found Amethyst at '$AmethystPlugins'. Install plugin_Kinect1473Turbo now? [Y/n]"
-        if ($instPlug.Trim().ToLower() -ne "n") {
+        $doPlug = $InstallPlugin -or $NonInteractive
+        if (-not $doPlug) {
+            $instPlug = Read-Host "    Found Amethyst at '$AmethystPlugins'. Install plugin_Kinect1473Turbo now? [Y/n]"
+            $doPlug = ($instPlug.Trim().ToLower() -ne "n")
+        }
+        if ($doPlug) {
             $Target = Join-Path $AmethystPlugins "plugin_Kinect1473Turbo"
             New-Item -ItemType Directory -Path $Target -Force | Out-Null
             $TmpZip = Join-Path $env:TEMP "plugin_Kinect1473Turbo-v1.0.0-win-x64.zip"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import threading
 import time
 from pathlib import Path
@@ -13,6 +14,7 @@ import cv2
 import numpy as np
 
 from occlusion_tracker_3d import SKELETON_EDGES, Skeleton3DFrame
+from ..kinect_errors import KinectError
 from ..sinks import AmethystBridge, OSCSkeletonSink, UDPSkeletonSink
 from .calibration import (
     calibrate_rig_from_world_anchors,
@@ -492,6 +494,9 @@ def main_calibrate() -> int:
                         calibrated = None
                         capturing = False
                         print("[*] Calibration buffer reset.")
+    except KinectError as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 2
     finally:
         if not args.no_gui:
             try:
@@ -506,6 +511,14 @@ def main_calibrate() -> int:
 
 def main_multikonnect() -> int:
     """Live `kononect-multikonnect` 120 Hz heterogeneous multi-camera skeletal tracking CLI."""
+    try:
+        return _main_multikonnect_impl()
+    except KinectError as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 2
+
+
+def _main_multikonnect_impl() -> int:
     ap = argparse.ArgumentParser(description="Multikonnect v3.0 — Multi-Kinect & Multi-Camera 120 Hz Mocap Tracker")
     ap.add_argument("--list", action="store_true", help="List connected Kinects & PS3 Eyes and exit")
     ap.add_argument(
@@ -639,6 +652,10 @@ def main_multikonnect() -> int:
             while True:
                 mv = rig.grab_sync()
                 if mv is None:
+                    for n in nodes:
+                        err_n = getattr(n, "last_error", None)
+                        if err_n is not None:
+                            raise err_n
                     time.sleep(0.001)
                     continue
                 skel = tracker.step(mv)

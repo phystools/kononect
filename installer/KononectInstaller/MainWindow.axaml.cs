@@ -1,0 +1,448 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Threading.Tasks;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+
+namespace KononectInstaller;
+
+public partial class MainWindow : Window
+{
+    private const string RepoGitUrl = "https://github.com/phystools/kononect.git";
+    private const string RepoZipUrl = "https://github.com/phystools/kononect/archive/refs/heads/main.zip";
+    private const string StudioExeUrl = "https://github.com/phystools/kononect/releases/latest/download/KononectStudio-Windows-x64.exe";
+    private const string RecorderExeUrl = "https://github.com/phystools/kononect/releases/latest/download/KononectRecorder-Windows-x64.exe";
+    private const string PluginZipUrl = "https://github.com/phystools/kononectplugin/releases/download/v1.0.0/plugin_Kinect1473Turbo-v1.0.0-win-x64.zip";
+
+    private readonly string? _grabScreenshotPath;
+    private bool _installing;
+    private string? _studioExePath;
+
+    public MainWindow() : this(null) { }
+
+    public MainWindow(string? grabScreenshotPath)
+    {
+        _grabScreenshotPath = grabScreenshotPath;
+        InitializeComponent();
+
+        var defaultDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Kononect");
+        TxtInstallDir.Text = defaultDir;
+
+        Opened += async (_, _) =>
+        {
+            await RunPreFlightScanAsync();
+            if (!string.IsNullOrWhiteSpace(_grabScreenshotPath))
+            {
+                await Task.Delay(250);
+                CaptureWindowPng(_grabScreenshotPath);
+                Close();
+            }
+        };
+    }
+
+    private void CaptureWindowPng(string outPath)
+    {
+        var dir = Path.GetDirectoryName(outPath);
+        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+        var pxSize = new PixelSize(Math.Max(1, (int)Bounds.Width), Math.Max(1, (int)Bounds.Height));
+        using var rtb = new RenderTargetBitmap(pxSize, new Vector(96, 96));
+        rtb.Render(this);
+        rtb.Save(outPath);
+    }
+
+    private void AppendLog(string line)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            TxtLog.Text = string.IsNullOrEmpty(TxtLog.Text) ? line : TxtLog.Text + Environment.NewLine + line;
+            TxtLog.CaretIndex = TxtLog.Text?.Length ?? 0;
+        });
+    }
+
+    private void SetStatus(string text, double? progress = null, bool indeterminate = false)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            TxtStepStatus.Text = text;
+            ProgInstall.IsIndeterminate = indeterminate;
+            if (progress.HasValue) ProgInstall.Value = progress.Value;
+        });
+    }
+
+    private async Task RunPreFlightScanAsync()
+    {
+        TxtGpuStatus.Text = "GPU: Scanning...";
+        TxtKinectStatus.Text = "Kinect USB: Scanning...";
+        TxtToolsStatus.Text = "Python / Git: Scanning...";
+        TxtAmethystStatus.Text = "Amethyst VR: Scanning...";
+
+        var (gpu, kinect, tools, amethyst) = await Task.Run(() =>
+        {
+            var g = ProbeGpu();
+            var k = ProbeKinectUsb();
+            var t = ProbePythonAndGit();
+            var a = FindAmethystPluginsDir() is string p ? $"Found ({Path.GetFileName(Path.GetDirectoryName(p))})" : "Not detected (optional)";
+            return (g, k, t, a);
+        });
+
+        TxtGpuStatus.Text = $"GPU: {gpu}";
+        TxtKinectStatus.Text = $"Kinect USB: {kinect}";
+        TxtToolsStatus.Text = $"Tools: {tools}";
+        TxtAmethystStatus.Text = $"Amethyst: {amethyst}";
+
+        var installDir = TxtInstallDir.Text?.Trim() ?? "";
+        var candStudio = Path.Combine(installDir, "tools", "KononectStudio-Windows-x64.exe");
+        if (File.Exists(candStudio))
+        {
+            _studioExePath = candStudio;
+            BtnLaunchStudio.IsEnabled = true;
+        }
+    }
+
+    private static string RunQuickCapture(string fileName, string args, int timeoutMs = 4500)
+    {
+        try
+        {
+            using var p = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = fileName,
+                    Arguments = args,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                }
+            };
+            p.Start();
+            var output = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(timeoutMs);
+            return output.Trim();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static string ProbeGpu()
+    {
+        if (!OperatingSystem.IsWindows()) return Environment.OSVersion.Platform.ToString();
+        var raw = RunQuickCapture(
+            "powershell.exe",
+            "-NoProfile -Command \"(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join ' + '\"");
+        return string.IsNullOrWhiteSpace(raw) ? "Auto-detect at runtime" : raw;
+    }
+
+    private static string ProbeKinectUsb()
+    {
+        if (!OperatingSystem.IsWindows()) return "Check via libusb";
+        var raw = RunQuickCapture(
+            "powershell.exe",
+            "-NoProfile -Command \"$d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VID_045E&PID_02(AE|B0|BF)' }; ($d | ForEach-Object { $_.InstanceId + '|' + $_.Service }) -join ';'\"");
+        if (string.IsNullOrWhiteSpace(raw))
+            return "Not connected (plug in 12V + USB)";
+        bool hasCam = raw.Contains("PID_02AE", StringComparison.OrdinalIgnoreCase) || raw.Contains("PID_02BF", StringComparison.OrdinalIgnoreCase);
+        bool hasMotor = raw.Contains("PID_02B0", StringComparison.OrdinalIgnoreCase);
+        if (!hasCam && hasMotor)
+            return "Motor only! Plug in 12V wall brick";
+        bool hasWinUsb = raw.Contains("WinUSB", StringComparison.OrdinalIgnoreCase) || raw.Contains("libusb", StringComparison.OrdinalIgnoreCase);
+        return hasWinUsb ? "Camera READY (WinUSB)" : "Camera seen (bind WinUSB in Zadig)";
+    }
+
+    private static string ProbePythonAndGit()
+    {
+        var pyVer = RunQuickCapture("py", "-3.12 -c \"import sys;print(f'{sys.version_info.major}.{sys.version_info.minor}')\"");
+        if (string.IsNullOrWhiteSpace(pyVer))
+            pyVer = RunQuickCapture("python", "-c \"import sys;print(f'{sys.version_info.major}.{sys.version_info.minor}')\"");
+        var gitVer = RunQuickCapture("git", "--version");
+        var pyTxt = string.IsNullOrWhiteSpace(pyVer) ? "Python missing (winget auto)" : $"Python {pyVer}";
+        var gitTxt = string.IsNullOrWhiteSpace(gitVer) ? "Git: zip fallback" : "Git OK";
+        return $"{pyTxt} | {gitTxt}";
+    }
+
+    private static string? FindAmethystPluginsDir()
+    {
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var prog = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var candidates = new List<string>
+        {
+            Path.Combine(local, "Amethyst", "Plugins"),
+            Path.Combine(roaming, "Amethyst", "Plugins"),
+            Path.Combine(prog, "Amethyst", "Plugins"),
+        };
+        var pkgRoot = Path.Combine(local, "Packages");
+        if (Directory.Exists(pkgRoot))
+        {
+            try
+            {
+                foreach (var d in Directory.GetDirectories(pkgRoot, "*Amethyst*"))
+                    candidates.Add(Path.Combine(d, "LocalState", "Plugins"));
+            }
+            catch { }
+        }
+        return candidates.FirstOrDefault(Directory.Exists);
+    }
+
+    private async void OnRescanClick(object? sender, RoutedEventArgs e)
+    {
+        await RunPreFlightScanAsync();
+    }
+
+    private void OnOpenZadigClick(object? sender, RoutedEventArgs e)
+    {
+        OpenUrl("https://zadig.akeo.ie/");
+    }
+
+    private void OnOpenFolderClick(object? sender, RoutedEventArgs e)
+    {
+        var dir = TxtInstallDir.Text?.Trim();
+        if (string.IsNullOrWhiteSpace(dir)) return;
+        Directory.CreateDirectory(dir);
+        Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+    }
+
+    private void OnLaunchStudioClick(object? sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(_studioExePath) && File.Exists(_studioExePath))
+        {
+            Process.Start(new ProcessStartInfo { FileName = _studioExePath, UseShellExecute = true });
+        }
+    }
+
+    private async void OnBrowseDirClick(object? sender, RoutedEventArgs e)
+    {
+        var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        {
+            Title = "Choose Kononect Install Folder",
+            AllowMultiple = false
+        });
+        if (folders.Count > 0)
+        {
+            var path = folders[0].TryGetLocalPath();
+            if (!string.IsNullOrWhiteSpace(path)) TxtInstallDir.Text = path;
+        }
+    }
+
+    private async void OnInstallClick(object? sender, RoutedEventArgs e)
+    {
+        if (_installing) return;
+        _installing = true;
+        BtnInstall.IsEnabled = false;
+        BtnRescan.IsEnabled = false;
+        TxtLog.Text = "";
+
+        var installDir = (TxtInstallDir.Text ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(installDir))
+            installDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Kononect");
+
+        bool doSdk = ChkSdkModels.IsChecked == true;
+        bool doPlugin = ChkAmethystPlugin.IsChecked == true;
+        bool doTools = ChkDesktopTools.IsChecked == true;
+        bool doFlash = ChkFlashFirmware.IsChecked == true;
+        string preset = (CmbPreset.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "balanced";
+
+        try
+        {
+            Directory.CreateDirectory(installDir);
+            AppendLog($"=== Kononect v3.4 Avalonia One-Click Installer -> {installDir} ===");
+
+            // Step 1: Download standalone Fluent UI Desktop Apps (Kononect Studio + Data Collector)
+            if (doTools)
+            {
+                SetStatus("Downloading Kononect Studio & Data Collector...", 15);
+                var toolsDir = Path.Combine(installDir, "tools");
+                Directory.CreateDirectory(toolsDir);
+                using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+                http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/3.4");
+
+                var studioPath = Path.Combine(toolsDir, "KononectStudio-Windows-x64.exe");
+                var recPath = Path.Combine(toolsDir, "KononectRecorder-Windows-x64.exe");
+
+                AppendLog("[1/4] Downloading Kononect Studio (Windows 11 Fluent UI)...");
+                await DownloadFileAsync(http, StudioExeUrl, studioPath);
+                _studioExePath = studioPath;
+                Dispatcher.UIThread.Post(() => BtnLaunchStudio.IsEnabled = true);
+                AppendLog($"  [+] Saved {studioPath}");
+
+                AppendLog("[1/4] Downloading Kononect Data Collector (Fluent UI)...");
+                await DownloadFileAsync(http, RecorderExeUrl, recPath);
+                AppendLog($"  [+] Saved {recPath}");
+
+                CreateDesktopShortcut("Kononect Studio", studioPath, "Kononect SDK Previewer & 3D Point Cloud Inspector");
+                CreateDesktopShortcut("Kononect Data Collector", recPath, "Kononect Raw RGB-D Recorder & Clip Previewer");
+                AppendLog("  [+] Created Desktop shortcuts for Kononect Studio & Kononect Data Collector!");
+            }
+
+            // Step 2: Clone or Download Kononect Repository + Run install.ps1
+            if (doSdk || doFlash)
+            {
+                SetStatus("Fetching Kononect SDK repository...", 35, indeterminate: true);
+                var installPs1 = Path.Combine(installDir, "install.ps1");
+                if (!File.Exists(installPs1))
+                {
+                    var hasGit = !string.IsNullOrWhiteSpace(RunQuickCapture("git", "--version"));
+                    if (hasGit)
+                    {
+                        AppendLog($"[2/4] Cloning {RepoGitUrl} ...");
+                        int rcGit = await RunStreamingProcessAsync("git", $"clone --depth 1 \"{RepoGitUrl}\" \"{installDir}\"");
+                        if (rcGit != 0) throw new InvalidOperationException($"git clone failed with exit code {rcGit}");
+                    }
+                    else
+                    {
+                        AppendLog($"[2/4] Downloading source archive {RepoZipUrl} ...");
+                        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+                        http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/3.4");
+                        var tmpZip = Path.Combine(Path.GetTempPath(), "kononect_main.zip");
+                        var tmpDir = Path.Combine(Path.GetTempPath(), "kononect_main_extract");
+                        await DownloadFileAsync(http, RepoZipUrl, tmpZip);
+                        if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true);
+                        ZipFile.ExtractToDirectory(tmpZip, tmpDir);
+                        CopyDirectory(Path.Combine(tmpDir, "kononect-main"), installDir);
+                    }
+                }
+                else
+                {
+                    AppendLog("[2/4] Existing Kononect repository found in install folder.");
+                }
+
+                // Ensure Python exists (auto-install via winget if missing on Windows)
+                var pyCheck = ProbePythonAndGit();
+                if (pyCheck.Contains("missing", StringComparison.OrdinalIgnoreCase) && OperatingSystem.IsWindows())
+                {
+                    AppendLog("[2/4] Python 3.10-3.13 not detected — installing Python 3.12 via winget...");
+                    await RunStreamingProcessAsync("winget", "install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements");
+                }
+
+                SetStatus("Installing Python SDK, GPU backend & FP16 models...", 60, indeterminate: true);
+                var flags = new List<string> { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $"\"{installPs1}\"", "-Preset", preset, "-NonInteractive" };
+                if (!doSdk) flags.Add("-SkipModels");
+                if (doFlash) flags.Add("-FlashFirmware"); else flags.Add("-SkipFirmware");
+                if (doPlugin) flags.Add("-InstallPlugin"); else flags.Add("-SkipPlugin");
+
+                AppendLog($"[3/4] Running install.ps1 ({preset})...");
+                int rcPs = await RunStreamingProcessAsync("powershell.exe", string.Join(" ", flags));
+                if (rcPs != 0) throw new InvalidOperationException($"install.ps1 returned exit code {rcPs}");
+            }
+            else if (doPlugin)
+            {
+                // Standalone Amethyst Plugin install even if SDK was unchecked
+                SetStatus("Installing Amethyst VR plugin...", 75);
+                var plugRoot = FindAmethystPluginsDir();
+                if (plugRoot is null)
+                {
+                    AppendLog("[!] Amethyst Plugins folder not detected — install Amethyst first or download plugin from https://github.com/phystools/kononectplugin");
+                }
+                else
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
+                    http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/3.4");
+                    var tmpZip = Path.Combine(Path.GetTempPath(), "plugin_Kinect1473Turbo.zip");
+                    await DownloadFileAsync(http, PluginZipUrl, tmpZip);
+                    var target = Path.Combine(plugRoot, "plugin_Kinect1473Turbo");
+                    Directory.CreateDirectory(target);
+                    ZipFile.ExtractToDirectory(tmpZip, target, overwriteFiles: true);
+                    AppendLog($"[+] Installed Amethyst VR plugin -> {target}");
+                }
+            }
+
+            SetStatus("Installation Complete!", 100, indeterminate: false);
+            AppendLog("=== SUCCESS! Kononect installation is complete. ===");
+            await RunPreFlightScanAsync();
+        }
+        catch (Exception ex)
+        {
+            SetStatus("Install failed — check log", 0, indeterminate: false);
+            AppendLog($"[ERROR] {ex.Message}");
+        }
+        finally
+        {
+            _installing = false;
+            BtnInstall.IsEnabled = true;
+            BtnRescan.IsEnabled = true;
+        }
+    }
+
+    private async Task<int> RunStreamingProcessAsync(string fileName, string arguments)
+    {
+        using var proc = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = fileName,
+                Arguments = arguments,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            },
+            EnableRaisingEvents = true
+        };
+        proc.OutputDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };
+        proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };
+        proc.Start();
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+        await proc.WaitForExitAsync();
+        return proc.ExitCode;
+    }
+
+    private static async Task DownloadFileAsync(HttpClient http, string url, string destPath)
+    {
+        using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+        resp.EnsureSuccessStatusCode();
+        await using var src = await resp.Content.ReadAsStreamAsync();
+        await using var dst = File.Create(destPath);
+        await src.CopyToAsync(dst);
+    }
+
+    private static void CreateDesktopShortcut(string name, string targetExe, string description)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            var desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            var lnk = Path.Combine(desk, $"{name}.lnk").Replace("'", "''");
+            var tgt = targetExe.Replace("'", "''");
+            var wd = (Path.GetDirectoryName(targetExe) ?? "").Replace("'", "''");
+            var desc = description.Replace("'", "''");
+            var ps = $"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');$s.TargetPath='{tgt}';$s.WorkingDirectory='{wd}';$s.Description='{desc}';$s.Save()";
+            RunQuickCapture("powershell.exe", $"-NoProfile -Command \"{ps}\"");
+        }
+        catch { }
+    }
+
+    private static void CopyDirectory(string sourceDir, string destDir)
+    {
+        Directory.CreateDirectory(destDir);
+        foreach (var file in Directory.GetFiles(sourceDir))
+            File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), overwrite: true);
+        foreach (var dir in Directory.GetDirectories(sourceDir))
+            CopyDirectory(dir, Path.Combine(destDir, Path.GetFileName(dir)));
+    }
+
+    private static void OpenUrl(string url)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
+        }
+        catch { }
+    }
+}

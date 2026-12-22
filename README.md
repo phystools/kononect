@@ -12,8 +12,8 @@
 **Hardware-Roofline Modded Xbox 360 Kinect `1414` & `1473` Capture (`129.2 Hz` Full-VGA / `325.5 Hz` ROI), Multikonnect Multi-Kinect + PlayStation 3 Eye (`241+ Hz` Live Fusion), & Auto-Detected Multi-Vendor GPU 3D Human Pose SDK**
 
 [![Docs: Starlight](https://img.shields.io/badge/Docs-phystools.github.io%2Fkononect-4f46e5.svg)](https://phystools.github.io/kononect/)
-[![Release: v3.3.0](https://img.shields.io/badge/Release-v3.3.0-6366f1.svg)](https://github.com/phystools/kononect/releases)
-[![Help Train Our Model: KononectRecorder.exe](https://img.shields.io/badge/Help%20Train-KononectRecorder.exe-2ea043.svg)](docs/CONTRIBUTE_DATA.md)
+[![Release: v3.4.0](https://img.shields.io/badge/Release-v3.4.0-6366f1.svg)](https://github.com/phystools/kononect/releases)
+[![Kononect Studio & Avalonia Installer](https://img.shields.io/badge/Desktop%20Suite-Installer%20%7C%20Studio%20%7C%20Recorder-2ea043.svg)](docs/KONONECT_STUDIO.md)
 [![Multikonnect: Multi-Kinect + PS3 Eye + Webcams](https://img.shields.io/badge/Multikonnect-RGB--D%20%7C%20Depth%20%7C%20PS3%20Eye%20%7C%20Webcam-ec4899.svg)](docs/MULTIKONNECT_GUIDE.md)
 [![Hardware: Kinect 1414 + 1473](https://img.shields.io/badge/Kinect%201414%20%2B%201473-129.2%20Hz%20Full--VGA%20%7C%20325.5%20Hz%20ROI-0ea5e9.svg)](#kinect-1473-hardware-silicon-profiles)
 [![Amethyst Plugin: kononectplugin](https://img.shields.io/badge/Amethyst%20VR-phystools%2Fkononectplugin-8b5cf6.svg)](https://github.com/phystools/kononectplugin)
@@ -190,15 +190,19 @@ Double-click **`grab_firmware.bat`** (or run `kononect-grab --model-label 1414`)
 
 ---
 
-## Raw Data Recorder, Live Previewer & Help Train Our Model
+## Standalone Desktop Suite (Avalonia Installer · Kononect Studio · Fluent UI Data Collector)
 
-Record raw RGB-D data, preview live RGB + colorized metric depth, scrub saved `.zip` clips, or submit a 60s clip to help train Kononect's next skeleton model — **zero Python install, zero webcam, and zero firmware flashing required**:
+Zero Python install, zero webcam, and zero firmware flashing required — works out of the box with **untouched Stock Xbox 360 Kinects (`1414`/`1473` 30 Hz ISO)** AND **Modded `bulk_3072_v3` Kinects (`60–129 Hz` BULK)**, plus PlayStation 3 Eyes and USB webcams, with clear plain-English **`KinectError`** USB/12 V/WinUSB diagnostics:
 
-1. **Download & double-click [`KononectRecorder-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest)** — works out of the box with **untouched Stock Xbox 360 Kinects (`1414`/`1473` ISO 30 Hz)** AND **Modded `bulk_3072_v3` Kinects (`60–72+ Hz`)**, plus PlayStation 3 Eyes and optional USB webcams!
-2. Includes a built-in **Live Camera Previewer (`--preview`)** (side-by-side RGB + colorized depth, mirror toggle, instant 16-bit snapshots, `[R]` instant raw record), **Saved Clip Player (`--play clip.zip`)** (frame scrubber + mouse-hover metric depth readout), and **8–12× lossless `.kdepz` depth compression** with selectable `blur-face` / `none` (full raw) / `depth-and-pose` modes.
-3. Want to contribute training data? **Upload your `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)** and **send the link to `resonite` (`@resonite`) on Discord**!
+| Standalone Windows App | UI Framework | Key Capabilities |
+|---|---|---|
+| [**`KononectInstaller-Windows-x64.exe`**](https://github.com/phystools/kononect/releases/latest) | **Avalonia 11 (`net8.0`)** | Pre-flight GPU, Kinect USB (`045E:02AE` vs `045E:02B0` 12 V power), & Amethyst scan; one-click setup of SDK, FP16 models, Amethyst VR plugin, desktop tools, & optional Bank B firmware |
+| [**`KononectStudio-Windows-x64.exe`**](https://github.com/phystools/kononect/releases/latest) | **Windows 11 Fluent UI** | Standalone Kinect Studio-style SDK previewer: 2×2 Quad View (`RGB | Depth | 3D Point Cloud | Stereo Alignment`), `.ply` 3D export, live Near Mode & `OP 0x1F` IR laser switch, **One-Click Install**, & USB diagnostics |
+| [**`KononectRecorder-Windows-x64.exe`**](https://github.com/phystools/kononect/releases/latest) | **Windows 11 Fluent UI** | Community Data Collector with **Face Blurring checkbox (ON by default)**, guided 60s choreography, Live Previewer, `.zip` Clip Player, and 8–12× lossless `.kdepz` depth compression |
 
-See [docs/CONTRIBUTE_DATA.md](docs/CONTRIBUTE_DATA.md) for live previewer/player hotkeys, raw/privacy modes, and CLI usage (`kononect-record`).
+Want to help train Kononect's next skeleton model? Record a 60s clip with **`KononectRecorder-Windows-x64.exe`**, **upload your `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)**, and **send the link to `resonite` (`@resonite`) on Discord**!
+
+See [docs/KONONECT_STUDIO.md](docs/KONONECT_STUDIO.md) and [docs/CONTRIBUTE_DATA.md](docs/CONTRIBUTE_DATA.md) for guides, hotkeys, and Kinect error troubleshooting.
 
 ---
 
@@ -206,8 +210,9 @@ See [docs/CONTRIBUTE_DATA.md](docs/CONTRIBUTE_DATA.md) for live previewer/player
 
 | Guide | Audience & Contents |
 |---|---|
-| [**Docs Website (GitHub Pages)**](https://phystools.github.io/kononect/) | Interactive Starlight docs portal with Quickstart, Help Train CTA, Stock SDK Migration, Roofline Charts & API Reference |
-| [**Help Train Our Model (Submit a 60s Clip)**](docs/CONTRIBUTE_DATA.md) | 1-click standalone `KononectRecorder.exe` download, privacy modes, and sending links via catbox.moe / Google Drive / MediaFire to `resonite` on Discord |
+| [**Docs Website (GitHub Pages)**](https://phystools.github.io/kononect/) | Interactive Starlight docs portal with Quickstart, Kononect Studio, Help Train CTA, Stock SDK Migration, Roofline Charts & API Reference |
+| [**Kononect Studio & Avalonia Installer**](docs/KONONECT_STUDIO.md) | Windows 11 Fluent UI SDK Previewer (2×2 Quad View, 3D Point Cloud, `.ply` export, One-Click Install) & standalone Avalonia 11 One-Click Installer |
+| [**Data Collector & Help Train (Submit a 60s Clip)**](docs/CONTRIBUTE_DATA.md) | Fluent UI `KononectRecorder-Windows-x64.exe` (Face Blur ON by default), Kinect error troubleshooting, and sending links via catbox.moe / Google Drive / MediaFire to `resonite` on Discord |
 | [**Multikonnect (Multi-Kinect, PS3 Eye & Webcams)**](docs/MULTIKONNECT_GUIDE.md) | Heterogeneous multi-camera fusion, universal webcam/IP-cam support, multi-Kinect 830 nm IR interference sync (`--kinect-sync`), Biomechanical Sanity Checker, and v3.2 60s benchmarks |
 | [**Convert from Stock SDK**](docs/STOCK_SDK_MIGRATION.md) | Side-by-side migration from Microsoft Kinect SDK 1.8, `libfreenect`, OpenNI, Amethyst `plugin_Kinect360`, and `pyrealsense2` (+ 1-line `kononect.compat` drop-in!) |
 | [**Beginner's Guide**](docs/BEGINNER_GUIDE.md) | Plain-English walkthrough of the Kinect hardware mod, `Bayer8Z`/`Depth16Z` compression, Dynamic ROI, 3D pose & occlusion tracking, Amethyst VR setup, and Python SDK tutorials |

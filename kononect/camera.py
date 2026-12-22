@@ -20,6 +20,7 @@ from kinect_turbo_capture import (  # noqa: E402
     decode_bayer8z,
     decode_depth16z_lut,
 )
+from .kinect_errors import KinectError
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,21 @@ class KinectCamera:
         stream_rgb: bool = True,
         stream_depth: bool = True,
     ) -> None:
-        hp = HARDWARE_PROFILES[profile] if isinstance(profile, str) else profile
+        if isinstance(profile, str):
+            if profile not in HARDWARE_PROFILES:
+                valid = ", ".join(HARDWARE_PROFILES.keys())
+                raise KinectError(
+                    code="KINECT_INVALID_PROFILE",
+                    title="Unknown Kinect Hardware Profile",
+                    summary=f"Unknown Kinect hardware profile '{profile}'.",
+                    fixes=(
+                        f"Choose one of the supported profiles: {valid}.",
+                        "Use 'auto' to auto-detect Stock 30 Hz ISO vs Modded 60+ Hz BULK safely.",
+                    ),
+                )
+            hp = HARDWARE_PROFILES[profile]
+        else:
+            hp = profile
         self.profile = hp
         self.dynamic_roi = bool(dynamic_roi)
         self._cap = KinectTurboCapture(
@@ -147,6 +162,11 @@ class KinectCamera:
     def stock_mode(self) -> bool:
         """True if running safely in 240 MHz stock-compatible mode (zero AHB/PLL writes)."""
         return self._cap.stock_mode
+
+    @property
+    def last_error(self) -> KinectError | None:
+        """Most recent actionable `KinectError` if streaming stalled, failed, or disconnected."""
+        return self._cap.last_error
 
     def start(self) -> None:
         self._cap.start()

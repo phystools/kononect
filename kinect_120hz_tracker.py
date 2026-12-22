@@ -1079,7 +1079,13 @@ def main() -> int:
         min_gpu_gap_ms=args.min_gpu_gap_ms,
         adaptive_hz=adaptive_hz,
     )
-    sys_obj.start()
+    from kononect.kinect_errors import KinectError
+
+    try:
+        sys_obj.start()
+    except KinectError as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 2
     try:
         if args.benchmark > 0:
             run_benchmark(sys_obj, args.benchmark, args.save_snapshots)
@@ -1087,6 +1093,9 @@ def main() -> int:
             run_headless(sys_obj)
         else:
             run_interactive(sys_obj)
+    except KinectError as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 2
     finally:
         sys_obj.stop()
     return 0

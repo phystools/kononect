@@ -45,6 +45,7 @@ def _rewrite_figures_and_links(md: str) -> str:
         "(ARCHITECTURE_AUDIT_AND_OPTIMIZATION.md)": "(/kononect/guides/architecture-audit/)",
         "(MULTIKONNECT_GUIDE.md)": "(/kononect/guides/multikonnect/)",
         "(CONTRIBUTE_DATA.md)": "(/kononect/contribute/)",
+        "(KONONECT_STUDIO.md)": "(/kononect/studio/)",
         "(ROADMAP_V3_MULTI_CAMERA.md)": "(/kononect/roadmap/multi-camera/)",
     }
     for k, v in link_map.items():
@@ -111,8 +112,14 @@ def main() -> None:
     sync_page(
         DOCS / "CONTRIBUTE_DATA.md",
         CONTENT / "contribute.md",
-        "Raw Recorder, Live Previewer & Help Train",
-        "All-in-one KononectRecorder-Windows-x64.exe supporting Stock or Modded Kinect 1414/1473 (zero webcam or flash needed), live RGB+Depth previewer, saved .zip clip player, and community dataset submission to resonite on Discord.",
+        "Data Collector (Fluent UI) & Help Train",
+        "Windows 11 Fluent UI KononectRecorder-Windows-x64.exe with Face Blurring checkbox (ON by default), Stock or Modded Kinect 1414/1473 support, live RGB+Depth previewer, saved .zip clip player, Kinect error troubleshooting, and community submission to resonite on Discord.",
+    )
+    sync_page(
+        DOCS / "KONONECT_STUDIO.md",
+        CONTENT / "studio.md",
+        "Kononect Studio & Avalonia Installer",
+        "Windows 11 Fluent UI Kononect Studio SDK Previewer (2x2 Quad View, interactive 3D point cloud, .ply export, One-Click Install) and standalone Avalonia 11 One-Click Installer (KononectInstaller-Windows-x64.exe).",
     )
     sync_page(
         DOCS / "ROADMAP_V3_MULTI_CAMERA.md",

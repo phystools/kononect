@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
 import struct
 import sys
@@ -36,6 +37,7 @@ from typing import Any, Iterator, Literal
 import cv2
 import numpy as np
 
+from .kinect_errors import KinectError
 from .multikonnect.sources import (
     CameraNode,
     KinectNode,
@@ -735,8 +737,12 @@ def run_live_preview(
                 vmode = _VIEW_MODES[view_idx]
                 cname, cmap = _DEPTH_CMAPS[cmap_idx]
                 panels: list[np.ndarray] = []
+                active_cam_err: KinectError | None = None
                 for n in nodes:
                     o = mv.observations.get(n.cam_id) if mv is not None else None
+                    n_err = getattr(n, "last_error", None)
+                    if n_err is not None and active_cam_err is None:
+                        active_cam_err = n_err
                     extra_tag = ""
                     if isinstance(n, KinectNode):
                         tr = "STOCK ISO" if n.stock_mode else "MODDED BULK"
@@ -751,11 +757,21 @@ def run_live_preview(
                         mirror=mirror,
                         badge=f"({extra_tag}{fps_s})",
                     )
+                    if n_err is not None:
+                        cv2.rectangle(p, (8, 36), (p.shape[1] - 8, 122), (24, 24, 150), -1)
+                        cv2.putText(p, f"ERROR: {n_err.title}", (16, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 2, cv2.LINE_AA)
+                        cv2.putText(p, n_err.summary[:72], (16, 86), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (230, 235, 255), 1, cv2.LINE_AA)
+                        if n_err.fixes:
+                            cv2.putText(p, f"Fix: {n_err.fixes[0][:72]}", (16, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (170, 240, 255), 1, cv2.LINE_AA)
                     panels.append(p)
 
                 mosaic = np.hstack(panels) if panels else np.zeros((360, 480, 3), dtype=np.uint8)
                 bar = np.full((62, mosaic.shape[1], 3), 20, dtype=np.uint8)
-                if rec is not None:
+                if active_cam_err is not None:
+                    status = f"KINECT ERROR [{active_cam_err.code}]: {active_cam_err.title} — press [Q] for full fix steps"
+                    col = (90, 110, 255)
+                    tx_x = 12
+                elif rec is not None:
                     el = now - rec_t0
                     status = f"REC RAW ({privacy}) {el:5.1f}s | {rec.frames_written} frames — press [R] to STOP & bundle .zip"
                     col = (80, 100, 255)
@@ -836,6 +852,12 @@ def run_live_preview(
             cv2.destroyWindow(win_name)
         except Exception:
             pass
+    # If the user closed live preview after a Kinect stream error and no clip was saved, surface full fix checklist!
+    if last_saved_zip is None:
+        for n in nodes:
+            err_n = getattr(n, "last_error", None)
+            if err_n is not None:
+                raise err_n
     return last_saved_zip
 
 
@@ -845,6 +867,8 @@ def main() -> int:
         description="Kononect Community Dataset Recorder — record compact, privacy-safe training clips for Kononect!"
     )
     ap.add_argument("--list", action="store_true", help="List connected Kinects, PS3 Eyes, and webcams")
+    ap.add_argument("--smoke-test", action="store_true", help="Verify Fluent UI + OpenCV + NumPy + libusb startup and exit 0")
+    ap.add_argument("--smoke-out", type=Path, default=None, help="Optional file path to write smoke-test status line")
     ap.add_argument("--verify", type=Path, default=None, help="Verify an existing recorded .zip dataset bundle and exit")
     ap.add_argument("--play", type=Path, default=None, help="Preview / play back a recorded kononect_clip_*.zip bundle")
     ap.add_argument("--preview", action="store_true", help="Open live RGB + Colorized Depth camera previewer with [R] instant raw recording")
@@ -872,6 +896,15 @@ def main() -> int:
     ap.add_argument("--gui", action="store_true", help="Open friendly one-click graphical recorder launcher")
     args = ap.parse_args()
 
+    if args.smoke_test:
+        has_fluent = _is_fluent_recorder_available()
+        found = discover_all_cameras(probe_webcams=False)
+        msg = f"KONONECT_RECORDER_SMOKE_OK fluent={has_fluent} kinects={len(found.get('kinects', []))} blur_default=True"
+        print(msg)
+        if args.smoke_out is not None:
+            args.smoke_out.write_text(msg + "\n", encoding="utf-8")
+        return 0
+
     if args.verify is not None:
         rep = verify_dataset_bundle(args.verify)
         print(json.dumps(rep, indent=2))
@@ -888,16 +921,31 @@ def main() -> int:
             specs += [f"ps3eye:{i}:640x480@50" for i in range(len(found.get("ps3_eyes", [])))]
             specs += [w["spec"] for w in found.get("webcams", [])]
         if not specs:
-            print("[!] No cameras detected. Plug in a Kinect (WinUSB), PS3 Eye, or webcam and try again.")
+            if found.get("kinect_aux_no_power"):
+                print(
+                    "[!] Kinect USB motor/hub detected, but Xbox NUI Camera (045E:02AE) is missing!\n"
+                    "    Check that the Kinect's external 12V wall power brick is plugged in (green LED ON).",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "[!] No cameras detected. Plug in your Xbox 360 Kinect (12V wall power + WinUSB via Zadig), "
+                    "PS3 Eye, or webcam and try again.",
+                    file=sys.stderr,
+                )
             return 1
-        saved = run_live_preview(
-            cam_specs=specs,
-            calibration=args.calibration,
-            privacy=args.privacy,  # type: ignore[arg-type]
-            fps=args.fps,
-            contributor=args.contributor,
-            notes=args.notes,
-        )
+        try:
+            saved = run_live_preview(
+                cam_specs=specs,
+                calibration=args.calibration,
+                privacy=args.privacy,  # type: ignore[arg-type]
+                fps=args.fps,
+                contributor=args.contributor,
+                notes=args.notes,
+            )
+        except KinectError as exc:
+            print(f"\n{exc}\n", file=sys.stderr)
+            return 2
         if saved is not None:
             print(f"[+] Saved raw clip from preview -> {saved.resolve()}")
         return 0
@@ -922,19 +970,23 @@ def main() -> int:
             )
         return 0
 
-    return _run_recording_session(
-        cam_specs=args.cam,
-        calibration=args.calibration,
-        duration=args.duration,
-        fps=args.fps,
-        privacy=args.privacy,  # type: ignore[arg-type]
-        guided=args.guided,
-        countdown=args.countdown,
-        contributor=args.contributor,
-        notes=args.notes,
-        out_zip=args.out,
-        no_gui=args.no_gui,
-    )
+    try:
+        return _run_recording_session(
+            cam_specs=args.cam,
+            calibration=args.calibration,
+            duration=args.duration,
+            fps=args.fps,
+            privacy=args.privacy,  # type: ignore[arg-type]
+            guided=args.guided,
+            countdown=args.countdown,
+            contributor=args.contributor,
+            notes=args.notes,
+            out_zip=args.out,
+            no_gui=args.no_gui,
+        )
+    except KinectError as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 2
 
 
 def _parse_recorder_cam_spec(spec: str, idx: int) -> CameraNode:
@@ -1065,6 +1117,10 @@ def _run_recording_session(
         with rig:
             t_cd0 = time.perf_counter()
             while (time.perf_counter() - t_cd0) < float(countdown):
+                for n in nodes:
+                    err_n = getattr(n, "last_error", None)
+                    if err_n is not None:
+                        raise err_n
                 mv = rig.grab_sync()
                 rem = max(0.0, float(countdown) - (time.perf_counter() - t_cd0))
                 if not no_gui and mv is not None:
@@ -1105,6 +1161,10 @@ def _run_recording_session(
 
                 mv = rig.grab_sync()
                 if mv is None:
+                    for n in nodes:
+                        err_n = getattr(n, "last_error", None)
+                        if err_n is not None:
+                            raise err_n
                     continue
                 rec.write_frame(mv)
 
@@ -1153,7 +1213,31 @@ def _run_recording_session(
                 cv2.destroyAllWindows()
             except Exception:
                 pass
-        bundle_path = rec.finalize_bundle(target_zip)
+        if rec.frames_written > 0:
+            bundle_path = rec.finalize_bundle(target_zip)
+        else:
+            rec.finalize_bundle(target_zip)
+            try:
+                if target_zip.exists():
+                    target_zip.unlink()
+            except Exception:
+                pass
+            bundle_path = None
+
+    if bundle_path is None or not bundle_path.exists():
+        for n in nodes:
+            err_n = getattr(n, "last_error", None)
+            if err_n is not None:
+                raise err_n
+        raise KinectError(
+            code="KINECT_EMPTY_RECORDING",
+            title="No Frames Captured",
+            summary="Recording finished with 0 frames captured from the selected camera(s).",
+            fixes=(
+                "Click 'Live Camera Previewer' first to verify your Kinect shows live RGB + Depth frames.",
+                "Confirm the Kinect's 12V wall power brick is plugged in and 'Xbox NUI Camera' uses WinUSB in Zadig.",
+            ),
+        )
 
     ver = verify_dataset_bundle(bundle_path)
     print("\n" + "=" * 72)
@@ -1166,8 +1250,632 @@ def _run_recording_session(
     return 0
 
 
+def _is_fluent_recorder_available() -> bool:
+    """Return True if PySide6 + PySide6-Fluent-Widgets are available for the Fluent UI Data Collector."""
+    try:
+        import PySide6  # noqa: F401
+        import qfluentwidgets  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def resolve_recorder_privacy(blur_faces: bool, depth_only: bool) -> PrivacyMode:
+    """Resolve Data Collector checkboxes (`blur_faces` ON by default, optional `depth_only`) to a `PrivacyMode`."""
+    if depth_only:
+        return "depth-and-pose"
+    return "blur-face" if blur_faces else "none"
+
+
+def launch_fluent_recorder_gui(*, _grab_all_tabs_dir: Path | None = None) -> int:
+    """Launch the native Windows 11 Fluent UI **Kononect Data Collector & Raw Recorder**."""
+    os.environ.setdefault("QFLUENTWIDGETS_DISABLE_TIPS", "1")
+    import subprocess
+    import webbrowser
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+    from PySide6.QtWidgets import (
+        QApplication,
+        QFileDialog,
+        QHBoxLayout,
+        QLabel,
+        QListWidget,
+        QListWidgetItem,
+        QVBoxLayout,
+        QWidget,
+    )
+    from qfluentwidgets import (
+        BodyLabel,
+        CaptionLabel,
+        CardWidget,
+        CheckBox,
+        ComboBox,
+        FluentIcon as FIF,
+        InfoBar,
+        InfoBarPosition,
+        LineEdit,
+        MSFluentWindow,
+        MessageBox,
+        NavigationItemPosition,
+        PrimaryPushButton,
+        PushButton,
+        ScrollArea,
+        StrongBodyLabel,
+        SubtitleLabel,
+        Theme,
+        TitleLabel,
+        setTheme,
+        setThemeColor,
+    )
+
+    def _make_recorder_icon() -> QIcon:
+        pm = QPixmap(64, 64)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(QColor(24, 30, 38))
+        p.setPen(QColor(88, 213, 168))
+        p.drawRoundedRect(3, 3, 58, 58, 12, 12)
+        p.setBrush(QColor(255, 92, 92))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(19, 19, 26, 26)
+        p.end()
+        return QIcon(pm)
+
+    class KononectRecorderWindow(MSFluentWindow):
+        def __init__(self) -> None:
+            super().__init__()
+            self.setWindowTitle("Kononect Data Collector — phystools | Raw Recorder & Previewer")
+            self.setWindowIcon(_make_recorder_icon())
+            self.resize(960, 830)
+            self.setMinimumSize(820, 680)
+            try:
+                self.setMicaEffectEnabled(False)
+            except Exception:
+                pass
+            try:
+                self.setCustomBackgroundColor(QColor(24, 27, 34), QColor(24, 27, 34))
+            except Exception:
+                pass
+            self.setStyleSheet("MSFluentWindow { background-color: #181b22; }")
+
+            self._save_dir = Path.home() / "Documents" / "KononectRecordings"
+            self._save_dir.mkdir(parents=True, exist_ok=True)
+            self._cam_checks: list[tuple[CheckBox, str]] = []
+
+            self._page_collect = self._build_collect_page()
+            self._page_clips = self._build_clips_setup_page()
+
+            self.addSubInterface(self._page_collect, FIF.VIDEO, "Collect")
+            self.addSubInterface(self._page_clips, FIF.FOLDER, "Clips & Setup", position=NavigationItemPosition.BOTTOM)
+
+            self._populate_cams()
+            self._refresh_clips()
+            self._update_privacy_summary()
+
+        # ---------- Page 1: Data Collector ----------
+        def _build_collect_page(self) -> QWidget:
+            outer = QWidget(self)
+            outer.setObjectName("CollectPage")
+            outer_l = QVBoxLayout(outer)
+            outer_l.setContentsMargins(16, 12, 16, 12)
+            outer_l.setSpacing(10)
+
+            # Top Header Row
+            hdr = QHBoxLayout()
+            hdr_txt = QVBoxLayout()
+            hdr_txt.setSpacing(2)
+            hdr_txt.addWidget(TitleLabel("Kononect Data Collector", outer))
+            sub = CaptionLabel(
+                "Record RGB-D clips from untouched Stock or Modded Xbox 360 Kinect 1414/1473, PS3 Eye, or Webcams — no firmware flash or webcam required!",
+                outer,
+            )
+            sub.setWordWrap(True)
+            hdr_txt.addWidget(sub)
+            hdr.addLayout(hdr_txt, 1)
+
+            btn_scan = PushButton(FIF.SYNC, "Rescan", outer)
+            btn_scan.clicked.connect(self._populate_cams)
+            hdr.addWidget(btn_scan)
+
+            btn_help = PushButton(FIF.HELP, "Kinect Setup Help", outer)
+            btn_help.clicked.connect(self._show_driver_help)
+            hdr.addWidget(btn_help)
+            outer_l.addLayout(hdr)
+
+            # Scrollable Cards Body
+            scroll = ScrollArea(outer)
+            scroll.setWidgetResizable(True)
+            scroll.enableTransparentBackground()
+            body = QWidget()
+            body.setStyleSheet("background: transparent;")
+            body_l = QVBoxLayout(body)
+            body_l.setContentsMargins(0, 0, 6, 0)
+            body_l.setSpacing(10)
+
+            # Card 1: Detected Cameras
+            c_cam = CardWidget(body)
+            c_cam_l = QVBoxLayout(c_cam)
+            c_cam_l.setContentsMargins(14, 12, 14, 12)
+            c_cam_l.setSpacing(8)
+            c_cam_l.addWidget(StrongBodyLabel("1. Detected Cameras (Kinect 1414/1473 Stock or Modded, PS3 Eye, Webcams)", c_cam))
+
+            self._cam_list_box = QVBoxLayout()
+            self._cam_list_box.setSpacing(6)
+            c_cam_l.addLayout(self._cam_list_box)
+
+            row_prof = QHBoxLayout()
+            row_prof.addWidget(BodyLabel("Kinect Hardware Mode:", c_cam))
+            self._prof_combo = ComboBox(c_cam)
+            self._prof_combo.addItems(["auto", "stock", "ultra", "safe"])
+            self._prof_combo.setFixedWidth(120)
+            row_prof.addWidget(self._prof_combo)
+            row_prof.addWidget(CaptionLabel("(auto = Stock 30 Hz ISO or Modded 60+ Hz BULK)", c_cam))
+            row_prof.addStretch(1)
+            c_cam_l.addLayout(row_prof)
+            body_l.addWidget(c_cam)
+
+            # Card 2: Privacy & Recording Options (Face Blurring CheckBox ON by default!)
+            c_opt = CardWidget(body)
+            c_opt_l = QVBoxLayout(c_opt)
+            c_opt_l.setContentsMargins(14, 12, 14, 12)
+            c_opt_l.setSpacing(8)
+            c_opt_l.addWidget(StrongBodyLabel("2. Privacy & Recording Options", c_opt))
+
+            self._blur_cb = CheckBox("Blur faces automatically before saving (ON by default — recommended for community uploads)", c_opt)
+            self._blur_cb.setChecked(True)
+            self._blur_cb.stateChanged.connect(self._update_privacy_summary)
+            c_opt_l.addWidget(self._blur_cb)
+
+            self._depth_only_cb = CheckBox("Depth-Only mode — save lossless 16-bit metric depth only (zero RGB video)", c_opt)
+            self._depth_only_cb.setChecked(False)
+            self._depth_only_cb.stateChanged.connect(self._update_privacy_summary)
+            c_opt_l.addWidget(self._depth_only_cb)
+
+            self._priv_badge = QLabel("", c_opt)
+            self._priv_badge.setStyleSheet(
+                "color: #8be9c8; background: rgba(88,213,168,0.12); border: 1px solid rgba(88,213,168,0.32); "
+                "border-radius: 6px; padding: 6px 10px; font-size: 12px;"
+            )
+            self._priv_badge.setWordWrap(True)
+            c_opt_l.addWidget(self._priv_badge)
+
+            row_dur = QHBoxLayout()
+            row_dur.addWidget(BodyLabel("Clip Duration (sec):", c_opt))
+            self._dur_combo = ComboBox(c_opt)
+            self._dur_combo.addItems(["30", "60", "90", "120", "180"])
+            self._dur_combo.setCurrentText("60")
+            self._dur_combo.setFixedWidth(96)
+            row_dur.addWidget(self._dur_combo)
+            row_dur.addSpacing(18)
+            self._guided_cb = CheckBox("Show Guided 6-Stage Pose Choreography Prompts", c_opt)
+            self._guided_cb.setChecked(True)
+            row_dur.addWidget(self._guided_cb)
+            row_dur.addStretch(1)
+            c_opt_l.addLayout(row_dur)
+            body_l.addWidget(c_opt)
+
+            # Card 3: Optional Contributor Info & Rig Calibration
+            c_meta = CardWidget(body)
+            c_meta_l = QVBoxLayout(c_meta)
+            c_meta_l.setContentsMargins(14, 12, 14, 12)
+            c_meta_l.setSpacing(8)
+            c_meta_l.addWidget(StrongBodyLabel("3. Optional Contributor Info & Calibration", c_meta))
+
+            r1 = QHBoxLayout()
+            l1 = BodyLabel("Discord Handle:", c_meta)
+            l1.setFixedWidth(126)
+            r1.addWidget(l1)
+            self._contrib_edit = LineEdit(c_meta)
+            self._contrib_edit.setPlaceholderText("Optional — e.g. yourname (helps credit contributors)")
+            r1.addWidget(self._contrib_edit, 1)
+            c_meta_l.addLayout(r1)
+
+            r2 = QHBoxLayout()
+            l2 = BodyLabel("Setup Notes:", c_meta)
+            l2.setFixedWidth(126)
+            r2.addWidget(l2)
+            self._notes_edit = LineEdit(c_meta)
+            self._notes_edit.setPlaceholderText("Optional — e.g. Stock Kinect 1414, standing + crouching, living room")
+            r2.addWidget(self._notes_edit, 1)
+            c_meta_l.addLayout(r2)
+
+            r3 = QHBoxLayout()
+            l3 = BodyLabel("Rig Cal JSON:", c_meta)
+            l3.setFixedWidth(126)
+            r3.addWidget(l3)
+            self._cal_edit = LineEdit(c_meta)
+            self._cal_edit.setPlaceholderText("Optional multikonnect_rig.json for multi-camera rigs")
+            r3.addWidget(self._cal_edit, 1)
+            btn_browse = PushButton(FIF.FOLDER, "Browse", c_meta)
+            btn_browse.clicked.connect(self._browse_cal)
+            r3.addWidget(btn_browse)
+            c_meta_l.addLayout(r3)
+            body_l.addWidget(c_meta)
+            body_l.addStretch(1)
+
+            scroll.setWidget(body)
+            outer_l.addWidget(scroll, 1)
+
+            # Status + Bottom Primary Action Row
+            self._status_lbl = CaptionLabel(
+                "Ready — click Start Guided Recording, open Live Camera Previewer (press [R] for instant recording), or inspect a saved .zip clip.",
+                outer,
+            )
+            outer_l.addWidget(self._status_lbl)
+
+            act = QHBoxLayout()
+            act.setSpacing(10)
+            btn_rec = PrimaryPushButton(FIF.VIDEO, "Start Guided Recording", outer)
+            btn_rec.setMinimumHeight(40)
+            btn_rec.clicked.connect(self._on_record)
+            act.addWidget(btn_rec, 1)
+
+            btn_prev = PushButton(FIF.CAMERA, "Live Camera Previewer", outer)
+            btn_prev.setMinimumHeight(40)
+            btn_prev.clicked.connect(self._on_live_preview)
+            act.addWidget(btn_prev, 1)
+
+            btn_play = PushButton(FIF.MOVIE, "Preview Saved Clip (.zip)", outer)
+            btn_play.setMinimumHeight(40)
+            btn_play.clicked.connect(self._on_play_saved_zip)
+            act.addWidget(btn_play, 1)
+            outer_l.addLayout(act)
+            return outer
+
+        # ---------- Page 2: Saved Clips, Community Upload & Kinect Setup ----------
+        def _build_clips_setup_page(self) -> QWidget:
+            page = QWidget(self)
+            page.setObjectName("ClipsSetupPage")
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(18, 14, 18, 14)
+            lay.setSpacing(12)
+
+            hdr = QHBoxLayout()
+            hdr.addWidget(TitleLabel("Saved Clips, Upload & Kinect Diagnostics", page))
+            hdr.addStretch(1)
+            b_ref = PushButton(FIF.SYNC, "Refresh", page)
+            b_ref.clicked.connect(self._refresh_clips)
+            hdr.addWidget(b_ref)
+            b_dir = PushButton(FIF.FOLDER, "Open Folder", page)
+            b_dir.clicked.connect(self._open_save_dir)
+            hdr.addWidget(b_dir)
+            lay.addLayout(hdr)
+
+            lbl_desc = BodyLabel(
+                f"Clips save to {self._save_dir}. Upload any .zip to catbox.moe, Google Drive, or MediaFire and DM the link to 'resonite' (@resonite) on Discord!",
+                page,
+            )
+            lbl_desc.setWordWrap(True)
+            lay.addWidget(lbl_desc)
+
+            self._clips_list = QListWidget(page)
+            self._clips_list.setStyleSheet(
+                "QListWidget { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.09); border-radius: 8px; padding: 6px; color: #e6edf3; font-size: 13px; }"
+                "QListWidget::item { padding: 8px; border-radius: 4px; }"
+                "QListWidget::item:selected { background: rgba(88, 213, 168, 0.25); }"
+            )
+            self._clips_list.itemDoubleClicked.connect(self._play_selected_clip)
+            lay.addWidget(self._clips_list, 1)
+
+            row_act = QHBoxLayout()
+            b_play = PrimaryPushButton(FIF.PLAY, "Preview Selected Clip", page)
+            b_play.clicked.connect(self._play_selected_clip)
+            row_act.addWidget(b_play)
+            b_ver = PushButton(FIF.ACCEPT, "Verify SHA-256", page)
+            b_ver.clicked.connect(self._verify_selected_clip)
+            row_act.addWidget(b_ver)
+            row_act.addStretch(1)
+            for name, url in (("catbox.moe", "https://catbox.moe/"), ("Google Drive", "https://drive.google.com/"), ("MediaFire", "https://www.mediafire.com/")):
+                bt = PushButton(FIF.GLOBE, name, page)
+                bt.clicked.connect(lambda _c=False, u=url: webbrowser.open(u))
+                row_act.addWidget(bt)
+            lay.addLayout(row_act)
+
+            c_diag = CardWidget(page)
+            dl = QVBoxLayout(c_diag)
+            dl.setContentsMargins(14, 10, 14, 10)
+            dl.setSpacing(6)
+            dh = QHBoxLayout()
+            dh.addWidget(SubtitleLabel("Kinect Quick Troubleshooting (Stock 1414/1473 & Modded)", c_diag))
+            dh.addStretch(1)
+            b_zad = PushButton(FIF.GLOBE, "Download Zadig (WinUSB)", c_diag)
+            b_zad.clicked.connect(lambda: webbrowser.open("https://zadig.akeo.ie/"))
+            dh.addWidget(b_zad)
+            dl.addLayout(dh)
+            self._diag_lbl = QLabel("", c_diag)
+            self._diag_lbl.setFont(QFont("Consolas", 9))
+            self._diag_lbl.setStyleSheet("color: #d2e4f8; background: rgba(12,15,22,0.8); border-radius: 6px; padding: 8px;")
+            self._diag_lbl.setWordWrap(True)
+            dl.addWidget(self._diag_lbl)
+            lay.addWidget(c_diag)
+            return page
+
+        # ---------- Helpers & Actions ----------
+        def _active_privacy(self) -> PrivacyMode:
+            return resolve_recorder_privacy(
+                blur_faces=bool(self._blur_cb.isChecked()),
+                depth_only=bool(self._depth_only_cb.isChecked()),
+            )
+
+        def _update_privacy_summary(self) -> None:
+            depth_only = bool(self._depth_only_cb.isChecked())
+            self._blur_cb.setEnabled(not depth_only)
+            mode = self._active_privacy()
+            if mode == "depth-and-pose":
+                self._priv_badge.setText("Active Mode: DEPTH ONLY — Zero RGB video saved; lossless 16-bit metric depth (.kdepz) + timestamps only.")
+            elif mode == "blur-face":
+                self._priv_badge.setText("Active Mode: BLUR FACES (Default) — Faces blurred before encoding while keeping body, hands, feet & lossless 16-bit depth crisp.")
+            else:
+                self._priv_badge.setText("Active Mode: FULL RAW DATA — Unblurred RGB + lossless 16-bit metric depth (.kdepz) saved (best for local QA & micro-expressions).")
+
+        def _clear_layout(self, layout: QVBoxLayout) -> None:
+            while layout.count():
+                item = layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+
+        def _populate_cams(self) -> None:
+            self._clear_layout(self._cam_list_box)
+            self._cam_checks.clear()
+            found = discover_all_cameras(probe_webcams=True)
+            diag_lines: list[str] = []
+
+            for idx, k in enumerate(found.get("kinects", [])):
+                st = str(k.get("status", "ready"))
+                if st == "needs_winusb":
+                    tag = "NEEDS WinUSB DRIVER — open Zadig -> Xbox NUI Camera -> WinUSB!"
+                elif st == "busy":
+                    tag = "BUSY — close Amethyst / Kinect Studio / other recorder!"
+                elif st == "access_denied":
+                    tag = "ACCESS DENIED — check Zadig WinUSB / permissions!"
+                elif st != "ready":
+                    tag = f"USB {st} — unplug 12V wall power + USB for 5s"
+                else:
+                    tag = "READY (Stock ISO or Modded BULK — no webcam needed!)"
+                cb = CheckBox(f"Xbox 360 Kinect #{idx} (bus {k.get('bus')}:{k.get('address')}) — {tag}", self)
+                cb.setChecked(True)
+                self._cam_list_box.addWidget(cb)
+                self._cam_checks.append((cb, f"kinect:{idx}:rgbd:__KPROF__"))
+                diag_lines.append(f"[Kinect #{idx}] PID=0x{int(k.get('pid', 0x02AE)):04X} bus={k.get('bus')} addr={k.get('address')} -> {st.upper()}")
+
+            for idx, p in enumerate(found.get("ps3_eyes", [])):
+                cb = CheckBox(f"PlayStation 3 Eye #{idx} (640x480@50 WinUSB, bus {p.get('bus')})", self)
+                cb.setChecked(True)
+                self._cam_list_box.addWidget(cb)
+                self._cam_checks.append((cb, f"ps3eye:{idx}:640x480@50"))
+                diag_lines.append(f"[PS3 Eye #{idx}] bus={p.get('bus')} addr={p.get('address')} -> READY")
+
+            for w_cam in found.get("webcams", []):
+                di = w_cam["device_index"]
+                cb = CheckBox(f"USB Webcam #{di} ({w_cam['width']}x{w_cam['height']}@{w_cam['fps']:.0f} fps)", self)
+                cb.setChecked(True)
+                self._cam_list_box.addWidget(cb)
+                self._cam_checks.append((cb, w_cam["spec"]))
+                diag_lines.append(f"[Webcam #{di}] {w_cam['width']}x{w_cam['height']}@{w_cam['fps']:.0f}fps -> READY")
+
+            if not self._cam_checks:
+                if found.get("kinect_aux_no_power"):
+                    warn = (
+                        "KINECT_NO_12V_POWER: Xbox NUI Motor (045E:02B0) detected on 5V USB, but Camera (045E:02AE) is missing!\n"
+                        "Plug in the Kinect's external 12V AC wall power brick (green LED ON), wait 3s, and click Rescan."
+                    )
+                else:
+                    warn = (
+                        "No cameras detected yet — plug in your Xbox 360 Kinect (12V wall power + WinUSB via Zadig), "
+                        "PS3 Eye, or webcam and click Rescan."
+                    )
+                lbl = QLabel(warn, self)
+                lbl.setStyleSheet(
+                    "color: #ffb899; background: rgba(255,123,114,0.12); border: 1px solid rgba(255,123,114,0.35); "
+                    "border-radius: 6px; padding: 8px 10px;"
+                )
+                lbl.setWordWrap(True)
+                self._cam_list_box.addWidget(lbl)
+                diag_lines.append(warn)
+            self._diag_lbl.setText("\n".join(diag_lines))
+
+        def _selected_specs(self) -> list[str]:
+            kprof = self._prof_combo.currentText().strip() or "auto"
+            return [spec.replace("__KPROF__", kprof) for cb, spec in self._cam_checks if cb.isChecked()]
+
+        def _browse_cal(self) -> None:
+            picked, _ = QFileDialog.getOpenFileName(self, "Select Rig Calibration JSON", str(Path.cwd()), "Rig JSON (*.json)")
+            if picked:
+                self._cal_edit.setText(picked)
+
+        def _show_driver_help(self) -> None:
+            txt = (
+                "1. External 12V Power Required:\n"
+                "   USB 5V alone cannot power the RGB/IR cameras — plug the Kinect's 12V AC wall brick in and confirm its green LED.\n\n"
+                "2. Bind 'WinUSB' in Zadig (Windows, one-time setup):\n"
+                "   • Open Zadig (https://zadig.akeo.ie/)\n"
+                "   • Options -> List All Devices\n"
+                "   • Select 'Xbox NUI Camera' (VID 045E, PID 02AE) — NOT 'Xbox NUI Motor'\n"
+                "   • Choose 'WinUSB' (recommended over libusbK) -> Replace Driver\n\n"
+                "3. If Kinect stalls or captures 0 frames:\n"
+                "   • Close Amethyst / Kinect Studio, unplug BOTH 12V power and USB for 5s, and plug directly into a PC USB port."
+            )
+            mb = MessageBox("Xbox 360 Kinect Quick Setup & Fixes", txt, self)
+            mb.yesButton.setText("Open Zadig Website")
+            mb.cancelButton.setText("Close")
+            if mb.exec():
+                webbrowser.open("https://zadig.akeo.ie/")
+
+        def _show_share_dialog(self, out_zip: Path) -> None:
+            ver = verify_dataset_bundle(out_zip)
+            self._refresh_clips()
+            self._status_lbl.setText(f"Saved & verified: {out_zip.name} ({ver['size_mb']:.1f} MB, {ver['frames']} frames, mode={ver['privacy_mode']})")
+            body = (
+                f"File: {out_zip.name}\n"
+                f"Size: {ver['size_mb']:.1f} MB  |  Frames: {ver['frames']}  |  Mode: {ver['privacy_mode']}\n"
+                f"Saved in: {out_zip.parent}\n\n"
+                "To help train Kononect's next skeleton model:\n"
+                "  1. Upload this .zip to catbox.moe, Google Drive, or MediaFire (see Clips & Setup tab)\n"
+                "  2. DM the download link to 'resonite' (@resonite) on Discord!"
+            )
+            mb = MessageBox("Recording Verified & Ready!", body, self)
+            mb.yesButton.setText("Open Folder (.zip)")
+            mb.cancelButton.setText("Done")
+            if mb.exec():
+                if platform.system() == "Windows":
+                    subprocess.Popen(["explorer", "/select,", str(out_zip.resolve())])
+                else:
+                    webbrowser.open(str(out_zip.parent.resolve()))
+
+        def _on_live_preview(self) -> None:
+            selected = self._selected_specs()
+            if not selected:
+                InfoBar.warning("No Camera Selected", "Select at least one connected camera first!", duration=4000, position=InfoBarPosition.TOP, parent=self)
+                return
+            cal_p = Path(self._cal_edit.text().strip()) if self._cal_edit.text().strip() else None
+            self.hide()
+            QApplication.processEvents()
+            saved_zip: Path | None = None
+            try:
+                saved_zip = run_live_preview(
+                    cam_specs=selected,
+                    calibration=cal_p,
+                    privacy=self._active_privacy(),
+                    fps=30.0,
+                    contributor=self._contrib_edit.text().strip(),
+                    notes=self._notes_edit.text().strip(),
+                    save_dir=self._save_dir,
+                )
+            except KinectError as exc:
+                self.show()
+                MessageBox(exc.title, str(exc), self).exec()
+                return
+            except Exception as exc:
+                self.show()
+                MessageBox("Live Preview Error", str(exc), self).exec()
+                return
+            self.show()
+            if saved_zip is not None and saved_zip.exists():
+                self._show_share_dialog(saved_zip)
+
+        def _on_record(self) -> None:
+            selected = self._selected_specs()
+            if not selected:
+                InfoBar.warning("No Camera Selected", "Select at least one connected camera first!", duration=4000, position=InfoBarPosition.TOP, parent=self)
+                return
+            out_zip = self._save_dir / f"kononect_clip_{time.strftime('%Y%m%d_%H%M%S')}.zip"
+            cal_p = Path(self._cal_edit.text().strip()) if self._cal_edit.text().strip() else None
+            self.hide()
+            QApplication.processEvents()
+            try:
+                _run_recording_session(
+                    cam_specs=selected,
+                    calibration=cal_p,
+                    duration=float(self._dur_combo.currentText()),
+                    fps=30.0,
+                    privacy=self._active_privacy(),
+                    guided=bool(self._guided_cb.isChecked()),
+                    countdown=4,
+                    contributor=self._contrib_edit.text().strip(),
+                    notes=self._notes_edit.text().strip(),
+                    out_zip=out_zip,
+                    no_gui=False,
+                )
+            except KinectError as exc:
+                self.show()
+                MessageBox(exc.title, str(exc), self).exec()
+                return
+            except Exception as exc:
+                self.show()
+                MessageBox("Recording Error", str(exc), self).exec()
+                return
+            self.show()
+            self._show_share_dialog(out_zip)
+
+        def _on_play_saved_zip(self) -> None:
+            picked, _ = QFileDialog.getOpenFileName(
+                self, "Open Recorded Kononect Clip (.zip)", str(self._save_dir), "Kononect Clips (*.zip);;All Files (*)"
+            )
+            if not picked:
+                return
+            self._play_clip_path(Path(picked))
+
+        def _play_clip_path(self, zp: Path) -> None:
+            self.hide()
+            QApplication.processEvents()
+            try:
+                preview_dataset_bundle(zp)
+            except Exception as exc:
+                self.show()
+                MessageBox("Clip Preview Error", str(exc), self).exec()
+                return
+            self.show()
+            self._status_lbl.setText(f"Finished previewing {zp.name}.")
+
+        def _refresh_clips(self) -> None:
+            self._clips_list.clear()
+            for zp in sorted(self._save_dir.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True):
+                mb = zp.stat().st_size / (1024.0 * 1024.0)
+                it = QListWidgetItem(f"{zp.name}   ({mb:.1f} MB)")
+                it.setData(Qt.ItemDataRole.UserRole, str(zp))
+                self._clips_list.addItem(it)
+
+        def _play_selected_clip(self) -> None:
+            it = self._clips_list.currentItem()
+            if it is not None:
+                self._play_clip_path(Path(it.data(Qt.ItemDataRole.UserRole)))
+
+        def _verify_selected_clip(self) -> None:
+            it = self._clips_list.currentItem()
+            if it is None:
+                return
+            zp = Path(it.data(Qt.ItemDataRole.UserRole))
+            try:
+                ver = verify_dataset_bundle(zp)
+                InfoBar.success(
+                    "SHA-256 Verified!",
+                    f"{zp.name}: {ver['frames']} frames | {ver['size_mb']:.1f} MB | mode={ver['privacy_mode']}",
+                    duration=5000,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+            except Exception as exc:
+                MessageBox("Verification Failed", str(exc), self).exec()
+
+        def _open_save_dir(self) -> None:
+            if platform.system() == "Windows":
+                subprocess.Popen(["explorer", str(self._save_dir.resolve())])
+            else:
+                webbrowser.open(str(self._save_dir.resolve()))
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    setTheme(Theme.DARK)
+    setThemeColor("#58D5A8")
+    win = KononectRecorderWindow()
+    win.show()
+
+    if _grab_all_tabs_dir is not None:
+        _grab_all_tabs_dir.mkdir(parents=True, exist_ok=True)
+        for page_w, fname in ((win._page_collect, "rec_tab1_collect.png"), (win._page_clips, "rec_tab2_clips_setup.png")):
+            win.switchTo(page_w)
+            t_end = time.perf_counter() + 0.25
+            while time.perf_counter() < t_end:
+                app.processEvents()
+                time.sleep(0.01)
+            win.grab().save(str(_grab_all_tabs_dir / fname))
+        win.close()
+        return 0
+
+    return int(app.exec())
+
+
 def launch_recorder_gui() -> int:
-    """Friendly one-click standalone GUI launcher for `KononectRecorder.exe` (zero CLI args required!)."""
+    """Launch the friendly GUI Data Collector (native Windows 11 Fluent UI when PySide6 is installed, Tkinter fallback otherwise)."""
+    if _is_fluent_recorder_available():
+        return launch_fluent_recorder_gui()
+    return _launch_tk_recorder_gui()
+
+
+def _launch_tk_recorder_gui() -> int:
+    """Minimal zero-Qt Tkinter fallback GUI launcher when PySide6 is not installed."""
     import subprocess
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -1212,26 +1920,57 @@ def launch_recorder_gui() -> int:
             w.destroy()
         cam_vars.clear()
         found = discover_all_cameras(probe_webcams=True)
-        entries: list[tuple[str, str]] = []
+        entries: list[tuple[str, str, bool, str]] = []
         for idx, k in enumerate(found.get("kinects", [])):
-            entries.append((f"kinect:{idx}:rgbd:__KPROF__", f"Xbox 360 Kinect #{idx} (RGB-D, bus={k.get('bus')}, addr={k.get('address')}) — works standalone, no webcam needed!"))
+            st = str(k.get("status", "ready"))
+            if st == "needs_winusb":
+                tag = "NEEDS WinUSB DRIVER — open Zadig -> Xbox NUI Camera -> WinUSB!"
+                col = "#ff9b71"
+                chk = True
+            elif st == "busy":
+                tag = "BUSY — close Amethyst / Kinect Studio / other recorder!"
+                col = "#ff9b71"
+                chk = True
+            elif st == "access_denied":
+                tag = "ACCESS DENIED — check Zadig WinUSB / permissions!"
+                col = "#ff9b71"
+                chk = True
+            elif st != "ready":
+                tag = f"USB {st} — power-cycle Kinect (unplug 12V + USB 5s)"
+                col = "#ff9b71"
+                chk = True
+            else:
+                tag = "READY (works standalone, no webcam needed!)"
+                col = "#8be9a8"
+                chk = True
+            entries.append((f"kinect:{idx}:rgbd:__KPROF__", f"Xbox 360 Kinect #{idx} (bus={k.get('bus')}, addr={k.get('address')}) — {tag}", chk, col))
         for idx, p in enumerate(found.get("ps3_eyes", [])):
-            entries.append((f"ps3eye:{idx}:640x480@50", f"PlayStation 3 Eye #{idx} (640x480@50 WinUSB, bus={p.get('bus')})"))
+            entries.append((f"ps3eye:{idx}:640x480@50", f"PlayStation 3 Eye #{idx} (640x480@50 WinUSB, bus={p.get('bus')})", True, "#e6edf3"))
         for w_cam in found.get("webcams", []):
             di = w_cam["device_index"]
-            entries.append((w_cam["spec"], f"USB Webcam #{di} ({w_cam['width']}x{w_cam['height']}@{w_cam['fps']:.0f}fps)"))
+            entries.append((w_cam["spec"], f"USB Webcam #{di} ({w_cam['width']}x{w_cam['height']}@{w_cam['fps']:.0f}fps)", True, "#e6edf3"))
         if not entries:
+            if found.get("kinect_aux_no_power"):
+                msg = (
+                    "Kinect USB Motor detected (045E:02B0), but Camera (045E:02AE) is missing!\n"
+                    "-> Plug in the Kinect's external 12V wall power brick (green LED ON), wait 3s, and click Rescan."
+                )
+            else:
+                msg = (
+                    "No cameras detected yet — plug in your Xbox 360 Kinect (12V wall power + WinUSB via Zadig), "
+                    "PS3 Eye, or webcam and click Rescan!"
+                )
             tk.Label(
                 cam_box,
-                text="No cameras detected yet — plug in your Xbox 360 Kinect (WinUSB via Zadig), PS3 Eye, or webcam and click Rescan!",
-                bg="#1a202c", fg="#ff9b71", wraplength=590, justify="left",
+                text=msg,
+                bg="#1a202c", fg="#ff9b71", wraplength=595, justify="left", font=("Segoe UI", 9, "bold"),
             ).pack(anchor="w")
         else:
-            for spec, label in entries:
-                bv = tk.BooleanVar(value=True)
+            for spec, label, default_on, fg_col in entries:
+                bv = tk.BooleanVar(value=default_on)
                 cam_vars.append((bv, spec))
                 tk.Checkbutton(
-                    cam_box, text=label, variable=bv, bg="#1a202c", fg="#e6edf3", selectcolor="#253042",
+                    cam_box, text=label, variable=bv, bg="#1a202c", fg=fg_col, selectcolor="#253042",
                     activebackground="#1a202c", activeforeground="#ffffff", font=("Segoe UI", 9),
                 ).pack(anchor="w", pady=1)
 
@@ -1247,7 +1986,25 @@ def launch_recorder_gui() -> int:
         state="readonly",
     ).pack(side="left", padx=(6, 10))
     tk.Label(top_ctrl, text="(auto = Stock 30Hz ISO or Modded 60+Hz BULK)", bg="#131720", fg="#7d8a99", font=("Segoe UI", 8)).pack(side="left")
+
+    def show_driver_help() -> None:
+        help_txt = (
+            "Xbox 360 Kinect Quick Setup & Troubleshooting:\n\n"
+            "1. External 12V Power Required:\n"
+            "   USB 5V alone cannot power the camera — plug the Kinect's 12V wall brick in and verify its green LED.\n\n"
+            "2. Bind 'WinUSB' in Zadig (Windows, one-time setup):\n"
+            "   - Open Zadig (https://zadig.akeo.ie/)\n"
+            "   - Options -> List All Devices\n"
+            "   - Select 'Xbox NUI Camera' (VID 045E, PID 02AE) — NOT 'Xbox NUI Motor'\n"
+            "   - Select driver 'WinUSB' (recommended over libusbK) -> Replace Driver\n\n"
+            "3. If Kinect stalls or shows 0 frames:\n"
+            "   - Unplug BOTH the 12V wall power and USB cable for 5 seconds, then plug directly into a PC USB port."
+        )
+        if messagebox.askyesno("Kinect Driver & Power Help", help_txt + "\n\nOpen https://zadig.akeo.ie/ in your browser?"):
+            webbrowser.open("https://zadig.akeo.ie/")
+
     tk.Button(top_ctrl, text="Rescan Cameras", command=populate_cams, bg="#263244", fg="#e6edf3", relief="flat", padx=10, pady=4).pack(side="right")
+    tk.Button(top_ctrl, text="Kinect Setup Help", command=show_driver_help, bg="#263244", fg="#79c0ff", relief="flat", padx=10, pady=4).pack(side="right", padx=(0, 6))
 
     # Privacy & duration options
     opt_box = tk.LabelFrame(frm, text=" 2. Raw Data / Privacy & Recording Options ", bg="#1a202c", fg="#58d5a8", font=("Segoe UI", 10, "bold"), padx=10, pady=8)
@@ -1369,6 +2126,11 @@ def launch_recorder_gui() -> int:
                 notes=notes_ent.get().strip(),
                 save_dir=save_dir_default,
             )
+        except KinectError as exc:
+            root.deiconify()
+            status_lbl.config(text=f"Kinect issue: {exc.title}")
+            messagebox.showerror(exc.title, str(exc))
+            return
         except Exception as exc:
             root.deiconify()
             messagebox.showerror("Live Preview Error", str(exc))
@@ -1403,6 +2165,11 @@ def launch_recorder_gui() -> int:
                 out_zip=out_zip,
                 no_gui=False,
             )
+        except KinectError as exc:
+            root.deiconify()
+            status_lbl.config(text=f"Kinect issue: {exc.title}")
+            messagebox.showerror(exc.title, str(exc))
+            return
         except Exception as exc:
             root.deiconify()
             messagebox.showerror("Recording Error", str(exc))

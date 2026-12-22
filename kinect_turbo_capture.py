@@ -31,6 +31,12 @@ from bench_stream import (
     Timeval,
     list_kinect_devices,
 )
+from kononect.kinect_errors import (
+    KinectError,
+    diagnose_libusb_error,
+    diagnose_ps1080_protocol_error,
+    diagnose_stream_stall,
+)
 from overclock_ir_bench import read_ahb, write_ahb, write_mt9m001
 
 LIBUSB_TRANSFER_TYPE_BULK = 2
@@ -396,6 +402,7 @@ class FramePacket:
     depth_lost: int
     depth_roi_h: int = 480           # active top-anchored hardware Depth ROI height (200..480)
     rgb_compressed: bool = False     # True when PS1080 Bayer8Z (0x000C=1) lossless compression is active
+    error_message: str = ""          # Non-empty human-readable diagnostic if capture stalled or disconnected
 
 
 class KinectTurboCapture:
@@ -454,6 +461,8 @@ class KinectTurboCapture:
         self.debug_unlocked: bool = False
         self.stock_mode: bool = False
         self.ep_max_pkt: dict[int, int] = {0x81: 1920, 0x82: 1920}
+        self.last_error: KinectError | None = None
+        self._stream_start_ts: float = 0.0
 
         self._luts: dict[RangeMode, np.ndarray] = {
             m: build_disparity_to_meters_lut(int(cfg["d_shift"])) for m, cfg in RANGE_PRESETS.items()
@@ -653,7 +662,13 @@ class KinectTurboCapture:
         except Exception:
             return False
 
+    def _record_stream_error(self, err: KinectError) -> None:
+        with self._lock:
+            if self.last_error is None:
+                self.last_error = err
+
     def start(self) -> None:
+        self.last_error = None
         self._b = KinectIsoBench(
             device_index=self.device_index,
             bus=self.bus,
@@ -661,6 +676,17 @@ class KinectTurboCapture:
             serial=self.serial,
         )
         b = self._b
+        try:
+            self._start_opened_device(b)
+        except Exception:
+            try:
+                b.close()
+            except Exception:
+                pass
+            self._b = None
+            raise
+
+    def _start_opened_device(self, b: KinectIsoBench) -> None:
         ver_info = b.get_version()
         self.kinect_model = str(ver_info.get("model", "unknown"))
         self._orig_pll = 0x00040013
@@ -714,12 +740,16 @@ class KinectTurboCapture:
             b.write_reg(0x0012, 0x0001 if self.depth_compressed else 0x0003)
             b.write_reg(0x0013, 0x0001)  # 640x480 VGA
             b.write_reg(0x0014, 0x001E)  # 30 Hz nominal
-            b.write_reg(0x0006, 0x0002)  # Depth ON
+            err_d = b.write_reg(0x0006, 0x0002)  # Depth ON
+            if err_d != 0:
+                raise diagnose_ps1080_protocol_error(0x03, err_code=err_d, reason="failed to enable Depth stream (0x0006=2)")
         if self.stream_rgb:
             b.write_reg(0x000C, 0x0000)  # Bayer 8-bit wake FIRST (required after soft reset so RGB CMOS phase locks!)
             b.write_reg(0x000D, 0x0001)  # 640x480 VGA
             b.write_reg(0x000E, 0x001E)  # 30 Hz nominal
-            b.write_reg(0x0005, 0x0001)  # RGB ON
+            err_r = b.write_reg(0x0005, 0x0001)  # RGB ON
+            if err_r != 0:
+                raise diagnose_ps1080_protocol_error(0x03, err_code=err_r, reason="failed to enable RGB stream (0x0005=1)")
         time.sleep(0.14)
 
         # Auto-detect onboard RGB CMOS sensor: MT9M114 (Model 1473, ID 0x2481) vs MT9M112 (Model 1414, ID 0x148C)!
@@ -805,6 +835,7 @@ class KinectTurboCapture:
                 self._apply_range_mode_hw(self.range_mode)
 
         self._stop_evt.clear()
+        self._stream_start_ts = time.perf_counter()
         self._decode_thread = threading.Thread(target=self._decode_loop, name="KinectTurboDecode", daemon=True)
         self._decode_thread.start()
         cap_target = self._capture_loop_iso if self.transport == "iso" else self._capture_loop
@@ -914,6 +945,8 @@ class KinectTurboCapture:
         }
         active = [0]
         stopping = [False]
+        consec_err = [0]
+        last_bad_status: list[int | None] = [None]
 
         def on_transfer(xp) -> None:
             x = xp.contents
@@ -923,6 +956,7 @@ class KinectTurboCapture:
             pkt_sz = self.ep_max_pkt.get(ep, 1920)
             pkts_out: list[bytes] = []
             if x.status == LIBUSB_TRANSFER_COMPLETED:
+                consec_err[0] = 0
                 descs = ctypes.cast(
                     ctypes.addressof(x.iso_packet_desc),
                     ctypes.POINTER(LibusbIsoPacketDesc * x.num_iso_packets),
@@ -932,10 +966,31 @@ class KinectTurboCapture:
                     alen = descs[i].actual_length
                     if descs[i].status == 0 and alen >= 12:
                         pkts_out.append(ctypes.string_at(buf_addr + i * pkt_sz, alen))
+            elif not stopping[0] and x.status != 3:  # Ignore CANCELLED during shutdown
+                consec_err[0] += 1
+                last_bad_status[0] = int(x.status)
+                if x.status == 5 or consec_err[0] >= 12:
+                    self._record_stream_error(
+                        diagnose_stream_stall(
+                            transport="iso",
+                            kinect_model=self.kinect_model,
+                            stream_rgb=self.stream_rgb,
+                            stream_depth=self.stream_depth,
+                            got_rgb=(self._rgb_seq > 0),
+                            got_depth=(self._depth_seq > 0),
+                            elapsed_s=max(0.0, now - self._stream_start_ts),
+                            last_transfer_status=int(x.status),
+                        )
+                    )
 
             if not stopping[0]:
-                if b.lib.libusb_submit_transfer(xp) != 0:
+                rc_re = int(b.lib.libusb_submit_transfer(xp))
+                if rc_re != 0:
                     active[0] -= 1
+                    if active[0] <= 0:
+                        self._record_stream_error(
+                            diagnose_libusb_error("libusb_submit_transfer", rc_re, context=f"EP 0x{ep:02X}", transport="iso")
+                        )
             else:
                 active[0] -= 1
 
@@ -949,6 +1004,7 @@ class KinectTurboCapture:
             active_eps.append(0x81)
         if self.stream_depth:
             active_eps.append(0x82)
+        first_submit_err: tuple[int, int] | None = None
         for ep in active_eps:
             pkt_sz = max(512, int(self.ep_max_pkt.get(ep, 1920)))
             for _ in range(num_xfers_per_ep):
@@ -970,13 +1026,41 @@ class KinectTurboCapture:
                 ).contents
                 for i in range(pkts_per_xfer):
                     descs[i].length = pkt_sz
-                if b.lib.libusb_submit_transfer(xp) == 0:
+                rc_sub = int(b.lib.libusb_submit_transfer(xp))
+                if rc_sub == 0:
                     active[0] += 1
+                elif first_submit_err is None:
+                    first_submit_err = (ep, rc_sub)
                 xfers.append(xp)
+
+        if active[0] == 0 and first_submit_err is not None:
+            self._record_stream_error(
+                diagnose_libusb_error(
+                    "libusb_submit_transfer",
+                    first_submit_err[1],
+                    context=f"EP 0x{first_submit_err[0]:02X}",
+                    transport="iso",
+                )
+            )
 
         tv = Timeval(0, 10000)
         while not self._stop_evt.is_set() and active[0] > 0:
             b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+            if self.last_error is None and self._rgb_seq == 0 and self._depth_seq == 0:
+                el_s = time.perf_counter() - self._stream_start_ts
+                if el_s >= 5.0:
+                    self._record_stream_error(
+                        diagnose_stream_stall(
+                            transport="iso",
+                            kinect_model=self.kinect_model,
+                            stream_rgb=self.stream_rgb,
+                            stream_depth=self.stream_depth,
+                            got_rgb=False,
+                            got_depth=False,
+                            elapsed_s=el_s,
+                            last_transfer_status=last_bad_status[0],
+                        )
+                    )
 
         stopping[0] = True
         for xp in xfers:
@@ -1001,6 +1085,8 @@ class KinectTurboCapture:
         }
         active = [0]
         stopping = [False]
+        consec_err = [0]
+        last_bad_status: list[int | None] = [None]
 
         def on_transfer(xp) -> None:
             x = xp.contents
@@ -1009,12 +1095,34 @@ class KinectTurboCapture:
             st = ep_state[ep]
             raw = None
             if x.status == LIBUSB_TRANSFER_COMPLETED and x.actual_length > 0:
+                consec_err[0] = 0
                 raw = ctypes.string_at(ctypes.addressof(x.buffer.contents), x.actual_length)
+            elif not stopping[0] and x.status not in (LIBUSB_TRANSFER_COMPLETED, 3):
+                consec_err[0] += 1
+                last_bad_status[0] = int(x.status)
+                if x.status == 5 or consec_err[0] >= 12:
+                    self._record_stream_error(
+                        diagnose_stream_stall(
+                            transport="bulk",
+                            kinect_model=self.kinect_model,
+                            stream_rgb=self.stream_rgb,
+                            stream_depth=self.stream_depth,
+                            got_rgb=(self._rgb_seq > 0),
+                            got_depth=(self._depth_seq > 0),
+                            elapsed_s=max(0.0, now - self._stream_start_ts),
+                            last_transfer_status=int(x.status),
+                        )
+                    )
 
             # Re-submit URB to xHCI immediately before packet parsing so the host queue never starves!
             if not stopping[0]:
-                if b.lib.libusb_submit_transfer(xp) != 0:
+                rc_re = int(b.lib.libusb_submit_transfer(xp))
+                if rc_re != 0:
                     active[0] -= 1
+                    if active[0] <= 0:
+                        self._record_stream_error(
+                            diagnose_libusb_error("libusb_submit_transfer", rc_re, context=f"EP 0x{ep:02X}", transport="bulk")
+                        )
             else:
                 active[0] -= 1
 
@@ -1028,6 +1136,7 @@ class KinectTurboCapture:
             active_eps.append(0x81)
         if self.stream_depth:
             active_eps.append(0x82)
+        first_submit_err: tuple[int, int] | None = None
         for ep in active_eps:
             for _ in range(num_xfers_per_ep):
                 buf = (ctypes.c_ubyte * xfer_size)()
@@ -1042,13 +1151,41 @@ class KinectTurboCapture:
                 x.length = xfer_size
                 x.num_iso_packets = 0
                 x.callback = cb_ref
-                if b.lib.libusb_submit_transfer(xp) == 0:
+                rc_sub = int(b.lib.libusb_submit_transfer(xp))
+                if rc_sub == 0:
                     active[0] += 1
+                elif first_submit_err is None:
+                    first_submit_err = (ep, rc_sub)
                 xfers.append(xp)
 
+        if active[0] == 0 and first_submit_err is not None:
+            self._record_stream_error(
+                diagnose_libusb_error(
+                    "libusb_submit_transfer",
+                    first_submit_err[1],
+                    context=f"EP 0x{first_submit_err[0]:02X}",
+                    transport="bulk",
+                )
+            )
+
         tv = Timeval(0, 10000)
-        while not self._stop_evt.is_set():
+        while not self._stop_evt.is_set() and active[0] > 0:
             b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+            if self.last_error is None and self._rgb_seq == 0 and self._depth_seq == 0:
+                el_s = time.perf_counter() - self._stream_start_ts
+                if el_s >= 5.0:
+                    self._record_stream_error(
+                        diagnose_stream_stall(
+                            transport="bulk",
+                            kinect_model=self.kinect_model,
+                            stream_rgb=self.stream_rgb,
+                            stream_depth=self.stream_depth,
+                            got_rgb=False,
+                            got_depth=False,
+                            elapsed_s=el_s,
+                            last_transfer_status=last_bad_status[0],
+                        )
+                    )
             # Apply queued Near Mode & Dynamic Depth ROI hot-switches safely on the libusb thread
             pm = self._pending_mode
             if pm is not None:
@@ -1180,6 +1317,7 @@ class KinectTurboCapture:
                 depth_lost=self._depth_lost,
                 depth_roi_h=self.depth_height,
                 rgb_compressed=self.rgb_compressed,
+                error_message=self.last_error.short_banner() if self.last_error is not None else "",
             )
 
     def stop(self) -> None:

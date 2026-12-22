@@ -15,12 +15,12 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
     Decoupled <code>588–600&nbsp;MHz</code> PS1080 overclocking, bit-exact dual lossless compression (<code>Bayer8Z</code> + <code>Depth16Z</code>), live <code>17&nbsp;ms</code> dynamic Depth ROI, native <code>60–187&nbsp;Hz</code> WinUSB PlayStation 3 Eye fusion, and auto-detected acceleration across <strong>NVIDIA TensorRT/CUDA</strong>, <strong>AMD Chrono-ROCm HIP Graphs</strong>, <strong>Windows DirectML (w/ iGPU offload)</strong>, <strong>Intel OpenVINO</strong>, and <strong>Apple CoreML</strong>.
   </p>
   <div class="kononect-cta-row">
-    <a class="kononect-btn kononect-btn--primary" href="/kononect/quickstart/">Quickstart (60s) &rarr;</a>
+    <a class="kononect-btn kononect-btn--primary" href="/kononect/studio/">Kononect Studio &amp; 1-Click Installer &rarr;</a>
     <a class="kononect-btn kononect-btn--primary" href="/kononect/contribute/">Help Train Our Model (Submit a 60s Clip) &rarr;</a>
+    <a class="kononect-btn" href="/kononect/quickstart/">Quickstart (60s)</a>
     <a class="kononect-btn" href="/kononect/guides/multikonnect/">Multikonnect (PS3 Eye + Multi-Kinect + Webcams)</a>
     <a class="kononect-btn" href="/kononect/guides/stock-sdk-migration/">Convert from Stock SDK</a>
     <a class="kononect-btn" href="/kononect/benchmarks/">Benchmarks &amp; Roofline</a>
-    <a class="kononect-btn" href="/kononect/reference/sdk/">Python SDK</a>
     <a class="kononect-btn" href="https://github.com/phystools/kononectplugin">Amethyst Plugin &#8599;</a>
   </div>
 </div>
@@ -43,8 +43,8 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
   <Card title="Drop-In Stock SDK Conversion" icon="puzzle">
     1-line <code>kononect.compat</code> adapter replaces <code>libfreenect</code>, Microsoft Kinect SDK 1.8 (<code>NuiSkeletonFrame</code>), and OpenNI — while camera-agnostic <code>BodyTracker</code> also ingests RealSense, Azure Kinect, Orbbec, or plain webcams.
   </Card>
-  <Card title="4.9% CPU Overhead & Pluggable Sinks" icon="setting">
-    Zero-spin host runtime (<code>4.94%</code> active / <code>3.30%</code> standby CPU, <code>584 MB</code> RAM, <code>0%</code> dGPU Seg) broadcasts <strong>120.0 Hz</strong> 6-DOF poses over lock-free <strong>Amethyst Shared Memory</strong>, <strong>VRChat OSC 1.0</strong>, or <strong>JSON UDP</strong>.
+  <Card title="Kononect Studio, Data Collector & Avalonia Installer" icon="setting">
+    Three standalone Windows desktop apps — **Avalonia 11 One-Click Installer**, **Fluent UI Kononect Studio** (2×2 Quad View, interactive 3D Point Cloud + <code>.ply</code> export, built-in One-Click Install &amp; Kinect USB diagnostics), and **Fluent UI Data Collector** (Face Blur checkbox ON by default)!
   </Card>
 </CardGrid>
 
@@ -140,15 +140,16 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 <img class="kononect-fig-light" src="/kononect/figures/chart3_blind_occlusion_accuracy.png" alt="Kononect v2.0 Severe Occlusion Disambiguation and Strict-Blind Accuracy" />
 <img class="kononect-fig-dark" src="/kononect/figures/chart3_blind_occlusion_accuracy_dark.png" alt="Kononect v2.0 Severe Occlusion Disambiguation and Strict-Blind Accuracy" />
 
-## Raw Data Recorder, Live Previewer & Community Dataset
+## Kononect Studio, Avalonia Installer & Fluent UI Data Collector
 
-Want to preview live RGB + colorized metric depth from an **untouched stock or modded Xbox 360 Kinect (`1414`/`1473`, no webcam or firmware flash needed!)**, scrub saved raw `.zip` clips, or contribute a 60-second clip to help Kononect match optical mocap suits? Grab our all-in-one standalone executable (`KononectRecorder-Windows-x64.exe` — **zero Python install**, built-in **Live Previewer**, **Saved `.zip` Clip Player**, and **8–12× lossless `.kdepz` depth**!):
+Download any of our zero-install standalone Windows desktop apps (works out of the box with **untouched Stock Xbox 360 Kinect `1414`/`1473` 30 Hz ISO** AND **Modded `bulk_3072_v3` Kinects** — zero webcam or firmware flash needed!):
 
-1. **Download & double-click** [`KononectRecorder-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest) (works standalone with Stock ISO or Modded BULK Kinect `1414`/`1473`, PlayStation 3 Eyes, or optional webcams!).
-2. Use **`Live Camera Previewer`** (press **`[R]`** to record raw, **`[D]`** for RGB+Depth/Overlay, **`[M]`** mirror, **`[S]`** 16-bit snapshot), **`Start Guided Recording`**, or **`Preview Saved Clip (.zip)`** with live hover depth-meter readout!
-3. To help train our model, **upload your `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)** and **send the link to `resonite` (`@resonite`) on Discord**!
+1. **[`KononectInstaller-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest)** *(Avalonia 11)* — Automated pre-flight check + one-click install for the Kononect SDK, FP16 GPU models, Amethyst VR plugin, and desktop apps.
+2. **[`KononectStudio-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest)** *(Windows 11 Fluent UI)* — Standalone SDK previewer with 2×2 Quad View (`RGB | Metric Depth | 3D Point Cloud | Stereo Alignment`), `.ply` export, live Near Mode & safe `OP 0x1F` laser controls, built-in **One-Click Install**, and Kinect error diagnostics.
+3. **[`KononectRecorder-Windows-x64.exe`](https://github.com/phystools/kononect/releases/latest)** *(Windows 11 Fluent UI Data Collector)* — Guided 60s capture + Live Previewer + `.zip` Clip Player with **Face Blurring checkbox ON by default**! To help train our model, **upload your `.zip`** to **[catbox.moe](https://catbox.moe/)**, **[Google Drive](https://drive.google.com/)**, or **[MediaFire](https://www.mediafire.com/)** and **send the link to `resonite` (`@resonite`) on Discord**!
 
 <div class="kononect-cta-row">
-  <a class="kononect-btn kononect-btn--primary" href="https://github.com/phystools/kononect/releases/latest">Download KononectRecorder.exe (1-Click) &#8599;</a>
-  <a class="kononect-btn" href="/kononect/contribute/">Full Contribution &amp; Privacy Guide &rarr;</a>
+  <a class="kononect-btn kononect-btn--primary" href="https://github.com/phystools/kononect/releases/latest">Download Windows Apps (Installer · Studio · Recorder) &#8599;</a>
+  <a class="kononect-btn" href="/kononect/studio/">Kononect Studio &amp; Installer Guide &rarr;</a>
+  <a class="kononect-btn" href="/kononect/contribute/">Data Collector &amp; Troubleshooting &rarr;</a>
 </div>

@@ -9,7 +9,7 @@ sanity checking, multi-Kinect IR sync, and `kononect-record` community dataset c
 
 from __future__ import annotations
 
-__version__ = "3.3.0"
+__version__ = "3.4.0"
 
 from . import multikonnect
 from .camera import (
@@ -20,6 +20,14 @@ from .camera import (
     decode_bayer8z,
     decode_depth16z_lut,
     list_kinect_devices,
+)
+from .kinect_errors import (
+    KinectBusyError,
+    KinectDriverError,
+    KinectError,
+    KinectIOError,
+    KinectNotFoundError,
+    KinectStreamError,
 )
 try:
     from . import compat
@@ -74,6 +82,14 @@ from .recorder import (
     run_live_preview,
     verify_dataset_bundle,
 )
+from .studio import (
+    compose_studio_canvas,
+    export_point_cloud_ply,
+    is_fluent_ui_available,
+    pixel_depth_to_world_xyz,
+    render_point_cloud_view,
+    render_rgbd_alignment_overlay,
+)
 
 __all__ = [
     "__version__",
@@ -95,8 +111,14 @@ __all__ = [
     "HardwareProfile",
     "KdepzReader",
     "KdepzWriter",
+    "KinectBusyError",
     "KinectCamera",
+    "KinectDriverError",
+    "KinectError",
+    "KinectIOError",
     "KinectNode",
+    "KinectNotFoundError",
+    "KinectStreamError",
     "KononectBundlePlayer",
     "KononectDatasetRecorder",
     "MultiKinectSyncCoordinator",
@@ -116,17 +138,23 @@ __all__ = [
     "benchmark_gpu",
     "build_ort_providers",
     "compose_camera_panel",
+    "compose_studio_canvas",
     "create_optimized_ort_session",
     "decode_bayer8z",
     "decode_depth16z_lut",
     "detect_gpu_profile",
     "discover_all_cameras",
     "enumerate_dxgi_adapters",
+    "export_point_cloud_ply",
+    "is_fluent_ui_available",
     "list_kinect_devices",
     "list_ps3_eye_devices",
     "list_uvc_cameras",
+    "pixel_depth_to_world_xyz",
     "preview_dataset_bundle",
     "render_depth_colormap",
+    "render_point_cloud_view",
+    "render_rgbd_alignment_overlay",
     "run_live_preview",
     "verify_dataset_bundle",
 ]

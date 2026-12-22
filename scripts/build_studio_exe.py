@@ -1,0 +1,138 @@
+"""Build a self-contained single-file `KononectStudio-Windows-x64.exe` with native Windows 11 Fluent UI (`PySide6-Fluent-Widgets`).
+
+Excludes heavy ML/GPU runtimes (`torch`, `onnxruntime`, `numba`, `scipy`, `PIL`) and unused Qt modules so the
+standalone Kinect Studio-style app stays lean while bundling Fluent UI, OpenCV, NumPy, Haar cascade, & `libusb-1.0`!
+"""
+
+from __future__ import annotations
+
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import cv2
+import libusb_package
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def main() -> int:
+    dist_dir = ROOT / "dist"
+    build_dir = ROOT / "build_studio"
+    haar_xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    libusb_dll = Path(str(libusb_package.get_library_path()))
+    sep = ";" if platform.system() == "Windows" else ":"
+    exe_name = "KononectStudio-Windows-x64" if platform.system() == "Windows" else f"KononectStudio-{platform.system()}-x64"
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        "--windowed",
+        "--name",
+        exe_name,
+        "--distpath",
+        str(dist_dir),
+        "--workpath",
+        str(build_dir),
+        "--specpath",
+        str(build_dir),
+        "--paths",
+        str(ROOT),
+        "--add-binary",
+        f"{libusb_dll}{sep}libusb_package",
+        "--collect-data",
+        "qfluentwidgets",
+        "--collect-data",
+        "qframelesswindow",
+        "--hidden-import",
+        "libusb_package",
+        "--hidden-import",
+        "qfluentwidgets",
+        "--hidden-import",
+        "qframelesswindow",
+        "--hidden-import",
+        "PySide6.QtSvg",
+        "--hidden-import",
+        "PySide6.QtSvgWidgets",
+        "--hidden-import",
+        "PySide6.QtXml",
+    ]
+    if haar_xml.exists():
+        cmd.extend(["--add-data", f"{haar_xml}{sep}cv2/data"])
+
+    excludes = [
+        "torch",
+        "torchvision",
+        "torchaudio",
+        "onnxruntime",
+        "onnx",
+        "scipy",
+        "matplotlib",
+        "pandas",
+        "sklearn",
+        "numba",
+        "llvmlite",
+        "PIL",
+        "PIL.ImageTk",
+        "pytest",
+        "IPython",
+        "jupyter",
+        "tkinter",
+        "pose_estimator_dml",
+        "occlusion_tracker_3d",
+        "kinect_chrono_gpu",
+        "gpu_autotune",
+        # Trim large unused Qt modules to keep KononectStudio.exe compact!
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebChannel",
+        "PySide6.Qt3DCore",
+        "PySide6.Qt3DRender",
+        "PySide6.Qt3DExtras",
+        "PySide6.QtMultimedia",
+        "PySide6.QtMultimediaWidgets",
+        "PySide6.QtQml",
+        "PySide6.QtQuick",
+        "PySide6.QtQuickWidgets",
+        "PySide6.QtSql",
+        "PySide6.QtCharts",
+        "PySide6.QtDataVisualization",
+        "PySide6.QtBluetooth",
+        "PySide6.QtNfc",
+        "PySide6.QtPositioning",
+        "PySide6.QtSensors",
+        "PySide6.QtSerialPort",
+        "PySide6.QtTest",
+        "PySide6.QtWebSockets",
+        "PySide6.QtPdf",
+        "PySide6.QtPdfWidgets",
+        "PySide6.QtDesigner",
+        "PySide6.QtOpenGLWidgets",
+        "PySide6.QtNetwork",
+    ]
+    for ex in excludes:
+        cmd.extend(["--exclude-module", ex])
+
+    cmd.append(str(ROOT / "scripts" / "studio_app.py"))
+    print("[*] Building standalone Fluent UI Kononect Studio executable...", flush=True)
+    rc = subprocess.call(cmd, cwd=str(ROOT))
+    if rc != 0:
+        return rc
+
+    out_file = dist_dir / (f"{exe_name}.exe" if platform.system() == "Windows" else exe_name)
+    if out_file.exists():
+        mb = out_file.stat().st_size / (1024.0 * 1024.0)
+        print(f"[+] SUCCESS! Built standalone Kononect Studio: {out_file} ({mb:.1f} MB)", flush=True)
+    if build_dir.exists():
+        shutil.rmtree(build_dir, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

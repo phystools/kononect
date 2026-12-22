@@ -1,0 +1,173 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="KononectInstaller.MainWindow"
+        Title="Kononect One-Click Installer — phystools | Kononect v3.4"
+        Width="940"
+        Height="805"
+        MinWidth="820"
+        MinHeight="680"
+        Background="#181B22"
+        WindowStartupLocation="CenterScreen">
+
+  <Window.Styles>
+    <Style Selector="Border.card">
+      <Setter Property="Background" Value="#212632" />
+      <Setter Property="BorderBrush" Value="#31394A" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="Padding" Value="16,12" />
+    </Style>
+    <Style Selector="Border.pill">
+      <Setter Property="Background" Value="#1B302C" />
+      <Setter Property="BorderBrush" Value="#4058D5A8" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="12" />
+      <Setter Property="Padding" Value="10,4" />
+    </Style>
+    <Style Selector="Button.primary">
+      <Setter Property="Background" Value="#58D5A8" />
+      <Setter Property="Foreground" Value="#0E1419" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="18,10" />
+    </Style>
+    <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#72E2BA" />
+      <Setter Property="Foreground" Value="#0E1419" />
+    </Style>
+    <Style Selector="Button.secondary">
+      <Setter Property="Background" Value="#2A3140" />
+      <Setter Property="Foreground" Value="#E6EDF3" />
+      <Setter Property="BorderBrush" Value="#3C465A" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="14,9" />
+    </Style>
+  </Window.Styles>
+
+  <Grid RowDefinitions="Auto,*,Auto" Margin="20,16">
+
+    <!-- Header -->
+    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,14">
+      <StackPanel Spacing="4">
+        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+          <Border Background="#1D2C2B" BorderBrush="#58D5A8" BorderThickness="1.5" CornerRadius="8" Width="34" Height="34">
+            <TextBlock Text="K" Foreground="#58D5A8" FontSize="20" FontWeight="Bold"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+          <TextBlock Text="phystools | Kononect One-Click Installer"
+                     FontSize="22" FontWeight="Bold" Foreground="#F0F6FC" VerticalAlignment="Center" />
+          <Border Classes="pill" VerticalAlignment="Center">
+            <TextBlock Text="v3.4 · Avalonia UI" Foreground="#58D5A8" FontSize="12" FontWeight="SemiBold" />
+          </Border>
+        </StackPanel>
+        <TextBlock Text="Zero-hassle Windows setup for Kononect SDK (129 Hz Kinect 1414/1473 + Multikonnect), GPU FP16 models, Amethyst VR plugin, Kononect Studio &amp; Data Collector."
+                   Foreground="#9BA7B4" FontSize="13" TextWrapping="Wrap" Margin="44,0,0,0" />
+      </StackPanel>
+
+      <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <Button x:Name="BtnRescan" Classes="secondary" Content="Rescan PC" Click="OnRescanClick" />
+        <Button x:Name="BtnZadig" Classes="secondary" Content="Zadig (WinUSB)" Click="OnOpenZadigClick" />
+      </StackPanel>
+    </Grid>
+
+    <!-- Scrollable Body Cards -->
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+      <StackPanel Spacing="12" Margin="0,0,4,0">
+
+        <!-- Card 1: Pre-Flight Hardware & System Scan -->
+        <Border Classes="card">
+          <StackPanel Spacing="8">
+            <TextBlock Text="1. System &amp; Hardware Pre-Flight Check" FontSize="14" FontWeight="SemiBold" Foreground="#58D5A8" />
+            <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto">
+              <Border Grid.Row="0" Grid.Column="0" Background="#171B24" CornerRadius="6" Padding="10,7" Margin="0,0,7,6">
+                <TextBlock x:Name="TxtGpuStatus" Text="GPU: Scanning..." FontFamily="Consolas" FontSize="12" Foreground="#D2E4F8" TextTrimming="CharacterEllipsis" />
+              </Border>
+              <Border Grid.Row="0" Grid.Column="1" Background="#171B24" CornerRadius="6" Padding="10,7" Margin="7,0,0,6">
+                <TextBlock x:Name="TxtKinectStatus" Text="Kinect USB: Scanning..." FontFamily="Consolas" FontSize="12" Foreground="#D2E4F8" TextTrimming="CharacterEllipsis" />
+              </Border>
+              <Border Grid.Row="1" Grid.Column="0" Background="#171B24" CornerRadius="6" Padding="10,7" Margin="0,0,7,0">
+                <TextBlock x:Name="TxtToolsStatus" Text="Python / Git: Scanning..." FontFamily="Consolas" FontSize="12" Foreground="#D2E4F8" TextTrimming="CharacterEllipsis" />
+              </Border>
+              <Border Grid.Row="1" Grid.Column="1" Background="#171B24" CornerRadius="6" Padding="10,7" Margin="7,0,0,0">
+                <TextBlock x:Name="TxtAmethystStatus" Text="Amethyst VR: Scanning..." FontFamily="Consolas" FontSize="12" Foreground="#D2E4F8" TextTrimming="CharacterEllipsis" />
+              </Border>
+            </Grid>
+          </StackPanel>
+        </Border>
+
+        <!-- Card 2: Install Destination & Components -->
+        <Border Classes="card">
+          <StackPanel Spacing="10">
+            <TextBlock Text="2. Choose Components &amp; Install Folder" FontSize="14" FontWeight="SemiBold" Foreground="#58D5A8" />
+
+            <Grid ColumnDefinitions="115,*,Auto">
+              <TextBlock Grid.Column="0" Text="Install Folder:" VerticalAlignment="Center" Foreground="#E6EDF3" />
+              <TextBox x:Name="TxtInstallDir" Grid.Column="1" Background="#141820" Foreground="#E6EDF3" BorderBrush="#343D4F" Margin="0,0,8,0" />
+              <Button Grid.Column="2" Classes="secondary" Content="Browse..." Click="OnBrowseDirClick" />
+            </Grid>
+
+            <CheckBox x:Name="ChkSdkModels" IsChecked="True"
+                      Content="Install / Update Kononect Python SDK (.venv, auto-detected GPU backend &amp; FP16 ONNX models)" />
+
+            <StackPanel Orientation="Horizontal" Spacing="10" Margin="28,0,0,0" VerticalAlignment="Center">
+              <TextBlock Text="Model Preset:" Foreground="#9BA7B4" VerticalAlignment="Center" />
+              <ComboBox x:Name="CmbPreset" SelectedIndex="0" Width="150">
+                <ComboBoxItem Content="balanced" />
+                <ComboBoxItem Content="mocap" />
+                <ComboBoxItem Content="all" />
+              </ComboBox>
+              <TextBlock Text="(balanced = 120 Hz VR default · mocap = maximum fidelity)" Foreground="#7D8A99" FontSize="12" VerticalAlignment="Center" />
+            </StackPanel>
+
+            <CheckBox x:Name="ChkAmethystPlugin" IsChecked="True"
+                      Content="Install Amethyst VR Plugin (phystools/kononectplugin — 120 Hz lock-free SHM tracker)" />
+
+            <CheckBox x:Name="ChkDesktopTools" IsChecked="True"
+                      Content="Download Standalone Fluent UI Apps (Kononect Studio &amp; Kononect Data Collector) + Desktop Shortcuts" />
+
+            <CheckBox x:Name="ChkFlashFirmware" IsChecked="False">
+              <TextBlock Text="Upgrade Kinect 1414/1473 Bank B Firmware to 129 Hz bulk_3072_v3 (optional — saves 1 MiB backup first)" />
+            </CheckBox>
+          </StackPanel>
+        </Border>
+
+        <!-- Card 3: Live Progress & Log Console -->
+        <Border Classes="card">
+          <StackPanel Spacing="8">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Text="3. Installation Progress &amp; Live Log" FontSize="14" FontWeight="SemiBold" Foreground="#58D5A8" />
+              <TextBlock x:Name="TxtStepStatus" Grid.Column="1" Text="Ready to install" Foreground="#9BA7B4" FontSize="12" VerticalAlignment="Center" />
+            </Grid>
+            <ProgressBar x:Name="ProgInstall" Minimum="0" Maximum="100" Value="0" Height="7" Foreground="#58D5A8" Background="#141820" CornerRadius="4" />
+            <TextBox x:Name="TxtLog"
+                     IsReadOnly="True"
+                     AcceptsReturn="True"
+                     TextWrapping="Wrap"
+                     Height="150"
+                     FontFamily="Consolas"
+                     FontSize="12"
+                     Foreground="#BCEFD9"
+                     Background="#11141B"
+                     BorderBrush="#2C3344"
+                     Watermark="Click 'One-Click Install Kononect' below to start automated setup..." />
+          </StackPanel>
+        </Border>
+
+      </StackPanel>
+    </ScrollViewer>
+
+    <!-- Footer Action Bar -->
+    <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto" Margin="0,14,0,0">
+      <Button x:Name="BtnInstall" Grid.Column="0" Classes="primary"
+              Content="One-Click Install Kononect"
+              HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+              FontSize="15" Margin="0,0,10,0" Click="OnInstallClick" />
+      <Button x:Name="BtnLaunchStudio" Grid.Column="1" Classes="secondary"
+              Content="Launch Kononect Studio" IsEnabled="False" Margin="0,0,10,0" Click="OnLaunchStudioClick" />
+      <Button x:Name="BtnOpenFolder" Grid.Column="2" Classes="secondary"
+              Content="Open Install Folder" Click="OnOpenFolderClick" />
+    </Grid>
+
+  </Grid>
+</Window>

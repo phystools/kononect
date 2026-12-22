@@ -294,7 +294,7 @@ def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
     assert err_mm < 20.0, f"End-to-end MultikonnectTracker error too high: {err_mm:.2f} mm"
     roll = tracker.predict(100.0 + 7 * (1.0 / 60.0) + 0.008)
     assert roll.active and roll.joints_3d.shape == (20, 3)
-    assert kononect.__version__ == "3.3.0"
+    assert kononect.__version__ == "3.4.0"
 
 
 def test_auto_recalibrator_recovers_from_physical_camera_bump(tmp_path: Path) -> None:
@@ -578,6 +578,126 @@ def test_stock_iso_usb_descriptor_parser_and_preview_player(tmp_path: Path) -> N
             fr_rgb, fr_dep = cams["kinect0"]
             assert fr_rgb is not None and fr_rgb.shape == (480, 640, 3)
             assert fr_dep is not None and np.allclose(fr_dep, gt_depths[fi], atol=1e-3)
+
+
+def test_kinect_error_diagnostics_clear_messages() -> None:
+    """Verify every common Kinect USB, power, driver, firmware, and stream failure yields clear fix steps!"""
+    import pytest
+    from kononect.camera import KinectCamera
+    from kononect.kinect_errors import (
+        KinectBusyError,
+        KinectDriverError,
+        KinectError,
+        KinectIOError,
+        KinectNotFoundError,
+        KinectStreamError,
+        diagnose_kinect_open_failure,
+        diagnose_libusb_error,
+        diagnose_ps1080_protocol_error,
+        diagnose_stream_stall,
+    )
+
+    # 1) Missing 12V wall power (USB motor 02B0 present, camera 02AE missing)
+    e_pwr = diagnose_kinect_open_failure(candidates=[], open_errors=[], auxiliary_only=True)
+    assert isinstance(e_pwr, KinectNotFoundError) and e_pwr.code == "KINECT_NO_12V_POWER"
+    assert "12V" in str(e_pwr) and "045E:02B0" in str(e_pwr)
+
+    # 2) Not plugged in at all
+    e_none = diagnose_kinect_open_failure(candidates=[], open_errors=[], auxiliary_only=False)
+    assert isinstance(e_none, KinectNotFoundError) and e_none.code == "KINECT_NOT_FOUND"
+    assert "12V" in str(e_none)
+
+    # 3) Missing WinUSB driver (-12 LIBUSB_ERROR_NOT_SUPPORTED)
+    c0 = {"bus": 1, "address": 7, "pid": 0x02AE}
+    e_drv = diagnose_kinect_open_failure(candidates=[c0], open_errors=[(c0, -12)])
+    assert isinstance(e_drv, KinectDriverError) and e_drv.code == "KINECT_DRIVER_NOT_WINUSB"
+    assert "Zadig" in str(e_drv) and "WinUSB" in str(e_drv) and "Xbox NUI Camera" in str(e_drv)
+
+    # 4) Busy (-6 LIBUSB_ERROR_BUSY) & Access Denied (-3)
+    e_busy = diagnose_kinect_open_failure(candidates=[c0], open_errors=[(c0, -6)])
+    assert isinstance(e_busy, KinectBusyError) and e_busy.code == "KINECT_BUSY" and "Amethyst" in str(e_busy)
+    e_acc = diagnose_kinect_open_failure(candidates=[c0], open_errors=[(c0, -3)])
+    assert isinstance(e_acc, KinectDriverError) and e_acc.code == "KINECT_ACCESS_DENIED"
+
+    # 5) Wrong device_index selector
+    e_sel = diagnose_kinect_open_failure(candidates=[c0], open_errors=[], device_index=2)
+    assert isinstance(e_sel, KinectNotFoundError) and e_sel.code == "KINECT_SELECTOR_MISMATCH" and "index=2" in str(e_sel)
+
+    # 6) USB pipe stall (-9), timeout (-7), disconnect (-4), ISO bandwidth rejection (-2)
+    assert diagnose_libusb_error("ctrl OUT", -9).code == "KINECT_USB_STALL"
+    assert diagnose_libusb_error("ctrl IN", -7).code == "KINECT_TIMEOUT"
+    assert diagnose_libusb_error("ctrl OUT", -4).code == "KINECT_DISCONNECTED"
+    e_iso = diagnose_libusb_error("libusb_submit_transfer", -2, transport="iso")
+    assert isinstance(e_iso, KinectStreamError) and e_iso.code == "KINECT_ISO_BANDWIDTH" and "Isochronous" in str(e_iso)
+
+    # 7) Stock firmware locked AHB command & stream watchdog stall
+    e_fw = diagnose_ps1080_protocol_error(0x14, err_code=0x0001)
+    assert isinstance(e_fw, KinectIOError) and e_fw.code == "KINECT_STOCK_FW_LOCKED" and "stock" in str(e_fw).lower()
+    e_stall = diagnose_stream_stall(transport="iso", kinect_model="1414", elapsed_s=5.1)
+    assert isinstance(e_stall, KinectStreamError) and e_stall.code == "KINECT_STREAM_NO_FRAMES" and "1414" in str(e_stall)
+    assert len(e_stall.short_banner()) > 20
+
+    # 8) Invalid hardware profile error
+    with pytest.raises(KinectError) as ei:
+        KinectCamera(profile="nonexistent_profile")
+    assert ei.value.code == "KINECT_INVALID_PROFILE" and "auto" in str(ei.value) and "stock" in str(ei.value)
+
+
+def test_kononect_studio_and_fluent_recorder_core(tmp_path: Path) -> None:
+    """Verify Kononect Studio rendering/PLY/3D-probe engine and Data Collector privacy checkbox resolution."""
+    from kononect.recorder import resolve_recorder_privacy
+    from kononect.studio import (
+        STUDIO_LAYOUTS,
+        bgr_to_tk_ppm,
+        compose_studio_canvas,
+        export_point_cloud_ply,
+        pixel_depth_to_world_xyz,
+        render_depth_histogram_overlay,
+        render_point_cloud_view,
+        render_rgbd_alignment_overlay,
+    )
+
+    # 1) Data Collector checkbox privacy resolution (Face Blur ON by default!)
+    assert resolve_recorder_privacy(blur_faces=True, depth_only=False) == "blur-face"
+    assert resolve_recorder_privacy(blur_faces=False, depth_only=False) == "none"
+    assert resolve_recorder_privacy(blur_faces=True, depth_only=True) == "depth-and-pose"
+    assert resolve_recorder_privacy(blur_faces=False, depth_only=True) == "depth-and-pose"
+
+    # 2) Studio 3D point cloud, stereo alignment, histogram, all 6 layouts, and error banner
+    h, w = 240, 320
+    rgb = np.full((h, w, 3), (60, 120, 180), dtype=np.uint8)
+    depth = np.full((h, w), 2.10, dtype=np.float32)
+    depth[60:180, 100:220] = 1.45
+
+    pc = render_point_cloud_view(depth, rgb, out_w=320, out_h=240, stride=4)
+    assert pc.shape == (240, 320, 3) and pc.dtype == np.uint8
+
+    aln = render_rgbd_alignment_overlay(rgb, depth, out_w=320, out_h=240)
+    assert aln.shape == (240, 320, 3)
+
+    hist_img = render_depth_histogram_overlay(rgb, depth)
+    assert hist_img.shape == rgb.shape
+
+    for lay in STUDIO_LAYOUTS:
+        canvas, rects = compose_studio_canvas(rgb, depth, layout=lay, error_banner="Test error", canvas_w=640, canvas_h=480)
+        assert canvas.ndim == 3 and canvas.shape[2] == 3 and len(rects) >= 1
+
+    # 3) Back-projection 3D cursor probe (exact optical center -> X=0, Y=0, Z=2.0)
+    from kinect_turbo_capture import CX_IR, CY_IR
+    wx, wy, wz = pixel_depth_to_world_xyz(CX_IR, CY_IR, 2.0, width=640, height=480)
+    assert abs(wz - 2.0) < 1e-4 and abs(wx) < 1e-4 and abs(wy) < 1e-4
+
+    # 4) Colored ASCII .PLY 3D point cloud export + PPM conversion
+    ply_path = tmp_path / "studio_test.ply"
+    n_verts = export_point_cloud_ply(ply_path, depth, rgb, stride=4)
+    assert n_verts > 1000 and ply_path.exists()
+    txt = ply_path.read_text(encoding="ascii")
+    assert "ply\nformat ascii 1.0" in txt and f"element vertex {n_verts}" in txt
+
+    ppm = bgr_to_tk_ppm(rgb[:16, :16])
+    assert ppm.startswith(b"P6 16 16 255\n") and len(ppm) == len(b"P6 16 16 255\n") + 16 * 16 * 3
+
+
 
 
 

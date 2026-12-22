@@ -23,7 +23,11 @@ recordings/
 multikonnect_rig.json
 *_rig.json
 dist/
+dist_installer/
 build_recorder/
+build_studio/
+installer/**/bin/
+installer/**/obj/
 *.exe
 *.kdepz
 *.avi

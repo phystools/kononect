@@ -1,8 +1,8 @@
-"""Build a clean, self-contained single-file `KononectRecorder.exe` (Windows) / `KononectRecorder` (Linux/macOS).
+"""Build a clean, self-contained single-file `KononectRecorder-Windows-x64.exe` with native Windows 11 Fluent UI (`PySide6-Fluent-Widgets`).
 
-Excludes heavy ML runtimes (`torch`, `onnxruntime`, `scipy`, `matplotlib`) so the standalone executable
-stays compact (~45-70 MB) while bundling OpenCV, NumPy, Haar face-blur cascade, and `libusb-1.0` for
-zero-install Kinect `1414`/`1473` + PlayStation 3 Eye + ANY USB webcam recording!
+Excludes heavy ML runtimes (`torch`, `onnxruntime`, `numba`, `scipy`, `matplotlib`, `PIL`) and unused Qt modules while
+bundling Fluent UI, OpenCV, NumPy, Haar face-blur cascade, and `libusb-1.0` for zero-install Kinect `1414`/`1473`
+(Stock ISO or Modded BULK) + PlayStation 3 Eye + ANY USB webcam data collection!
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ def main() -> int:
         "--noconfirm",
         "--clean",
         "--onefile",
+        "--windowed",
         "--name",
         exe_name,
         "--distpath",
@@ -46,21 +47,27 @@ def main() -> int:
         str(ROOT),
         "--add-binary",
         f"{libusb_dll}{sep}libusb_package",
+        "--collect-data",
+        "qfluentwidgets",
+        "--collect-data",
+        "qframelesswindow",
         "--hidden-import",
         "libusb_package",
         "--hidden-import",
-        "tkinter",
+        "qfluentwidgets",
         "--hidden-import",
-        "tkinter.ttk",
+        "qframelesswindow",
         "--hidden-import",
-        "tkinter.filedialog",
+        "PySide6.QtSvg",
         "--hidden-import",
-        "tkinter.messagebox",
+        "PySide6.QtSvgWidgets",
+        "--hidden-import",
+        "PySide6.QtXml",
     ]
     if haar_xml.exists():
         cmd.extend(["--add-data", f"{haar_xml}{sep}cv2/data"])
 
-    # Exclude massive ML/GPU/scientific libraries NOT needed for capture/compression/blurring!
+    # Exclude massive ML/GPU/scientific libraries & unused Qt modules NOT needed for Fluent UI capture/compression/blurring!
     excludes = [
         "torch",
         "torchvision",
@@ -78,16 +85,43 @@ def main() -> int:
         "pytest",
         "IPython",
         "jupyter",
+        "tkinter",
         "pose_estimator_dml",
         "occlusion_tracker_3d",
         "kinect_chrono_gpu",
         "gpu_autotune",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebChannel",
+        "PySide6.Qt3DCore",
+        "PySide6.Qt3DRender",
+        "PySide6.Qt3DExtras",
+        "PySide6.QtMultimedia",
+        "PySide6.QtMultimediaWidgets",
+        "PySide6.QtQml",
+        "PySide6.QtQuick",
+        "PySide6.QtQuickWidgets",
+        "PySide6.QtSql",
+        "PySide6.QtCharts",
+        "PySide6.QtDataVisualization",
+        "PySide6.QtBluetooth",
+        "PySide6.QtNfc",
+        "PySide6.QtPositioning",
+        "PySide6.QtSensors",
+        "PySide6.QtSerialPort",
+        "PySide6.QtTest",
+        "PySide6.QtWebSockets",
+        "PySide6.QtPdf",
+        "PySide6.QtPdfWidgets",
+        "PySide6.QtDesigner",
+        "PySide6.QtOpenGLWidgets",
+        "PySide6.QtNetwork",
     ]
     for ex in excludes:
         cmd.extend(["--exclude-module", ex])
 
     cmd.append(str(ROOT / "scripts" / "recorder_app.py"))
-    print("[*] Building standalone recorder executable:", " ".join(cmd[:12]), "...", flush=True)
+    print("[*] Building standalone Fluent UI recorder executable...", flush=True)
     rc = subprocess.call(cmd, cwd=str(ROOT))
     if rc != 0:
         return rc
@@ -95,7 +129,7 @@ def main() -> int:
     out_file = dist_dir / (f"{exe_name}.exe" if platform.system() == "Windows" else exe_name)
     if out_file.exists():
         mb = out_file.stat().st_size / (1024.0 * 1024.0)
-        print(f"[+] SUCCESS! Built standalone executable: {out_file} ({mb:.1f} MB)", flush=True)
+        print(f"[+] SUCCESS! Built standalone Fluent UI executable: {out_file} ({mb:.1f} MB)", flush=True)
     if build_dir.exists():
         shutil.rmtree(build_dir, ignore_errors=True)
     return 0

@@ -1,6 +1,8 @@
-# Raw Data Recorder, Live Previewer & Community Data Contribution
+# Data Collector (Fluent UI), Live Previewer & Community Contribution
 
-**`KononectRecorder-Windows-x64.exe`** is a zero-install, all-in-one **raw RGB-D data recorder, live RGB + metric depth previewer, and saved `.zip` clip player** — **no Python install, no webcam, and no firmware flashing required!**
+**`KononectRecorder-Windows-x64.exe`** is a zero-install **Windows 11 Fluent UI** data collector, live RGB + metric depth previewer, and saved `.zip` clip player — **no Python install, no webcam, and no firmware flashing required!**
+
+*(Looking for a full Kinect Studio-style 2×2 Quad View + interactive 3D Point Cloud inspector or a standalone Avalonia One-Click Installer? See [KONONECT_STUDIO.md](KONONECT_STUDIO.md)!)*
 
 It works right out of the box with:
 - **Untouched Stock Xbox 360 Kinect `1414` & `1473`** (`30 FPS` raw RGB + `30 FPS` raw 11-bit metric depth over stock USB ISO — just bind **`WinUSB`** to `Xbox NUI Camera` via [Zadig](https://zadig.akeo.ie/), zero flashing needed!)
@@ -9,15 +11,14 @@ It works right out of the box with:
 
 ---
 
-## 1. Download & Double-Click the Standalone Recorder + Previewer (Zero Install!)
+## 1. Download & Double-Click the Fluent UI Data Collector (Zero Install!)
 
 > **Download Single-File Executable:** **[KononectRecorder-Windows-x64.exe (Latest Release)](https://github.com/phystools/kononect/releases/latest)**
 
-1. **Double-click `KononectRecorder-Windows-x64.exe`** — it auto-scans every connected **Xbox 360 Kinect (`1414`/`1473`, Stock ISO or Modded BULK)**, **PlayStation 3 Eye**, and optional **USB webcam**.
-2. Choose **Kinect Mode: `auto`** *(default — automatically uses Stock 30 Hz ISO on un-modded Kinects and 60+ Hz BULK on modded Kinects!)* and pick your **Raw Data / Privacy Mode**:
-   - **`Blur Faces`** *(default for community uploads — blurs faces before saving while keeping body & lossless 16-bit depth crisp)*
-   - **`Full Raw Data (none)`** *(unblurred RGB + bit-exact lossless 16-bit metric depth `.kdepz` — ideal for raw capture, micro-expressions, and local inspection)*
-   - **`Depth Only (depth-and-pose)`** *(zero RGB video — 16-bit depth + timestamps only)*
+1. **Double-click `KononectRecorder-Windows-x64.exe`** — opens the dark **Windows 11 Fluent UI Data Collector** and auto-scans every connected **Xbox 360 Kinect (`1414`/`1473`, Stock ISO or Modded BULK)** with live driver/12 V power badges, **PlayStation 3 Eyes**, and optional **USB webcams**.
+2. Choose **Kinect Hardware Mode: `auto`** *(default — Stock 30 Hz ISO on un-modded Kinects or 60+ Hz BULK on modded Kinects!)* and configure the **Privacy checkboxes**:
+   - **`☑ Blur faces automatically before saving`** *(**ON by default** — blurs faces before encoding while keeping body, hands, feet & lossless 16-bit depth crisp; uncheck for Full Raw unblurred RGB + 16-bit depth!)*
+   - **`☐ Depth-Only mode`** *(zero RGB video — saves lossless 16-bit metric depth `.kdepz` + timestamps only)*
 3. Use any of the three built-in modes:
    - **`Live Camera Previewer`:** Real-time side-by-side **RGB + Colorized Metric Depth** (with live valid-depth %, center-crosshair distance in meters, transport badge `STOCK ISO` / `MODDED BULK`, mirror toggle, snapshots, and **`[R]` instant raw recording**!).
    - **`Start Guided Recording`:** 60-second guided choreography recording -> automatically compresses depth **8–12× losslessly** (`~100–140 MB` `.zip` instead of `1.1+ GB`) and SHA-256 verifies every file!
@@ -91,3 +92,18 @@ When `--guided` is enabled, the live HUD prompts you step-by-step through the ex
 2. **Send the download link on Discord to username `resonite` (`@resonite`)** (include your camera setup if you'd like, e.g., *"Stock Kinect 1414 60s raw clip"* or *"Kinect 1473 + PS3 Eye 60s guided clip"*!).
 
 Every single submitted clip directly helps us eliminate occlusion glitches, L/R limb swaps, and foot drift across real bedrooms and VR setups — thank you for helping build open, mocap-grade full-body tracking!
+
+---
+
+## 5. Troubleshooting Common Xbox 360 Kinect Errors
+
+`KononectRecorder-Windows-x64.exe` and the Kononect CLI automatically diagnose Kinect USB, power, driver, and streaming errors with plain-English fix steps:
+
+| Error Code / Symptom | Cause | Exact Fix |
+|---|---|---|
+| **`KINECT_NO_12V_POWER`** *(Motor `045E:02B0` seen, Camera `045E:02AE` missing)* | USB 5 V alone powers the motor hub, NOT the RGB/IR cameras | Plug in the Kinect's **external 12 V AC wall power brick** (verify green LED), reseat the breakaway connector, wait 3 s, and click **Rescan Cameras**. |
+| **`KINECT_DRIVER_NOT_WINUSB`** (`LIBUSB_ERROR_NOT_SUPPORTED / -12`) | Windows is still using the stock Microsoft Kinect driver | Open **[Zadig](https://zadig.akeo.ie/)** → *Options → List All Devices* → select **`Xbox NUI Camera`** (`045E:02AE`, NOT Motor!) → pick **`WinUSB`** (recommended over `libusbK`) → **Replace Driver**. |
+| **`KINECT_BUSY`** (`LIBUSB_ERROR_BUSY / -6`) | Another program already holds exclusive access to the Kinect | Close Amethyst, Kinect Studio, OBS, or any other open Kononect window and retry. |
+| **`KINECT_USB_STALL` / `KINECT_TIMEOUT`** (`-9` / `-7`) | Kinect USB controller stalled or stopped replying | Unplug **both** the 12 V wall power brick and USB cable for **5 seconds**, plug directly into a PC USB port, and retry. Prefer **`WinUSB`** over `libusbK`. |
+| **`KINECT_ISO_BANDWIDTH` / `KINECT_STREAM_NO_FRAMES`** | Crowded USB hub rejected stock Isochronous bandwidth | Move the Kinect to a dedicated direct PC USB port (off hubs), confirm `WinUSB`, or optionally upgrade to Kononect's USB BULK firmware (`kononect-flash --install`). |
+| **`KINECT_DISCONNECTED`** (`-4` / mid-stream drop) | Breakaway cable bumped or 12 V power dropped | Reseat the breakaway connector & 12 V brick, wait 3 s for re-enumeration, and restart. |

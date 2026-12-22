@@ -14,8 +14,17 @@ from pathlib import Path
 
 import libusb_package
 
+from kononect.kinect_errors import (
+    KinectDriverError,
+    KinectError,
+    diagnose_kinect_open_failure,
+    diagnose_libusb_error,
+    diagnose_ps1080_protocol_error,
+)
+
 VID = 0x045E
 PID = 0x02AE
+KINECT_AUX_PIDS = (0x02B0, 0x02AD)  # Xbox NUI Motor / Audio (visible on 5V USB even when 12V camera power is off!)
 LIBUSB_TRANSFER_TYPE_ISOCHRONOUS = 1
 LIBUSB_TRANSFER_COMPLETED = 0
 
@@ -142,7 +151,7 @@ def parse_usb_config_ep_transport(raw_desc: bytes) -> dict[int, tuple[str, int]]
 
 
 def list_kinect_devices(pids: tuple[int, ...] = (0x02AE, 0x02BF)) -> list[dict[str, int | str]]:
-    """Enumerate all connected Kinect PS1080 USB cameras with deterministic (bus, address, serial) identifiers."""
+    """Enumerate all connected Kinect PS1080 USB cameras with deterministic `(bus, address, serial, status)` info."""
     dll_path = str(libusb_package.get_library_path())
     lib = ctypes.CDLL(dll_path)
     _setup_libusb_core_sigs(lib)
@@ -165,16 +174,29 @@ def list_kinect_devices(pids: tuple[int, ...] = (0x02AE, 0x02BF)) -> list[dict[s
             bus = int(lib.libusb_get_bus_number(d))
             addr = int(lib.libusb_get_device_address(d))
             serial = ""
-            if desc.iSerialNumber:
-                h = c_void_p()
-                if lib.libusb_open(d, ctypes.byref(h)) == 0 and h:
-                    try:
+            status = "ready"
+            open_rc = 0
+            h = c_void_p()
+            rc = int(lib.libusb_open(d, ctypes.byref(h)))
+            if rc == 0 and h:
+                try:
+                    if desc.iSerialNumber:
                         sbuf = (c_ubyte * 128)()
                         n = lib.libusb_get_string_descriptor_ascii(h, desc.iSerialNumber, sbuf, 128)
                         if n > 0:
                             serial = bytes(sbuf[:n]).decode("ascii", errors="ignore").strip()
-                    finally:
-                        lib.libusb_close(h)
+                finally:
+                    lib.libusb_close(h)
+            else:
+                open_rc = rc
+                if rc == -12:
+                    status = "needs_winusb"
+                elif rc == -6:
+                    status = "busy"
+                elif rc == -3:
+                    status = "access_denied"
+                else:
+                    status = f"error_{rc}"
             out.append(
                 {
                     "vid": int(desc.idVendor),
@@ -183,6 +205,8 @@ def list_kinect_devices(pids: tuple[int, ...] = (0x02AE, 0x02BF)) -> list[dict[s
                     "bus": bus,
                     "address": addr,
                     "serial": serial,
+                    "status": status,
+                    "open_rc": open_rc,
                 }
             )
     finally:
@@ -193,6 +217,39 @@ def list_kinect_devices(pids: tuple[int, ...] = (0x02AE, 0x02BF)) -> list[dict[s
     for idx, item in enumerate(out):
         item["device_index"] = idx
     return out
+
+
+def detect_kinect_aux_without_camera() -> bool:
+    """Return True if a Kinect USB Motor/Audio (`045E:02B0/02AD`) is seen on USB while Camera (`045E:02AE/02BF`) is missing."""
+    dll_path = str(libusb_package.get_library_path())
+    lib = ctypes.CDLL(dll_path)
+    _setup_libusb_core_sigs(lib)
+    ctx = c_void_p()
+    if lib.libusb_init(ctypes.byref(ctx)) != 0:
+        return False
+    dev_list = POINTER(c_void_p)()
+    saw_cam = False
+    saw_aux = False
+    try:
+        cnt = lib.libusb_get_device_list(ctx, ctypes.byref(dev_list))
+        for i in range(max(cnt, 0)):
+            d = dev_list[i]
+            if not d:
+                continue
+            desc = LibusbDeviceDescriptor()
+            if lib.libusb_get_device_descriptor(d, ctypes.byref(desc)) != 0:
+                continue
+            if desc.idVendor != VID:
+                continue
+            if desc.idProduct in (0x02AE, 0x02BF):
+                saw_cam = True
+            elif desc.idProduct in KINECT_AUX_PIDS:
+                saw_aux = True
+    finally:
+        if dev_list:
+            lib.libusb_free_device_list(dev_list, 1)
+        lib.libusb_exit(ctx)
+    return saw_aux and not saw_cam
 
 
 class KinectIsoBench:
@@ -211,11 +268,14 @@ class KinectIsoBench:
         self.ctx = c_void_p()
         rc = self.lib.libusb_init(ctypes.byref(self.ctx))
         if rc != 0:
-            raise RuntimeError(f"libusb_init failed: {rc}")
+            raise diagnose_libusb_error("libusb_init", rc)
         self.bus = -1
         self.address = -1
         self.serial = ""
         self.pid = PID if pid is None else int(pid)
+        self._open_candidates: list[dict[str, int]] = []
+        self._open_errors: list[tuple[dict[str, int], int]] = []
+        self._saw_aux_only: bool = False
         self.handle = self._open_matching_device(
             vid=vid,
             pids=(self.pid,) if pid is not None else (0x02AE, 0x02BF),
@@ -227,8 +287,14 @@ class KinectIsoBench:
         if not self.handle:
             self.lib.libusb_exit(self.ctx)
             self.ctx = None
-            raise RuntimeError(
-                f"Could not open Kinect USB device (index={device_index}, bus={bus}, addr={address}, serial={serial!r})"
+            raise diagnose_kinect_open_failure(
+                candidates=self._open_candidates,
+                open_errors=self._open_errors,
+                auxiliary_only=self._saw_aux_only,
+                device_index=device_index,
+                bus=bus,
+                address=address,
+                serial=serial,
             )
         self.lib.libusb_set_configuration(self.handle, 1)
         rc = self.lib.libusb_claim_interface(self.handle, 0)
@@ -237,7 +303,11 @@ class KinectIsoBench:
             self.handle = None
             self.lib.libusb_exit(self.ctx)
             self.ctx = None
-            raise RuntimeError(f"libusb_claim_interface(0) failed: {rc}")
+            raise diagnose_libusb_error(
+                "libusb_claim_interface(0)",
+                rc,
+                context=f"bus={self.bus}, addr={self.address}, PID=0x{self.pid:04X}",
+            )
         self.tag = 0
 
     def _open_matching_device(
@@ -252,6 +322,7 @@ class KinectIsoBench:
         dev_list = POINTER(c_void_p)()
         cnt = self.lib.libusb_get_device_list(self.ctx, ctypes.byref(dev_list))
         candidates: list[tuple[int, int, int, int, c_void_p]] = []
+        saw_aux = False
         try:
             for i in range(max(cnt, 0)):
                 d = dev_list[i]
@@ -260,12 +331,21 @@ class KinectIsoBench:
                 desc = LibusbDeviceDescriptor()
                 if self.lib.libusb_get_device_descriptor(d, ctypes.byref(desc)) != 0:
                     continue
-                if desc.idVendor != vid or desc.idProduct not in pids:
+                if desc.idVendor != vid:
+                    continue
+                if desc.idProduct in KINECT_AUX_PIDS:
+                    saw_aux = True
+                    continue
+                if desc.idProduct not in pids:
                     continue
                 b = int(self.lib.libusb_get_bus_number(d))
                 a = int(self.lib.libusb_get_device_address(d))
                 candidates.append((b, a, int(desc.idProduct), int(desc.iSerialNumber), d))
             candidates.sort(key=lambda x: (x[0], x[1]))
+            self._open_candidates = [
+                {"bus": b, "address": a, "pid": p} for b, a, p, _, _ in candidates
+            ]
+            self._saw_aux_only = saw_aux and (len(candidates) == 0)
 
             if bus is not None or address is not None or serial is not None:
                 for b, a, p, iser, d in candidates:
@@ -274,7 +354,9 @@ class KinectIsoBench:
                     if address is not None and a != address:
                         continue
                     h = c_void_p()
-                    if self.lib.libusb_open(d, ctypes.byref(h)) != 0 or not h:
+                    rc = int(self.lib.libusb_open(d, ctypes.byref(h)))
+                    if rc != 0 or not h:
+                        self._open_errors.append(({"bus": b, "address": a, "pid": p}, rc))
                         continue
                     s = ""
                     if iser:
@@ -292,7 +374,8 @@ class KinectIsoBench:
             if 0 <= device_index < len(candidates):
                 b, a, p, iser, d = candidates[device_index]
                 h = c_void_p()
-                if self.lib.libusb_open(d, ctypes.byref(h)) == 0 and h:
+                rc = int(self.lib.libusb_open(d, ctypes.byref(h)))
+                if rc == 0 and h:
                     s = ""
                     if iser:
                         sbuf = (c_ubyte * 128)()
@@ -301,6 +384,7 @@ class KinectIsoBench:
                             s = bytes(sbuf[:n]).decode("ascii", errors="ignore").strip()
                     self.bus, self.address, self.pid, self.serial = b, a, p, s
                     return h
+                self._open_errors.append(({"bus": b, "address": a, "pid": p}, rc))
             return None
         finally:
             if dev_list:
@@ -339,7 +423,11 @@ class KinectIsoBench:
     def set_alt(self, alt: int) -> None:
         rc = self.lib.libusb_set_interface_alt_setting(self.handle, 0, alt)
         if rc != 0:
-            raise RuntimeError(f"libusb_set_interface_alt_setting(0, {alt}) failed: {rc}")
+            raise diagnose_libusb_error(
+                f"libusb_set_interface_alt_setting(0, {alt})",
+                rc,
+                context=f"bus={self.bus}, addr={self.address}",
+            )
 
     def close(self) -> None:
         if getattr(self, "handle", None):
@@ -361,23 +449,28 @@ class KinectIsoBench:
         pkt = struct.pack("<2sHHH", b"GM", len(payload) // 2, opcode, seq) + payload
         obuf = (c_ubyte * len(pkt)).from_buffer_copy(pkt)
         rc = self.lib.libusb_control_transfer(self.handle, 0x40, 0, 0, 0, obuf, len(pkt), 2000)
+        if rc < 0:
+            raise diagnose_libusb_error("ctrl OUT", rc, context=f"PS1080 opcode=0x{opcode:02X}")
         if rc != len(pkt):
-            raise IOError(f"ctrl OUT failed: {rc}")
+            raise diagnose_ps1080_protocol_error(opcode, reason=f"short ctrl OUT ({rc}/{len(pkt)} B)")
         ibuf = (c_ubyte * 0x200)()
         raw = b""
         for _ in range(250):
             rlen = self.lib.libusb_control_transfer(self.handle, 0xC0, 0, 0, 0, ibuf, 0x200, 2000)
             if rlen < 0:
-                raise IOError(f"ctrl IN failed: {rlen}")
+                raise diagnose_libusb_error("ctrl IN", rlen, context=f"PS1080 opcode=0x{opcode:02X}")
             if rlen not in (0, 0x200):
                 raw = bytes(ibuf[:rlen])
                 break
             time.sleep(0.002)
         if len(raw) < 10:
-            raise IOError(f"short reply len={len(raw)}")
+            raise diagnose_ps1080_protocol_error(opcode, reason=f"short/empty reply len={len(raw)}")
         magic, wlen, rop, rtag, err = struct.unpack_from("<2sHHHH", raw, 0)
         if magic != b"RB" or rop != opcode or rtag != seq:
-            raise IOError(f"bad reply header: {magic!r} op={rop} tag={rtag}")
+            raise diagnose_ps1080_protocol_error(
+                opcode,
+                reason=f"bad reply header magic={magic!r} op=0x{rop:02X} tag={rtag} (want {seq})",
+            )
         return err, raw[10 : 8 + wlen * 2]
 
     def read_reg(self, reg: int) -> tuple[int, int]:

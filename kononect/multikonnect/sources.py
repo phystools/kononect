@@ -26,6 +26,7 @@ from bench_stream import (
     LibusbTransfer,
     Timeval,
     _setup_libusb_core_sigs,
+    detect_kinect_aux_without_camera,
     list_kinect_devices,
 )
 from ..camera import HardwareProfile, KinectCamera, RangeMode
@@ -136,6 +137,10 @@ class KinectNode(CameraNode):
     @property
     def stock_mode(self) -> bool:
         return self.camera.stock_mode
+
+    @property
+    def last_error(self):
+        return self.camera.last_error
 
     def set_range_mode(self, mode: RangeMode) -> None:
         self.camera.set_range_mode(mode)
@@ -1020,10 +1025,12 @@ class CallbackCameraNode(CameraNode):
         return self._latest
 
 
-def discover_all_cameras(probe_webcams: bool = True) -> dict[str, list[dict[str, Any]]]:
+def discover_all_cameras(probe_webcams: bool = True) -> dict[str, Any]:
     """Discover all connected Xbox 360 Kinects (`1414`/`1473`), PlayStation 3 Eyes (`1415:2000`), & USB webcams."""
+    kinects = list_kinect_devices()
     return {
-        "kinects": list_kinect_devices(),
+        "kinects": kinects,
+        "kinect_aux_no_power": detect_kinect_aux_without_camera() if not kinects else False,
         "ps3_eyes": list_ps3_eye_devices(),
         "webcams": list_uvc_cameras() if probe_webcams else [],
     }
