@@ -73,6 +73,7 @@ export default defineConfig({
             { label: 'Hardware & Firmware Map (1414 & 1473)', link: '/hardware/firmware-map/' },
             { label: 'Architecture Audit & Optimization', link: '/guides/architecture-audit/' },
             { label: 'v3.0 Status & v3.1+ Roadmap', link: '/roadmap/multi-camera/' },
+            { label: 'Next-Gen Occlusion & OOF Research', link: '/roadmap/biomech-occlusion-oof/' },
           ],
         },
         {

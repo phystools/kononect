@@ -87,6 +87,7 @@ class StudioSkeletonOverlay:
     infer_ms: float = 0.0
     backend: str = ""
     fps: float = 0.0
+    conf: np.ndarray | None = None
 
     @property
     def visible_count(self) -> int:
@@ -1071,7 +1072,7 @@ def compose_studio_canvas(
             cv2.resize(r_in, (pw1, ph1), dst=rgb_roi, interpolation=cv2.INTER_LINEAR)
             rgb_pre = True
             if pw2 == pw1 and ph2 == ph1:
-                np.copyto(aln_roi, rgb_roi)
+                cv2.copyTo(rgb_roi, None, aln_roi)
                 aln_pre = True
 
         render_rgb_into(rgb_roi, already_resized=rgb_pre)
@@ -1216,6 +1217,17 @@ def _skeleton_frame_to_overlay(
             else:
                 j2[i, 0], j2[i, 1] = float(u_m), float(v_m)
     states = tuple(str(s) for s in skel.states[:20])
+    raw_conf = getattr(skel, "conf", None)
+    if raw_conf is None:
+        raw_conf = getattr(skel, "confidence", None)
+    if raw_conf is not None:
+        c_arr = np.asarray(raw_conf, dtype=np.float32).reshape(-1)
+        conf_20 = np.zeros(20, dtype=np.float32)
+        n_c = min(20, int(c_arr.size))
+        if n_c > 0:
+            conf_20[:n_c] = np.where(np.isfinite(c_arr[:n_c]), c_arr[:n_c], 0.0)
+    else:
+        conf_20 = np.array([1.0 if s == "VISIBLE" else 0.0 for s in states] + [0.0] * max(0, 20 - len(states)), dtype=np.float32)[:20]
     return StudioSkeletonOverlay(
         joints_3d=j3,
         joints_2d=j2,
@@ -1225,16 +1237,215 @@ def _skeleton_frame_to_overlay(
         infer_ms=float(infer_ms),
         backend=str(backend),
         fps=float(fps),
+        conf=conf_20,
     )
 
 
+# Compact zero-extra-copy SHM layout (1,536,512 B total vs old 2,150,400 B = -613.9 KB SHM!):
+#   [0 .. 921,600)          : (480, 640, 3) uint8 RGB (flipped in-place directly into SHM!)
+#   [921,600 .. 1,536,000)  : (480, 640)    uint16 mm Depth (614 KB vs 1.23 MB FP32, flipped in-place!)
+#   [1,536,000 .. 1,536,512): 512 B fixed binary skeleton output slot (zero blocking text JSON pipe!)
 _SKEL_SHM_RGB_BYTES = 480 * 640 * 3
-_SKEL_SHM_DEP_BYTES = 480 * 640 * 4
-_SKEL_SHM_TOTAL_BYTES = _SKEL_SHM_RGB_BYTES + _SKEL_SHM_DEP_BYTES
+_SKEL_SHM_DEP_BYTES = 480 * 640 * 2
+_SKEL_SHM_LEGACY_DEP_BYTES = 480 * 640 * 4
+_SKEL_SHM_OUT_OFFSET = _SKEL_SHM_RGB_BYTES + _SKEL_SHM_DEP_BYTES
+_SKEL_SHM_OUT_BYTES = 512
+_SKEL_SHM_TOTAL_BYTES = _SKEL_SHM_OUT_OFFSET + _SKEL_SHM_OUT_BYTES
+# Allocate >= legacy v3.6.0 size (2,150,400 B virtual) so cross-version shm_proto=1 SDK workers never fail on view sizing;
+# on shm_proto=2 bytes past _SKEL_SHM_TOTAL_BYTES are untouched (0 extra page faults or RAM traffic!).
+_SKEL_SHM_ALLOC_BYTES = max(_SKEL_SHM_TOTAL_BYTES, _SKEL_SHM_RGB_BYTES + _SKEL_SHM_LEGACY_DEP_BYTES)
 _CALIB_AUTOLOAD_MIN_QUALITY = 0.70
 _SKEL_FLAG_UNMIRROR = 1
 _SKEL_FLAG_HAS_DEPTH = 2
+_SKEL_FLAG_PREFLIPPED = 4
 _SKEL_FLAG_CALIB_CTRL = 16
+
+# Fixed 512 B binary output layout at `_SKEL_SHM_OUT_OFFSET`:
+#   0..24   (24 B): <IBBBBffff  (seq, msg_type, active, calib_loaded, calib_flags, torso_z, infer_ms, calib_prog, calib_yaw)
+#  24..264 (240 B): (20, 3) float32 joints_3d
+# 264..424 (160 B): (20, 2) float32 joints_2d (exact IEEE-754 float32 — zero scaling/clipping overhead!)
+# 424..464  (40 B): (20,)   float16 conf
+# 464..484  (20 B): (20,)   uint8   states enum
+# 484..512  (28 B): reserved zero padding
+_SKEL_OUT_HDR_STRUCT = struct.Struct("<IBBBBffff")
+_SKEL_OUT_ACK_STRUCT = struct.Struct("<I")
+_SKEL_OUT_MSG_FRAME = 1
+_SKEL_OUT_MSG_CALIB_ACK = 2
+_SKEL_OUT_J3_OFF = 24
+_SKEL_OUT_J2_OFF = 264
+_SKEL_OUT_CONF_OFF = 424
+_SKEL_OUT_ST_OFF = 464
+_SKEL_STATE_DECODE: tuple[str, ...] = ("UNSEEN", "VISIBLE", "OCCLUDED", "PREDICTED", "INFERRED", "RAY_SOLVED")
+_SKEL_STATE_ENCODE: dict[str, int] = {s: i for i, s in enumerate(_SKEL_STATE_DECODE)}
+
+
+def _read_exact(stream: Any, n: int) -> bytes:
+    """Read exactly `n` bytes from a binary pipe (handles partial reads cleanly; returns `b''` on EOF)."""
+    if n <= 0:
+        return b""
+    buf = stream.read(n)
+    if not buf or len(buf) == n:
+        return buf or b""
+    chunks = [buf]
+    rem = n - len(buf)
+    while rem > 0:
+        part = stream.read(rem)
+        if not part:
+            return b""
+        chunks.append(part)
+        rem -= len(part)
+    return b"".join(chunks)
+
+
+def _pack_skel_shm_input(
+    rgb: np.ndarray,
+    dep: np.ndarray | None,
+    shm_rgb: np.ndarray,
+    shm_dep_u16: np.ndarray,
+    *,
+    flip_x: bool,
+    dep_rsz_f32: np.ndarray | None = None,
+) -> bool:
+    """Write RGB + compact `uint16` mm depth directly into SHM with in-place flip (1 copy instead of 2!)."""
+    if rgb.shape[:2] == (480, 640):
+        if flip_x:
+            cv2.flip(rgb, 1, dst=shm_rgb)
+        else:
+            cv2.copyTo(rgb, None, shm_rgb)
+    else:
+        cv2.resize(rgb, (640, 480), dst=shm_rgb, interpolation=cv2.INTER_LINEAR)
+        if flip_x:
+            cv2.flip(shm_rgb, 1, dst=shm_rgb)
+
+    has_dep = dep is not None and dep.size > 0
+    if not has_dep:
+        return False
+    assert dep is not None
+    if dep.dtype == np.uint16:
+        # Direct raw uint16 mm pass-through (zero float conversion!)
+        if dep.shape[:2] == (480, 640):
+            if flip_x:
+                cv2.flip(dep, 1, dst=shm_dep_u16)
+            else:
+                cv2.copyTo(dep, None, shm_dep_u16)
+        else:
+            cv2.resize(dep, (640, 480), dst=shm_dep_u16, interpolation=cv2.INTER_NEAREST)
+            if flip_x:
+                cv2.flip(shm_dep_u16, 1, dst=shm_dep_u16)
+        return True
+
+    if dep.shape[:2] == (480, 640) and dep.dtype == np.float32:
+        d640 = dep if dep.flags.c_contiguous else np.ascontiguousarray(dep)
+    else:
+        d_f = dep if dep.dtype == np.float32 else dep.astype(np.float32, copy=False)
+        if dep_rsz_f32 is not None and dep_rsz_f32.shape == (480, 640):
+            cv2.resize(d_f, (640, 480), dst=dep_rsz_f32, interpolation=cv2.INTER_NEAREST)
+            d640 = dep_rsz_f32
+        else:
+            d640 = cv2.resize(d_f, (640, 480), interpolation=cv2.INTER_NEAREST)
+    # Fused AVX2 float32 -> uint16 mm pack (zero RuntimeWarnings on NaN/Inf/neg); zero 65535 sentinel
+    cv2.multiply(d640, 1000.0, dst=shm_dep_u16, dtype=cv2.CV_16U)
+    cv2.threshold(shm_dep_u16, 65534, 0, cv2.THRESH_TOZERO_INV, dst=shm_dep_u16)
+    if flip_x:
+        cv2.flip(shm_dep_u16, 1, dst=shm_dep_u16)
+    return True
+
+
+def _write_skel_shm_output(
+    out_buf: Any,
+    out_j3: np.ndarray,
+    out_conf: np.ndarray,
+    out_j2: np.ndarray,
+    out_st: np.ndarray,
+    *,
+    seq: int,
+    msg_type: int,
+    ov: StudioSkeletonOverlay | None = None,
+    calib_loaded: bool = False,
+    calib_flags: int = 0,
+    calib_prog: float = 0.0,
+    calib_yaw: float = 0.0,
+) -> None:
+    """Write a 512 B binary skeleton result or calibration ack directly into SHM (zero JSON/text)."""
+    if ov is not None and msg_type == _SKEL_OUT_MSG_FRAME:
+        j3 = ov.joints_3d
+        if j3.shape == (20, 3) and j3.dtype == np.float32:
+            out_j3[...] = j3
+        else:
+            out_j3[...] = np.asarray(j3, dtype=np.float32).reshape(20, 3)
+        if not np.all(np.isfinite(out_j3)):
+            out_j3[~np.isfinite(out_j3)] = 0.0
+        j2 = ov.joints_2d
+        if j2.shape == (20, 2) and j2.dtype == np.float32:
+            out_j2[...] = j2
+        else:
+            out_j2[...] = np.asarray(j2, dtype=np.float32).reshape(20, 2)
+        if not np.all(np.isfinite(out_j2)):
+            out_j2[~np.isfinite(out_j2)] = 0.0
+        if ov.conf is not None:
+            c_in = np.asarray(ov.conf, dtype=np.float32).reshape(20)
+            out_conf[...] = np.where(np.isfinite(c_in), np.clip(c_in, 0.0, 1.0), 0.0).astype(np.float16)
+        else:
+            out_conf.fill(0.0)
+        st = ov.states
+        n_st = min(20, len(st))
+        enc = _SKEL_STATE_ENCODE
+        for i in range(n_st):
+            out_st[i] = enc.get(st[i], 0)
+        if n_st < 20:
+            out_st[n_st:] = 0
+        tz = float(ov.torso_z) if math.isfinite(ov.torso_z) else 0.0
+        ims = float(ov.infer_ms) if math.isfinite(ov.infer_ms) else 0.0
+        act_b = 1 if ov.active else 0
+    else:
+        tz = 0.0
+        ims = 0.0
+        act_b = 0
+    _SKEL_OUT_HDR_STRUCT.pack_into(
+        out_buf,
+        0,
+        int(seq) & 0xFFFFFFFF,
+        int(msg_type) & 0xFF,
+        act_b,
+        1 if calib_loaded else 0,
+        int(calib_flags) & 0xFF,
+        tz,
+        ims,
+        float(calib_prog),
+        float(calib_yaw),
+    )
+
+
+def _read_skel_shm_output(
+    out_buf: Any,
+    out_j3: np.ndarray,
+    out_conf: np.ndarray,
+    out_j2: np.ndarray,
+    out_st: np.ndarray,
+    *,
+    backend: str,
+    fps: float,
+) -> tuple[int, int, StudioSkeletonOverlay | None, bool, float, float]:
+    """Read the 512 B binary SHM output slot into a `StudioSkeletonOverlay` (~0.015 ms, zero JSON)."""
+    seq, msg_type, act_b, cal_b, _cal_flags, tz, ims, cal_prog, cal_yaw = _SKEL_OUT_HDR_STRUCT.unpack_from(out_buf, 0)
+    calib_loaded = bool(cal_b)
+    if msg_type != _SKEL_OUT_MSG_FRAME:
+        return int(seq), int(msg_type), None, calib_loaded, float(cal_prog), float(cal_yaw)
+    dec = _SKEL_STATE_DECODE
+    n_dec = len(dec)
+    states = tuple(dec[c] if c < n_dec else "UNSEEN" for c in out_st.tolist())
+    ov = StudioSkeletonOverlay(
+        joints_3d=out_j3.copy(),
+        joints_2d=out_j2.copy(),
+        states=states,
+        active=bool(act_b),
+        torso_z=float(tz),
+        infer_ms=float(ims),
+        backend=backend,
+        fps=float(fps),
+        conf=out_conf.astype(np.float32),
+    )
+    return int(seq), int(msg_type), ov, calib_loaded, float(cal_prog), float(cal_yaw)
 
 
 def _inspect_calibration_file(path: str | Path | None) -> dict[str, Any] | None:
@@ -1325,24 +1536,35 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
         calib_loaded = False
 
     backend = f"{tracker.gpu_profile.backend}"
-    proto_out.write((json.dumps({"ready": True, "backend": backend, "calib_loaded": calib_loaded}) + "\n").encode("utf-8"))
+    proto_out.write((json.dumps({"ready": True, "backend": backend, "calib_loaded": calib_loaded, "shm_proto": 2}) + "\n").encode("utf-8"))
     proto_out.flush()
     stdin_b = sys.stdin.buffer
     shm = None
     shm_rgb = None
-    shm_dep = None
+    shm_dep_u16 = None
+    shm_out_mv = None
+    out_j3 = None
+    out_conf = None
+    out_j2 = None
+    out_st = None
     try:
-        rgb_flip = np.empty((480, 640, 3), dtype=np.uint8)
-        dep_flip = np.empty((480, 640), dtype=np.float32)
+        rgb_flip: np.ndarray | None = None
+        dep_f32 = np.empty((480, 640), dtype=np.float32)
         if shm_name:
             from multiprocessing.shared_memory import SharedMemory
 
             shm = SharedMemory(name=shm_name, create=False)
             shm_rgb = np.ndarray((480, 640, 3), dtype=np.uint8, buffer=shm.buf, offset=0)
-            shm_dep = np.ndarray((480, 640), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_RGB_BYTES)
-            trig_s = struct.Struct("<ii")  # dcol (or path_len for ctrl), flags (bit0=unmirror, bit1=has_depth, bit4=calib_ctrl; flags<0 => exit)
+            shm_dep_u16 = np.ndarray((480, 640), dtype=np.uint16, buffer=shm.buf, offset=_SKEL_SHM_RGB_BYTES)
+            shm_out_mv = shm.buf[_SKEL_SHM_OUT_OFFSET : _SKEL_SHM_OUT_OFFSET + _SKEL_SHM_OUT_BYTES]
+            out_j3 = np.ndarray((20, 3), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_OUT_OFFSET + _SKEL_OUT_J3_OFF)
+            out_j2 = np.ndarray((20, 2), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_OUT_OFFSET + _SKEL_OUT_J2_OFF)
+            out_conf = np.ndarray((20,), dtype=np.float16, buffer=shm.buf, offset=_SKEL_SHM_OUT_OFFSET + _SKEL_OUT_CONF_OFF)
+            out_st = np.ndarray((20,), dtype=np.uint8, buffer=shm.buf, offset=_SKEL_SHM_OUT_OFFSET + _SKEL_OUT_ST_OFF)
+            trig_s = struct.Struct("<ii")  # dcol (or path_len for ctrl), flags (bit0=unmirror, bit1=has_depth, bit2=preflipped, bit4=calib_ctrl; flags<0 => exit)
+            out_seq = 0
             while True:
-                hdr = stdin_b.read(trig_s.size)
+                hdr = _read_exact(stdin_b, trig_s.size)
                 if len(hdr) < trig_s.size:
                     break
                 dcol, flags = trig_s.unpack(hdr)
@@ -1350,53 +1572,63 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
                     break
                 if flags & _SKEL_FLAG_CALIB_CTRL:
                     path_len = max(0, int(dcol))
-                    path_raw = stdin_b.read(path_len) if path_len > 0 else b""
+                    path_raw = _read_exact(stdin_b, path_len) if path_len > 0 else b""
                     if len(path_raw) < path_len:
                         break
                     path_s = path_raw.decode("utf-8", errors="replace").strip()
                     calib_loaded = _apply_tracker_calibration(tracker, path_s or None, min_quality=0.0)
-                    proto_out.write((json.dumps({"calib_ack": True, "calib_loaded": calib_loaded}) + "\n").encode("utf-8"))
+                    out_seq += 1
+                    _write_skel_shm_output(
+                        shm_out_mv, out_j3, out_conf, out_j2, out_st,
+                        seq=out_seq, msg_type=_SKEL_OUT_MSG_CALIB_ACK, calib_loaded=calib_loaded,
+                    )
+                    proto_out.write(_SKEL_OUT_ACK_STRUCT.pack(out_seq))
                     proto_out.flush()
                     continue
                 unmirror_in = bool(flags & _SKEL_FLAG_UNMIRROR)
                 has_dep = bool(flags & _SKEL_FLAG_HAS_DEPTH)
-                if unmirror_in:
+                preflipped = bool(flags & _SKEL_FLAG_PREFLIPPED)
+                if unmirror_in and not preflipped:
+                    if rgb_flip is None:
+                        rgb_flip = np.empty((480, 640, 3), dtype=np.uint8)
                     cv2.flip(shm_rgb, 1, dst=rgb_flip)
                     rgb_in = rgb_flip
                     if has_dep:
-                        cv2.flip(shm_dep, 1, dst=dep_flip)
-                        dep_in: np.ndarray | None = dep_flip
+                        cv2.multiply(shm_dep_u16, 0.001, dst=dep_f32, dtype=cv2.CV_32F)
+                        cv2.flip(dep_f32, 1, dst=dep_f32)
+                        dep_in: np.ndarray | None = dep_f32
                     else:
                         dep_in = None
                 else:
+                    # Zero-copy pre-flipped SHM RGB + fused AVX2 uint16 mm -> float32 m unpack!
                     rgb_in = shm_rgb
-                    dep_in = shm_dep if has_dep else None
+                    if has_dep:
+                        cv2.multiply(shm_dep_u16, 0.001, dst=dep_f32, dtype=cv2.CV_32F)
+                        dep_in = dep_f32
+                    else:
+                        dep_in = None
                 t0 = time.perf_counter()
                 skel = tracker.process_rgbd(rgb_in, depth_m=dep_in, dcol=int(dcol))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 ov = _skeleton_frame_to_overlay(skel, dt_ms, backend, unmirror_x=unmirror_in)
-                payload = {
-                    "active": ov.active,
-                    "torso_z": round(ov.torso_z, 3),
-                    "infer_ms": round(ov.infer_ms, 2),
-                    "backend": ov.backend,
-                    "calib_loaded": calib_loaded,
-                    "states": list(ov.states),
-                    "j3": np.round(ov.joints_3d, 4).tolist(),
-                    "j2": np.round(ov.joints_2d, 1).tolist(),
-                }
-                proto_out.write((json.dumps(payload) + "\n").encode("utf-8"))
+                out_seq += 1
+                _write_skel_shm_output(
+                    shm_out_mv, out_j3, out_conf, out_j2, out_st,
+                    seq=out_seq, msg_type=_SKEL_OUT_MSG_FRAME, ov=ov, calib_loaded=calib_loaded,
+                )
+                proto_out.write(_SKEL_OUT_ACK_STRUCT.pack(out_seq))
                 proto_out.flush()
         else:
+            rgb_flip = np.empty((480, 640, 3), dtype=np.uint8)
             hdr_s = struct.Struct("<IIii")  # rgb_len, dep_len, dcol, flags (rgb_len==0 & flags==16 => calib_ctrl with dep_len bytes path)
             while True:
-                hdr = stdin_b.read(hdr_s.size)
+                hdr = _read_exact(stdin_b, hdr_s.size)
                 if len(hdr) < hdr_s.size:
                     break
                 rgb_len, dep_len, dcol, unmirror_in = hdr_s.unpack(hdr)
                 if rgb_len == 0:
                     if unmirror_in & _SKEL_FLAG_CALIB_CTRL:
-                        path_raw = stdin_b.read(dep_len) if dep_len > 0 else b""
+                        path_raw = _read_exact(stdin_b, dep_len) if dep_len > 0 else b""
                         if len(path_raw) < dep_len:
                             break
                         path_s = path_raw.decode("utf-8", errors="replace").strip()
@@ -1405,23 +1637,29 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
                         proto_out.flush()
                         continue
                     break
-                rgb_raw = stdin_b.read(rgb_len)
-                dep_raw = stdin_b.read(dep_len) if dep_len > 0 else b""
+                rgb_raw = _read_exact(stdin_b, rgb_len)
+                dep_raw = _read_exact(stdin_b, dep_len) if dep_len > 0 else b""
                 if len(rgb_raw) < rgb_len or len(dep_raw) < dep_len:
                     break
                 rgb = np.frombuffer(rgb_raw, dtype=np.uint8).reshape(480, 640, 3)
-                dep = (np.frombuffer(dep_raw, dtype=np.uint16).reshape(480, 640).astype(np.float32) * 0.001) if dep_len > 0 else None
+                dep_u16 = np.frombuffer(dep_raw, dtype=np.uint16).reshape(480, 640) if dep_len > 0 else None
                 unm = bool(unmirror_in & _SKEL_FLAG_UNMIRROR)
                 if unm:
                     cv2.flip(rgb, 1, dst=rgb_flip)
                     rgb_in = rgb_flip
-                    if dep is not None:
-                        cv2.flip(dep, 1, dst=dep_flip)
-                        dep_in = dep_flip
+                    if dep_u16 is not None:
+                        cv2.multiply(dep_u16, 0.001, dst=dep_f32, dtype=cv2.CV_32F)
+                        cv2.flip(dep_f32, 1, dst=dep_f32)
+                        dep_in = dep_f32
                     else:
                         dep_in = None
                 else:
-                    rgb_in, dep_in = rgb, dep
+                    rgb_in = rgb
+                    if dep_u16 is not None:
+                        cv2.multiply(dep_u16, 0.001, dst=dep_f32, dtype=cv2.CV_32F)
+                        dep_in = dep_f32
+                    else:
+                        dep_in = None
                 t0 = time.perf_counter()
                 skel = tracker.process_rgbd(rgb_in, depth_m=dep_in, dcol=int(dcol))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -1439,7 +1677,12 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
                 proto_out.write((json.dumps(payload) + "\n").encode("utf-8"))
                 proto_out.flush()
     finally:
-        del shm_rgb, shm_dep
+        if shm_out_mv is not None:
+            try:
+                shm_out_mv.release()
+            except Exception:
+                pass
+        del shm_rgb, shm_dep_u16, shm_out_mv, out_j3, out_conf, out_j2, out_st
         if shm is not None:
             try:
                 shm.close()
@@ -1576,15 +1819,27 @@ class _StudioSkeletonRunner:
 
         shm: SharedMemory | None = None
         shm_rgb: np.ndarray | None = None
-        shm_dep: np.ndarray | None = None
+        shm_dep_u16: np.ndarray | None = None
+        shm_dep_f32: np.ndarray | None = None
+        shm_out_mv: memoryview | None = None
+        out_j3: np.ndarray | None = None
+        out_conf: np.ndarray | None = None
+        out_j2: np.ndarray | None = None
+        out_st: np.ndarray | None = None
+        dep_rsz_f32: np.ndarray | None = None
         proc: subprocess.Popen[bytes] | None = None
         stderr_tail: list[str] = []
         stderr_t: threading.Thread | None = None
         try:
             try:
-                shm = SharedMemory(create=True, size=_SKEL_SHM_TOTAL_BYTES)
+                shm = SharedMemory(create=True, size=_SKEL_SHM_ALLOC_BYTES)
                 shm_rgb = np.ndarray((480, 640, 3), dtype=np.uint8, buffer=shm.buf, offset=0)
-                shm_dep = np.ndarray((480, 640), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_RGB_BYTES)
+                shm_dep_u16 = np.ndarray((480, 640), dtype=np.uint16, buffer=shm.buf, offset=_SKEL_SHM_RGB_BYTES)
+                shm_out_mv = shm.buf[_SKEL_SHM_OUT_OFFSET : _SKEL_SHM_OUT_OFFSET + _SKEL_SHM_OUT_BYTES]
+                out_j3 = np.ndarray((20, 3), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_OUT_OFFSET + _SKEL_OUT_J3_OFF)
+                out_j2 = np.ndarray((20, 2), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_OUT_OFFSET + _SKEL_OUT_J2_OFF)
+                out_conf = np.ndarray((20,), dtype=np.float16, buffer=shm.buf, offset=_SKEL_SHM_OUT_OFFSET + _SKEL_OUT_CONF_OFF)
+                out_st = np.ndarray((20,), dtype=np.uint8, buffer=shm.buf, offset=_SKEL_SHM_OUT_OFFSET + _SKEL_OUT_ST_OFF)
                 self._using_shm = True
             except Exception:
                 shm = None
@@ -1634,6 +1889,9 @@ class _StudioSkeletonRunner:
                 raise RuntimeError(f"Skeleton worker failed to start: {err_hint}")
             info = json.loads(ready_line.decode("utf-8", errors="replace"))
             backend = str(info.get("backend", "sdk"))
+            use_bin_out = bool(shm is not None and shm_out_mv is not None and int(info.get("shm_proto", 1)) >= 2)
+            if shm is not None and not use_bin_out:
+                shm_dep_f32 = np.ndarray((480, 640), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_RGB_BYTES)
             with self._lock:
                 self._ready = True
                 self._calib_loaded = bool(info.get("calib_loaded", False))
@@ -1655,7 +1913,7 @@ class _StudioSkeletonRunner:
                         self._pending = None
                 if calib_cmd is not None:
                     p_bytes = calib_cmd.encode("utf-8")
-                    if shm_rgb is not None and shm_dep is not None:
+                    if shm_rgb is not None and shm_dep_u16 is not None:
                         proc.stdin.write(trig_s.pack(len(p_bytes), _SKEL_FLAG_CALIB_CTRL))
                         if p_bytes:
                             proc.stdin.write(p_bytes)
@@ -1665,41 +1923,81 @@ class _StudioSkeletonRunner:
                         if p_bytes:
                             proc.stdin.write(p_bytes)
                         proc.stdin.flush()
-                    ack_line = proc.stdout.readline()
-                    if not ack_line:
-                        if not self._stop:
-                            err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped during calib reload"
-                            raise RuntimeError(f"Skeleton worker exited: {err_hint}")
-                        break
-                    ack = json.loads(ack_line.decode("utf-8", errors="replace"))
-                    with self._lock:
-                        self._calib_loaded = bool(ack.get("calib_loaded", False))
+                    if use_bin_out and shm_out_mv is not None and out_j3 is not None and out_conf is not None and out_j2 is not None and out_st is not None:
+                        ack_raw = _read_exact(proc.stdout, _SKEL_OUT_ACK_STRUCT.size)
+                        if len(ack_raw) < _SKEL_OUT_ACK_STRUCT.size:
+                            if not self._stop:
+                                err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped during calib reload"
+                                raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                            break
+                        _, _, _, cal_loaded, _, _ = _read_skel_shm_output(
+                            shm_out_mv, out_j3, out_conf, out_j2, out_st, backend=backend, fps=fps_ewma
+                        )
+                        with self._lock:
+                            self._calib_loaded = cal_loaded
+                    else:
+                        ack_line = proc.stdout.readline()
+                        if not ack_line:
+                            if not self._stop:
+                                err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped during calib reload"
+                                raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                            break
+                        ack = json.loads(ack_line.decode("utf-8", errors="replace"))
+                        with self._lock:
+                            self._calib_loaded = bool(ack.get("calib_loaded", False))
                     continue
                 if job is None:
                     continue
                 rgb, dep, dcol, unmir = job
-                if shm_rgb is not None and shm_dep is not None:
-                    if rgb.shape[:2] == (480, 640):
-                        np.copyto(shm_rgb, rgb)
+                if shm_rgb is not None and shm_dep_u16 is not None:
+                    if use_bin_out:
+                        if dep is not None and (dep.shape[:2] != (480, 640) or dep.dtype != np.float32) and dep.dtype != np.uint16:
+                            if dep_rsz_f32 is None:
+                                dep_rsz_f32 = np.empty((480, 640), dtype=np.float32)
+                        has_dep = _pack_skel_shm_input(
+                            rgb, dep, shm_rgb, shm_dep_u16, flip_x=unmir, dep_rsz_f32=dep_rsz_f32
+                        )
+                        flags = (
+                            (_SKEL_FLAG_UNMIRROR if unmir else 0)
+                            | (_SKEL_FLAG_HAS_DEPTH if has_dep else 0)
+                            | (_SKEL_FLAG_PREFLIPPED if unmir else 0)
+                        )
                     else:
-                        cv2.resize(rgb, (640, 480), dst=shm_rgb, interpolation=cv2.INTER_LINEAR)
-                    has_dep = dep is not None and dep.size > 0
-                    if has_dep:
-                        assert dep is not None
-                        if dep.shape[:2] == (480, 640) and dep.dtype == np.float32:
-                            np.copyto(shm_dep, dep)
+                        # Legacy shm_proto=1 (v3.6.0 SDK worker): unflipped RGB + FP32 meters depth, no pre-flip flag!
+                        assert shm_dep_f32 is not None
+                        if rgb.shape[:2] == (480, 640):
+                            cv2.copyTo(rgb, None, shm_rgb)
                         else:
-                            d_f = dep if dep.dtype == np.float32 else dep.astype(np.float32)
-                            cv2.resize(d_f, (640, 480), dst=shm_dep, interpolation=cv2.INTER_NEAREST)
-                    flags = (_SKEL_FLAG_UNMIRROR if unmir else 0) | (_SKEL_FLAG_HAS_DEPTH if has_dep else 0)
+                            cv2.resize(rgb, (640, 480), dst=shm_rgb, interpolation=cv2.INTER_LINEAR)
+                        has_dep = dep is not None and dep.size > 0
+                        if has_dep:
+                            assert dep is not None
+                            if dep.dtype == np.uint16:
+                                d_u = dep if dep.shape[:2] == (480, 640) else cv2.resize(dep, (640, 480), interpolation=cv2.INTER_NEAREST)
+                                cv2.multiply(d_u, 0.001, dst=shm_dep_f32, dtype=cv2.CV_32F)
+                            elif dep.shape[:2] == (480, 640) and dep.dtype == np.float32:
+                                cv2.copyTo(dep if dep.flags.c_contiguous else np.ascontiguousarray(dep), None, shm_dep_f32)
+                            else:
+                                d_f = dep if dep.dtype == np.float32 else dep.astype(np.float32, copy=False)
+                                cv2.resize(d_f, (640, 480), dst=shm_dep_f32, interpolation=cv2.INTER_NEAREST)
+                        flags = (_SKEL_FLAG_UNMIRROR if unmir else 0) | (_SKEL_FLAG_HAS_DEPTH if has_dep else 0)
                     proc.stdin.write(trig_s.pack(int(dcol), flags))
                     proc.stdin.flush()
                 else:
                     r640 = np.ascontiguousarray(cv2.resize(rgb, (640, 480)) if rgb.shape[:2] != (480, 640) else rgb)
                     rgb_b = r640.tobytes()
-                    if dep is not None:
-                        d640 = cv2.resize(dep, (640, 480), interpolation=cv2.INTER_NEAREST) if dep.shape[:2] != (480, 640) else dep
-                        dep_b = np.clip(np.rint(d640 * 1000.0), 0.0, 65535.0).astype(np.uint16).tobytes()
+                    if dep is not None and dep.size > 0:
+                        tmp_u16 = np.empty((480, 640), dtype=np.uint16)
+                        if dep.dtype == np.uint16:
+                            if dep.shape[:2] == (480, 640):
+                                cv2.copyTo(dep, None, tmp_u16)
+                            else:
+                                cv2.resize(dep, (640, 480), dst=tmp_u16, interpolation=cv2.INTER_NEAREST)
+                        else:
+                            d640 = cv2.resize(dep.astype(np.float32, copy=False), (640, 480), interpolation=cv2.INTER_NEAREST) if dep.shape[:2] != (480, 640) else dep.astype(np.float32, copy=False)
+                            cv2.multiply(d640, 1000.0, dst=tmp_u16, dtype=cv2.CV_16U)
+                            cv2.threshold(tmp_u16, 65534, 0, cv2.THRESH_TOZERO_INV, dst=tmp_u16)
+                        dep_b = tmp_u16.tobytes()
                     else:
                         dep_b = b""
                     proc.stdin.write(hdr_s.pack(len(rgb_b), len(dep_b), int(dcol), _SKEL_FLAG_UNMIRROR if unmir else 0))
@@ -1708,38 +2006,65 @@ class _StudioSkeletonRunner:
                         proc.stdin.write(dep_b)
                     proc.stdin.flush()
 
-                res_line = proc.stdout.readline()
-                if not res_line:
-                    if not self._stop:
-                        err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped unexpectedly"
-                        raise RuntimeError(f"Skeleton worker exited: {err_hint}")
-                    break
-                t_done = time.perf_counter()
-                if last_done_t > 0.0:
-                    dt_cad = t_done - last_done_t
-                    if 0.001 <= dt_cad <= 1.0:
-                        inst = 1.0 / dt_cad
-                        fps_ewma = inst if fps_ewma <= 0.0 else (0.8 * fps_ewma + 0.2 * inst)
-                    elif dt_cad > 1.0:
-                        fps_ewma = 0.0
-                last_done_t = t_done
-                res = json.loads(res_line.decode("utf-8", errors="replace"))
-                ov = StudioSkeletonOverlay(
-                    joints_3d=np.asarray(res["j3"], dtype=np.float32),
-                    joints_2d=np.asarray(res["j2"], dtype=np.float32),
-                    states=tuple(res["states"]),
-                    active=bool(res["active"]),
-                    torso_z=float(res["torso_z"]),
-                    infer_ms=float(res["infer_ms"]),
-                    backend=str(res.get("backend", backend)),
-                    fps=fps_ewma,
-                )
-                with self._lock:
-                    self._latest = ov
-                    self._latest_gen += 1
-                    if "calib_loaded" in res:
-                        self._calib_loaded = bool(res["calib_loaded"])
-                    self._status = f"{ov.backend} ({ov.infer_ms:.1f} ms)" if ov.active else f"{ov.backend} (searching...)"
+                if use_bin_out and shm_out_mv is not None and out_j3 is not None and out_conf is not None and out_j2 is not None and out_st is not None:
+                    ack_raw = _read_exact(proc.stdout, _SKEL_OUT_ACK_STRUCT.size)
+                    if len(ack_raw) < _SKEL_OUT_ACK_STRUCT.size:
+                        if not self._stop:
+                            err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped unexpectedly"
+                            raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                        break
+                    t_done = time.perf_counter()
+                    if last_done_t > 0.0:
+                        dt_cad = t_done - last_done_t
+                        if 0.001 <= dt_cad <= 1.0:
+                            inst = 1.0 / dt_cad
+                            fps_ewma = inst if fps_ewma <= 0.0 else (0.8 * fps_ewma + 0.2 * inst)
+                        elif dt_cad > 1.0:
+                            fps_ewma = 0.0
+                    last_done_t = t_done
+                    _, _, ov_bin, cal_loaded, _, _ = _read_skel_shm_output(
+                        shm_out_mv, out_j3, out_conf, out_j2, out_st, backend=backend, fps=fps_ewma
+                    )
+                    if ov_bin is None:
+                        continue
+                    with self._lock:
+                        self._latest = ov_bin
+                        self._latest_gen += 1
+                        self._calib_loaded = cal_loaded
+                        self._status = f"{ov_bin.backend} ({ov_bin.infer_ms:.1f} ms)" if ov_bin.active else f"{ov_bin.backend} (searching...)"
+                else:
+                    res_line = proc.stdout.readline()
+                    if not res_line:
+                        if not self._stop:
+                            err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped unexpectedly"
+                            raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                        break
+                    t_done = time.perf_counter()
+                    if last_done_t > 0.0:
+                        dt_cad = t_done - last_done_t
+                        if 0.001 <= dt_cad <= 1.0:
+                            inst = 1.0 / dt_cad
+                            fps_ewma = inst if fps_ewma <= 0.0 else (0.8 * fps_ewma + 0.2 * inst)
+                        elif dt_cad > 1.0:
+                            fps_ewma = 0.0
+                    last_done_t = t_done
+                    res = json.loads(res_line.decode("utf-8", errors="replace"))
+                    ov = StudioSkeletonOverlay(
+                        joints_3d=np.asarray(res["j3"], dtype=np.float32),
+                        joints_2d=np.asarray(res["j2"], dtype=np.float32),
+                        states=tuple(res["states"]),
+                        active=bool(res["active"]),
+                        torso_z=float(res["torso_z"]),
+                        infer_ms=float(res["infer_ms"]),
+                        backend=str(res.get("backend", backend)),
+                        fps=fps_ewma,
+                    )
+                    with self._lock:
+                        self._latest = ov
+                        self._latest_gen += 1
+                        if "calib_loaded" in res:
+                            self._calib_loaded = bool(res["calib_loaded"])
+                        self._status = f"{ov.backend} ({ov.infer_ms:.1f} ms)" if ov.active else f"{ov.backend} (searching...)"
         except Exception as exc:
             with self._lock:
                 self._error = str(exc)
@@ -1755,7 +2080,12 @@ class _StudioSkeletonRunner:
                 except Exception:
                     pass
             self._proc = None
-            del shm_rgb, shm_dep
+            if shm_out_mv is not None:
+                try:
+                    shm_out_mv.release()
+                except Exception:
+                    pass
+            del shm_rgb, shm_dep_u16, shm_dep_f32, shm_out_mv, out_j3, out_conf, out_j2, out_st
             if shm is not None:
                 try:
                     shm.close()
@@ -1796,7 +2126,7 @@ class _StudioCalibratorWorker:
             if self._dep_buf is None or self._dep_buf.shape != depth_m.shape or self._dep_buf.dtype != np.float32:
                 self._dep_buf = np.empty(depth_m.shape, dtype=np.float32)
             if depth_m.dtype == np.float32:
-                np.copyto(self._dep_buf, depth_m)
+                cv2.copyTo(depth_m, None, self._dep_buf)
             else:
                 self._dep_buf[...] = depth_m.astype(np.float32, copy=False)
             j_copy = np.array(joints_3d_hint, dtype=np.float32, copy=True) if joints_3d_hint is not None else None
@@ -1911,7 +2241,7 @@ class _StudioCalibratorWorker:
 
 
 class _StudioRenderWorker:
-    """Triple-buffered background compositor so heavy Quad/3D rendering NEVER blocks the Qt GUI thread!"""
+    """Triple-buffered zero-extra-copy BGR compositor so heavy Quad/3D rendering NEVER blocks the Qt GUI thread!"""
 
     def __init__(self, on_ready: Any = None) -> None:
         self._lock = threading.Lock()
@@ -1919,10 +2249,9 @@ class _StudioRenderWorker:
         self._stop = False
         self._on_ready = on_ready
         self._pending: tuple[tuple[Any, ...], dict[str, Any]] | None = None
-        self._bgra_slots: list[np.ndarray | None] = [None, None, None]
-        self._bgr_scratch: np.ndarray | None = None
-        self._front_idx: int = -1  # Currently referenced by Qt QImage paintEvent
-        self._ready_idx: int = -1  # Latest completed BGRA slot waiting for GUI swap
+        self._bgr_slots: list[np.ndarray | None] = [None, None, None]
+        self._front_idx: int = -1  # Currently referenced by Qt QImage(Format_BGR888) paintEvent
+        self._ready_idx: int = -1  # Latest completed BGR slot waiting for GUI swap
         self._ready_meta: tuple[dict[str, tuple[int, int, int, int]], float, tuple[Any, ...], float] | None = None
         self._thread = threading.Thread(target=self._loop, name="StudioRenderWorker", daemon=True)
         self._thread.start()
@@ -1939,14 +2268,14 @@ class _StudioRenderWorker:
             meta = self._ready_meta
             if ri < 0 or meta is None:
                 return None
-            bgra = self._bgra_slots[ri]
-            if bgra is None:
+            bgr = self._bgr_slots[ri]
+            if bgr is None:
                 return None
             self._front_idx = ri
             self._ready_idx = -1
             self._ready_meta = None
             rects, ren_ms, key, t_done = meta
-            return bgra, rects, ren_ms, key, t_done
+            return bgr, rects, ren_ms, key, t_done
 
     def stop(self) -> None:
         with self._cond:
@@ -1974,15 +2303,13 @@ class _StudioRenderWorker:
             vh = int(kw["canvas_h"])
             try:
                 t0 = time.perf_counter()
-                if self._bgr_scratch is None or self._bgr_scratch.shape != (vh, vw, 3):
-                    self._bgr_scratch = np.empty((vh, vw, 3), dtype=np.uint8)
-                bgr, rects = compose_studio_canvas(out_buf=self._bgr_scratch, **kw)
-                bh, bw = bgr.shape[:2]
-                slot = self._bgra_slots[write_idx]
-                if slot is None or slot.shape != (bh, bw, 4):
-                    slot = np.empty((bh, bw, 4), dtype=np.uint8)
-                    self._bgra_slots[write_idx] = slot
-                cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA, dst=slot)
+                slot = self._bgr_slots[write_idx]
+                if slot is None or slot.shape != (vh, vw, 3):
+                    slot = np.empty((vh, vw, 3), dtype=np.uint8)
+                    self._bgr_slots[write_idx] = slot
+                bgr, rects = compose_studio_canvas(out_buf=slot, **kw)
+                if bgr is not slot:
+                    self._bgr_slots[write_idx] = bgr if bgr.flags.c_contiguous else np.ascontiguousarray(bgr)
                 t1 = time.perf_counter()
                 ren_ms = (t1 - t0) * 1000.0
                 with self._lock:
@@ -2090,26 +2417,36 @@ def launch_fluent_studio(
             self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
             self.setMinimumSize(640, 460)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            self._bgra: np.ndarray | None = None
+            self._frame_buf: np.ndarray | None = None
             self._qimg: QImage | None = None
             self._pane_rects: dict[str, tuple[int, int, int, int]] = {}
             self._drag_last: tuple[int, int] | None = None
 
         def set_frame(self, bgr: np.ndarray, rects: dict[str, tuple[int, int, int, int]]) -> None:
-            h, w = bgr.shape[:2]
-            if self._bgra is None or self._bgra.shape[0] != h or self._bgra.shape[1] != w:
-                self._bgra = np.empty((h, w, 4), dtype=np.uint8)
-            cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA, dst=self._bgra)
-            # Native 32-bit RGB32 avoids Qt's 24-bit BGR888 software unpack on paintEvent (~8x faster blit!)
-            self._qimg = QImage(self._bgra.data, w, h, w * 4, QImage.Format.Format_RGB32)
+            """Zero-copy presentation of a contiguous BGR888 canvas (eliminates BGR->BGRA conversion copy!)."""
+            buf = bgr if (bgr.dtype == np.uint8 and bgr.flags.c_contiguous) else np.ascontiguousarray(bgr, dtype=np.uint8)
+            h, w = buf.shape[:2]
+            self._frame_buf = buf
+            self._qimg = QImage(buf.data, w, h, int(buf.strides[0]), QImage.Format.Format_BGR888)
             self._pane_rects = rects
             self.update()
 
-        def set_bgra_frame(self, bgra: np.ndarray, rects: dict[str, tuple[int, int, int, int]]) -> None:
-            """Zero-copy presentation of a pre-converted BGRA triple-buffer slot from `_StudioRenderWorker`."""
-            h, w = bgra.shape[:2]
-            self._bgra = bgra
-            self._qimg = QImage(bgra.data, w, h, w * 4, QImage.Format.Format_RGB32)
+        def set_bgr_frame(self, bgr: np.ndarray, rects: dict[str, tuple[int, int, int, int]]) -> None:
+            """Zero-copy presentation of a triple-buffered BGR888 slot from `_StudioRenderWorker`."""
+            h, w = bgr.shape[:2]
+            self._frame_buf = bgr
+            self._qimg = QImage(bgr.data, w, h, int(bgr.strides[0]), QImage.Format.Format_BGR888)
+            self._pane_rects = rects
+            self.update()
+
+        def set_bgra_frame(self, frame: np.ndarray, rects: dict[str, tuple[int, int, int, int]]) -> None:
+            """Backwards-compatible presentation accepting either triple-buffered BGR888 or BGRA/RGB32 slots."""
+            if frame.ndim == 3 and frame.shape[2] == 3:
+                self.set_bgr_frame(frame, rects)
+                return
+            h, w = frame.shape[:2]
+            self._frame_buf = frame
+            self._qimg = QImage(frame.data, w, h, int(frame.strides[0]), QImage.Format.Format_RGB32)
             self._pane_rects = rects
             self.update()
 
@@ -3581,9 +3918,9 @@ def launch_fluent_studio(
             ready = self._render_worker.take_ready()
             if ready is None:
                 return
-            bgra_r, rects_r, ren_ms, key_r, t_done = ready
+            bgr_r, rects_r, ren_ms, key_r, t_done = ready
             self._pane_rects = rects_r
-            self._viewport.set_bgra_frame(bgra_r, rects_r)
+            self._viewport.set_bgr_frame(bgr_r, rects_r)
             self._ui_render_ms_ewma = ren_ms if self._ui_render_ms_ewma <= 0.0 else (0.8 * self._ui_render_ms_ewma + 0.2 * ren_ms)
             if self._last_render_ts > 0.0:
                 dt_ren = t_done - self._last_render_ts
@@ -3603,7 +3940,7 @@ def launch_fluent_studio(
             fps_line = "Sensor: RGB --- | Dep ---"
             model_line = "Model: --- | Transport: ---"
 
-            # 1) Present any completed triple-buffered BGRA frame from _StudioRenderWorker immediately (<0.15 ms!)
+            # 1) Present any completed triple-buffered BGR888 frame from _StudioRenderWorker immediately (<0.15 ms!)
             self._present_ready_frame()
 
             if self._rig is not None and self._nodes:

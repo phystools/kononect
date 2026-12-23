@@ -1,8 +1,9 @@
 """Kononect One-Click Model Downloader (with resume + SHA-256 verification).
 
 Downloads the verified FP16 ONNX tracking models directly from official
-`phystools/kononect` GitHub Releases (`v3.5.0` for 16-ch Multi-Modal
-`kinect_st_occnet_v8.onnx`, `v1.0.0` for ViTPose++ & YOLO11-Seg) into `models/`.
+`phystools/kononect` GitHub Releases (`v3.5.0` for default 16-ch Multi-Modal
+`kinect_st_occnet_v8.onnx`, `v3.7.0` for opt-in 25-ch biomechanics
+`kinect_st_occnet_v10.onnx`, `v1.0.0` for ViTPose++ & YOLO11-Seg) into `models/`.
 """
 
 from __future__ import annotations
@@ -14,9 +15,23 @@ from pathlib import Path
 
 RELEASE_BASE = "https://github.com/phystools/kononect/releases/download/v1.0.0"
 V350_RELEASE_BASE = "https://github.com/phystools/kononect/releases/download/v3.5.0"
+V370_RELEASE_BASE = "https://github.com/phystools/kononect/releases/download/v3.7.0"
 
 FILE_URL_OVERRIDES: dict[str, str] = {
     "kinect_st_occnet_v8.onnx": f"{V350_RELEASE_BASE}/kinect_st_occnet_v8.onnx",
+    "kinect_st_occnet_v10.onnx": f"{V370_RELEASE_BASE}/kinect_st_occnet_v10.onnx",
+}
+
+EXPECTED_SHA256: dict[str, str] = {
+    "kinect_st_occnet_v10.onnx": "d4462d5863e1c92b7579d9823b05fdacb39e2f1324fe11b4a81a473a4565ed2b",
+}
+
+EXPECTED_BYTES: dict[str, int] = {
+    "kinect_st_occnet_v10.onnx": 4151233,
+}
+
+OPTIONAL_MODELS: dict[str, str] = {
+    "st_occnet_v10": "kinect_st_occnet_v10.onnx",
 }
 
 MODEL_SETS: dict[str, list[str]] = {
@@ -30,8 +45,12 @@ MODEL_SETS: dict[str, list[str]] = {
         "vitpose_plus_base_dml_fp16.onnx",
         "yolo11s-seg.onnx",
     ],
+    "st_occnet_v10": [
+        "kinect_st_occnet_v10.onnx",
+    ],
     "all": [
         "kinect_st_occnet_v8.onnx",
+        "kinect_st_occnet_v10.onnx",
         "vitpose_plus_small_fp16.onnx",
         "vitpose_plus_base_dml_fp16.onnx",
         "yolo11n-seg.onnx",
@@ -83,25 +102,50 @@ def download_file(url: str, dst: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Download Kononect FP16 ONNX tracking models")
-    ap.add_argument("--preset", choices=("balanced", "mocap", "all"), default="balanced")
+    ap.add_argument(
+        "--preset",
+        choices=("balanced", "mocap", "all", "st_occnet_v10"),
+        default="balanced",
+        help="Model set preset (default: balanced; use st_occnet_v10 for opt-in v10.3 only, or all)",
+    )
+    ap.add_argument(
+        "--v10",
+        action="store_true",
+        help="Also download opt-in 25-ch KinectBioHybrid-SwivelIK v10.3 (kinect_st_occnet_v10.onnx from v3.7.0)",
+    )
+    ap.add_argument(
+        "--all",
+        dest="download_all",
+        action="store_true",
+        help="Shorthand for --preset all (includes default v8, opt-in v10.3, ViTPose++, and YOLO11-Seg)",
+    )
     ap.add_argument("--models-dir", type=Path, default=Path(__file__).resolve().parent / "models")
     ap.add_argument(
         "--base-url",
         type=str,
         default=None,
-        help="Optional release base URL override for all models (default: v3.5.0 for ST-OccNet v8, v1.0.0 for ViTPose++/YOLO11)",
+        help="Optional release base URL override for all models (default: v3.7.0 for ST-OccNet v10, v3.5.0 for v8, v1.0.0 for ViTPose++/YOLO11)",
     )
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
 
+    preset = "all" if args.download_all else args.preset
+    files = list(MODEL_SETS[preset])
+    if args.v10 and "kinect_st_occnet_v10.onnx" not in files:
+        files.append("kinect_st_occnet_v10.onnx")
+
     args.models_dir.mkdir(parents=True, exist_ok=True)
-    files = MODEL_SETS[args.preset]
-    print(f"[*] Downloading Kononect '{args.preset}' model set ({len(files)} files) -> {args.models_dir}")
+    print(f"[*] Downloading Kononect '{preset}' model set ({len(files)} files) -> {args.models_dir}")
     for fname in files:
         dst = args.models_dir / fname
+        exp_sha = EXPECTED_SHA256.get(fname)
+        exp_bytes = EXPECTED_BYTES.get(fname)
         if dst.exists() and dst.stat().st_size > 100_000 and not args.force:
-            print(f"    [OK] {fname} already present ({dst.stat().st_size/1e6:.2f} MB)")
-            continue
+            sz = dst.stat().st_size
+            if exp_sha is None or (sha256_file(dst) == exp_sha and (exp_bytes is None or sz == exp_bytes)):
+                print(f"    [OK] {fname} already present ({sz/1e6:.2f} MB)")
+                continue
+            print(f"    [!] {fname} checksum/size mismatch on disk; re-downloading...")
         url = resolve_model_url(fname, args.base_url)
         print(f"    [DL] {url}")
         try:
@@ -109,7 +153,17 @@ def main() -> int:
         except Exception as exc:
             print(f"\n[!] Failed to download {fname} from {url}: {exc}")
             return 1
-        print(f"    [OK] {fname} ({dst.stat().st_size/1e6:.2f} MB, sha256={sha256_file(dst)[:12]}...)")
+        actual_sha = sha256_file(dst)
+        actual_sz = dst.stat().st_size
+        if exp_sha is not None and actual_sha != exp_sha:
+            dst.unlink(missing_ok=True)
+            print(f"\n[!] SHA-256 mismatch for {fname}: expected {exp_sha}, got {actual_sha}")
+            return 1
+        if exp_bytes is not None and actual_sz != exp_bytes:
+            dst.unlink(missing_ok=True)
+            print(f"\n[!] Byte-size mismatch for {fname}: expected {exp_bytes}, got {actual_sz}")
+            return 1
+        print(f"    [OK] {fname} ({actual_sz/1e6:.2f} MB, sha256={actual_sha[:12]}...)")
     print("[+] All requested Kononect models ready!")
     return 0
 

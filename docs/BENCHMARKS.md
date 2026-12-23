@@ -1,6 +1,6 @@
-# Kononect v3.6.0 — Benchmarks & Hardware Roofline Analysis
+# Kononect v3.7.0 — Benchmarks & Hardware Roofline Analysis
 
-Every measurement reported below was captured directly from live **Xbox 360 Kinect 1473 (`PS1080A6`, FW `5.1.4` + Bank B `bulk_3072_v3` `CRC 0x34A6`)** hardware, **strictly unseen temporal holdouts (`8,765` real RGB-D frames + trenchcoat/baggy blind-25% 3-cam GT clips + pitch-dark `r10` clip)**, and live GPU/Studio/Recorder benchmarks on **AMD Ryzen 9 6900HS + AMD Radeon RX 6800S (`gfx1032`) + Radeon 680M iGPU (`gfx1035`)** (with 16-ch `KinectST-OccNet v8` trained on **NVIDIA Colab Blackwell G4**).
+Every measurement reported below was captured directly from live **Xbox 360 Kinect 1473 (`PS1080A6`, FW `5.1.4` + Bank B `bulk_3072_v3` `CRC 0x34A6`)** hardware, **strictly unseen temporal holdouts (`8,765` real RGB-D frames + trenchcoat/baggy blind-25% 3-cam GT clips + pitch-dark `r10` clip + 480-window friend Blind25)**, and live GPU/Studio/Recorder benchmarks on **AMD Ryzen 9 6900HS + AMD Radeon RX 6800S (`gfx1032`) + Radeon 680M iGPU (`gfx1035`)**.
 
 ---
 
@@ -270,3 +270,43 @@ Verified end-to-end (`SILHOUETTE_WIRING_VERIFIED_OK`, **`41/41` `pytest` passing
 | **Live `BodyTracker` Lights-Off Transition (`0-lux`)** | **`10/10` active** (`torso_z=1.98 m`) | Seamless RGB → depth-silhouette `RAY_SOLVED` continuity without corrupting RGB bone learning |
 | **Live `BodyTracker` Cold-Start in Pitch Dark (`0-lux`)** | **`8/8`–`12/12` active** (`0/8` empty-room false ghosts) | Mirrored Optical Near Mode (`dcol=0/32/48`) parity `<= 0.0705 px` |
 | **Standalone Zero-RGB on Real Pitch-Dark `r10` (`luma=0.07`, 99% IR)** | **`torso 16.3 cm` / `hips 16.9 cm` / `body13 22.9 cm`** | **`1.79 ms`** CPU (`p50`), `100%` valid frames on blind last-25% holdout |
+
+---
+
+## 11. v3.7.0 Async Overlap, `MultikonnectRig` O(1) Ring, Zero-Copy Studio SHM, Opt-In `KinectBioHybrid-SwivelIK v10.3` & Zero-Lag Stabilizer
+
+Verified across all 4 Stage-2 release gates (`STAGE2_AUDIT_VERIFIED_OK`, **`41/41` `pytest` passing**, `STUDIO_LIGHTWEIGHT_PURITY_OK`, zero breaking changes vs. `v3.6.0`):
+
+### 11.1 Default Runtime Speedups (Bit-Exact `v3.6.0` Blind25 Parity)
+
+| Subsystem / Metric | `v3.6.0` Baseline | **`v3.7.0` Default** | Speedup / Parity |
+|---|---:|---:|---|
+| **`BodyTracker` E2E (`bench_opt.py`, RX 6800S, `async_seg=True`)** | `6.10 ms` (`164.0 Hz`) | **`5.72 ms` (`174.7 Hz`, `p50=5.68`, `p95=6.83`, `max=7.50 ms`)** | **`+10.7 Hz`** (`async_vitpose` overlap + dGPU `6 ms` yield fix; **`0.000000`** vs serial) |
+| **`BodyTracker` Hot Path (`pose + ingest + st + pred`)** | `5.57 ms` (`179.4 Hz`) | **`5.55 ms` mean / `5.41 ms` p50 (`180.3 Hz`)** | `pose 3.33`, `ingest 1.90`, `st 0.94`, `pred 0.04 ms` |
+| **Blind25 3-Cam GT Default Parity (Clip A / Clip B)** | `160.7 mm` / `162.0 mm` | **`159.7 mm` (`-1.0 mm`) / `162.0 mm` (`0.0 mm` exact!)** | Zero accuracy regression |
+| **`MultikonnectRig` O(1) `@njit` Ring (`16-ch` `push+pack`)** | `243.3 µs` p50 (`277.7 µs` mean) | **`19.6 µs` p50 (`24.5 µs` mean)** | **`12.4×` p50** (supports `12/16/22/25-ch`, `0.000e+00` parity) |
+| **`MultikonnectRig` 4-Cam `step()` (ST-16ch) & `grab_sync()`** | `1,487.0 µs` (`1,363.6 µs` p50) | **`949.4 µs` (`835.9 µs` p50)** / `grab_sync` `1.98×–2.80×` | **`1.57×` (`-537.6 µs`)** + depth-assisted async `YOLO11-Seg` |
+| **Kononect Studio Render + SHM (`shm_proto=2` + `BGR888`)** | `12.13 ms/f`, `2.15 MB` SHM, `2,049 B` JSON | **`10.92 ms/f` (`-1.21 ms/f`, `-5.50 MB/f`), `1.54 MB` SHM (`-28.5%`), `512 B` binary** | **`60.0 Hz`** live Quad+Skel, **`0.24 ms`** GUI tick, `v3.6.0` `shm_proto=1` fallback |
+| **Radeon 680M iGPU `B=2` ViTPose (`cu_count >= 24` GEMM gate)** | `12.64 ms` p50 | **`11.35 ms` p50 (`5.68 ms/view`)** | **`1.11×`** (`0.000000 px` parity) |
+
+### 11.2 Opt-In `KinectBioHybrid-SwivelIK v10.3` (`st_model="v10"`) & Single-Graph `ChronoSTOccNetV10HIP`
+
+25-ch biomechanics + persistent pre-wall `v_entry_3d` + in-graph gravity-bounded upright pelvis + batched 4-limb Swivel-IK (`models/kinect_st_occnet_v10.onnx`, `4,151,233` bytes, `2,034` ONNX nodes collapsed into **60 static GPU graph nodes**, `0%` DirectML WDDM conflict):
+
+| Benchmark / Metric (`v10.3` vs. `v8` / Baselines) | Baseline | **`KinectBioHybrid-SwivelIK v10.3`** | Gain / Notes |
+|---|---:|---:|---|
+| **`ChronoSTOccNetV10HIP` RX 6800S (`HIP[0] gfx1032`)** | `6.219 ms` (ORT-CPU 2t) / `0.933 ms` (DML) | **`0.673 ms` p50 (`1,487 Hz`)** | **`9.28×`** vs CPU / **`1.39×`** vs DML; `<= 4.29e-6` 6-regime parity |
+| **`ChronoSTOccNetV10HIP` Radeon 680M iGPU (`HIP[1] gfx1035`)** | `1.32 ms` (DML-1) | **`0.854 ms` p50 (`1,171 Hz`)** | `<= 4.29e-6` parity; `20×` interleaved `HIP[0]↔HIP[1]` `0.00e+00`; `14/14` `hiprtc` |
+| **Local Zero-PCIe RX 6800S Training (`ChronoHipV10UnifiedTrainer`)** | `222.4 seqs/s` (`torch-directml`) | **`7,020 eff seqs/s` (`82.05 ms/step`, `4.30 min` total)** | **`31.6×`** vs DirectML (`98.9%` GPU saturation, `0.00` Colab CU!) |
+| **Anatomical Feasibility (30/30 Through-Wall & Real Stream)** | `v8`: `27.8%` raw knee hyper | **`0.0%` occluded knee hyper / `0.0%` floor pen / `0.0%` pelvis inv** | `0.00026 mm` PT occluded bone error; raw jitter `-66.9%` (`98.05→32.50 mm/f²`) |
+| **Unseen Through-Wall `2.5 s` (`synth_rigid_walk` / `gt3cam` lower)** | `v8`: `392.4 mm` / `165.2 mm` | **`249.8 mm` (`-142.6 mm`) / `155.4 mm` (`-9.8 mm`)** | `synth` ReAcq `-58%`; `friend_blind25` ReAcq `618.9 → 497.8 mm` (`-121.1 mm`) |
+| **Paired Unseen Friend Blind25 (`480` windows)** | `v8`: `GL 53.30 cm`, `OCC 31.52 cm`, `KH 15.62%` | **`GL 32.46 cm` (`-39.1%`), `OCC 31.16 cm`, `KH 6.46%` (`2.4×` lower)** | `Bone Occ 3.26 mm` (`19×` lower than `v8`) |
+
+### 11.3 Opt-In Zero-Lag Predictive Stabilizer (`zero_lag_stabilizer=True`)
+
+| Evaluation Scenario | Default (`zls=False`) | **Opt-In `zls=True`** | Delta / Notes |
+|---|---:|---:|---|
+| **Synthetic Phase Lag (`30 Hz` / `60 Hz`) & Sudden Stop** | `+25.51 ms` / `+13.68 ms` | **`-0.87 ms` / `+0.02 ms`**, stop overshoot **`0.000–0.46 mm`** | Neural-velocity feedforward with C1 onset gating |
+| **Blind25 Clip A Baggy (`v8 + ZLS`)** | `KH 48.3%`, `All13 159.7 mm` | **`KH 2.7%` (`17.9×` lower!)**, `All13 160.9 mm`, `fMax 69.3` (`>100: 0`) | Zero hard-jump outliers |
+| **Blind25 Clip B Trenchcoat (`v8 + ZLS`)** | `KH 45.4%`, `Lag +64.8 ms`, `All13 162.0 mm` | **`KH 1.4%` (`32.4×` lower!)**, **`Lag +60.4 ms` (`-4.4 ms`)**, **`All13 161.5 mm` (`-0.5 mm`)** | `Knees 238.2 mm`, `Imp 68.3%` |
+| **Blind25 Clip B Trenchcoat (`v10 + ZLS`)** | `Lag +64.8 ms` | **`Lag +47.9 ms` (`-16.9 ms` lower!)**, **`KH 1.9%`**, `zocc=0`, `p50=6.29 ms` | Full 25-ch `v10.3` + predictive stabilizer at `~159 Hz` |

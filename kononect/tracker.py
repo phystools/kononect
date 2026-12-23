@@ -8,6 +8,7 @@ Works seamlessly with:
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
 import time
@@ -29,6 +30,72 @@ from occlusion_tracker_3d import (  # noqa: E402
 )
 from pose_estimator_dml import DirectMLPoseEngine, Pose2DResult  # noqa: E402
 from .gpu_runtime import GpuProfile, detect_gpu_profile
+
+try:
+    import occlusion_tracker_3d as _ot3d
+    import pose_estimator_dml as _pedml
+    _POSE_OVERLAP_READY = all(
+        hasattr(_pedml, name)
+        for name in (
+            "_clear_align_depth_cache",
+            "_decode_vitpose_peaks_njit",
+            "_pose_postprocess_17_njit",
+            "_DUMMY_PRED_17",
+            "_DUMMY_MASK_120",
+            "FX_RGB",
+        )
+    ) and hasattr(_ot3d, "_kf_predict_all_njit")
+except Exception:
+    _ot3d = None  # type: ignore[assignment]
+    _pedml = None  # type: ignore[assignment]
+    _POSE_OVERLAP_READY = False
+
+try:
+    from . import silhouette_skeleton as _sil_mod
+    _SIL_OVERLAP_READY = (
+        _ot3d is not None
+        and getattr(_ot3d, "refine_joints_with_silhouette_volume", None) is not None
+        and getattr(_ot3d, "DepthCameraIntrinsics", None) is not None
+        and all(
+            hasattr(_ot3d, name)
+            for name in (
+                "_rgb_to_depth_px_njit",
+                "_build_sil_ir_depth_mask_njit",
+                "_DUMMY_MASK_120",
+                "FX_RGB", "FY_RGB", "CX_RGB", "CY_RGB",
+                "FX_IR", "FY_IR", "CX_IR", "CY_IR",
+                "_T_IR_X", "_T_IR_Y", "_T_IR_Z",
+            )
+        )
+        and all(
+            hasattr(_sil_mod, name)
+            for name in (
+                "_ensure_depth_f32",
+                "_segment_person_roi",
+                "_collect_boundary_pts_njit",
+                "_refine_joints_loop_njit",
+                "_REFINE_IDXS_ARR",
+                "BodyCalibrationProfile",
+                "FloorPlane",
+                "SilhouetteRefinementReport",
+            )
+        )
+    )
+except Exception:
+    _sil_mod = None  # type: ignore[assignment]
+    _SIL_OVERLAP_READY = False
+
+_VITPOSE_BACKBONES = (
+    "vitpose-plus-base",
+    "vitpose-plus-small",
+    "vitpose-plus-large",
+    "vitpose-base",
+    "vitpose-small",
+)
+
+
+def _clamp_f(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
 
 
 class BodyTracker:
@@ -52,6 +119,9 @@ class BodyTracker:
         body_calibration: Any = None,
         use_silhouette_refinement: bool = True,
         use_silhouette_dark_fallback: bool = True,
+        st_model: str = "auto",
+        zero_lag_stabilizer: bool = False,
+        async_vitpose: bool = True,
     ) -> None:
         self.gpu_profile: GpuProfile = detect_gpu_profile(preferred_backend=gpu, device_id=device_id)
         q = self.gpu_profile.recommended_quality if quality == "auto" else quality
@@ -77,6 +147,8 @@ class BodyTracker:
         )
         self.multi_person = bool(multi_person)
         self.max_people = int(max_people)
+        self.async_vitpose = bool(async_vitpose)
+        self._sil_spec_mask_buf = np.empty((240, 320), dtype=np.uint8)
         self.tracker = OcclusionAwareTracker3D(
             auto_near_mode=auto_near_mode,
             device_id=self.gpu_profile.device_id,
@@ -88,6 +160,8 @@ class BodyTracker:
             body_calibration=body_calibration,
             use_silhouette_refinement=use_silhouette_refinement,
             use_silhouette_dark_fallback=use_silhouette_dark_fallback,
+            st_model=st_model,
+            zero_lag_stabilizer=zero_lag_stabilizer,
         )
         self.multi_tracker = (
             MultiPersonTracker3D(
@@ -99,6 +173,8 @@ class BodyTracker:
                 body_calibration=body_calibration,
                 use_silhouette_refinement=use_silhouette_refinement,
                 use_silhouette_dark_fallback=use_silhouette_dark_fallback,
+                st_model=st_model,
+                zero_lag_stabilizer=zero_lag_stabilizer,
             )
             if self.multi_person
             else None
@@ -165,6 +241,252 @@ class BodyTracker:
             self._seg_last_submit_t = now_s
             self._seg_cond.notify()
 
+    def _precompute_silhouette_stage(
+        self,
+        depth_m: np.ndarray,
+        dcol: int,
+        pm: np.ndarray | None,
+        om: np.ndarray | None,
+    ) -> dict[str, Any] | None:
+        """Overlapped CPU depth-silhouette IR mask + tight-ROI segmentation + boundary extraction (runs during ViTPose GPU flight!)."""
+        if not _SIL_OVERLAP_READY or pm is None or pm.shape != (120, 160):
+            return None
+        tr = self.tracker
+        z_ref = tr.torso_z if tr.torso_z > 0.35 else 1.8
+        ud, vd = _ot3d._rgb_to_depth_px_njit(
+            320.0, 240.0, z_ref, int(dcol), tr.flip_depth_x, depth_m.shape[1],
+            _ot3d.FX_RGB, _ot3d.FY_RGB, _ot3d.CX_RGB, _ot3d.CY_RGB,
+            _ot3d.FX_IR, _ot3d.FY_IR, _ot3d.CX_IR, _ot3d.CY_IR,
+            _ot3d._T_IR_X, _ot3d._T_IR_Y, _ot3d._T_IR_Z,
+        )
+        du = int(round((ud - 320.0) * 0.25))
+        dv = int(round((vd - 240.0) * 0.25))
+        has_om = (om is not None) and (om.shape == (120, 160))
+        has_fl = tr.floor_y is not None
+        fl_cut = (float(tr.floor_y) + 0.035) if has_fl else -10.0
+        z_lo = max(0.35, z_ref - 0.80)
+        z_hi = z_ref + 0.65
+        cnt = _ot3d._build_sil_ir_depth_mask_njit(
+            pm,
+            om if has_om else _ot3d._DUMMY_MASK_120,
+            has_om,
+            depth_m,
+            du,
+            dv,
+            z_lo,
+            z_hi,
+            has_fl,
+            fl_cut,
+            _ot3d.CY_IR,
+            1.0 / _ot3d.FY_IR,
+            _ot3d._T_IR_Y,
+            self._sil_spec_mask_buf,
+        )
+        if cnt < 120:
+            return None
+        dep_f32 = _sil_mod._ensure_depth_f32(depth_m)
+        intr = tr._make_sil_intrinsics(dcol)
+        prof_eff = tr.body_calibration if tr.body_calibration is not None else tr._default_body_cal
+        prof_fp = None
+        if prof_eff is not None:
+            a, b, c = prof_eff.floor_plane
+            prof_fp = _sil_mod.FloorPlane(a=a, b=b, c=c, valid=True, inlier_count=100)
+        roi_sil, roi_dep, _fp, z_body, (rv0, rv1, ru0, ru1), intr_s, step_s = _sil_mod._segment_person_roi(
+            dep_f32,
+            person_mask=self._sil_spec_mask_buf,
+            intrinsics=intr,
+            floor_plane=prof_fp,
+        )
+        sil_pts_u = sil_pts_v = None
+        n_sil_pts = 0
+        if z_body > 0.35 and (rv1 - rv0) >= 16:
+            sil_pts_u, sil_pts_v, n_sil_pts = _sil_mod._collect_boundary_pts_njit(roi_sil, rv0, ru0, 220)
+        return {
+            "du": du, "dv": dv, "z_lo": z_lo, "z_hi": z_hi,
+            "has_fl": has_fl, "fl_cut": fl_cut, "cnt": int(cnt),
+            "dep_f32": dep_f32, "intr": intr,
+            "roi_sil": roi_sil, "roi_dep": roi_dep, "z_body": float(z_body),
+            "bounds": (rv0, rv1, ru0, ru1), "intr_s": intr_s, "step_s": int(step_s),
+            "sil_pts_u": sil_pts_u, "sil_pts_v": sil_pts_v, "n_sil_pts": int(n_sil_pts),
+        }
+
+    def _finish_silhouette_stage(
+        self,
+        pose: Pose2DResult,
+        depth_m: np.ndarray,
+        dcol: int,
+        pre: dict[str, Any],
+    ) -> None:
+        """Verify bit-exact mask match & finish only the 0.09 ms `_refine_joints_loop_njit` (exact 0.000000 parity!)."""
+        tr = self.tracker
+        pm = pose.person_mask
+        if pm is None or pm.shape != (120, 160):
+            tr._apply_silhouette_refinement(pose, depth_m, dcol)
+            return
+
+        t0 = time.perf_counter()
+        pts_pre = tr._pts_ik
+        np.copyto(pts_pre, tr._kf_x[:, :, 0], casting="unsafe")
+        if not bool(tr._kf_init.all()):
+            pts_pre[~tr._kf_init] = 0.0
+
+        prof_eff = tr.body_calibration
+        if prof_eff is None and tr._default_body_cal is not None:
+            prof_eff = tr._default_body_cal
+            if tr.floor_y is not None:
+                prof_eff.floor_y = float(tr.floor_y)
+                prof_eff.floor_plane = (0.0, 0.0, float(tr.floor_y))
+
+        z_ref = tr.torso_z if tr.torso_z > 0.35 else 1.8
+        ud, vd = _ot3d._rgb_to_depth_px_njit(
+            320.0, 240.0, z_ref, int(dcol), tr.flip_depth_x, depth_m.shape[1],
+            _ot3d.FX_RGB, _ot3d.FY_RGB, _ot3d.CX_RGB, _ot3d.CY_RGB,
+            _ot3d.FX_IR, _ot3d.FY_IR, _ot3d.CX_IR, _ot3d.CY_IR,
+            _ot3d._T_IR_X, _ot3d._T_IR_Y, _ot3d._T_IR_Z,
+        )
+        du = int(round((ud - 320.0) * 0.25))
+        dv = int(round((vd - 240.0) * 0.25))
+        has_fl = tr.floor_y is not None
+        fl_cut = (float(tr.floor_y) + 0.035) if has_fl else -10.0
+        z_lo = max(0.35, z_ref - 0.80)
+        z_hi = z_ref + 0.65
+
+        params_exact = (
+            du == pre["du"]
+            and dv == pre["dv"]
+            and z_lo == pre["z_lo"]
+            and z_hi == pre["z_hi"]
+            and has_fl == pre["has_fl"]
+            and fl_cut == pre["fl_cut"]
+        )
+        mask_exact = params_exact
+        cnt1 = pre["cnt"]
+        if params_exact:
+            np.copyto(tr._sil_mask_buf, self._sil_spec_mask_buf)
+        else:
+            om = pose.occluder_mask
+            has_om = (om is not None) and (om.shape == (120, 160))
+            cnt1 = _ot3d._build_sil_ir_depth_mask_njit(
+                pm,
+                om if has_om else _ot3d._DUMMY_MASK_120,
+                has_om,
+                depth_m,
+                du,
+                dv,
+                z_lo,
+                z_hi,
+                has_fl,
+                fl_cut,
+                _ot3d.CY_IR,
+                1.0 / _ot3d.FY_IR,
+                _ot3d._T_IR_Y,
+                tr._sil_mask_buf,
+            )
+            if cnt1 >= 120 and cnt1 == pre["cnt"] and np.array_equal(self._sil_spec_mask_buf, tr._sil_mask_buf):
+                mask_exact = True
+
+        if not mask_exact:
+            # Reuse the freshly built tr._sil_mask_buf directly (zero duplicate mask pass, 0.000000 exact parity!)
+            dmask = tr._sil_mask_buf if cnt1 >= 120 else None
+            pts_ref, rep = _ot3d.refine_joints_with_silhouette_volume(
+                pts_pre,
+                tr.conf,
+                depth_m,
+                person_mask=dmask,
+                profile=prof_eff,
+                intrinsics=pre["intr"],
+                states=tr.states,
+            )
+            np.subtract(pts_ref, pts_pre, out=tr._sil_delta)
+            tr._sil_delta_active = bool(rep.max_shift_m > 1e-4)
+            tr._sil_last_report = rep
+            return
+
+        # Bit-exact mask hit: reuse precomputed (roi_sil, roi_dep, z_body, bounds, sil_pts_u/v) and run only loop!
+        j_in = np.ascontiguousarray(pts_pre, dtype=np.float32)
+        c_in = np.ascontiguousarray(tr.conf, dtype=np.float32).reshape(-1)
+        z_body = pre["z_body"]
+        rv0, rv1, ru0, ru1 = pre["bounds"]
+        if z_body <= 0.35 or (rv1 - rv0) < 16:
+            shifts = np.zeros(20, dtype=np.float32)
+            rep = _sil_mod.SilhouetteRefinementReport(
+                per_joint_shift_m=shifts,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+            tr._sil_delta.fill(0.0)
+            tr._sil_delta_active = False
+            tr._sil_last_report = rep
+            return
+
+        if float(j_in[5, 2]) > 0.3 and float(j_in[6, 2]) > 0.3:
+            yaw_eff = math.atan2(float(j_in[5, 2] - j_in[6, 2]), float(j_in[5, 0] - j_in[6, 0]))
+        else:
+            yaw_eff = 0.0
+        prof = prof_eff if prof_eff is not None else _sil_mod.BodyCalibrationProfile.default_profile()
+        r20 = prof.all_20_surface_radii_for_yaw(yaw_eff)
+        intr_s = pre["intr_s"]
+        hs, ws = intr_s.height, intr_s.width
+        tx, ty, tz = (0.0, 0.0, 0.0) if intr_s.depth_aligned_to_rgb else intr_s.t_ir_to_rgb
+        dcol_s = 0.5 * float(intr_s.dcol) * (float(ws) / 640.0)
+        z_body_ir = z_body - tz
+
+        is_occ_arr = np.zeros(20, dtype=np.uint8)
+        states = tr.states
+        for k in range(min(20, len(states))):
+            if states[k] != "VISIBLE":
+                is_occ_arr[k] = 1
+
+        j_out, shifts, z_refined, xy_clamped, fs_carves, max_shift = _sil_mod._refine_joints_loop_njit(
+            j_in, c_in, is_occ_arr, r20,
+            pre["roi_dep"], pre["roi_sil"], pre["dep_f32"], pre["step_s"], rv0, ru0,
+            pre["sil_pts_u"], pre["sil_pts_v"], pre["n_sil_pts"], z_body_ir,
+            float(intr_s.fx), float(intr_s.fy), float(intr_s.cx), float(intr_s.cy),
+            float(tx), float(ty), float(tz), float(dcol_s), bool(intr_s.flip_depth_x),
+            ws, hs, 0.28, True, True,
+            _sil_mod._REFINE_IDXS_ARR,
+        )
+        rep = _sil_mod.SilhouetteRefinementReport(
+            joints_z_refined=int(z_refined),
+            joints_xy_clamped=int(xy_clamped),
+            free_space_carves=int(fs_carves),
+            max_shift_m=float(max_shift),
+            per_joint_shift_m=shifts,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+        np.subtract(j_out, pts_pre, out=tr._sil_delta)
+        tr._sil_delta_active = bool(rep.max_shift_m > 1e-4)
+        tr._sil_last_report = rep
+
+    def _can_run_async_vitpose(self, pred_2d: np.ndarray | None, use_skip_det: bool) -> bool:
+        """Return True iff steady-state Chrono ViTPose async overlap is bit-exact eligible on this frame."""
+        pe = self.pose_engine
+        chrono_vit = getattr(pe, "_chrono_vit", None)
+        if (
+            (not self.async_vitpose)
+            or self.multi_person
+            or (not _POSE_OVERLAP_READY)
+            or (chrono_vit is None)
+            or (not hasattr(chrono_vit, "submit_peaks_async"))
+            or getattr(pe, "gpu_faulted", False)
+            or (pe.backbone not in _VITPOSE_BACKBONES)
+            or (pe._last_bbox is None)
+        ):
+            return False
+        if pe.det_sess is None:
+            return pe._misses < 3
+        if use_skip_det:
+            return True
+        next_since = pe._frames_since_seg + 1
+        if next_since >= pe.detect_interval or (pe._misses >= 2 and next_since >= 3):
+            return False
+        if next_since >= 4 and pred_2d is not None and pe._last_seg_kpts is not None:
+            valid_m = np.isfinite(pred_2d[[9, 10, 13, 14, 15, 16], 0])
+            if np.any(valid_m):
+                idxs = np.array([9, 10, 13, 14, 15, 16])[valid_m]
+                if float(np.max(np.linalg.norm(pred_2d[idxs] - pe._last_seg_kpts[idxs], axis=1))) > 80.0:
+                    return False
+        return True
+
     def process_rgbd(
         self,
         rgb_bgr: np.ndarray,
@@ -191,6 +513,10 @@ class BodyTracker:
         # Synchronous Frame-1 bootstrap guarantees deterministic first-frame detection, then offload YOLO11-Seg
         # to the idle iGPU background worker so process_rgbd() never stalls 20-40ms on segmentation ticks!
         use_skip_det = self.async_seg and (self.pose_engine._last_bbox is not None)
+
+        if self._can_run_async_vitpose(pred_2d, use_skip_det):
+            return self._process_rgbd_async_vitpose(rgb_in, dep_in, ts, int(dcol), pred_2d, use_skip_det)
+
         if use_skip_det:
             self._maybe_submit_async_seg(rgb_in, dep_in, dcol)
         pose = self.pose_engine.infer(
@@ -204,6 +530,188 @@ class BodyTracker:
         self.last_pose = pose
         self.tracker.ingest_measurement(pose, dep_in, dcol, ts)
         return self.tracker.predict_at_120hz(ts)
+
+    def _process_rgbd_async_vitpose(
+        self,
+        rgb_in: np.ndarray,
+        dep_in: np.ndarray | None,
+        ts: float,
+        dcol: int,
+        pred_2d: np.ndarray | None,
+        use_skip_det: bool,
+    ) -> Skeleton3DFrame:
+        """Steady-state async ViTPose overlap: overlaps CPU async-seg copy, KF predict, and depth-silhouette prep
+        behind the ~3.35 ms GPU ViTPose Graph with 0.000000 bit-exact parity vs serial execution!"""
+        pe = self.pose_engine
+        tr = self.tracker
+        chrono_vit = pe._chrono_vit
+        t_pose0 = time.perf_counter()
+
+        _pedml._clear_align_depth_cache()
+        pe._frame_idx += 1
+        pe._frames_since_seg += 1
+
+        # Snapshot async-seg state atomically BEFORE launching background async-seg or GPU ViTPose!
+        cur_bbox = pe._last_bbox
+        cur_pm = pe._last_person_mask
+        cur_om = pe._last_occ_mask
+        cur_om_dil = pe._last_occ_mask_dil
+        cur_afm_dil = pe._last_all_furn_mask_dil
+        cur_ybox = pe._last_yolo_bbox
+        cur_pscore = pe._last_person_score
+        if cur_bbox is None:
+            dt_ms = (time.perf_counter() - t_pose0) * 1000.0
+            pose = Pose2DResult(
+                kpts_xy=np.zeros((17, 2), dtype=np.float32),
+                kpts_conf=np.zeros(17, dtype=np.float32),
+                rtm_conf=np.zeros(17, dtype=np.float32),
+                yolo_conf=np.zeros(17, dtype=np.float32),
+                kpts_sigma=np.full(17, 50.0, dtype=np.float32),
+                bbox_xyxy=None, yolo_bbox=None, person_score=0.0,
+                used_detector=False, infer_ms=dt_ms, backbone=pe.backbone,
+            )
+            self.last_pose = pose
+            tr.ingest_measurement(pose, dep_in, dcol, ts)
+            return tr.predict_at_120hz(ts)
+
+        crop_box, eff_pm, peek_feet = pe._update_bg_and_detect_peeking_limbs(
+            dep_in, dcol, tr.torso_z, cur_pm, cur_om_dil, cur_afm_dil, cur_bbox, rgb_bgr=rgb_in
+        )
+        pm = eff_pm if eff_pm is not None else cur_pm
+        M_inv = pe._compute_affine_minv(crop_box)
+        scale_px = float(M_inv[0, 0])
+
+        # 1) Non-blocking GPU ViTPose Graph submission (~0.10 ms host time)
+        gpu_submitted = False
+        peaks: np.ndarray | None = None
+        try:
+            chrono_vit.submit_peaks_async(rgb_in, M_inv)
+            gpu_submitted = True
+        except Exception as e:
+            pe.gpu_faulted = True
+            print(f"[!] ChronoViTPoseHIP faulted ({e}); halting GPU pose submissions safely!", flush=True)
+
+        # 2) Overlap CPU work inside the ~3.35 ms GPU ViTPose flight (always await_peaks in finally!)
+        sil_pre: dict[str, Any] | None = None
+        try:
+            if use_skip_det:
+                self._maybe_submit_async_seg(rgb_in, dep_in, dcol)
+            if tr.last_step_ts is not None and ts > tr.last_step_ts:
+                dt_kf = ts - tr.last_step_ts
+                _ot3d._kf_predict_all_njit(
+                    tr._kf_x, tr._kf_p00, tr._kf_p01, tr._kf_p11, tr._kf_init,
+                    tr._states_code, dt_kf, 0.36, 0.22, 22.0,
+                )
+                tr.last_step_ts = ts
+            elif tr.last_step_ts is None:
+                tr.last_step_ts = ts
+            if gpu_submitted and _SIL_OVERLAP_READY and tr.use_silhouette_refinement and tr.active and dep_in is not None:
+                sil_pre = self._precompute_silhouette_stage(dep_in, dcol, pm, cur_om)
+        finally:
+            if gpu_submitted:
+                try:
+                    peaks = chrono_vit.await_peaks(timeout_s=0.50)
+                except Exception as e:
+                    pe.gpu_faulted = True
+                    peaks = None
+                    print(f"[!] ChronoViTPoseHIP faulted ({e}); halting GPU pose submissions safely!", flush=True)
+
+        # 3) Exact ViTPose decode + postprocess + bbox update (verbatim match to DirectMLPoseEngine.infer!)
+        if peaks is not None:
+            kpts_xy, rtm_conf, kpts_sigma = _pedml._decode_vitpose_peaks_njit(
+                peaks,
+                scale_px,
+                pred_2d if pred_2d is not None else _pedml._DUMMY_PRED_17,
+                pred_2d is not None,
+                pm if pm is not None else _pedml._DUMMY_MASK_120,
+                pm is not None,
+                cur_om_dil if cur_om_dil is not None else _pedml._DUMMY_MASK_120,
+                cur_om_dil is not None,
+                float(tr.torso_z),
+                _pedml.FX_RGB,
+            )
+        else:
+            kpts_xy = np.zeros((17, 2), dtype=np.float32)
+            rtm_conf = np.zeros(17, dtype=np.float32)
+            kpts_sigma = np.full(17, 50.0, dtype=np.float32)
+
+        om = cur_om
+        om_dil = cur_om_dil
+        ybox = cur_ybox
+        has_masks = (pm is not None) and (om is not None)
+        kpts_luma, sem_pr_arr, sem_oc_arr, sem_vis, fused_conf, n_good, min_x, min_y, max_x, max_y = _pedml._pose_postprocess_17_njit(
+            rgb_in,
+            kpts_xy,
+            rtm_conf,
+            pm if pm is not None else _pedml._DUMMY_MASK_120,
+            om if om is not None else _pedml._DUMMY_MASK_120,
+            om_dil if om_dil is not None else _pedml._DUMMY_MASK_120,
+            has_masks,
+            om_dil is not None,
+        )
+        sem_pr: np.ndarray | None = sem_pr_arr if has_masks else None
+        sem_oc: np.ndarray | None = sem_oc_arr if has_masks else None
+
+        pe._last_pose_valid = (n_good >= 2)
+        if n_good >= 4:
+            gx1 = _clamp_f(min_x - 36.0, 0.0, 639.0)
+            gy1 = _clamp_f(min_y - 36.0, 0.0, 479.0)
+            gx2 = _clamp_f(max_x + 36.0, gx1 + 32.0, 640.0)
+            gy2 = _clamp_f(max_y + 36.0, gy1 + 32.0, 480.0)
+            base_b = ybox if ybox is not None else cur_bbox
+            pe._last_bbox = np.array(
+                [
+                    min(float(base_b[0]), max(float(base_b[0]) - 64.0, gx1)),
+                    min(float(base_b[1]), max(float(base_b[1]) - 64.0, gy1)),
+                    max(float(base_b[2]), min(float(base_b[2]) + 64.0, gx2)),
+                    max(float(base_b[3]), min(float(base_b[3]) + 64.0, gy2)),
+                ],
+                dtype=np.float32,
+            )
+        elif n_good < 2:
+            pe._misses += 1
+
+        dt_ms = (time.perf_counter() - t_pose0) * 1000.0
+        pose = Pose2DResult(
+            kpts_xy=kpts_xy,
+            kpts_conf=fused_conf,
+            rtm_conf=rtm_conf,
+            yolo_conf=sem_vis,
+            kpts_sigma=kpts_sigma,
+            bbox_xyxy=crop_box.copy(),
+            yolo_bbox=ybox.copy() if ybox is not None else None,
+            person_score=max(cur_pscore, 0.75 if pe._misses == 0 else 0.35),
+            used_detector=False,
+            infer_ms=dt_ms,
+            kpts_z_rel=None,
+            z_conf=None,
+            wholebody_xy=None,
+            wholebody_z_rel=None,
+            wholebody_conf=None,
+            person_mask=pm,
+            occluder_mask=om,
+            occluder_mask_dil=om_dil,
+            peek_feet_3d=peek_feet,
+            backbone=pe.backbone,
+            kpts_luma=kpts_luma,
+            sem_pr=sem_pr,
+            sem_oc=sem_oc,
+        )
+        self.last_pose = pose
+
+        # 4) Ingest measurement & finish precomputed silhouette refinement (exact 0.000000 parity!)
+        if sil_pre is not None and dep_in is not None:
+            orig_sil = tr.use_silhouette_refinement
+            tr.use_silhouette_refinement = False
+            try:
+                tr.ingest_measurement(pose, dep_in, dcol, ts)
+            finally:
+                tr.use_silhouette_refinement = orig_sil
+            if orig_sil and tr.active and (not tr._dark_fallback_active) and (pose.bbox_xyxy is not None and pose.person_score >= 0.15):
+                self._finish_silhouette_stage(pose, dep_in, dcol, sil_pre)
+        else:
+            tr.ingest_measurement(pose, dep_in, dcol, ts)
+        return tr.predict_at_120hz(ts)
 
     def step(self, packet: FramePacket, camera: Any = None) -> Skeleton3DFrame:
         """Process a `FramePacket` from `KinectCamera` (and optionally drive auto Near Mode on `camera`)."""

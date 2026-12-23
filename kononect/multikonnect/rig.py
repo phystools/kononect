@@ -32,6 +32,10 @@ from occlusion_tracker_3d import (
     _get_st_occnet_session,
 )
 from pose_estimator_dml import DirectMLPoseEngine
+try:
+    from pose_estimator_dml import _clear_align_depth_cache as _clear_dml_align_depth_cache
+except Exception:
+    _clear_dml_align_depth_cache = None  # type: ignore[assignment]
 from ..gpu_runtime import GpuProfile, detect_gpu_profile
 from .biomechanics import BiomechanicalSanityChecker, PoseSanityReport, estimate_body_forward
 from .recalibrator import AutoRecalibrator, CameraHealthStatus
@@ -52,15 +56,561 @@ _CHILD_TO_BONE_IDX: dict[int, int] = {
     7: 5, 8: 6, 9: 7, 10: 8, 13: 11, 14: 12, 15: 13, 16: 14,
 }
 _BODY_ST_IDXS: tuple[int, ...] = (0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+_PARENT_ARR = np.array([PARENT_OF.get(j, -1) for j in range(NUM_JOINTS)], dtype=np.int32)
+_HAS_REST_ARR = np.array([j in REST_LOCAL_OFFSET for j in range(NUM_JOINTS)], dtype=np.bool_)
+_REST_OFF_ARR = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+for _rj, _roff in REST_LOCAL_OFFSET.items():
+    if 0 <= _rj < NUM_JOINTS:
+        _REST_OFF_ARR[_rj] = _roff
+_BODY_ST_ARR = np.array(_BODY_ST_IDXS, dtype=np.int32)
+_BONE_IDX_BY_JOINT = np.array(
+    [next((bi for bi, (_, c, _) in enumerate(BONES) if c == j), -1) for j in range(NUM_JOINTS)],
+    dtype=np.int32,
+)
+_DEF_BONE_NORM_BY_JOINT = np.array(
+    [next((d for _, c, d in BONES if c == j), 0.49) / 0.49 for j in range(NUM_JOINTS)],
+    dtype=np.float32,
+)
+_BONE_NORM_MIN = np.maximum(0.03, _DEF_BONE_NORM_BY_JOINT * 0.45).astype(np.float32)
+_BONE_NORM_MAX = np.minimum(1.55, _DEF_BONE_NORM_BY_JOINT * 1.85).astype(np.float32)
+_DUMMY_2D_F32 = np.zeros((1, 1), dtype=np.float32)
+_DUMMY_3D_F32 = np.zeros((1, 1, 1), dtype=np.float32)
 
 try:
     from numba import njit as _njit
 except Exception:
     _njit = None  # type: ignore[assignment]
 
+_USE_NUMBA_ST_RING: bool = _njit is not None
+
 
 def _maybe_njit(fn):
     return _njit(nogil=True, cache=True)(fn) if _njit is not None else fn
+
+
+@_maybe_njit
+def _clamp_f(x: float, lo: float, hi: float) -> float:
+    return lo if x < lo else (hi if x > hi else x)
+
+
+@_maybe_njit
+def _clamp_f32(x: np.float32, lo: np.float32, hi: np.float32) -> np.float32:
+    return lo if x < lo else (hi if x > hi else x)
+
+
+@_maybe_njit
+def _mk_st_ring_push_and_pack_njit(
+    j20_obs: np.ndarray,
+    c20: np.ndarray,
+    v20: np.ndarray,
+    sanity_bad: np.ndarray,
+    state_is_vis: np.ndarray,
+    prev_pos: np.ndarray,
+    dt_c: float,
+    bone_lengths: np.ndarray,
+    has_floor_y: bool,
+    floor_y_val: float,
+    parent_arr: np.ndarray,
+    rest_off_arr: np.ndarray,
+    has_rest_arr: np.ndarray,
+    body_st_arr: np.ndarray,
+    bone_idx_by_joint: np.ndarray,
+    bone_norm_min: np.ndarray,
+    bone_norm_max: np.ndarray,
+    buf_pos: np.ndarray,
+    buf_vis: np.ndarray,
+    buf_conf: np.ndarray,
+    buf_dt: np.ndarray,
+    buf_occ_sec: np.ndarray,
+    buf_v_entry: np.ndarray,
+    v_entry_latched: np.ndarray,
+    cur_pos: np.ndarray,
+    cur_vis: np.ndarray,
+    st_feat: np.ndarray,
+    buf_head: int,
+    buf_len: int,
+    seq_len: int,
+    in_dim: int,
+    st_cooldown: int,
+) -> tuple[bool, int, int, int, float, float, float, float]:
+    """Zero-shift circular ring update + smart body-gate + fused 12/16/22/25-ch ST-OccNet feature pack."""
+    cur_conf = np.empty(NUM_JOINTS, dtype=np.float32)
+    chain = np.empty(12, dtype=np.int32)
+
+    for j in range(NUM_JOINTS):
+        cv = float(c20[j])
+        cur_conf[j] = 0.0 if cv < 0.0 else (1.0 if cv > 1.0 else cv)
+        if v20[j] and (not sanity_bad[j]):
+            cur_pos[j, 0] = j20_obs[j, 0]
+            cur_pos[j, 1] = j20_obs[j, 1]
+            cur_pos[j, 2] = j20_obs[j, 2]
+            cur_vis[j] = 1.0 if state_is_vis[j] else 0.55
+        else:
+            cur_vis[j] = 0.0
+            if buf_len > 0 and float(buf_pos[buf_head, j, 2]) > 0.25:
+                cur_pos[j, 0] = buf_pos[buf_head, j, 0]
+                cur_pos[j, 1] = buf_pos[buf_head, j, 1]
+                cur_pos[j, 2] = buf_pos[buf_head, j, 2]
+            elif float(prev_pos[j, 2]) > 0.25:
+                cur_pos[j, 0] = prev_pos[j, 0]
+                cur_pos[j, 1] = prev_pos[j, 1]
+                cur_pos[j, 2] = prev_pos[j, 2]
+            else:
+                ax = float(j20_obs[18, 0])
+                ay = float(j20_obs[18, 1])
+                az = float(j20_obs[18, 2])
+                n_ch = 0
+                cj = j
+                while parent_arr[cj] >= 0 and cj != 18 and cj != 17 and n_ch < 12:
+                    chain[n_ch] = cj
+                    n_ch += 1
+                    cj = int(parent_arr[cj])
+                    if v20[cj] and float(j20_obs[cj, 2]) > 0.25:
+                        ax = float(j20_obs[cj, 0])
+                        ay = float(j20_obs[cj, 1])
+                        az = float(j20_obs[cj, 2])
+                        break
+                for ci in range(n_ch - 1, -1, -1):
+                    node = int(chain[ci])
+                    if has_rest_arr[node]:
+                        ax += float(rest_off_arr[node, 0])
+                        ay += float(rest_off_arr[node, 1])
+                        az += float(rest_off_arr[node, 2])
+                cur_pos[j, 0] = ax
+                cur_pos[j, 1] = ay
+                cur_pos[j, 2] = az
+
+    if buf_len == 0:
+        for t in range(seq_len):
+            buf_dt[t] = dt_c
+            for j in range(NUM_JOINTS):
+                buf_pos[t, j, 0] = cur_pos[j, 0]
+                buf_pos[t, j, 1] = cur_pos[j, 1]
+                buf_pos[t, j, 2] = cur_pos[j, 2]
+                buf_vis[t, j] = cur_vis[j]
+                buf_conf[t, j] = cur_conf[j]
+                if in_dim >= 22:
+                    buf_occ_sec[t, j] = 0.0
+                if in_dim >= 25:
+                    buf_v_entry[t, j, 0] = 0.0
+                    buf_v_entry[t, j, 1] = 0.0
+                    buf_v_entry[t, j, 2] = 0.0
+        if in_dim >= 25:
+            for j in range(NUM_JOINTS):
+                v_entry_latched[j, 0] = 0.0
+                v_entry_latched[j, 1] = 0.0
+                v_entry_latched[j, 2] = 0.0
+        return False, seq_len - 1, 1, st_cooldown, 0.0, 0.0, 0.0, 0.50
+
+    prev_head = buf_head
+    new_head = buf_head + 1
+    if new_head >= seq_len:
+        new_head = 0
+    buf_dt[new_head] = dt_c
+
+    idx3 = prev_head - 3
+    if idx3 < 0:
+        idx3 += seq_len
+    inv_dt3_lt = 0.0
+    if in_dim >= 25:
+        idx1 = prev_head - 1
+        if idx1 < 0:
+            idx1 += seq_len
+        idx2 = prev_head - 2
+        if idx2 < 0:
+            idx2 += seq_len
+        dt3 = float(buf_dt[prev_head]) + float(buf_dt[idx1]) + float(buf_dt[idx2])
+        d_prev = buf_pos[prev_head, 17] - buf_pos[prev_head, 18]
+        lt_prev = _clamp_f(np.float64(np.sqrt(np.dot(d_prev, d_prev))), 0.32, 0.72)
+        if dt3 > 1e-4:
+            inv_dt3_lt = 1.0 / (dt3 * lt_prev)
+
+    for j in range(NUM_JOINTS):
+        buf_pos[new_head, j, 0] = cur_pos[j, 0]
+        buf_pos[new_head, j, 1] = cur_pos[j, 1]
+        buf_pos[new_head, j, 2] = cur_pos[j, 2]
+        vis_j = float(cur_vis[j])
+        buf_vis[new_head, j] = vis_j
+        buf_conf[new_head, j] = cur_conf[j]
+        if in_dim >= 22:
+            if vis_j > 0.1:
+                buf_occ_sec[new_head, j] = 0.0
+                if in_dim >= 25:
+                    v_entry_latched[j, 0] = 0.0
+                    v_entry_latched[j, 1] = 0.0
+                    v_entry_latched[j, 2] = 0.0
+                    buf_v_entry[new_head, j, 0] = 0.0
+                    buf_v_entry[new_head, j, 1] = 0.0
+                    buf_v_entry[new_head, j, 2] = 0.0
+            else:
+                occ_s = float(buf_occ_sec[prev_head, j]) + dt_c
+                buf_occ_sec[new_head, j] = occ_s
+                if in_dim >= 25:
+                    if float(buf_vis[prev_head, j]) > 0.1:
+                        v_entry_latched[j, 0] = _clamp_f((float(buf_pos[prev_head, j, 0]) - float(buf_pos[idx3, j, 0])) * inv_dt3_lt, -6.0, 6.0)
+                        v_entry_latched[j, 1] = _clamp_f((float(buf_pos[prev_head, j, 1]) - float(buf_pos[idx3, j, 1])) * inv_dt3_lt, -6.0, 6.0)
+                        v_entry_latched[j, 2] = _clamp_f((float(buf_pos[prev_head, j, 2]) - float(buf_pos[idx3, j, 2])) * inv_dt3_lt, -6.0, 6.0)
+                    v_dec = math.exp(-occ_s * (1.0 / 3.5))
+                    buf_v_entry[new_head, j, 0] = float(v_entry_latched[j, 0]) * v_dec
+                    buf_v_entry[new_head, j, 1] = float(v_entry_latched[j, 1]) * v_dec
+                    buf_v_entry[new_head, j, 2] = float(v_entry_latched[j, 2]) * v_dec
+
+    new_len = buf_len + 1 if buf_len < seq_len else seq_len
+    if new_len < 6:
+        return False, new_head, new_len, st_cooldown, 0.0, 0.0, 0.0, 0.50
+
+    need_st = False
+    n_body = body_st_arr.shape[0]
+    for gi in range(n_body):
+        j = int(body_st_arr[gi])
+        if float(cur_vis[j]) < 0.45 or sanity_bad[j]:
+            need_st = True
+            break
+    if need_st:
+        st_cooldown = 4
+    elif st_cooldown > 0:
+        st_cooldown -= 1
+        need_st = True
+    if not need_st:
+        return False, new_head, new_len, st_cooldown, 0.0, 0.0, 0.0, 0.50
+
+    pelv_x32 = cur_pos[18, 0]
+    pelv_y32 = cur_pos[18, 1]
+    pelv_z32 = cur_pos[18, 2]
+    pelv_x = float(pelv_x32)
+    pelv_y = float(pelv_y32)
+    pelv_z = float(pelv_z32)
+    d_torso = cur_pos[17] - cur_pos[18]
+    l_torso = _clamp_f(np.float64(np.sqrt(np.dot(d_torso, d_torso))), 0.32, 0.72)
+    inv_l = 1.0 / l_torso
+    inv_l32 = np.float32(inv_l)
+    neg8 = np.float32(-8.0)
+    pos8 = np.float32(8.0)
+    neg12 = np.float32(-1.2)
+    pos12 = np.float32(1.2)
+    zmin32 = np.float32(0.45)
+    inv_dt_scale32 = np.float32(1.0 / 0.033)
+    dt_lo32 = np.float32(0.2)
+    dt_hi32 = np.float32(3.0)
+    inv_occ32 = np.float32(1.0 / 2.5)
+    zero32 = np.float32(0.0)
+    occ_hi32 = np.float32(1.5)
+    fl_lo32 = np.float32(-0.5)
+    fl_hi32 = np.float32(4.5)
+    half32 = np.float32(0.50)
+
+    bone_len_norm = np.empty(NUM_JOINTS, dtype=np.float32)
+    floor_eff32 = np.float32(0.0)
+    if in_dim >= 22:
+        pelv_bn = l_torso * (1.0 / 0.49)
+        for j in range(NUM_JOINTS):
+            bi = int(bone_idx_by_joint[j])
+            bv = (float(bone_lengths[bi]) * inv_l) if bi >= 0 else pelv_bn
+            bone_len_norm[j] = _clamp_f(bv, float(bone_norm_min[j]), float(bone_norm_max[j]))
+        if has_floor_y:
+            floor_eff32 = np.float32(floor_y_val)
+        elif float(cur_pos[15, 2]) > 0.25 or float(cur_pos[16, 2]) > 0.25:
+            y15 = float(cur_pos[15, 1])
+            y16 = float(cur_pos[16, 1])
+            floor_eff32 = np.float32((y15 if y15 < y16 else y16) - 0.055)
+        else:
+            floor_eff32 = np.float32(pelv_y - 0.88)
+
+    # Pure float32 circular-unroll pack (bit-exact with NumPy 2.x NEP-50 float32 arithmetic, zero scratch alloc!)
+    for t in range(seq_len):
+        ri = new_head + 1 + t
+        if ri >= seq_len:
+            ri -= seq_len
+        dt_r32 = buf_dt[ri]
+        dt_n32 = _clamp_f32(np.float32(dt_r32 * inv_dt_scale32), dt_lo32, dt_hi32)
+        for j in range(NUM_JOINTS):
+            px32 = buf_pos[ri, j, 0]
+            py32 = buf_pos[ri, j, 1]
+            pz32 = buf_pos[ri, j, 2]
+            pn0 = np.float32(np.float32(px32 - pelv_x32) * inv_l32)
+            pn1 = np.float32(np.float32(py32 - pelv_y32) * inv_l32)
+            pn2 = np.float32(np.float32(pz32 - pelv_z32) * inv_l32)
+            st_feat[0, t, j, 0] = pn0
+            st_feat[0, t, j, 1] = pn1
+            st_feat[0, t, j, 2] = pn2
+            vis32 = buf_vis[ri, j]
+            is_vis = float(vis32) > 0.1
+            if t == 0:
+                st_feat[0, 0, j, 3] = zero32
+                st_feat[0, 0, j, 4] = zero32
+                st_feat[0, 0, j, 5] = zero32
+            elif is_vis:
+                st_feat[0, t, j, 3] = _clamp_f32(np.float32(np.float32(pn0 - st_feat[0, t - 1, j, 0]) / dt_r32), neg8, pos8)
+                st_feat[0, t, j, 4] = _clamp_f32(np.float32(np.float32(pn1 - st_feat[0, t - 1, j, 1]) / dt_r32), neg8, pos8)
+                st_feat[0, t, j, 5] = _clamp_f32(np.float32(np.float32(pn2 - st_feat[0, t - 1, j, 2]) / dt_r32), neg8, pos8)
+            else:
+                st_feat[0, t, j, 3] = zero32
+                st_feat[0, t, j, 4] = zero32
+                st_feat[0, t, j, 5] = zero32
+            st_feat[0, t, j, 6] = vis32
+            st_feat[0, t, j, 7] = buf_conf[ri, j]
+            st_feat[0, t, j, 8] = zero32
+            st_feat[0, t, j, 9] = zero32
+            st_feat[0, t, j, 10] = zero32
+            st_feat[0, t, j, 11] = dt_n32
+            if in_dim >= 16:
+                if is_vis:
+                    z_s32 = pz32 if pz32 > zmin32 else zmin32
+                    st_feat[0, t, j, 12] = _clamp_f32(np.float32(px32 / z_s32), neg12, pos12)
+                    st_feat[0, t, j, 13] = _clamp_f32(np.float32(py32 / z_s32), neg12, pos12)
+                else:
+                    st_feat[0, t, j, 12] = zero32
+                    st_feat[0, t, j, 13] = zero32
+                st_feat[0, t, j, 14] = half32
+                st_feat[0, t, j, 15] = vis32
+                if in_dim >= 22:
+                    st_feat[0, t, j, 16] = _clamp_f32(np.float32(buf_occ_sec[ri, j] * inv_occ32), zero32, occ_hi32)
+                    st_feat[0, t, j, 17] = zero32
+                    st_feat[0, t, j, 18] = zero32
+                    st_feat[0, t, j, 19] = zero32
+                    st_feat[0, t, j, 20] = bone_len_norm[j]
+                    st_feat[0, t, j, 21] = _clamp_f32(np.float32(np.float32(py32 - floor_eff32) * inv_l32), fl_lo32, fl_hi32)
+                    if in_dim >= 25:
+                        st_feat[0, t, j, 22] = buf_v_entry[ri, j, 0]
+                        st_feat[0, t, j, 23] = buf_v_entry[ri, j, 1]
+                        st_feat[0, t, j, 24] = buf_v_entry[ri, j, 2]
+                        for ch in range(25, in_dim):
+                            st_feat[0, t, j, ch] = zero32
+                    else:
+                        for ch in range(22, in_dim):
+                            st_feat[0, t, j, ch] = zero32
+                else:
+                    for ch in range(16, in_dim):
+                        st_feat[0, t, j, ch] = zero32
+            else:
+                for ch in range(12, in_dim):
+                    st_feat[0, t, j, ch] = zero32
+
+    return True, new_head, new_len, st_cooldown, pelv_x, pelv_y, pelv_z, l_torso
+
+
+def _mk_st_ring_push_and_pack_numpy(
+    j20_obs: np.ndarray,
+    c20: np.ndarray,
+    v20: np.ndarray,
+    sanity_bad: np.ndarray,
+    state_is_vis: np.ndarray,
+    prev_pos: np.ndarray,
+    dt_c: float,
+    bone_lengths: np.ndarray,
+    has_floor_y: bool,
+    floor_y_val: float,
+    buf_pos: np.ndarray,
+    buf_vis: np.ndarray,
+    buf_conf: np.ndarray,
+    buf_dt: np.ndarray,
+    buf_occ_sec: np.ndarray,
+    buf_v_entry: np.ndarray,
+    v_entry_latched: np.ndarray,
+    cur_pos: np.ndarray,
+    cur_vis: np.ndarray,
+    st_feat: np.ndarray,
+    buf_head: int,
+    buf_len: int,
+    seq_len: int,
+    in_dim: int,
+    st_cooldown: int,
+) -> tuple[bool, int, int, int, float, float, float, float]:
+    """Pure-NumPy zero-shift circular ring update + vectorized 12/16/22/25-ch feature pack (no-Numba fallback)."""
+    cur_conf = np.clip(c20, 0.0, 1.0).astype(np.float32, copy=False)
+    for j in range(NUM_JOINTS):
+        if v20[j] and not sanity_bad[j]:
+            cur_pos[j] = j20_obs[j]
+            cur_vis[j] = 1.0 if state_is_vis[j] else 0.55
+        else:
+            cur_vis[j] = 0.0
+            if buf_len > 0 and float(buf_pos[buf_head, j, 2]) > 0.25:
+                cur_pos[j] = buf_pos[buf_head, j]
+            elif float(prev_pos[j, 2]) > 0.25:
+                cur_pos[j] = prev_pos[j]
+            else:
+                p_anc = j20_obs[18].copy()
+                chain = []
+                cj = j
+                while cj in PARENT_OF and cj not in (18, 17):
+                    chain.append(cj)
+                    cj = PARENT_OF[cj]
+                    if v20[cj] and float(j20_obs[cj, 2]) > 0.25:
+                        p_anc = j20_obs[cj].copy()
+                        break
+                for node in reversed(chain):
+                    if node in REST_LOCAL_OFFSET:
+                        p_anc = p_anc + REST_LOCAL_OFFSET[node]
+                cur_pos[j] = p_anc
+
+    if buf_len == 0:
+        buf_pos[:] = cur_pos[None, :, :]
+        buf_vis[:] = cur_vis[None, :]
+        buf_conf[:] = cur_conf[None, :]
+        buf_dt[:] = dt_c
+        if in_dim >= 22:
+            buf_occ_sec.fill(0.0)
+        if in_dim >= 25:
+            buf_v_entry.fill(0.0)
+            v_entry_latched.fill(0.0)
+        return False, seq_len - 1, 1, st_cooldown, 0.0, 0.0, 0.0, 0.50
+
+    prev_head = buf_head
+    new_head = (buf_head + 1) % seq_len
+    buf_pos[new_head] = cur_pos
+    buf_vis[new_head] = cur_vis
+    buf_conf[new_head] = cur_conf
+    buf_dt[new_head] = dt_c
+
+    if in_dim >= 22:
+        vis_now = cur_vis > 0.1
+        occ_s = np.where(vis_now, 0.0, buf_occ_sec[prev_head] + dt_c).astype(np.float32)
+        buf_occ_sec[new_head] = occ_s
+        if in_dim >= 25:
+            idx1 = (prev_head - 1) % seq_len
+            idx2 = (prev_head - 2) % seq_len
+            idx3 = (prev_head - 3) % seq_len
+            dt3 = float(buf_dt[prev_head]) + float(buf_dt[idx1]) + float(buf_dt[idx2])
+            lt_prev = float(np.clip(np.linalg.norm(buf_pos[prev_head, 17] - buf_pos[prev_head, 18]), 0.32, 0.72))
+            inv_dt3_lt = (1.0 / (dt3 * lt_prev)) if dt3 > 1e-4 else 0.0
+            just_occ = (~vis_now) & (buf_vis[prev_head] > 0.1)
+            if np.any(just_occ):
+                v_lat = np.clip((buf_pos[prev_head] - buf_pos[idx3]) * inv_dt3_lt, -6.0, 6.0).astype(np.float32)
+                v_entry_latched[just_occ] = v_lat[just_occ]
+            v_entry_latched[vis_now] = 0.0
+            v_dec = np.exp(-occ_s * (1.0 / 3.5)).astype(np.float32)
+            buf_v_entry[new_head] = np.where(vis_now[:, None], 0.0, v_entry_latched * v_dec[:, None]).astype(np.float32)
+
+    new_len = min(buf_len + 1, seq_len)
+    if new_len < 6:
+        return False, new_head, new_len, st_cooldown, 0.0, 0.0, 0.0, 0.50
+
+    need_st = any((float(cur_vis[j]) < 0.45) or bool(sanity_bad[j]) for j in _BODY_ST_IDXS)
+    if need_st:
+        st_cooldown = 4
+    elif st_cooldown > 0:
+        st_cooldown -= 1
+        need_st = True
+    if not need_st:
+        return False, new_head, new_len, st_cooldown, 0.0, 0.0, 0.0, 0.50
+
+    pelv_now = cur_pos[18]
+    pelv_x, pelv_y, pelv_z = float(pelv_now[0]), float(pelv_now[1]), float(pelv_now[2])
+    l_torso = float(np.clip(np.linalg.norm(cur_pos[17] - pelv_now), 0.32, 0.72))
+    inv_l = 1.0 / l_torso
+
+    order = (new_head + 1 + np.arange(seq_len, dtype=np.intp)) % seq_len
+    pos_u = buf_pos[order]
+    vis_u = buf_vis[order]
+    conf_u = buf_conf[order]
+    dt_u = buf_dt[order]
+
+    st_feat.fill(0.0)
+    p_norm = (pos_u - pelv_now[None, None, :]) * inv_l
+    st_feat[0, :, :, 0:3] = p_norm
+    vel_s = (p_norm[1:] - p_norm[:-1]) / dt_u[1:, None, None]
+    np.clip(vel_s, -8.0, 8.0, out=vel_s)
+    vel_s *= (vis_u[1:] > 0.1)[:, :, None]
+    st_feat[0, 1:, :, 3:6] = vel_s
+    st_feat[0, :, :, 6] = vis_u
+    st_feat[0, :, :, 7] = conf_u
+    st_feat[0, :, :, 11] = np.clip(dt_u * (1.0 / 0.033), 0.2, 3.0)[:, None]
+    if in_dim >= 16:
+        z_safe = np.maximum(pos_u[:, :, 2], 0.45)
+        vis_m = (vis_u > 0.1).astype(np.float32)
+        st_feat[0, :, :, 12] = np.clip(pos_u[:, :, 0] / z_safe, -1.2, 1.2) * vis_m
+        st_feat[0, :, :, 13] = np.clip(pos_u[:, :, 1] / z_safe, -1.2, 1.2) * vis_m
+        st_feat[0, :, :, 14] = 0.50
+        st_feat[0, :, :, 15] = vis_u
+    if in_dim >= 22:
+        occ_u = buf_occ_sec[order]
+        st_feat[0, :, :, 16] = np.clip(occ_u * (1.0 / 2.5), 0.0, 1.5)
+        bl_norm = np.empty(NUM_JOINTS, dtype=np.float32)
+        bl_norm[18] = float(l_torso * (1.0 / 0.49))
+        for bi, (_, child, _) in enumerate(BONES):
+            bl_norm[child] = float(bone_lengths[bi]) * inv_l
+        np.clip(bl_norm, _BONE_NORM_MIN, _BONE_NORM_MAX, out=bl_norm)
+        st_feat[0, :, :, 20] = bl_norm[None, :]
+        if has_floor_y:
+            floor_eff = floor_y_val
+        elif float(cur_pos[15, 2]) > 0.25 or float(cur_pos[16, 2]) > 0.25:
+            floor_eff = min(float(cur_pos[15, 1]), float(cur_pos[16, 1])) - 0.055
+        else:
+            floor_eff = pelv_y - 0.88
+        st_feat[0, :, :, 21] = np.clip((pos_u[:, :, 1] - floor_eff) * inv_l, -0.5, 4.5)
+    if in_dim >= 25:
+        st_feat[0, :, :, 22:25] = buf_v_entry[order]
+
+    return True, new_head, new_len, st_cooldown, pelv_x, pelv_y, pelv_z, l_torso
+
+
+@_maybe_njit
+def _mk_st_unpack_njit(
+    p_out0: np.ndarray,
+    c_out0: np.ndarray,
+    pelv_x: float,
+    pelv_y: float,
+    pelv_z: float,
+    l_torso: float,
+    st_pos: np.ndarray,
+    st_conf: np.ndarray,
+) -> bool:
+    """In-place finite-checked ST-OccNet output unpack (zero heap allocation)."""
+    for j in range(NUM_JOINTS):
+        for ax in range(3):
+            pv = float(p_out0[j, ax])
+            if math.isnan(pv) or math.isinf(pv):
+                return False
+    for j in range(NUM_JOINTS):
+        st_pos[j, 0] = pelv_x + float(p_out0[j, 0]) * l_torso
+        st_pos[j, 1] = pelv_y + float(p_out0[j, 1]) * l_torso
+        st_pos[j, 2] = pelv_z + float(p_out0[j, 2]) * l_torso
+        cv = float(c_out0[j])
+        if math.isnan(cv) or math.isinf(cv) or cv < 0.0:
+            st_conf[j] = 0.0
+        elif cv > 1.0:
+            st_conf[j] = 1.0
+        else:
+            st_conf[j] = cv
+    return True
+
+
+@_maybe_njit
+def _mk_predict_rollout_njit(
+    pos_in: np.ndarray,
+    vel_in: np.ndarray,
+    conf_in: np.ndarray,
+    last_obs_ts: np.ndarray,
+    ts: float,
+    lead: float,
+    exp_decay: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fused 120 Hz critically-damped rollout + occ_time + uncertainty (zero intermediate NumPy allocations)."""
+    pos = np.empty((NUM_JOINTS, 3), dtype=np.float32)
+    vel = np.empty((NUM_JOINTS, 3), dtype=np.float32)
+    conf = np.empty(NUM_JOINTS, dtype=np.float32)
+    occ_time = np.empty(NUM_JOINTS, dtype=np.float32)
+    unc = np.empty(NUM_JOINTS, dtype=np.float32)
+    lead_f = np.float32(lead)
+    dec_f = np.float32(exp_decay)
+    for j in range(NUM_JOINTS):
+        pos[j, 0] = pos_in[j, 0] + vel_in[j, 0] * lead_f
+        pos[j, 1] = pos_in[j, 1] + vel_in[j, 1] * lead_f
+        pos[j, 2] = pos_in[j, 2] + vel_in[j, 2] * lead_f
+        vel[j, 0] = vel_in[j, 0] * dec_f
+        vel[j, 1] = vel_in[j, 1] * dec_f
+        vel[j, 2] = vel_in[j, 2] * dec_f
+        cj = float(conf_in[j])
+        conf[j] = cj
+        t_obs = float(last_obs_ts[j])
+        if t_obs > -1e8:
+            dt_o = ts - t_obs
+            occ_time[j] = dt_o if dt_o > 0.0 else 0.0
+        else:
+            occ_time[j] = 9.9
+        u = 0.015 + 0.08 * (1.0 - cj)
+        unc[j] = 0.01 if u < 0.01 else (0.30 if u > 0.30 else u)
+    return pos, vel, conf, occ_time, unc
 
 
 @_maybe_njit
@@ -189,21 +739,41 @@ class MultikonnectRig:
     def grab_sync(self) -> MultiViewFrame | None:
         """Collect latest observations from all nodes and discard stale frames outside `max_skew_s`."""
         raw_obs: dict[str, CameraObservation] = {}
+        newest_ts = -1e18
+        oldest_ts = 1e18
         for cid, node in self.nodes.items():
             obs = node.get_latest()
             if obs is not None:
                 raw_obs[cid] = obs
+                ts = obs.timestamp
+                if ts > newest_ts:
+                    newest_ts = ts
+                if ts < oldest_ts:
+                    oldest_ts = ts
         if not raw_obs:
             return None
-        newest_ts = max(o.timestamp for o in raw_obs.values())
-        fresh = {cid: o for cid, o in raw_obs.items() if (newest_ts - o.timestamp) <= self.max_skew_s}
+        skew_s = newest_ts - oldest_ts
+        if skew_s <= self.max_skew_s:
+            return MultiViewFrame(
+                timestamp=newest_ts,
+                observations=raw_obs,
+                max_skew_ms=float(skew_s * 1000.0),
+            )
+        fresh: dict[str, CameraObservation] = {}
+        oldest_f = 1e18
+        for cid, o in raw_obs.items():
+            ts = o.timestamp
+            if (newest_ts - ts) <= self.max_skew_s:
+                fresh[cid] = o
+                if ts < oldest_f:
+                    oldest_f = ts
         if not fresh:
             fresh = raw_obs
-        oldest_ts = min(o.timestamp for o in fresh.values())
+            oldest_f = oldest_ts
         return MultiViewFrame(
             timestamp=newest_ts,
             observations=fresh,
-            max_skew_ms=float((newest_ts - oldest_ts) * 1000.0),
+            max_skew_ms=float((newest_ts - oldest_f) * 1000.0),
         )
 
 
@@ -211,31 +781,42 @@ def _coco17_to_kononect20(
     joints17: np.ndarray,
     conf17: np.ndarray,
     valid17: np.ndarray,
+    out: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Derive 20-joint Kononect/Amethyst skeleton (`17=neck, 18=pelvis, 19=spine`) from COCO-17 world joints."""
-    j20 = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
-    c20 = np.zeros(NUM_JOINTS, dtype=np.float32)
-    v20 = np.zeros(NUM_JOINTS, dtype=bool)
+    if out is None:
+        j20 = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+        c20 = np.zeros(NUM_JOINTS, dtype=np.float32)
+        v20 = np.zeros(NUM_JOINTS, dtype=bool)
+    else:
+        j20, c20, v20 = out
+        j20[17:] = 0.0
+        c20[17:] = 0.0
+        v20[17:] = False
     j20[:17] = joints17
     c20[:17] = conf17
     v20[:17] = valid17
 
-    if v20[5] and v20[6]:
+    v5 = bool(v20[5])
+    v6 = bool(v20[6])
+    if v5 and v6:
         j20[17] = 0.5 * (j20[5] + j20[6])
         c20[17] = 0.5 * (c20[5] + c20[6])
         v20[17] = True
-    elif v20[5] or v20[6]:
-        k = 5 if v20[5] else 6
+    elif v5 or v6:
+        k = 5 if v5 else 6
         j20[17] = j20[k]
         c20[17] = c20[k] * 0.7
         v20[17] = True
 
-    if v20[11] and v20[12]:
+    v11 = bool(v20[11])
+    v12 = bool(v20[12])
+    if v11 and v12:
         j20[18] = 0.5 * (j20[11] + j20[12])
         c20[18] = 0.5 * (c20[11] + c20[12])
         v20[18] = True
-    elif v20[11] or v20[12]:
-        k = 11 if v20[11] else 12
+    elif v11 or v12:
+        k = 11 if v11 else 12
         j20[18] = j20[k]
         c20[18] = c20[k] * 0.7
         v20[18] = True
@@ -310,7 +891,7 @@ class MultikonnectTracker:
                 gpu_backend=gpu,
             )
 
-        # Smart-gated KinectST-OccNet v7/v8 causal 48-frame spatio-temporal Graph-Transformer for severe occlusions!
+        # Smart-gated KinectST-OccNet v7/v8/v10.x causal 48-frame spatio-temporal occlusion recovery (zero-shift ring!)
         st_dev = self.gpu_profile.device_id if self.gpu_profile is not None else device_id
         self._st_sess_info = (
             _get_st_occnet_session(device_id=st_dev, use_chrono_gpu=use_chrono, model_name=st_model_name)
@@ -323,16 +904,33 @@ class MultikonnectTracker:
         self._buf_vis = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
         self._buf_conf = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
         self._buf_dt = np.full(self._st_seq_len, 0.033, dtype=np.float32)
+        self._buf_occ_sec = (
+            np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
+            if self._st_in_dim >= 22
+            else _DUMMY_2D_F32
+        )
+        self._buf_v_entry = (
+            np.zeros((self._st_seq_len, NUM_JOINTS, 3), dtype=np.float32)
+            if self._st_in_dim >= 25
+            else _DUMMY_3D_F32
+        )
+        self._v_entry_latched = (
+            np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+            if self._st_in_dim >= 25
+            else _DUMMY_2D_F32
+        )
         self._st_feat = np.zeros((1, self._st_seq_len, NUM_JOINTS, self._st_in_dim), dtype=np.float32)
         self._st_cur_pos = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._st_cur_vis = np.zeros(NUM_JOINTS, dtype=np.float32)
+        self._st_state_is_vis = np.zeros(NUM_JOINTS, dtype=np.bool_)
+        self._buf_head = self._st_seq_len - 1
         self._buf_len = 0
         self._st_pos = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._st_conf = np.zeros(NUM_JOINTS, dtype=np.float32)
         self._st_valid = False
         self._st_cooldown = 0
 
-        # Persistent single background YOLO11-Seg worker w/ 2-slot ping-pong RGB staging (zero thread spawn, zero heap copy, zero ORT race!)
+        # Persistent single background YOLO11-Seg worker w/ 2-slot ping-pong RGB+Depth staging (zero thread spawn, zero heap copy, zero ORT race!)
         self._async_seg_lock = threading.Lock()
         self._async_seg_cond = threading.Condition(self._async_seg_lock)
         self._async_seg_stop = False
@@ -340,6 +938,9 @@ class MultikonnectTracker:
         self._async_seg_busy_slot: int = -1
         self._async_seg_pending_cid: str | None = None
         self._async_seg_staging = [np.empty((480, 640, 3), dtype=np.uint8), np.empty((480, 640, 3), dtype=np.uint8)]
+        self._async_seg_depth_staging: list[np.ndarray] | None = None
+        self._async_seg_has_depth = [False, False]
+        self._async_seg_dcol = [0, 0]
         self._async_seg_pending_slot: int = -1
         self._async_seg_ready: dict[str, tuple[np.ndarray | None, float, Any, Any, Any, Any]] = {}
         self._async_seg_thread: threading.Thread | None = None
@@ -376,11 +977,17 @@ class MultikonnectTracker:
         self._cam_idx_map: dict[str, int] = {cid: idx for idx, cid in enumerate(self._cam_order)}
         self._cam_last_kpts_640: dict[str, np.ndarray] = {}
         self._rr_cursor: int = 0
-        # Reusable scratch buffers for zero-GC batched mask fusion & 120 Hz predict() projection
+        # Reusable scratch buffers for zero-GC batched mask fusion, step(), & 120 Hz predict() projection
         self._fuse_conf_buf = np.empty(17, dtype=np.float32)
         self._fuse_sem_buf = np.empty(17, dtype=np.float32)
         self._proj_26_buf = np.empty((NUM_JOINTS + 6, 3), dtype=np.float32)
         self._j20_sane_buf = np.empty((NUM_JOINTS, 3), dtype=np.float32)
+        self._j20_buf = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+        self._c20_buf = np.zeros(NUM_JOINTS, dtype=np.float32)
+        self._v20_buf = np.zeros(NUM_JOINTS, dtype=bool)
+        self._sanity_bad_buf = np.zeros(NUM_JOINTS, dtype=bool)
+        self._clean_v20_buf = np.zeros(NUM_JOINTS, dtype=bool)
+        self._learned_bones_cache: dict[int, float] = {ch: float(self._bone_lengths[bi]) for ch, bi in _CHILD_TO_BONE_IDX.items()}
         self._dummy_mask_u8 = np.zeros((1, 1), dtype=np.bool_)
 
     def _select_active_obs(self, observations: dict[str, CameraObservation]) -> list[CameraObservation]:
@@ -494,15 +1101,12 @@ class MultikonnectTracker:
                     st["_misses"] = 0
                     st["_frames_since_seg"] = 0
 
-            # 3D-guided + 2D-guided robust crop box
+            # 3D-guided + 2D-guided robust crop box (zero NumPy mask allocs!)
             prev_k640 = self._cam_last_kpts_640.get(cid)
-            fast_box = None
-            n_hi_prev = 0
             if prev_k640 is not None:
-                hi_m = prev_k640[:, 2] >= 0.35
-                n_hi_prev = int(np.sum(hi_m))
-                if n_hi_prev >= 5:
-                    fast_box = self._bbox_from_2d_points(prev_k640[hi_m, :2], 640, 480)
+                fast_box, n_hi_prev = self._bbox_from_kpts_xyc(prev_k640, 0.35, 640, 480)
+            else:
+                fast_box, n_hi_prev = None, 0
             proj_box = self._bbox_from_2d_points(pred_2d, 640, 480) if (pred_2d is not None and cam_weight >= 0.50) else None
             if proj_box is not None:
                 if fast_box is None or n_hi_prev < 6 or self._box_iou(fast_box, proj_box) < 0.20:
@@ -528,11 +1132,16 @@ class MultikonnectTracker:
                     poses_2d[cid] = kpts
                 continue
 
-            # Staggered non-blocking async YOLO11-Seg refresh (0.0 ms main-loop stall!)
+            # Staggered non-blocking async YOLO11-Seg refresh (0.0 ms main-loop stall, forwards RGB-D Kinect depth!)
             cam_idx = self._cam_idx_map.get(cid, 0)
             stagger_phase = (cam_idx * max(1, self.detect_interval // n_cams)) % self.detect_interval
             if (self._step_counter % self.detect_interval) == stagger_phase and self.async_seg:
-                self._dispatch_async_seg(cid, rgb_in)
+                dep_seg = (
+                    obs.depth_m
+                    if (obs.modality == CameraModality.RGBD and obs.depth_m is not None and obs.depth_is_kinect_ir and obs.flip_depth_x)
+                    else None
+                )
+                self._dispatch_async_seg(cid, rgb_in, depth_m=dep_seg, dcol=obs.dcol if dep_seg is not None else 0)
 
             st["_frame_idx"] = int(st["_frame_idx"]) + 1
             st["_frames_since_seg"] = int(st["_frames_since_seg"]) + 1
@@ -576,14 +1185,37 @@ class MultikonnectTracker:
                 fused_conf[:] = rtm_conf[:17]
                 sem_vis.fill(0.85)
 
-            # Update non-ratcheting anchor bbox cleanly
-            good = (fused_conf > 0.58) & (sem_vis >= 0.50)
-            n_good = int(np.count_nonzero(good))
+            # Update non-ratcheting anchor bbox cleanly (zero NumPy mask/slice allocs!)
+            fc_l = fused_conf.tolist()
+            sv_l = sem_vis.tolist()
+            xy_l = kpts_xy[:17].tolist()
+            n_good = 0
+            max_fc = -1.0
+            min_x = 1e9
+            min_y = 1e9
+            max_x = -1e9
+            max_y = -1e9
+            for j in range(17):
+                fc_j = fc_l[j]
+                if fc_j > max_fc:
+                    max_fc = fc_j
+                if fc_j > 0.58 and sv_l[j] >= 0.50:
+                    n_good += 1
+                    px = xy_l[j][0]
+                    py = xy_l[j][1]
+                    if px < min_x:
+                        min_x = px
+                    if px > max_x:
+                        max_x = px
+                    if py < min_y:
+                        min_y = py
+                    if py > max_y:
+                        max_y = py
             if n_good >= 4:
-                gx1 = max(0.0, min(639.0, float(np.min(kpts_xy[good, 0])) - 36.0))
-                gy1 = max(0.0, min(479.0, float(np.min(kpts_xy[good, 1])) - 36.0))
-                gx2 = max(gx1 + 32.0, min(640.0, float(np.max(kpts_xy[good, 0])) + 36.0))
-                gy2 = max(gy1 + 32.0, min(480.0, float(np.max(kpts_xy[good, 1])) + 36.0))
+                gx1 = max(0.0, min(639.0, min_x - 36.0))
+                gy1 = max(0.0, min(479.0, min_y - 36.0))
+                gx2 = max(gx1 + 32.0, min(640.0, max_x + 36.0))
+                gy2 = max(gy1 + 32.0, min(480.0, max_y + 36.0))
                 base_b = ybox if ybox is not None else cur_bbox
                 st["_last_bbox"] = np.array(
                     [
@@ -597,7 +1229,7 @@ class MultikonnectTracker:
             elif n_good < 2:
                 st["_misses"] = int(st["_misses"]) + 1
 
-            if float(np.max(fused_conf)) < 0.20:
+            if max_fc < 0.20:
                 self._cam_last_kpts_640.pop(cid, None)
                 continue
             kpts = np.empty((17, 3), dtype=np.float32)
@@ -665,6 +1297,63 @@ class MultikonnectTracker:
         )
 
     @staticmethod
+    def _bbox_from_kpts_xyc(
+        kpts_xyc: np.ndarray,
+        min_conf: float = 0.35,
+        w: int = 640,
+        h: int = 480,
+    ) -> tuple[np.ndarray | None, int]:
+        """Single-pass tight padded person crop [x1, y1, x2, y2] from (N, 3) `(x, y, conf)` (zero NumPy mask allocs!)."""
+        rows = kpts_xyc.tolist()
+        lo_x = -40.0
+        hi_x = float(w) + 40.0
+        lo_y = -40.0
+        hi_y = float(h) + 40.0
+        x1 = 1e9
+        y1 = 1e9
+        x2 = -1e9
+        y2 = -1e9
+        n_hi = 0
+        cnt = 0
+        for row in rows:
+            if row[2] >= min_conf:
+                n_hi += 1
+                x = row[0]
+                y = row[1]
+                if lo_x <= x <= hi_x and lo_y <= y <= hi_y:
+                    if x < x1:
+                        x1 = x
+                    if x > x2:
+                        x2 = x
+                    if y < y1:
+                        y1 = y
+                    if y > y2:
+                        y2 = y
+                    cnt += 1
+        if n_hi < 5 or cnt < 5:
+            return None, n_hi
+        bw = x2 - x1
+        if bw < 60.0:
+            bw = 60.0
+        bh = y2 - y1
+        if bh < 80.0:
+            bh = 80.0
+        pad_x = 0.24 * bw + 18.0
+        pad_y = 0.20 * bh + 18.0
+        return (
+            np.array(
+                [
+                    max(0.0, x1 - pad_x),
+                    max(0.0, y1 - pad_y),
+                    min(float(w - 1), x2 + pad_x),
+                    min(float(h - 1), y2 + pad_y),
+                ],
+                dtype=np.float32,
+            ),
+            n_hi,
+        )
+
+    @staticmethod
     def _box_iou(a: np.ndarray, b: np.ndarray) -> float:
         ix1 = max(float(a[0]), float(b[0]))
         iy1 = max(float(a[1]), float(b[1]))
@@ -676,7 +1365,7 @@ class MultikonnectTracker:
         return inter / (aa + ab - inter + 1e-6)
 
     def _async_seg_worker_loop(self) -> None:
-        """Persistent serialized background YOLO11-Seg worker (zero OS thread spawn, zero heap copy, zero ORT race)."""
+        """Persistent serialized background YOLO11-Seg worker (zero OS thread spawn, zero heap copy, zero ORT race, RGB-D depth assisted!)."""
         while True:
             with self._async_seg_cond:
                 while not self._async_seg_stop and self._async_seg_pending_cid is None:
@@ -685,6 +1374,13 @@ class MultikonnectTracker:
                     return
                 cam_id = self._async_seg_pending_cid
                 slot = self._async_seg_pending_slot
+                has_dep = self._async_seg_has_depth[slot] if slot >= 0 else False
+                dcol_s = self._async_seg_dcol[slot] if slot >= 0 else 0
+                dep_buf = (
+                    self._async_seg_depth_staging[slot]
+                    if (has_dep and slot >= 0 and self._async_seg_depth_staging is not None)
+                    else None
+                )
                 self._async_seg_pending_cid = None
                 self._async_seg_pending_slot = -1
                 self._async_seg_busy_cid = cam_id
@@ -694,7 +1390,14 @@ class MultikonnectTracker:
             try:
                 pe = self.pose_engine
                 if pe is not None:
-                    box_a, sc_a, pm_a, om_a, afm_a = pe._run_yolo_seg(self._async_seg_staging[slot], depth_m=None, dcol=0)
+                    # Clear worker-thread stereo alignment cache because ping-pong depth slot is reused in-place!
+                    if dep_buf is not None and _clear_dml_align_depth_cache is not None:
+                        _clear_dml_align_depth_cache()
+                    box_a, sc_a, pm_a, om_a, afm_a = pe._run_yolo_seg(
+                        self._async_seg_staging[slot],
+                        depth_m=dep_buf,
+                        dcol=dcol_s,
+                    )
                     om_dil_a = (
                         (cv2.dilate(om_a.astype(np.uint8), pe._morph3) > 0)
                         if (om_a is not None and np.any(om_a)) else om_a
@@ -712,8 +1415,14 @@ class MultikonnectTracker:
                     self._async_seg_busy_cid = None
                     self._async_seg_busy_slot = -1
 
-    def _dispatch_async_seg(self, cam_id: str, rgb_in: np.ndarray) -> None:
-        """Enqueue YOLO11-Seg onto persistent worker using ping-pong staging buffer (zero alloc, zero thread spawn!)."""
+    def _dispatch_async_seg(
+        self,
+        cam_id: str,
+        rgb_in: np.ndarray,
+        depth_m: np.ndarray | None = None,
+        dcol: int = 0,
+    ) -> None:
+        """Enqueue YOLO11-Seg onto persistent worker using ping-pong RGB+Depth staging (zero alloc, zero thread spawn, zero tearing!)."""
         if self.pose_engine is None or self.pose_engine.det_sess is None or self._async_seg_thread is None:
             return
         with self._async_seg_cond:
@@ -722,6 +1431,23 @@ class MultikonnectTracker:
             # Always write strictly to the idle slot opposite _async_seg_busy_slot (zero overwrite race across N cams!)
             slot = (1 - self._async_seg_busy_slot) if self._async_seg_busy_slot >= 0 else 0
             np.copyto(self._async_seg_staging[slot], rgb_in)
+            if depth_m is not None:
+                if self._async_seg_depth_staging is None:
+                    self._async_seg_depth_staging = [
+                        np.empty((480, 640), dtype=np.float32),
+                        np.empty((480, 640), dtype=np.float32),
+                    ]
+                dst_d = self._async_seg_depth_staging[slot]
+                if depth_m.shape == (480, 640):
+                    np.copyto(dst_d, depth_m)
+                else:
+                    src_d = depth_m if depth_m.dtype == np.float32 else depth_m.astype(np.float32)
+                    cv2.resize(src_d, (640, 480), dst=dst_d, interpolation=cv2.INTER_NEAREST)
+                self._async_seg_has_depth[slot] = True
+                self._async_seg_dcol[slot] = int(dcol)
+            else:
+                self._async_seg_has_depth[slot] = False
+                self._async_seg_dcol[slot] = 0
             self._async_seg_pending_cid = cam_id
             self._async_seg_pending_slot = slot
             self._async_seg_cond.notify()
@@ -819,13 +1545,10 @@ class MultikonnectTracker:
 
         # 3D-guided + 2D-guided robust crop box (prevents PS3 Eye losing crouching/floor poses into corners!)
         prev_k640 = self._cam_last_kpts_640.get(obs.cam_id)
-        fast_box = None
-        n_hi_prev = 0
         if prev_k640 is not None:
-            hi_m = prev_k640[:, 2] >= 0.35
-            n_hi_prev = int(np.sum(hi_m))
-            if n_hi_prev >= 5:
-                fast_box = self._bbox_from_2d_points(prev_k640[hi_m, :2], 640, 480)
+            fast_box, n_hi_prev = self._bbox_from_kpts_xyc(prev_k640, 0.35, 640, 480)
+        else:
+            fast_box, n_hi_prev = None, 0
 
         proj_box = None
         if pred_2d is not None and cam_weight >= 0.50:
@@ -851,10 +1574,15 @@ class MultikonnectTracker:
         if fast_box is not None and self.pose_engine._last_bbox is not None:
             self.pose_engine._last_bbox = 0.72 * fast_box + 0.28 * self.pose_engine._last_bbox
 
-        # Non-blocking async YOLO11-Seg refresh when already tracking (0.0 ms stall on main loop!)
+        # Non-blocking async YOLO11-Seg refresh when already tracking (0.0 ms stall on main loop, forwards RGB-D Kinect depth!)
         need_sync_det = (self.pose_engine._last_bbox is None) or (self.pose_engine._misses >= 3)
+        dep_kinect = (
+            obs.depth_m
+            if (obs.modality == CameraModality.RGBD and obs.depth_m is not None and obs.depth_is_kinect_ir and obs.flip_depth_x)
+            else None
+        )
         if is_det_tick and (not need_sync_det) and self.async_seg:
-            self._dispatch_async_seg(obs.cam_id, rgb_in)
+            self._dispatch_async_seg(obs.cam_id, rgb_in, depth_m=dep_kinect, dcol=obs.dcol if dep_kinect is not None else 0)
             skip_det = True
         else:
             skip_det = (not is_det_tick) and (not need_sync_det)
@@ -863,7 +1591,7 @@ class MultikonnectTracker:
             pose = self.pose_engine.infer(
                 rgb_in,
                 predicted_kpts_2d=pred_2d,
-                depth_m=obs.depth_m if (obs.modality == CameraModality.RGBD and obs.depth_is_kinect_ir and obs.flip_depth_x) else None,
+                depth_m=dep_kinect,
                 dcol=obs.dcol,
                 torso_z=float(np.clip(self._pos[18, 2], 0.5, 4.5)) if self._active else 1.8,
                 force_detect=need_sync_det,
@@ -885,107 +1613,106 @@ class MultikonnectTracker:
         return kpts
 
     def _run_st_occnet(self, j20_obs: np.ndarray, c20: np.ndarray, v20: np.ndarray, dt: float, sanity_bad: np.ndarray) -> None:
-        """Update 48-frame causal buffer and smart-gate KinectST-OccNet v7 (<0.8 ms on Chrono-ROCm / CPU)."""
+        """Zero-shift circular ring update + smart-gated 12/16/22/25-ch KinectST-OccNet v7/v8/v10.x inference."""
         if self._st_sess_info is None or not (v20[17] and v20[18]):
             self._st_valid = False
             return
 
-        cur_pos = self._st_cur_pos
-        cur_vis = self._st_cur_vis
-        cur_pos.fill(0.0)
-        cur_vis.fill(0.0)
+        seq_len = self._st_seq_len
+        in_dim = self._st_in_dim
+        if in_dim >= 22 and self._buf_occ_sec.shape[0] != seq_len:
+            self._buf_occ_sec = np.zeros((seq_len, NUM_JOINTS), dtype=np.float32)
+        if in_dim >= 25 and self._buf_v_entry.shape[0] != seq_len:
+            self._buf_v_entry = np.zeros((seq_len, NUM_JOINTS, 3), dtype=np.float32)
+            self._v_entry_latched = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+
+        vis_flags = self._st_state_is_vis
+        states = self._states
         for j in range(NUM_JOINTS):
-            if v20[j] and not sanity_bad[j]:
-                cur_pos[j] = j20_obs[j]
-                cur_vis[j] = 1.0 if self._states[j] == "VISIBLE" else 0.55
-            else:
-                cur_vis[j] = 0.0
-                if self._buf_len > 0 and float(self._buf_pos[-1, j, 2]) > 0.25:
-                    cur_pos[j] = self._buf_pos[-1, j]
-                elif float(self._pos[j, 2]) > 0.25:
-                    cur_pos[j] = self._pos[j]
-                else:
-                    p_anc = j20_obs[18].copy()
-                    chain = []
-                    cj = j
-                    while cj in PARENT_OF and cj not in (18, 17):
-                        chain.append(cj)
-                        cj = PARENT_OF[cj]
-                        if v20[cj] and float(j20_obs[cj, 2]) > 0.25:
-                            p_anc = j20_obs[cj].copy()
-                            break
-                    for node in reversed(chain):
-                        if node in REST_LOCAL_OFFSET:
-                            p_anc = p_anc + REST_LOCAL_OFFSET[node]
-                    cur_pos[j] = p_anc
+            vis_flags[j] = states[j] == "VISIBLE"
 
-        dt_c = float(min(0.10, max(0.012, dt)))
-        if self._buf_len == 0:
-            self._buf_pos[:] = cur_pos[None, :, :]
-            self._buf_vis[:] = cur_vis[None, :]
-            self._buf_conf[:] = c20[None, :]
-            self._buf_dt[:] = dt_c
-            self._buf_len = 1
+        dt_c = 0.012 if dt < 0.012 else (0.10 if dt > 0.10 else float(dt))
+        has_floor = self._floor_y is not None
+        floor_v = float(self._floor_y) if has_floor else 0.0
+
+        if _USE_NUMBA_ST_RING:
+            should_run, new_head, new_len, new_cd, pelv_x, pelv_y, pelv_z, l_torso = _mk_st_ring_push_and_pack_njit(
+                j20_obs,
+                c20,
+                v20,
+                sanity_bad,
+                vis_flags,
+                self._pos,
+                dt_c,
+                self._bone_lengths,
+                has_floor,
+                floor_v,
+                _PARENT_ARR,
+                _REST_OFF_ARR,
+                _HAS_REST_ARR,
+                _BODY_ST_ARR,
+                _BONE_IDX_BY_JOINT,
+                _BONE_NORM_MIN,
+                _BONE_NORM_MAX,
+                self._buf_pos,
+                self._buf_vis,
+                self._buf_conf,
+                self._buf_dt,
+                self._buf_occ_sec,
+                self._buf_v_entry,
+                self._v_entry_latched,
+                self._st_cur_pos,
+                self._st_cur_vis,
+                self._st_feat,
+                self._buf_head,
+                self._buf_len,
+                seq_len,
+                in_dim,
+                self._st_cooldown,
+            )
+        else:
+            should_run, new_head, new_len, new_cd, pelv_x, pelv_y, pelv_z, l_torso = _mk_st_ring_push_and_pack_numpy(
+                j20_obs,
+                c20,
+                v20,
+                sanity_bad,
+                vis_flags,
+                self._pos,
+                dt_c,
+                self._bone_lengths,
+                has_floor,
+                floor_v,
+                self._buf_pos,
+                self._buf_vis,
+                self._buf_conf,
+                self._buf_dt,
+                self._buf_occ_sec,
+                self._buf_v_entry,
+                self._v_entry_latched,
+                self._st_cur_pos,
+                self._st_cur_vis,
+                self._st_feat,
+                self._buf_head,
+                self._buf_len,
+                seq_len,
+                in_dim,
+                self._st_cooldown,
+            )
+
+        self._buf_head = new_head
+        self._buf_len = new_len
+        self._st_cooldown = new_cd
+        if not should_run:
             self._st_valid = False
             return
-
-        self._buf_pos[:-1] = self._buf_pos[1:]
-        self._buf_vis[:-1] = self._buf_vis[1:]
-        self._buf_conf[:-1] = self._buf_conf[1:]
-        self._buf_dt[:-1] = self._buf_dt[1:]
-        self._buf_pos[-1] = cur_pos
-        self._buf_vis[-1] = cur_vis
-        self._buf_conf[-1] = np.clip(c20, 0.0, 1.0)
-        self._buf_dt[-1] = dt_c
-        self._buf_len = min(self._buf_len + 1, self._st_seq_len)
-        if self._buf_len < 6:
-            self._st_valid = False
-            return
-
-        # Smart-gate strictly on structural body joints (0, 5..16) — NEVER waste GPU/CPU cycles on tiny eye/ear occlusions!
-        _BODY_IDXS = (0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
-        need_st = any((cur_vis[j] < 0.45) or bool(sanity_bad[j]) for j in _BODY_IDXS)
-        if need_st:
-            self._st_cooldown = 4
-        elif self._st_cooldown > 0:
-            self._st_cooldown -= 1
-            need_st = True
-        if not need_st:
-            self._st_valid = False
-            return
-
-        pelv_now = cur_pos[18]
-        d_torso = cur_pos[17] - pelv_now
-        l_torso = float(np.clip(np.linalg.norm(d_torso), 0.32, 0.72))
-        inv_l = 1.0 / l_torso
 
         feat = self._st_feat
-        feat.fill(0.0)
-        p_norm = (self._buf_pos - pelv_now[None, None, :]) * inv_l
-        feat[0, :, :, 0:3] = p_norm
-        vel_s = (p_norm[1:] - p_norm[:-1]) / self._buf_dt[1:, None, None]
-        np.clip(vel_s, -8.0, 8.0, out=vel_s)
-        vel_s *= (self._buf_vis[1:] > 0.1)[:, :, None]
-        feat[0, 1:, :, 3:6] = vel_s
-        feat[0, :, :, 6] = self._buf_vis
-        feat[0, :, :, 7] = self._buf_conf
-        feat[0, :, :, 11] = np.clip(self._buf_dt * (1.0 / 0.033), 0.2, 3.0)[:, None]
-        if self._st_in_dim >= 16:
-            z_safe = np.maximum(self._buf_pos[:, :, 2], 0.45)
-            vis_m = (self._buf_vis > 0.1).astype(np.float32)
-            feat[0, :, :, 12] = np.clip(self._buf_pos[:, :, 0] / z_safe, -1.2, 1.2) * vis_m
-            feat[0, :, :, 13] = np.clip(self._buf_pos[:, :, 1] / z_safe, -1.2, 1.2) * vis_m
-            feat[0, :, :, 14] = 0.50
-            feat[0, :, :, 15] = self._buf_vis
-
         sess, in_name, _, n_outs = self._st_sess_info[:4]
         try:
             outs = sess.infer(feat) if in_name == "__chrono_hip__" else sess.run(None, {in_name: feat})  # type: ignore[attr-defined]
-            p_world = pelv_now[None, :] + outs[0][0] * l_torso
-            c_out = outs[3][0] if n_outs >= 4 else outs[2][0]
-            if np.all(np.isfinite(p_world)):
-                self._st_pos = p_world.astype(np.float32)
-                self._st_conf = np.clip(c_out, 0.0, 1.0).astype(np.float32)
+            p_out0 = np.asarray(outs[0][0], dtype=np.float32)
+            c_out0 = np.asarray(outs[3][0] if n_outs >= 4 else outs[2][0], dtype=np.float32).reshape(-1)
+            if _mk_st_unpack_njit(p_out0, c_out0, pelv_x, pelv_y, pelv_z, l_torso, self._st_pos, self._st_conf):
                 self._st_valid = True
                 return
         except Exception:
@@ -1016,9 +1743,12 @@ class MultikonnectTracker:
                 avg = 0.5 * (float(bl[a]) + float(bl[b]))
                 bl[a] = avg
                 bl[b] = avg
+        cache = self._learned_bones_cache
+        for ch, bi in _CHILD_TO_BONE_IDX.items():
+            cache[ch] = float(bl[bi])
 
     def _learned_bone_dict(self) -> dict[int, float]:
-        return {ch: float(self._bone_lengths[bi]) for ch, bi in _CHILD_TO_BONE_IDX.items()}
+        return self._learned_bones_cache
 
     def step(self, mv_frame: MultiViewFrame | None = None) -> Skeleton3DFrame:
         """Process one synchronized `MultiViewFrame` (or grab one from `self.rig`) and return `Skeleton3DFrame`."""
@@ -1055,10 +1785,19 @@ class MultikonnectTracker:
         )
         self.last_solution = sol
 
-        j20, c20, v20 = _coco17_to_kononect20(sol.joints_world, sol.confidence, sol.valid_mask)
-        n_valid = int(np.sum(v20[:17]))
+        j20, c20, v20 = _coco17_to_kononect20(
+            sol.joints_world,
+            sol.confidence,
+            sol.valid_mask,
+            out=(self._j20_buf, self._c20_buf, self._v20_buf),
+        )
+        n_valid = int(np.count_nonzero(v20[:17]))
         if n_valid >= 4:
-            dt = float(np.clip(now - self._last_meas_ts, 0.002, 0.25)) if self._last_meas_ts > -1e8 else 0.033
+            if self._last_meas_ts > -1e8:
+                dt = now - self._last_meas_ts
+                dt = 0.002 if dt < 0.002 else (0.25 if dt > 0.25 else float(dt))
+            else:
+                dt = 0.033
 
             # 1) Biomechanical Human Pose Sanity Check BEFORE filtering (@njit <0.02 ms!)
             pre_rep = self.sanity_checker.check_pose(
@@ -1071,13 +1810,13 @@ class MultikonnectTracker:
                 floor_y=self._floor_y,
                 build_messages=False,
             )
-            sanity_bad = ~pre_rep.joint_ok
+            sanity_bad = np.logical_not(pre_rep.joint_ok, out=self._sanity_bad_buf)
 
-            # 2) Smart-gated KinectST-OccNet v7 for occluded / sanity-flagged joints
+            # 2) Smart-gated KinectST-OccNet v7/v8/v10.x for occluded / sanity-flagged joints
             self._run_st_occnet(j20, c20, v20, dt, sanity_bad)
 
             # Update per-person bone lengths ONLY from biomechanically sane, high-confidence observations!
-            clean_v20 = v20 & pre_rep.joint_ok
+            clean_v20 = np.logical_and(v20, pre_rep.joint_ok, out=self._clean_v20_buf)
             self._update_bone_lengths(j20, c20, clean_v20)
 
             # 3) Repair ONLY genuinely implausible structural body joints with ST-OccNet (zero lag on fast visible kicks!)
@@ -1341,10 +2080,17 @@ class MultikonnectTracker:
         else:
             dt = 0.0
         exp_decay = math.exp(-dt * (1.0 / 0.06))
-        lead = np.float32(0.06 * (1.0 - exp_decay))
-        pos = self._pos + self._vel * lead
-        vel = self._vel * np.float32(exp_decay)
-        extra_3d, extra_conf = self._compute_extra_feet_and_hands(pos, self._conf)
+        lead = 0.06 * (1.0 - exp_decay)
+        pos, vel, conf_out, occ_time, unc = _mk_predict_rollout_njit(
+            self._pos,
+            self._vel,
+            self._conf,
+            self._last_obs_ts,
+            ts,
+            lead,
+            exp_decay,
+        )
+        extra_3d, extra_conf = self._compute_extra_feet_and_hands(pos, conf_out)
 
         ref_obs = next(iter(observations.values())) if observations else None
         if ref_obs is not None:
@@ -1368,8 +2114,6 @@ class MultikonnectTracker:
             j20_2d = np.zeros((NUM_JOINTS, 2), dtype=np.float32)
             extra_2d = np.zeros((6, 2), dtype=np.float32)
 
-        occ_time = np.where(self._last_obs_ts > -1e8, np.maximum(0.0, ts - self._last_obs_ts), 9.9).astype(np.float32)
-        unc = np.clip(0.015 + 0.08 * (1.0 - self._conf), 0.01, 0.30).astype(np.float32)
         torso_z = float(pos[18, 2]) if self._active and float(pos[18, 2]) > 0.2 else 1.8
 
         return Skeleton3DFrame(
@@ -1377,7 +2121,7 @@ class MultikonnectTracker:
             joints_3d=pos,
             joints_vel=vel,
             joints_2d=j20_2d,
-            confidence=self._conf.copy(),
+            confidence=conf_out,
             states=list(self._states),
             occluded_time=occ_time,
             uncertainty_m=unc,
