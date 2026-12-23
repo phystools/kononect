@@ -336,7 +336,12 @@ class NativeKinectSDK18Session:
 
         dll.NuiImageStreamOpen.argtypes = [c_int, c_int, c_uint32, c_uint32, c_void_p, ctypes.POINTER(c_void_p)]
         dll.NuiImageStreamOpen.restype = c_long
-        dll.NuiImageStreamGetNextFrame.argtypes = [c_void_p, c_uint32, ctypes.POINTER(NUI_IMAGE_FRAME)]
+        # Official NuiImageCamera.h:563-604 — flat C export takes DOUBLE pointer (`CONST NUI_IMAGE_FRAME **ppcImageFrame`)!
+        dll.NuiImageStreamGetNextFrame.argtypes = [
+            c_void_p,
+            c_uint32,
+            ctypes.POINTER(ctypes.POINTER(NUI_IMAGE_FRAME)),
+        ]
         dll.NuiImageStreamGetNextFrame.restype = c_long
         dll.NuiImageStreamReleaseFrame.argtypes = [c_void_p, ctypes.POINTER(NUI_IMAGE_FRAME)]
         dll.NuiImageStreamReleaseFrame.restype = c_long
@@ -420,11 +425,12 @@ class NativeKinectSDK18Session:
             raise RuntimeError(f"NuiSkeletonTrackingEnable failed: HRESULT=0x{hr & 0xFFFFFFFF:08X}")
 
     def read_rgb(self, timeout_ms: int = 100) -> tuple[np.ndarray, int, int] | None:
-        frame = NUI_IMAGE_FRAME()
-        hr = int(self._dll.NuiImageStreamGetNextFrame(self._rgb_handle, int(timeout_ms), byref(frame)))
-        if hr < 0:
+        p_frame = ctypes.POINTER(NUI_IMAGE_FRAME)()
+        hr = int(self._dll.NuiImageStreamGetNextFrame(self._rgb_handle, int(timeout_ms), byref(p_frame)))
+        if hr < 0 or not bool(p_frame):
             return None
         try:
+            frame = p_frame.contents
             raw = _lock_unlock_frame_texture(int(frame.pFrameTexture or 0), 640, 480, 4)
             if raw is None:
                 return None
@@ -432,14 +438,15 @@ class NativeKinectSDK18Session:
             bgr = np.ascontiguousarray(bgra[:, :, :3])
             return bgr, int(frame.dwFrameNumber), int(frame.liTimeStamp)
         finally:
-            self._dll.NuiImageStreamReleaseFrame(self._rgb_handle, byref(frame))
+            self._dll.NuiImageStreamReleaseFrame(self._rgb_handle, p_frame)
 
     def read_depth(self, timeout_ms: int = 100) -> tuple[np.ndarray, int, int] | None:
-        frame = NUI_IMAGE_FRAME()
-        hr = int(self._dll.NuiImageStreamGetNextFrame(self._dep_handle, int(timeout_ms), byref(frame)))
-        if hr < 0:
+        p_frame = ctypes.POINTER(NUI_IMAGE_FRAME)()
+        hr = int(self._dll.NuiImageStreamGetNextFrame(self._dep_handle, int(timeout_ms), byref(p_frame)))
+        if hr < 0 or not bool(p_frame):
             return None
         try:
+            frame = p_frame.contents
             raw = _lock_unlock_frame_texture(int(frame.pFrameTexture or 0), self.depth_w, self.depth_h, 2)
             if raw is None:
                 return None
@@ -449,7 +456,7 @@ class NativeKinectSDK18Session:
                 depth_mm = cv2.resize(depth_mm, (640, 480), interpolation=cv2.INTER_NEAREST)
             return depth_mm, int(frame.dwFrameNumber), int(frame.liTimeStamp)
         finally:
-            self._dll.NuiImageStreamReleaseFrame(self._dep_handle, byref(frame))
+            self._dll.NuiImageStreamReleaseFrame(self._dep_handle, p_frame)
 
     def read_skeleton(self, timeout_ms: int = 10) -> NUI_SKELETON_FRAME | None:
         sk_frame = NUI_SKELETON_FRAME()
@@ -639,6 +646,11 @@ def main() -> int:
     ap.add_argument("--preview", action="store_true", help="Show lightweight live preview window with ultra-difficult pose prompts")
     ap.add_argument("--contributor", type=str, default="anonymous", help="Optional contributor tag for manifest")
     ap.add_argument("--notes", type=str, default="Real Microsoft Kinect SDK v1.8 ultra-difficult pose comparison", help="Optional notes")
+    ap.add_argument(
+        "--studio-replay",
+        action="store_true",
+        help="Hold Kinect10.dll open and wait for Microsoft Kinect Studio v1.8 .xed playback (press Enter or Ctrl+C to finish)",
+    )
     ap.add_argument("--self-test", action="store_true", help="Run offline ABI & remapping self-test and exit 0")
     args = ap.parse_args()
 
@@ -653,11 +665,18 @@ def main() -> int:
 
     session = NativeKinectSDK18Session(seated=args.seated, near_mode=args.near, smooth=(not args.no_smooth))
     session.open()
+    import os
     print(
-        f"[*] Microsoft Kinect SDK v1.8 (`Kinect10.dll`) OPEN! "
+        f"[*] Microsoft Kinect SDK v1.8 (`Kinect10.dll`) OPEN! PID={os.getpid()} "
         f"RGB=640x480 Depth={session.depth_w}x{session.depth_h} Smooth={not args.no_smooth} Seated={args.seated}",
         flush=True,
     )
+    if args.studio_replay:
+        print(
+            "[*] STUDIO REPLAY MODE: Open Microsoft Kinect Studio v1.8 -> Connect to this process "
+            f"(PID={os.getpid()}) -> Load .xed clip -> Click Play! Press Ctrl+C when playback ends.",
+            flush=True,
+        )
 
     node = _KinectSDK18StubNode("kinect0")
     rec = KononectDatasetRecorder(
@@ -686,7 +705,7 @@ def main() -> int:
             while True:
                 now = time.perf_counter()
                 elapsed = now - t0
-                if elapsed >= float(args.duration):
+                if (not args.studio_replay) and elapsed >= float(args.duration):
                     break
 
                 rgb_pkt = session.read_rgb(timeout_ms=15)

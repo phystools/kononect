@@ -29,6 +29,12 @@ from .kinect_errors import (
     KinectNotFoundError,
     KinectStreamError,
 )
+from .led import (
+    KinectAccelTilt,
+    KinectLedController,
+    LedMode,
+    detect_modded_kinect_camera,
+)
 try:
     from . import compat
     from .gpu_runtime import (
@@ -147,14 +153,17 @@ __all__ = [
     "HardwareProfile",
     "KdepzReader",
     "KdepzWriter",
+    "KinectAccelTilt",
     "KinectBusyError",
     "KinectCamera",
     "KinectDriverError",
     "KinectError",
     "KinectIOError",
+    "KinectLedController",
     "KinectNode",
     "KinectNotFoundError",
     "KinectStreamError",
+    "LedMode",
     "LimbIKReport",
     "KononectBundlePlayer",
     "KononectDatasetRecorder",
@@ -188,6 +197,7 @@ __all__ = [
     "decode_bayer8z",
     "decode_depth16z_lut",
     "detect_gpu_profile",
+    "detect_modded_kinect_camera",
     "discover_all_cameras",
     "draw_skeleton_2d_overlay",
     "enumerate_dxgi_adapters",

@@ -315,6 +315,13 @@ def main() -> int:
             except Exception:
                 pass
             time.sleep(3.5)
+            try:
+                from kononect.led import KinectLedController, LedMode
+
+                with KinectLedController(device_index=args.device_index) as led:
+                    led.start_mode(LedMode.SOLID_GREEN, restore_on_stop=None)
+            except Exception:
+                pass
             print(f"[+] Stock Model {model_str} Bank B restored successfully.")
             return 0
 
@@ -400,6 +407,13 @@ def main() -> int:
     if verify_bulk_after_reboot(device_index=args.device_index):
         print(f"\n[+] SUCCESS! Kinect Model {model_str} rebooted into Zero-Wait USB 2.0 BULK (bulk_3072_v3)!")
         print("    Ready for high-frequency RGB-D mocap tracking.")
+        try:
+            from kononect.led import KinectLedController, LedMode
+
+            print("[*] Pulsing front LED yellow to indicate active modified firmware...")
+            KinectLedController(device_index=args.device_index).pulse_modified_indication(duration_s=2.5, restore=LedMode.SOLID_GREEN)
+        except Exception:
+            pass
         return 0
     print("\n[!] Flash verified, please wait a few seconds or replug USB if Windows hasn't re-enumerated yet.")
     return 0

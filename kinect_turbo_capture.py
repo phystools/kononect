@@ -726,6 +726,7 @@ class KinectTurboCapture:
         serial: str | None = None,
         stream_rgb: bool = True,
         stream_depth: bool = True,
+        indicate_modded_led: bool = True,
     ) -> None:
         self.pll_mhz = pll_mhz
         self.cpu_div = cpu_div
@@ -738,6 +739,8 @@ class KinectTurboCapture:
         self.rgb_height = max(160, min(480, int(rgb_height)))
         self.stream_rgb = bool(stream_rgb)
         self.stream_depth = bool(stream_depth)
+        self.indicate_modded_led = bool(indicate_modded_led)
+        self._led_ctrl: Any = None
         self.rgb_compressed = bool(rgb_compressed) and self.stream_rgb and (njit is not None) and (self.rgb_width == 640 and self.rgb_height == 480)
         self.depth_compressed = bool(depth_compressed) and self.stream_depth and (njit is not None)
         self.depth_height = max(140, min(480, int(depth_height)))
@@ -1255,6 +1258,16 @@ class KinectTurboCapture:
         # Fall back cleanly to Stock 30 Hz ISO / 240 MHz clock mode whenever hardware is stock ISO, locked, or 240 MHz.
         # Optical Near / Ultra Near Mode only requires DEBUG_PARAMS (I2C unlock) + Depth stream — NOT PLL overclocking!
         self.stock_mode = (self.transport == "iso") or (not self.debug_unlocked) or (self.pll_mhz <= 240)
+        self.is_modded_firmware = bool(self.transport == "bulk" or self.debug_unlocked)
+        if self.indicate_modded_led:
+            try:
+                from kononect.led import KinectLedController, LedMode
+
+                self._led_ctrl = KinectLedController(device_index=self.device_index)
+                target_led = LedMode.BLINK_YELLOW if self.is_modded_firmware else LedMode.SOLID_GREEN
+                self._led_ctrl.start_mode(target_led, restore_on_stop=LedMode.SOLID_GREEN)
+            except Exception:
+                self._led_ctrl = None
         self.near_mode_supported = bool(self.debug_unlocked and self.stream_depth)
         if not self.near_mode_supported:
             self.range_mode = "normal"
@@ -2059,6 +2072,12 @@ class KinectTurboCapture:
                 self._frame_cond.wait(timeout=rem)
 
     def stop(self) -> None:
+        if self._led_ctrl is not None:
+            try:
+                self._led_ctrl.stop(close_transport=True)
+            except Exception:
+                pass
+            self._led_ctrl = None
         self._stop_evt.set()
         with self._decode_cond:
             self._decode_cond.notify_all()
