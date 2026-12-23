@@ -49,6 +49,9 @@ class BodyTracker:
         async_seg: bool = True,
         use_ik_fallback: bool = True,
         st_model_name: str | None = None,
+        body_calibration: Any = None,
+        use_silhouette_refinement: bool = True,
+        use_silhouette_dark_fallback: bool = True,
     ) -> None:
         self.gpu_profile: GpuProfile = detect_gpu_profile(preferred_backend=gpu, device_id=device_id)
         q = self.gpu_profile.recommended_quality if quality == "auto" else quality
@@ -82,6 +85,9 @@ class BodyTracker:
             use_ik_fallback=use_ik_fallback,
             st_model_name=st_model_name,
             gpu_backend=self.gpu_profile.backend,
+            body_calibration=body_calibration,
+            use_silhouette_refinement=use_silhouette_refinement,
+            use_silhouette_dark_fallback=use_silhouette_dark_fallback,
         )
         self.multi_tracker = (
             MultiPersonTracker3D(
@@ -90,6 +96,9 @@ class BodyTracker:
                 device_id=self.gpu_profile.device_id,
                 use_chrono_gpu=use_chrono,
                 gpu_backend=self.gpu_profile.backend,
+                body_calibration=body_calibration,
+                use_silhouette_refinement=use_silhouette_refinement,
+                use_silhouette_dark_fallback=use_silhouette_dark_fallback,
             )
             if self.multi_person
             else None
@@ -206,6 +215,13 @@ class BodyTracker:
             if self.tracker.current_range != packet.range_mode:
                 camera.set_range_mode(self.tracker.current_range)
         return skel
+
+    def set_body_calibration(self, profile: Any) -> bool:
+        """Hot-load or clear a 360-deg `BodyCalibrationProfile` (JSON path, instance, or None) at runtime."""
+        ok = self.tracker.set_body_calibration(profile)
+        if self.multi_tracker is not None:
+            self.multi_tracker.set_body_calibration(profile)
+        return ok
 
     def predict(self, timestamp: float | None = None) -> Skeleton3DFrame:
         """Zero-GPU 120 Hz critically-damped Kalman predictive rollout at arbitrary render timestamp."""

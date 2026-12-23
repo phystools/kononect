@@ -294,7 +294,7 @@ def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
     assert err_mm < 20.0, f"End-to-end MultikonnectTracker error too high: {err_mm:.2f} mm"
     roll = tracker.predict(100.0 + 7 * (1.0 / 60.0) + 0.008)
     assert roll.active and roll.joints_3d.shape == (20, 3)
-    assert kononect.__version__ == "3.5.0"
+    assert kononect.__version__ == "3.6.0"
 
 
 def test_auto_recalibrator_recovers_from_physical_camera_bump(tmp_path: Path) -> None:
@@ -834,9 +834,313 @@ def test_sota_ik_fallback_solvers() -> None:
     assert rep.knees_solved >= 1
 
 
+def _render_synthetic_person_depth(
+    yaw_rad: float = 0.0,
+    z_m: float = 2.0,
+    height_m: float = 1.72,
+    floor_y: float = -0.88,
+    flip_depth_x: bool = False,
+) -> np.ndarray:
+    """Render a clean synthetic standing 3D human silhouette depth map (480x640, float32) at arbitrary yaw."""
+    from kononect.silhouette_skeleton import DepthCameraIntrinsics, _get_ray_tables
+
+    h, w = 480, 640
+    intr = DepthCameraIntrinsics.kinect_ir_vga(dcol=0, flip_depth_x=flip_depth_x)
+    x_ray, y_ray = _get_ray_tables(intr)
+    dep = np.full((h, w), 3.9, dtype=np.float32)
+
+    # Background floor plane: y_w = y_ray * z - ty <= floor_y => z = (floor_y + ty) / y_ray for y_ray < 0
+    ty = float(intr.t_ir_to_rgb[1])
+    floor_mask = y_ray < -0.10
+    z_fl = np.where(floor_mask, (floor_y + ty) / np.minimum(y_ray, -1e-4), 9.0)
+    z_fl_2d = np.broadcast_to(z_fl[:, None], (h, w))
+    use_fl = (z_fl_2d > 0.6) & (z_fl_2d < dep)
+    dep[use_fl] = z_fl_2d[use_fl].astype(np.float32)
+
+    # Standing elliptical body parts spanning [floor_y, floor_y + height_m]
+    c_y, s_y = float(np.cos(yaw_rad)), float(np.sin(yaw_rad))
+    rx_body = 0.19 * abs(c_y) + 0.12 * abs(s_y)
+    rz_body = 0.12 * abs(c_y) + 0.19 * abs(s_y)
+    xw = x_ray[None, :] * z_m + (float(intr.t_ir_to_rgb[0]) * (-1.0 if flip_depth_x else 1.0))
+    yw = y_ray[:, None] * z_m - ty
+    h_frac = (yw - floor_y) / max(height_m, 0.5)
+
+    # Torso (0.48..0.84), head (0.85..1.00), two legs (0.02..0.49)
+    torso = (h_frac >= 0.48) & (h_frac <= 0.84) & (np.abs(xw) <= rx_body)
+    head = (h_frac >= 0.84) & (h_frac <= 1.00) & (np.abs(xw) <= 0.095)
+    leg_off = 0.095 * abs(c_y)
+    leg_r = 0.070
+    legs = (h_frac >= 0.02) & (h_frac <= 0.49) & (
+        (np.abs(xw - leg_off) <= leg_r) | (np.abs(xw + leg_off) <= leg_r)
+    )
+    body = torso | head | legs
+    # Subtle convex surface depth profile
+    dx_norm = np.clip(xw / max(rx_body, 0.08), -1.0, 1.0)
+    z_surf = np.broadcast_to(
+        (z_m - rz_body * np.sqrt(np.maximum(0.0, 1.0 - 0.65 * dx_norm * dx_norm))).astype(np.float32),
+        (h, w),
+    )
+    dep[body] = np.minimum(dep[body], z_surf[body])
+    return dep
 
 
+def test_silhouette_skeleton_exports_and_turnaround_calibration(tmp_path: Path) -> None:
+    """Verify top-level silhouette_skeleton exports, JSON round-trip, TurnaroundBodyCalibrator & refinement."""
+    import warnings
+
+    for sym in (
+        "BodyCalibrationProfile",
+        "DepthBackgroundModel",
+        "DepthCameraIntrinsics",
+        "FloorPlane",
+        "SilhouetteRefinementReport",
+        "SilhouetteSkeletonEstimate",
+        "SilhouetteSkeletonResult",
+        "TurnaroundBodyCalibrator",
+        "TurnaroundProgress",
+        "estimate_skeleton_from_depth_silhouette",
+        "refine_joints_with_silhouette_volume",
+        "warmup_silhouette_jit",
+    ):
+        assert hasattr(kononect, sym), f"Missing top-level export kononect.{sym}"
+    assert kononect.SilhouetteSkeletonResult is kononect.SilhouetteSkeletonEstimate
+
+    # 1) BodyCalibrationProfile JSON round-trip
+    prof0 = kononect.BodyCalibrationProfile.default_profile()
+    prof0.height_m = 1.78
+    prof0.calibration_quality = 0.88
+    prof0.sectors_covered = 10
+    prof0.frames_used = 36
+    cal_p = prof0.save(tmp_path / "body_calibration.json")
+    assert cal_p.is_file()
+    prof1 = kononect.BodyCalibrationProfile.load(cal_p)
+    assert abs(prof1.height_m - 1.78) < 1e-4
+    assert abs(prof1.calibration_quality - 0.88) < 1e-4
+    assert prof1.sectors_covered == 10 and prof1.frames_used == 36
+    assert len(prof1.joint_surface_radius_m) == 17 and len(prof1.bone_lengths_m) == 19
+
+    # 2) TurnaroundBodyCalibrator + depth-only skeleton + volumetric refinement under -W error::RuntimeWarning
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        cal = kononect.TurnaroundBodyCalibrator(use_motion_lock=False)
+        for deg in range(0, 360, 15):
+            dep = _render_synthetic_person_depth(yaw_rad=float(np.deg2rad(deg)), z_m=2.65, height_m=1.72, floor_y=-0.90)
+            prog = cal.update(dep)
+            assert len(prog.sector_counts) == 12
+        prof_turn = cal.finalize()
+        assert prof_turn.frames_used >= 1 and 1.35 <= prof_turn.height_m <= 2.15
+
+        dep_front = _render_synthetic_person_depth(yaw_rad=0.0, z_m=2.65, height_m=1.72, floor_y=-0.90)
+        est = kononect.estimate_skeleton_from_depth_silhouette(dep_front, profile=prof_turn)
+        assert est.active is True and est.joints_3d.shape == (20, 3) and np.all(np.isfinite(est.joints_3d))
+        assert 2.25 <= est.torso_z <= 3.05
+
+        conf = np.full(20, 0.85, dtype=np.float32)
+        pts_ref, rep = kononect.refine_joints_with_silhouette_volume(
+            est.joints_3d.copy(), conf, dep_front, profile=prof_turn,
+        )
+        assert pts_ref.shape == (20, 3) and np.all(np.isfinite(pts_ref)) and rep.max_shift_m >= 0.0
 
 
+def test_tracker_body_calibration_gates_and_near_mode_parity(tmp_path: Path) -> None:
+    """Verify calibration safety gates (>=0.80 bones, clean None reset, atomic NaN rejection) & Near Mode parity."""
+    import inspect
+    import warnings
+    from kinect_turbo_capture import rgb_pixel_to_3d, rgb_to_depth_pixel
+    from kononect.silhouette_skeleton import BodyCalibrationProfile, world_xyz_to_depth_pixel
+    from kononect.tracker import BodyTracker
+    from occlusion_tracker_3d import (
+        _BONE_DEF,
+        _BONE_HI_ARR,
+        _BONE_LO_ARR,
+        _SURF_RAD_ARR,
+        MultiPersonTracker3D,
+        OcclusionAwareTracker3D,
+    )
+    from pose_estimator_dml import Pose2DResult
 
+    # 1) Shared BodyTracker contract signatures
+    bt_sig = inspect.signature(BodyTracker.__init__).parameters
+    for arg in ("body_calibration", "use_silhouette_refinement", "use_silhouette_dark_fallback"):
+        assert arg in bt_sig, f"Missing BodyTracker.__init__ param {arg}"
+    assert callable(getattr(BodyTracker, "set_body_calibration", None))
+
+    trk = OcclusionAwareTracker3D(use_st_occnet=False, use_chrono_gpu=False)
+    mtrk = MultiPersonTracker3D(use_st_occnet=False, use_chrono_gpu=False)
+
+    # 2) qual < 0.80 updates surface radii ONLY, never seeds bone_lengths
+    p_low = BodyCalibrationProfile.default_profile()
+    p_low.calibration_quality = 0.79
+    p_low.joint_surface_radius_m = np.array([float(r) + 0.02 for r in _SURF_RAD_ARR[:17]], dtype=np.float32)
+    p_low.bone_lengths_m = np.array([float(b) * 1.15 for b in _BONE_DEF], dtype=np.float32)
+    assert trk.set_body_calibration(p_low) is True
+    assert np.allclose(trk._surf_rad_arr, np.clip(p_low.joint_surface_radius_m, 0.015, 0.22))
+    assert np.allclose(trk.bone_lengths, _BONE_DEF)
+
+    # 3) qual >= 0.80 seeds bone_lengths (clipped to BONE_ABS_BOUNDS) & bone_samples, then clear(None) resets ALL!
+    p_hi = BodyCalibrationProfile.default_profile()
+    p_hi.calibration_quality = 0.86
+    p_hi.floor_y = -0.92
+    p_hi.bone_lengths_m = np.array([float(b) * 1.12 for b in _BONE_DEF], dtype=np.float32)
+    hi_path = p_hi.save(tmp_path / "hi_calib.json")
+    assert trk.set_body_calibration(hi_path) is True
+    assert mtrk.set_body_calibration(hi_path) is True
+    expected_bl = np.clip(np.asarray(p_hi.bone_lengths_m, dtype=np.float32), _BONE_LO_ARR, _BONE_HI_ARR)
+    assert np.allclose(trk.bone_lengths, expected_bl, atol=1e-5)
+    assert int(np.min(trk.bone_samples)) >= 40 and trk.floor_y == -0.92
+
+    # Swapping high -> low resets calibration-seeded bones back to _BONE_DEF
+    assert trk.set_body_calibration(p_low) is True
+    assert np.allclose(trk.bone_lengths, _BONE_DEF, atol=1e-6) and int(np.max(trk.bone_samples)) == 0
+
+    # Re-load high, then clear with None -> full reset (bones, samples, radii, floor, sil_delta)
+    assert trk.set_body_calibration(p_hi) is True
+    assert trk.set_body_calibration(None) is True and mtrk.set_body_calibration(None) is True
+    assert trk.body_calibration is None and mtrk.body_calibration is None
+    assert np.allclose(trk._surf_rad_arr, _SURF_RAD_ARR, atol=1e-6)
+    assert np.allclose(trk.bone_lengths, _BONE_DEF, atol=1e-6)
+    assert int(np.max(trk.bone_samples)) == 0 and trk.floor_y is None and trk._sil_delta_active is False
+
+    # 4) Atomic rejection of hostile profiles (NaN radius, negative/zero bone, missing/corrupt JSON)
+    assert trk.set_body_calibration(p_hi) is True
+    snap_r = trk._surf_rad_arr.copy()
+    snap_b = trk.bone_lengths.copy()
+
+    p_nan = BodyCalibrationProfile.default_profile()
+    p_nan.calibration_quality = 0.95
+    bad_r = np.array(_SURF_RAD_ARR[:17], dtype=np.float32); bad_r[5] = np.nan
+    p_nan.joint_surface_radius_m = bad_r
+    assert trk.set_body_calibration(p_nan) is False and mtrk.set_body_calibration(p_nan) is False
+
+    p_neg = BodyCalibrationProfile.default_profile()
+    p_neg.calibration_quality = 0.95
+    bad_b = np.array(_BONE_DEF, dtype=np.float32); bad_b[0] = -1.5
+    p_neg.bone_lengths_m = bad_b
+    assert trk.set_body_calibration(p_neg) is False
+
+    bad_json = tmp_path / "corrupt.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    assert trk.set_body_calibration(bad_json) is False
+    assert trk.set_body_calibration(tmp_path / "missing.json") is False
+    assert np.allclose(trk._surf_rad_arr, snap_r) and np.allclose(trk.bone_lengths, snap_b)
+
+    # 5) Mirrored Optical Near Mode (dcol=0, 32, 48) stereo projection parity (< 0.15 px)
+    for dcol in (0, 32, 48):
+        intr_m = trk._make_sil_intrinsics(dcol)
+        for z in (1.2, 1.8, 2.8):
+            for u in (140.0, 260.0, 320.0, 480.0):
+                ud_ref, vd_ref = rgb_to_depth_pixel(u, 240.0, z, dcol, flip_depth_x=True, w=640)
+                pt = rgb_pixel_to_3d(u, 240.0, z)
+                ud_sil, vd_sil = world_xyz_to_depth_pixel(pt, intr_m)
+                assert abs(ud_sil - ud_ref) < 0.15, f"dcol={dcol} z={z} u={u}: du={ud_sil - ud_ref}"
+                assert abs(vd_sil - vd_ref) < 0.15, f"dcol={dcol} z={z} u={u}: dv={vd_sil - vd_ref}"
+
+    # 6) 0-lux depth-only dark fallback + hostile depth resilience under -W error::RuntimeWarning
+    empty_pose = Pose2DResult(
+        kpts_xy=np.zeros((17, 2), dtype=np.float32),
+        kpts_conf=np.zeros(17, dtype=np.float32),
+        yolo_conf=np.zeros(17, dtype=np.float32),
+        rtm_conf=np.zeros(17, dtype=np.float32),
+        kpts_sigma=np.ones(17, dtype=np.float32),
+        bbox_xyxy=None,
+        yolo_bbox=None,
+        person_score=0.0,
+        used_detector=True,
+        infer_ms=1.0,
+    )
+    trk_dark = OcclusionAwareTracker3D(use_st_occnet=False, use_chrono_gpu=False, flip_depth_x=False)
+    dep_person = _render_synthetic_person_depth(yaw_rad=0.0, z_m=2.0, height_m=1.72, flip_depth_x=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        trk_dark.ingest_measurement(empty_pose, dep_person, 0, 10.0)
+        assert trk_dark.active is True and trk_dark._dark_fallback_active is True
+        fr = trk_dark.predict_at_120hz(10.01)
+        assert fr.active is True and np.all(np.isfinite(fr.joints_3d))
+
+        for bad_dep in (
+            np.zeros((480, 640), dtype=np.float32),
+            np.full((480, 640), np.nan, dtype=np.float32),
+            np.full((480, 640), np.inf, dtype=np.float32),
+        ):
+            trk_dark.ingest_measurement(empty_pose, bad_dep, 0, 10.2)
+            fr_b = trk_dark.predict_at_120hz(10.21)
+            assert np.all(np.isfinite(fr_b.joints_3d))
+
+
+def test_studio_360_calibration_overlay_and_helpers(tmp_path: Path) -> None:
+    """Verify Studio 12-sector calibration HUD overlay (incl. NaN guards), JSON quality gate & tracker hot-reload."""
+    import warnings
+    from kononect.silhouette_skeleton import BodyCalibrationProfile
+    from kononect.studio import (
+        STUDIO_LAYOUTS,
+        StudioCalibrationOverlay,
+        _apply_tracker_calibration,
+        _inspect_calibration_file,
+        compose_studio_canvas,
+        draw_calibration_overlay,
+    )
+
+    rgb = np.full((240, 320, 3), 75, dtype=np.uint8)
+    dep = np.full((240, 320), 1.9, dtype=np.float32)
+    ov = StudioCalibrationOverlay(
+        active=True,
+        sector_counts=(3, 2, 1, 0, 2, 2, 0, 0, 2, 1, 0, 0),
+        min_frames_per_sector=2,
+        sectors_covered=5,
+        total_sectors=12,
+        current_sector=2,
+        yaw_deg=72.5,
+        progress_pct=41.7,
+        ready_to_finalize=False,
+        guidance="Turn slowly °·✓",
+        estimated_height_m=1.74,
+        frames_used=13,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for lay in STUDIO_LAYOUTS:
+            for mir in (False, True):
+                out, _ = compose_studio_canvas(rgb, dep, layout=lay, mirror=mir, calibration=ov, canvas_w=511, canvas_h=353)
+                assert out.ndim == 3 and out.shape[2] == 3 and out.dtype == np.uint8
+
+        # Hostile non-finite overlay fields must NEVER raise ValueError or RuntimeWarning
+        ov_nan = StudioCalibrationOverlay(
+            active=True,
+            yaw_deg=float("nan"),
+            progress_pct=float("nan"),
+            estimated_height_m=float("inf"),
+            current_sector=1,
+        )
+        drawn = draw_calibration_overlay(rgb, ov_nan, in_place=False)
+        assert drawn.shape == rgb.shape and not np.array_equal(drawn, rgb)
+
+    # Pure-JSON auto-load quality gate (>= 0.70) & tracker apply/clear helper
+    p_lo = BodyCalibrationProfile.default_profile()
+    p_lo.calibration_quality = 0.65
+    p_lo.height_m = 1.70
+    lo_path = p_lo.save(tmp_path / "lo.json")
+
+    p_hi = BodyCalibrationProfile.default_profile()
+    p_hi.calibration_quality = 0.85
+    p_hi.height_m = 1.76
+    hi_path = p_hi.save(tmp_path / "hi.json")
+
+    meta_lo = _inspect_calibration_file(lo_path)
+    meta_hi = _inspect_calibration_file(hi_path)
+    assert meta_lo is not None and meta_lo["autoload_ok"] is False
+    assert meta_hi is not None and meta_hi["autoload_ok"] is True
+    assert _inspect_calibration_file(tmp_path / "nope.json") is None
+
+    class _FakeTracker:
+        def __init__(self) -> None:
+            self.last = "UNSET"
+
+        def set_body_calibration(self, val: object) -> bool:
+            self.last = val
+            return val is not None
+
+    ft = _FakeTracker()
+    assert _apply_tracker_calibration(ft, lo_path, min_quality=0.70) is False
+    assert _apply_tracker_calibration(ft, hi_path, min_quality=0.70) is True and ft.last == hi_path
+    assert _apply_tracker_calibration(ft, None) is False and ft.last is None
 

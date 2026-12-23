@@ -1,6 +1,6 @@
 ---
 title: Python SDK & CLI Reference
-description: Complete API reference for phystools-kononect v3.5.0 Python classes, Chrono GPU/iGPU & training engines, Multikonnect multi-camera & PS3 Eye APIs, hardware profiles, stock SDK compatibility adapters, and CLI entry points.
+description: Complete API reference for phystools-kononect v3.6.0 Python classes, 360° depth-silhouette calibration & 0-lux fallback, Chrono GPU/iGPU & training engines, Multikonnect multi-camera & PS3 Eye APIs, hardware profiles, stock SDK compatibility adapters, and CLI entry points.
 ---
 
 ## Python Package (`import kononect`)
@@ -39,10 +39,26 @@ description: Complete API reference for phystools-kononect v3.5.0 Python classes
 
 | Symbol | Signature / Methods | Description |
 |---|---|---|
-| `BodyTracker` | `(quality="auto", gpu="auto", backbone=None, seg_model=None, device_id=0, multi_person=False, max_people=3, smart_st_gate=True, async_seg=True, use_ik_fallback=True, st_model_name=None)` | Multi-vendor GPU/iGPU 20-joint 3D pose & severe-occlusion tracker (`168.5 Hz` on RX 6800S / `95.9 Hz` on Ryzen 680M `gpu="igpu"`; supports `gpu="auto"\|"igpu"\|"chrono_cuda"\|"chrono_rocm"`, 16-ch `KinectST-OccNet v8`, SOTA Limb IK, C-contiguous guards, 12/12 pre-warmed `@njit` kernels, and preserved `cv2.getNumThreads()`). |
+| `BodyTracker` | `(quality="auto", gpu="auto", backbone=None, seg_model=None, device_id=0, multi_person=False, max_people=3, smart_st_gate=True, auto_near_mode=True, gpu_sync_mode=None, async_seg=True, use_ik_fallback=True, st_model_name=None, body_calibration=None, use_silhouette_refinement=True, use_silhouette_dark_fallback=True)` | Multi-vendor GPU/iGPU 20-joint 3D pose & severe-occlusion tracker (`164.0 Hz` w/ volumetric silhouette refinement on RX 6800S / `95.9 Hz` on Ryzen 680M `gpu="igpu"`; supports `gpu="auto"\|"igpu"\|"chrono_cuda"\|"chrono_rocm"`, 16-ch `KinectST-OccNet v8`, 360° `body_calibration`, `0-lux` dark fallback, SOTA Limb IK, C-contiguous guards, pre-warmed `@njit` kernels, and preserved `cv2.getNumThreads()`). |
+| `tracker.set_body_calibration` | `(profile: BodyCalibrationProfile \| str \| Path \| None) -> bool` | Live hot-loads (or clears with `None`) a personalized 360° `BodyCalibrationProfile` or `body_calibration.json` path without restarting GPU engines; updates per-joint clothing-envelope surface-to-core radii and seeds 19 bone lengths strictly when `calibration_quality >= 0.80` (atomically rejects corrupt/NaN profiles). |
 | `tracker.step` | `(packet: FramePacket, camera=None) -> Skeleton3DFrame` | Processes a `KinectCamera` packet (and optionally drives auto Near Mode on `camera`). |
 | `tracker.process_rgbd` | `(rgb_bgr: ndarray, depth_m: ndarray \| None = None, timestamp=None, dcol=0) -> Skeleton3DFrame` | Generic entry point for **any** RGB-D camera (RealSense, Orbbec, Azure Kinect) or RGB webcam (`depth_m=None`). |
-| `tracker.predict` | `(timestamp=None) -> Skeleton3DFrame` | Zero-GPU 120 Hz critically-damped Kalman predictive rollout at arbitrary render timestamps (`0.04 ms`). |
+| `tracker.predict` | `(timestamp=None) -> Skeleton3DFrame` | Zero-GPU 120 Hz critically-damped Kalman predictive rollout at arbitrary render timestamps (`0.03–0.04 ms`). |
+
+---
+
+### 360° Depth-Silhouette Calibration, Volumetric Refinement & 0-Lux Fallback (`kononect.silhouette_skeleton`)
+
+Pure-NumPy/OpenCV module with optional `@njit` acceleration (`0.0001 mm` exact parity between `@njit` and pure-Python fallback, `STUDIO_LIGHTWEIGHT_PURITY_OK` — zero `onnxruntime`/`torch`/`numba`/`scipy`/`PIL` dependencies):
+
+| Symbol | Signature / Fields | Description |
+|---|---|---|
+| `BodyCalibrationProfile` | `.height_m`, `.floor_y`, `.floor_plane`, `.bone_lengths_m`, `.joint_surface_radius_m`, `.joint_side_radius_m`, `.height_slices_radius_xy`, `.clothing_bulk_index`, `.sectors_covered`, `.frames_used`, `.calibration_quality`, `.save(path)`, `.load(path)` | Personalized 360° body & clothing-envelope calibration profile (24-slice volumetric hull, 17 front/back & lateral surface-to-core radii, 19 quality-gated bone lengths, floor plane) with exact JSON persistence. |
+| `TurnaroundBodyCalibrator` | `(intrinsics=None, *, min_sectors_ready=10, min_frames_per_sector=2, subject_id="default", target_turn_direction="right", background_depth_m=None, use_motion_lock=True)` -> `.update(depth_m, joints_3d_hint=None, ...)` / `.finalize()` | 12-sector (`30°` bins) turnaround body calibrator producing live `TurnaroundProgress` (`progress_pct`, `sectors_covered`, `ready_to_finalize`, `guidance`) using optional 3D hints or 100% pure depth elliptical-cylinder phase geometry. |
+| `DepthBackgroundModel` | `(decay=0.94)` -> `.update(depth_m) -> (bg_max_half, motion_half)`, `.reset()`, `.bg_max_half`, `.depth_span_half`, `.frame_count` | Lightweight temporal static-room background, depth-span & motion tracker suppressing static room furniture during turnaround scanning and dark-room tracking. |
+| `estimate_skeleton_from_depth_silhouette` | `(depth_m, person_mask=None, profile=None, *, intrinsics=None, background_depth_m=None, prior_center_3d=None, ...) -> SilhouetteSkeletonEstimate` | Standalone zero-RGB 20-joint depth-silhouette skeleton extractor (`0.625 ms` p50 masked / `1.64–1.90 ms` auto-seg) used automatically by `BodyTracker` for `0-lux` pitch-dark fallback. |
+| `refine_joints_with_silhouette_volume` | `(joints_3d, confidence, depth_m, *, person_mask=None, profile=None, intrinsics=None, states=None, max_correction_m=0.28, enable_free_space_carve=True, enable_depth_core=True, yaw_rad=None) -> (ndarray, SilhouetteRefinementReport)` | C1-smooth volumetric depth-core slab anchoring + safe 3D free-space carving (`0.227 ms` p50 masked), strictly skipping foreground occluders, black-clothing IR voids (`depth == 0`), and floor-contact ankles (`0.00 cm` false shift). |
+| `warmup_silhouette_jit` | `() -> float` | Pre-warms optional Numba `@njit` silhouette kernels during `BodyTracker` initialization (returning elapsed warmup time in `ms`) so live frames incur zero JIT stalls. |
 
 ---
 
@@ -120,7 +136,7 @@ Installed automatically via `pip install -e .`:
 | **`kononect-track`** | Single-Kinect 120 Hz 3D tracker, viewer, or headless Amethyst daemon | `--amethyst`, `--quality auto\|balanced\|mocap\|eco`, `--hw-profile extreme\|worldrecord\|max\|ultra\|roi120\|turbo260\|turbo300\|safe`, `--dynamic-roi`, `--gpu auto\|igpu\|chrono_cuda\|chrono_rocm`, `--multi-skeleton` |
 | **`kononect-multikonnect`** | **Multikonnect v3.5** heterogeneous multi-Kinect + PS3 Eye 120 Hz tracker | `--list`, `--cam kinect:0:rgbd:ultra`, `--cam ps3eye:0:640x480@50`, `--calibration multikonnect_rig.json`, `--viewer`, `--amethyst`, `--no-auto-recalibrate`, `--osc host:port`, `--udp host:port` |
 | **`kononect-calibrate`** | Multi-camera interactive visual calibration (`multikonnect_rig.json`) | `--list`, `--cam ...`, `--mode person\|wand\|checkerboard`, `--samples 180`, `--out multikonnect_rig.json` |
-| **`kononect-studio`** | Windows 11 Fluent UI `60+ Hz` zero-freeze SDK previewer + isolated SHM skeleton overlay | `--connect`, `--open <clip.zip>`, `--list`, `--smoke-test` |
+| **`kononect-studio`** | Windows 11 Fluent UI `60+ Hz` zero-freeze SDK previewer + `360° Calibrate` wizard + isolated SHM skeleton overlay | `--connect`, `--open <clip.zip>`, `--body-calibration <body_calibration.json>` *(worker)*, `--list`, `--smoke-test` |
 | **`kononect-record`** | True headless **`120.0 Hz`** dataset recorder, live previewer, `.zip` player & Fluent UI | `--fps 120`, `--duration 60`, `--privacy blur-face\|none\|depth-and-pose`, **`--blur-mode during\|after`**, **`--preview-fps 0\|6`**, **`--preview-rec`**, `--no-gui`, `--gui`, `--guided`, `--preview`, `--play <clip.zip>`, `--verify <clip.zip>`, `--list` |
 | **`kononect-bench`** | Live GPU/iGPU silicon & codec roofline benchmark | `--gpu auto\|igpu\|chrono_cuda`, `--iters 80`, `--live-kinect`, `--profile extreme` |
 | **`kononect-flash`** | Brick-proof Bank B `bulk_3072_v3` flasher (`1414` + `1473`) & stock rollback | `--install`, `--restore <backup.bin>`, `--device-index 0` |

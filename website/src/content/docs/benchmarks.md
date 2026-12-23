@@ -1,9 +1,9 @@
 ---
 title: "Benchmarks & Silicon Roofline"
-description: "Primary-source v3.5.0 Xbox 360 Kinect 1473 silicon roofline, Chrono multi-vendor GPU/iGPU latency, 168.5 Hz BodyTracker, 16-ch ST-OccNet v8, local hipGraph Chrono trainer, 60+ Hz Studio, 171 FPS Avalonia GPU prototype, and 120 Hz headless Recorder."
+description: "Primary-source v3.6.0 Xbox 360 Kinect 1473 silicon roofline, 360° depth-silhouette calibration & 0-lux dark fallback, Chrono multi-vendor GPU/iGPU latency, 164 Hz volumetric-refined BodyTracker, 16-ch ST-OccNet v8, local hipGraph Chrono trainer, 60+ Hz Studio, 171 FPS Avalonia GPU prototype, and 120 Hz headless Recorder."
 ---
 
-Every measurement reported below was captured directly from live **Xbox 360 Kinect 1473 (`PS1080A6`, FW `5.1.4` + Bank B `bulk_3072_v3` `CRC 0x34A6`)** hardware, **strictly unseen temporal holdouts (`8,765` real RGB-D frames + trenchcoat/baggy blind-25% clips)**, and live GPU/Studio/Recorder benchmarks on **AMD Ryzen 9 6900HS + AMD Radeon RX 6800S (`gfx1032`) + Radeon 680M iGPU (`gfx1035`)** (with 16-ch `KinectST-OccNet v8` trained on **NVIDIA Colab Blackwell G4**).
+Every measurement reported below was captured directly from live **Xbox 360 Kinect 1473 (`PS1080A6`, FW `5.1.4` + Bank B `bulk_3072_v3` `CRC 0x34A6`)** hardware, **strictly unseen temporal holdouts (`8,765` real RGB-D frames + trenchcoat/baggy blind-25% 3-cam GT clips + pitch-dark `r10` clip)**, and live GPU/Studio/Recorder benchmarks on **AMD Ryzen 9 6900HS + AMD Radeon RX 6800S (`gfx1032`) + Radeon 680M iGPU (`gfx1035`)** (with 16-ch `KinectST-OccNet v8` trained on **NVIDIA Colab Blackwell G4**).
 
 ---
 
@@ -230,3 +230,40 @@ Verified live on local **AMD Radeon RX 6800S (`gfx1032`, 8 GB VRAM)** in `kinect
 | **2-Cam `Kinect + PS3 Eye` @ 120 Hz (ring-clobber safe)** | — | **`120.4 Hz`** (`write_frame` **`0.991 ms`** mean, `0` drops) | `240/240` bit-exact `.kdepz` + `.zip` verified |
 | **Fast Post-Blur (`--blur-mode after`, 2-cam 60 fr)** | — | **0 capture-time face detections → `0.31 s` parallel post-blur** | Face sharpness `127.5→0.5`, body crisp `126.0`, 0 temp leaks |
 | **`depth_m → uint16` / Compact Preview Panel (`320×240`)** | `1.537 ms` / `8.875 ms` | **`0.304 ms`** (`5.1×`) / **`0.78 ms`** (**`11.4×`**) | Zero-swizzle `QImage.Format_BGR888` (`0.37 ms`) |
+
+---
+
+## 10. v3.6.0 360° Depth-Silhouette Body Calibration, Volumetric Depth-Core Refinement & 0-Lux Dark-Room Fallback
+
+Verified end-to-end (`SILHOUETTE_WIRING_VERIFIED_OK`, **`41/41` `pytest` passing**, `STUDIO_LIGHTWEIGHT_PURITY_OK` with `onnxruntime`/`torch`/`numba`/`scipy`/`PIL` blocked, **`0.0001 mm`** exact `@njit` vs. pure-Python parity):
+
+### 10.1 Pure-CPU `kononect/silhouette_skeleton.py` Micro-Benchmarks & Safety Controls (`640×480` Depth)
+
+| Operation / Safety Check | `p50` | `p95` | Notes |
+|---|---:|---:|---|
+| **`estimate_skeleton_from_depth_silhouette` (with `person_mask`)** | **`0.625 ms`** | `1.121 ms` | Mean `0.708 ms`; `0.0001 mm` `@njit` vs. pure-Python parity |
+| **`estimate_skeleton_from_depth_silhouette` (auto-seg, 5 real clips)** | **`1.64–1.90 ms`** | `2.80 ms` | Zero-RGB coarse-to-fine foreground CC + medial-axis ridge |
+| **`refine_joints_with_silhouette_volume` (masked / auto-seg)** | **`0.227 ms`** / `1.45–1.67 ms` | `0.336 ms` | C1 volumetric depth-core slab + safe 3D free-space carving |
+| **`TurnaroundBodyCalibrator.update` (auto-seg)** | `3.012 ms` | `3.843 ms` | Runs off GUI thread in Studio (`_StudioCalibratorWorker`) |
+| **Foreground Chair Occluder (`1.15–1.20 m`) + Black-Cloth IR Void (`depth=0`)** | **`0.00 cm` shift** | — | Strictly skips occluders, IR voids, and floor-contact ankles |
+
+### 10.2 Strict-Blind 3-Cam GT Accuracy & End-to-End `BodyTracker` Runtime (`RX 6800S`, 16-Ch `v8_IK`)
+
+- **Live `BodyTracker` Runtime (`bench_opt.py`, `use_silhouette_refinement=True` default, `async_seg=True`):** **`6.10 ms` mean (`164.0 Hz`, `p50=6.00 ms`, `p95=7.29 ms`)**; hot path **`5.57 ms` (`179.4 Hz`)** (`pose_nodet 3.61 ms`, `ingest_tot 1.93 ms`, `st_occnet 1.00 ms`, `predict 0.03 ms`).
+- **Studio `360° Calibrate` Live Smoothness:** **`61.3 Hz`** Quad + Active Skeleton (`GUI _tick` `0.30 ms` steady / `0.36 ms` during live 360° scan → auto-save `body_calibration.json` → `Clear 360° Calib`, zero GPU restarts).
+
+| Blind Holdout Clip (Last 25% 3-Cam GT, mm) | Configuration | All (`mm`) | Lower (`mm`) | Knees (`mm`) | p90 Lower (`mm`) | Z-Bleed | Swap | Delta |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Clip A Baggy** | v3.5 `v8_IK` baseline | `161.2` | `214.3` | `241.3` | `441.4` | `25.0%` | `6.1%` | Baseline |
+| **Clip A Baggy** | **v3.6 Default (`sil=True`, no scan)** | **`160.7`** | **`212.0`** | **`229.0`** | **`436.9`** | **`24.2%`** | **`5.1%`** | **`-12.3 mm` knees / `-2.3 mm` lower / `-0.5 mm` all** |
+| **Clip B Trenchcoat** | v3.5 `v8_IK` baseline (`sil=False` `#76` / `#68`) | `162.8` (`166.0` / `163.3`) | `207.4` (`210.9`) | `235.3` (`239.7`) | `417.9` (`431.1`) | `25.4%` (`28.1%`) | `0.0%` | Baseline |
+| **Clip B Trenchcoat** | **v3.6 Default (`sil=True`, no scan)** | **`162.0`** | `211.2` | `239.2` | `442.5` | `26.8%` | **`0.0%`** | **`-4.0 mm` vs `sil=False` (`166.0`) / `-0.8 mm` vs v3.5 (`162.8`)** |
+| **Clip B Trenchcoat** | **v3.6 + 360° Calib (`train75` JSON, `Q>=0.80`)** | **`154.3`** | **`194.6`** | **`210.3`** | **`405.5`** | **`21.6%`** | **`0.0%`** | **`-9.0 mm` all (`163.3→154.3`) / `-16.3 mm` lower / `-29.4 mm` knees / `-25.6 mm` p90 / `-6.5 pp` Z-bleed** |
+
+### 10.3 `0-Lux` Pitch-Dark Fallback (`use_silhouette_dark_fallback=True`)
+
+| Dark-Room Test Scenario | Result | Notes |
+|---|---|---|
+| **Live `BodyTracker` Lights-Off Transition (`0-lux`)** | **`10/10` active** (`torso_z=1.98 m`) | Seamless RGB → depth-silhouette `RAY_SOLVED` continuity without corrupting RGB bone learning |
+| **Live `BodyTracker` Cold-Start in Pitch Dark (`0-lux`)** | **`8/8`–`12/12` active** (`0/8` empty-room false ghosts) | Mirrored Optical Near Mode (`dcol=0/32/48`) parity `<= 0.0705 px` |
+| **Standalone Zero-RGB on Real Pitch-Dark `r10` (`luma=0.07`, 99% IR)** | **`torso 16.3 cm` / `hips 16.9 cm` / `body13 22.9 cm`** | **`1.79 ms`** CPU (`p50`), `100%` valid frames on blind last-25% holdout |

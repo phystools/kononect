@@ -93,6 +93,24 @@ class StudioSkeletonOverlay:
         return sum(1 for s in self.states if s == "VISIBLE")
 
 
+@dataclass(frozen=True)
+class StudioCalibrationOverlay:
+    """Lightweight immutable 360-degree turnaround calibration HUD state for viewport rendering."""
+
+    active: bool = False
+    sector_counts: tuple[int, ...] = (0,) * 12
+    min_frames_per_sector: int = 2
+    sectors_covered: int = 0
+    total_sectors: int = 12
+    current_sector: int = -1
+    yaw_deg: float = 0.0
+    progress_pct: float = 0.0
+    ready_to_finalize: bool = False
+    guidance: str = "Turn slowly in a circle"
+    estimated_height_m: float = 0.0
+    frames_used: int = 0
+
+
 # ----------------------------------------------------------------------------
 # Pure-NumPy / OpenCV Lookup Caches & Precomputed 3D Scene Geometry
 # (Zero ML/JIT/SciPy deps — preserves STUDIO_LIGHTWEIGHT_PURITY_OK!)
@@ -341,6 +359,120 @@ def draw_skeleton_2d_overlay(
         col = _joint_state_bgr(i, si)
         cv2.circle(out, pt, rad + 1, (16, 20, 26), -1, cv2.LINE_AA)
         cv2.circle(out, pt, rad, col, -1, cv2.LINE_AA)
+    return out
+
+
+def draw_calibration_overlay(
+    img_bgr: np.ndarray,
+    calibration: StudioCalibrationOverlay | None,
+    *,
+    in_place: bool = False,
+) -> np.ndarray:
+    """Draw a crisp 12-sector circular yaw-progress ring & status banner for 360-degree body calibration."""
+    if calibration is None or not calibration.active:
+        return img_bgr
+    out = img_bgr if in_place else img_bgr.copy()
+    ph, pw = out.shape[:2]
+    if ph < 96 or pw < 180:
+        return out
+
+    n_sec = max(1, min(12, int(calibration.total_sectors)))
+    min_req = max(1, int(calibration.min_frames_per_sector))
+    rad = max(24, min(42, int(min(pw, ph) * 0.11)))
+    thick = max(5, rad // 6)
+    pad_bg = rad + thick + 10
+    cx = 12 + pad_bg
+    cy = 34 + pad_bg
+
+    # 1) 12-sector circular yaw-progress ring (top-left, clear of header & top-right histogram)
+    if (cx + pad_bg < pw - 10) and (cy + pad_bg < ph - 58):
+        x0 = max(0, cx - pad_bg)
+        y0 = max(0, cy - pad_bg)
+        x1 = min(pw, cx + pad_bg + 1)
+        y1 = min(ph, cy + pad_bg + 1)
+        sub = out[y0:y1, x0:x1]
+        disc = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        cv2.circle(disc, (cx - x0, cy - y0), pad_bg - 1, 255, -1, cv2.LINE_AA)
+        m = disc > 0
+        sub[m] = np.clip(sub[m].astype(np.float32) * 0.28 + np.array((14.0, 18.0, 24.0), dtype=np.float32), 0, 255).astype(np.uint8)
+        cv2.circle(out, (cx, cy), pad_bg - 1, (68, 86, 98), 1, cv2.LINE_AA)
+
+        step_deg = 360.0 / float(n_sec)
+        for k in range(n_sec):
+            a0 = -90.0 + float(k) * step_deg + 4.5
+            a1 = -90.0 + float(k + 1) * step_deg - 4.5
+            cnt = int(calibration.sector_counts[k]) if k < len(calibration.sector_counts) else 0
+            is_cov = cnt >= min_req
+            is_cur = k == int(calibration.current_sector)
+            if is_cov and is_cur:
+                col = (165, 255, 145)
+            elif is_cov:
+                col = (168, 220, 92)
+            elif cnt > 0:
+                col = (75, 205, 255)
+            elif is_cur:
+                col = (255, 215, 105)
+            else:
+                col = (64, 74, 88)
+            cv2.ellipse(out, (cx, cy), (rad, rad), 0.0, a0, a1, col, thick, cv2.LINE_AA)
+
+        # Crisp dark radial dividers so all 12 sectors read as distinct wedges at any ring thickness
+        r_in = max(4, rad - thick // 2 - 2)
+        r_out = rad + thick // 2 + 2
+        for k in range(n_sec):
+            ang_d = math.radians(-90.0 + float(k) * step_deg)
+            ca, sa = math.cos(ang_d), math.sin(ang_d)
+            p0 = (int(round(cx + r_in * ca)), int(round(cy + r_in * sa)))
+            p1 = (int(round(cx + r_out * ca)), int(round(cy + r_out * sa)))
+            cv2.line(out, p0, p1, (18, 22, 28), 2, cv2.LINE_AA)
+
+        yaw_f = float(calibration.yaw_deg)
+        if int(calibration.current_sector) >= 0 and math.isfinite(yaw_f):
+            ang_r = math.radians(-90.0 + yaw_f)
+            nx = int(round(cx + (rad + thick // 2 + 4) * math.cos(ang_r)))
+            ny = int(round(cy + (rad + thick // 2 + 4) * math.sin(ang_r)))
+            cv2.circle(out, (nx, ny), 4, (248, 252, 255), -1, cv2.LINE_AA)
+
+        pct_raw = float(calibration.progress_pct)
+        pct_safe = float(min(100.0, max(0.0, pct_raw))) if math.isfinite(pct_raw) else 0.0
+        pct_i = int(round(pct_safe))
+        sec_cov = max(0, min(n_sec, int(calibration.sectors_covered)))
+
+        pct_txt = f"{pct_i}%"
+        sc_pct = 0.48 if rad >= 34 else 0.40
+        (tw1, th1), _ = cv2.getTextSize(pct_txt, cv2.FONT_HERSHEY_SIMPLEX, sc_pct, 1)
+        cv2.putText(out, pct_txt, (cx - tw1 // 2, cy + 2), cv2.FONT_HERSHEY_SIMPLEX, sc_pct, (245, 250, 255), 1, cv2.LINE_AA)
+
+        cnt_txt = f"{sec_cov}/{n_sec}"
+        sc_cnt = 0.34 if rad >= 34 else 0.30
+        (tw2, _), _ = cv2.getTextSize(cnt_txt, cv2.FONT_HERSHEY_SIMPLEX, sc_cnt, 1)
+        cv2.putText(out, cnt_txt, (cx - tw2 // 2, cy + th1 + 6), cv2.FONT_HERSHEY_SIMPLEX, sc_cnt, (168, 232, 130), 1, cv2.LINE_AA)
+
+    # 2) Translucent status banner right above bottom pane footer (ASCII-safe for cv2.putText)
+    by1 = ph - 28
+    by0 = max(30, by1 - 26)
+    bx0, bx1 = 8, pw - 8
+    if by1 > by0 + 16 and bx1 > bx0 + 80:
+        bsub = out[by0:by1, bx0:bx1]
+        cv2.add(cv2.convertScaleAbs(bsub, alpha=0.26), (16, 26, 28, 0), dst=bsub)
+        accent = (145, 245, 130) if calibration.ready_to_finalize else ((168, 220, 92) if calibration.current_sector >= 0 else (75, 200, 255))
+        cv2.rectangle(out, (bx0, by0), (bx0 + 4, by1), accent, -1)
+        cv2.rectangle(out, (bx0, by0), (bx1, by1), (72, 118, 108), 1)
+        pct_raw_b = float(calibration.progress_pct)
+        pct_i_b = int(round(min(100.0, max(0.0, pct_raw_b)))) if math.isfinite(pct_raw_b) else 0
+        sec_cov_b = max(0, min(n_sec, int(calibration.sectors_covered)))
+        est_h_f = float(calibration.estimated_height_m)
+        if calibration.ready_to_finalize:
+            msg = f"360 CALIBRATE: Complete! Saving ({sec_cov_b}/{n_sec} | {pct_i_b}%)"
+        elif calibration.current_sector < 0 and calibration.guidance:
+            g_ascii = calibration.guidance.encode("ascii", "ignore").decode("ascii").strip()
+            msg = f"360 CALIBRATE: {g_ascii}"
+        else:
+            h_part = f" | ~{est_h_f:.2f}m" if (math.isfinite(est_h_f) and est_h_f >= 0.8) else ""
+            msg = f"360 CALIBRATE: Turn slowly in a circle ({sec_cov_b}/{n_sec} | {pct_i_b}%{h_part})"
+        f_sc = 0.41 if pw >= 500 else 0.35
+        max_chars = max(24, int((bx1 - bx0 - 18) / (7.5 if f_sc >= 0.40 else 6.4)))
+        cv2.putText(out, msg[:max_chars], (bx0 + 10, by1 - 8), cv2.FONT_HERSHEY_SIMPLEX, f_sc, (226, 248, 238), 1, cv2.LINE_AA)
     return out
 
 
@@ -797,6 +929,7 @@ def compose_studio_canvas(
     error_banner: str = "",
     skeleton: StudioSkeletonOverlay | None = None,
     skel_status: str = "",
+    calibration: StudioCalibrationOverlay | None = None,
     canvas_w: int = 960,
     canvas_h: int = 680,
     out_buf: np.ndarray | None = None,
@@ -857,6 +990,8 @@ def compose_studio_canvas(
             cv2.rectangle(dst, (0, ph - 26), (pw, ph), (22, 34, 38), -1)
             cv2.rectangle(dst, (0, ph - 26), (4, ph), (88, 213, 168), -1)
             cv2.putText(dst, msg_s, (10, ph - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (168, 240, 215), 1, cv2.LINE_AA)
+        if calibration is not None and calibration.active:
+            draw_calibration_overlay(dst, calibration, in_place=True)
         _stamp_pane_header(dst, f"COLOR RGB  |  {cam_label}{sk_tag}", (255, 190, 100), in_place=True)
 
     def render_depth_into(dst: np.ndarray) -> None:
@@ -886,6 +1021,8 @@ def compose_studio_canvas(
         else:
             dst.fill(26)
             cv2.putText(dst, "No Depth stream", (20, ph // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (150, 170, 195), 1, cv2.LINE_AA)
+        if calibration is not None and calibration.active:
+            draw_calibration_overlay(dst, calibration, in_place=True)
         _stamp_pane_header(dst, f"METRIC DEPTH ({z_min:.1f}m - {z_max:.1f}m)", (168, 213, 88), in_place=True)
 
     def render_cloud_into(dst: np.ndarray) -> None:
@@ -960,10 +1097,14 @@ def compose_studio_canvas(
     elif layout == STUDIO_LAYOUTS[2]:
         out = _acquire_out(canvas_h, canvas_w)
         render_cloud_into(out)
+        if calibration is not None and calibration.active:
+            draw_calibration_overlay(out, calibration, in_place=True)
         rects = {"cloud": (0, 0, canvas_w, canvas_h)}
     elif layout == STUDIO_LAYOUTS[3]:
         out = _acquire_out(canvas_h, canvas_w)
         render_align_into(out)
+        if calibration is not None and calibration.active:
+            draw_calibration_overlay(out, calibration, in_place=True)
         rects = {"align": (0, 0, canvas_w, canvas_h)}
     elif layout == STUDIO_LAYOUTS[4]:
         out = _acquire_out(canvas_h, canvas_w)
@@ -1090,19 +1231,101 @@ def _skeleton_frame_to_overlay(
 _SKEL_SHM_RGB_BYTES = 480 * 640 * 3
 _SKEL_SHM_DEP_BYTES = 480 * 640 * 4
 _SKEL_SHM_TOTAL_BYTES = _SKEL_SHM_RGB_BYTES + _SKEL_SHM_DEP_BYTES
+_CALIB_AUTOLOAD_MIN_QUALITY = 0.70
+_SKEL_FLAG_UNMIRROR = 1
+_SKEL_FLAG_HAS_DEPTH = 2
+_SKEL_FLAG_CALIB_CTRL = 16
 
 
-def _run_skeleton_worker_stdio(shm_name: str = "") -> int:
-    """Isolated zero-GIL-contention BodyTracker subprocess worker (SharedMemory 0.2ms IPC or stdio binary fallback)."""
+def _inspect_calibration_file(path: str | Path | None) -> dict[str, Any] | None:
+    """Pure-JSON summary of a saved `BodyCalibrationProfile` (zero heavy imports — preserves lightweight purity)."""
+    if path is None or str(path).strip() == "":
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        q = float(data.get("calibration_quality", 0.0))
+        h = float(data.get("height_m", 0.0))
+        bulk = float(data.get("clothing_bulk_index", 1.0))
+        sec = int(data.get("sectors_covered", 0))
+        fr = int(data.get("frames_used", 0))
+        if not (0.50 <= h <= 2.50):
+            return None
+        return {
+            "path": p,
+            "height_m": h,
+            "clothing_bulk_index": bulk,
+            "calibration_quality": q,
+            "sectors_covered": sec,
+            "frames_used": fr,
+            "autoload_ok": q >= _CALIB_AUTOLOAD_MIN_QUALITY,
+        }
+    except Exception:
+        return None
+
+
+def _apply_tracker_calibration(tracker: Any, calib_path: str | Path | None, *, min_quality: float = 0.0) -> bool:
+    """Apply or clear a `BodyCalibrationProfile` JSON path on `BodyTracker` without restarting the GPU engine."""
+    if not hasattr(tracker, "set_body_calibration"):
+        return False
+    if calib_path is None or str(calib_path).strip() == "":
+        try:
+            tracker.set_body_calibration(None)
+        except Exception:
+            pass
+        return False
+    p = Path(calib_path)
+    if not p.is_file():
+        return False
+    if min_quality > 0.0:
+        info = _inspect_calibration_file(p)
+        if info is None or float(info["calibration_quality"]) < float(min_quality):
+            return False
+    try:
+        return bool(tracker.set_body_calibration(p))
+    except Exception:
+        return False
+
+
+def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -> int:
+    """Isolated zero-GIL-contention BodyTracker subprocess worker (SharedMemory 0.2ms IPC + live calibration hot-reload)."""
     # Protect JSON protocol on stdout from any stray backend/ORT/Numba prints during init or inference!
     proto_out = sys.stdout.buffer
     sys.stdout = sys.stderr
 
+    import inspect
     from kononect.tracker import BodyTracker
 
-    tracker = BodyTracker(quality="balanced", gpu="auto")
+    init_calib_path: Path | None = None
+    if body_calibration and str(body_calibration).strip():
+        meta = _inspect_calibration_file(body_calibration)
+        if meta is not None and bool(meta.get("autoload_ok", False)):
+            init_calib_path = Path(body_calibration)
+
+    bt_kwargs: dict[str, Any] = {"quality": "balanced", "gpu": "auto"}
+    passed_init_calib = False
+    if init_calib_path is not None:
+        try:
+            if "body_calibration" in inspect.signature(BodyTracker.__init__).parameters:
+                bt_kwargs["body_calibration"] = init_calib_path
+                passed_init_calib = True
+        except Exception:
+            passed_init_calib = False
+
+    tracker = BodyTracker(**bt_kwargs)
+    if init_calib_path is not None:
+        if passed_init_calib:
+            inner_trk = getattr(tracker, "tracker", tracker)
+            calib_loaded = bool(getattr(inner_trk, "body_calibration", None) is not None)
+        else:
+            calib_loaded = _apply_tracker_calibration(tracker, init_calib_path, min_quality=_CALIB_AUTOLOAD_MIN_QUALITY)
+    else:
+        calib_loaded = False
+
     backend = f"{tracker.gpu_profile.backend}"
-    proto_out.write((json.dumps({"ready": True, "backend": backend}) + "\n").encode("utf-8"))
+    proto_out.write((json.dumps({"ready": True, "backend": backend, "calib_loaded": calib_loaded}) + "\n").encode("utf-8"))
     proto_out.flush()
     stdin_b = sys.stdin.buffer
     shm = None
@@ -1117,7 +1340,7 @@ def _run_skeleton_worker_stdio(shm_name: str = "") -> int:
             shm = SharedMemory(name=shm_name, create=False)
             shm_rgb = np.ndarray((480, 640, 3), dtype=np.uint8, buffer=shm.buf, offset=0)
             shm_dep = np.ndarray((480, 640), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_RGB_BYTES)
-            trig_s = struct.Struct("<ii")  # dcol, flags (bit0=unmirror, bit1=has_depth; flags<0 => exit)
+            trig_s = struct.Struct("<ii")  # dcol (or path_len for ctrl), flags (bit0=unmirror, bit1=has_depth, bit4=calib_ctrl; flags<0 => exit)
             while True:
                 hdr = stdin_b.read(trig_s.size)
                 if len(hdr) < trig_s.size:
@@ -1125,8 +1348,18 @@ def _run_skeleton_worker_stdio(shm_name: str = "") -> int:
                 dcol, flags = trig_s.unpack(hdr)
                 if flags < 0:
                     break
-                unmirror_in = bool(flags & 1)
-                has_dep = bool(flags & 2)
+                if flags & _SKEL_FLAG_CALIB_CTRL:
+                    path_len = max(0, int(dcol))
+                    path_raw = stdin_b.read(path_len) if path_len > 0 else b""
+                    if len(path_raw) < path_len:
+                        break
+                    path_s = path_raw.decode("utf-8", errors="replace").strip()
+                    calib_loaded = _apply_tracker_calibration(tracker, path_s or None, min_quality=0.0)
+                    proto_out.write((json.dumps({"calib_ack": True, "calib_loaded": calib_loaded}) + "\n").encode("utf-8"))
+                    proto_out.flush()
+                    continue
+                unmirror_in = bool(flags & _SKEL_FLAG_UNMIRROR)
+                has_dep = bool(flags & _SKEL_FLAG_HAS_DEPTH)
                 if unmirror_in:
                     cv2.flip(shm_rgb, 1, dst=rgb_flip)
                     rgb_in = rgb_flip
@@ -1147,6 +1380,7 @@ def _run_skeleton_worker_stdio(shm_name: str = "") -> int:
                     "torso_z": round(ov.torso_z, 3),
                     "infer_ms": round(ov.infer_ms, 2),
                     "backend": ov.backend,
+                    "calib_loaded": calib_loaded,
                     "states": list(ov.states),
                     "j3": np.round(ov.joints_3d, 4).tolist(),
                     "j2": np.round(ov.joints_2d, 1).tolist(),
@@ -1154,13 +1388,22 @@ def _run_skeleton_worker_stdio(shm_name: str = "") -> int:
                 proto_out.write((json.dumps(payload) + "\n").encode("utf-8"))
                 proto_out.flush()
         else:
-            hdr_s = struct.Struct("<IIii")  # rgb_len, dep_len, dcol, unmirror_input
+            hdr_s = struct.Struct("<IIii")  # rgb_len, dep_len, dcol, flags (rgb_len==0 & flags==16 => calib_ctrl with dep_len bytes path)
             while True:
                 hdr = stdin_b.read(hdr_s.size)
                 if len(hdr) < hdr_s.size:
                     break
                 rgb_len, dep_len, dcol, unmirror_in = hdr_s.unpack(hdr)
                 if rgb_len == 0:
+                    if unmirror_in & _SKEL_FLAG_CALIB_CTRL:
+                        path_raw = stdin_b.read(dep_len) if dep_len > 0 else b""
+                        if len(path_raw) < dep_len:
+                            break
+                        path_s = path_raw.decode("utf-8", errors="replace").strip()
+                        calib_loaded = _apply_tracker_calibration(tracker, path_s or None, min_quality=0.0)
+                        proto_out.write((json.dumps({"calib_ack": True, "calib_loaded": calib_loaded}) + "\n").encode("utf-8"))
+                        proto_out.flush()
+                        continue
                     break
                 rgb_raw = stdin_b.read(rgb_len)
                 dep_raw = stdin_b.read(dep_len) if dep_len > 0 else b""
@@ -1168,7 +1411,8 @@ def _run_skeleton_worker_stdio(shm_name: str = "") -> int:
                     break
                 rgb = np.frombuffer(rgb_raw, dtype=np.uint8).reshape(480, 640, 3)
                 dep = (np.frombuffer(dep_raw, dtype=np.uint16).reshape(480, 640).astype(np.float32) * 0.001) if dep_len > 0 else None
-                if unmirror_in:
+                unm = bool(unmirror_in & _SKEL_FLAG_UNMIRROR)
+                if unm:
                     cv2.flip(rgb, 1, dst=rgb_flip)
                     rgb_in = rgb_flip
                     if dep is not None:
@@ -1181,12 +1425,13 @@ def _run_skeleton_worker_stdio(shm_name: str = "") -> int:
                 t0 = time.perf_counter()
                 skel = tracker.process_rgbd(rgb_in, depth_m=dep_in, dcol=int(dcol))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
-                ov = _skeleton_frame_to_overlay(skel, dt_ms, backend, unmirror_x=bool(unmirror_in))
+                ov = _skeleton_frame_to_overlay(skel, dt_ms, backend, unmirror_x=unm)
                 payload = {
                     "active": ov.active,
                     "torso_z": round(ov.torso_z, 3),
                     "infer_ms": round(ov.infer_ms, 2),
                     "backend": ov.backend,
+                    "calib_loaded": calib_loaded,
                     "states": list(ov.states),
                     "j3": np.round(ov.joints_3d, 4).tolist(),
                     "j2": np.round(ov.joints_2d, 1).tolist(),
@@ -1207,12 +1452,19 @@ def _run_skeleton_worker_stdio(shm_name: str = "") -> int:
 class _StudioSkeletonRunner:
     """Async isolated-process skeleton tracker for Kononect Studio (0 GIL freeze, 0 cv2.setNumThreads(1) pollution!)."""
 
-    def __init__(self, preferred_install_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        preferred_install_dir: Path | None = None,
+        body_calibration_path: Path | None = None,
+    ) -> None:
         self._preferred = preferred_install_dir
+        self._init_calib_path: Path | None = body_calibration_path
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._stop = False
         self._pending: tuple[np.ndarray, np.ndarray | None, int, bool] | None = None
+        self._pending_calib: str | None = None  # "" => clear calibration; non-empty => hot-reload path
+        self._calib_loaded: bool = False
         self._latest: StudioSkeletonOverlay | None = None
         self._latest_gen: int = 0
         self._ready: bool = False
@@ -1266,6 +1518,18 @@ class _StudioSkeletonRunner:
         with self._cond:
             self._pending = (rgb_bgr, depth_m, int(dcol), bool(unmirror_input))
             self._cond.notify()
+
+    def set_body_calibration(self, path: str | Path | None) -> None:
+        """Hot-reload or clear `BodyCalibrationProfile` in the live worker subprocess without restarting GPU."""
+        p_str = str(path) if path is not None else ""
+        with self._cond:
+            self._pending_calib = p_str
+            self._cond.notify()
+
+    @property
+    def calib_loaded(self) -> bool:
+        with self._lock:
+            return self._calib_loaded
 
     def get_latest(self) -> tuple[StudioSkeletonOverlay | None, str, str]:
         ov, _gen, st, err = self.get_latest_with_gen()
@@ -1329,6 +1593,8 @@ class _StudioSkeletonRunner:
             cmd = [str(py_exe), "-m", "kononect.studio", "--skeleton-worker"]
             if shm is not None:
                 cmd.extend(["--skeleton-shm", shm.name])
+            if self._init_calib_path is not None:
+                cmd.extend(["--body-calibration", str(self._init_calib_path)])
             env = os.environ.copy()
             # Ensure repo_root is always importable even when Studio was launched from another CWD
             old_pp = env.get("PYTHONPATH", "")
@@ -1370,6 +1636,7 @@ class _StudioSkeletonRunner:
             backend = str(info.get("backend", "sdk"))
             with self._lock:
                 self._ready = True
+                self._calib_loaded = bool(info.get("calib_loaded", False))
                 self._status = f"Ready ({backend}) — searching..."
             trig_s = struct.Struct("<ii")
             hdr_s = struct.Struct("<IIii")
@@ -1377,12 +1644,37 @@ class _StudioSkeletonRunner:
             fps_ewma = 0.0
             while True:
                 with self._cond:
-                    while not self._stop and self._pending is None:
+                    while not self._stop and self._pending is None and self._pending_calib is None:
                         self._cond.wait(timeout=0.1)
                     if self._stop:
                         break
-                    job = self._pending
-                    self._pending = None
+                    calib_cmd = self._pending_calib
+                    self._pending_calib = None
+                    job = None if calib_cmd is not None else self._pending
+                    if job is not None:
+                        self._pending = None
+                if calib_cmd is not None:
+                    p_bytes = calib_cmd.encode("utf-8")
+                    if shm_rgb is not None and shm_dep is not None:
+                        proc.stdin.write(trig_s.pack(len(p_bytes), _SKEL_FLAG_CALIB_CTRL))
+                        if p_bytes:
+                            proc.stdin.write(p_bytes)
+                        proc.stdin.flush()
+                    else:
+                        proc.stdin.write(hdr_s.pack(0, len(p_bytes), 0, _SKEL_FLAG_CALIB_CTRL))
+                        if p_bytes:
+                            proc.stdin.write(p_bytes)
+                        proc.stdin.flush()
+                    ack_line = proc.stdout.readline()
+                    if not ack_line:
+                        if not self._stop:
+                            err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped during calib reload"
+                            raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                        break
+                    ack = json.loads(ack_line.decode("utf-8", errors="replace"))
+                    with self._lock:
+                        self._calib_loaded = bool(ack.get("calib_loaded", False))
+                    continue
                 if job is None:
                     continue
                 rgb, dep, dcol, unmir = job
@@ -1399,7 +1691,7 @@ class _StudioSkeletonRunner:
                         else:
                             d_f = dep if dep.dtype == np.float32 else dep.astype(np.float32)
                             cv2.resize(d_f, (640, 480), dst=shm_dep, interpolation=cv2.INTER_NEAREST)
-                    flags = (1 if unmir else 0) | (2 if has_dep else 0)
+                    flags = (_SKEL_FLAG_UNMIRROR if unmir else 0) | (_SKEL_FLAG_HAS_DEPTH if has_dep else 0)
                     proc.stdin.write(trig_s.pack(int(dcol), flags))
                     proc.stdin.flush()
                 else:
@@ -1410,7 +1702,7 @@ class _StudioSkeletonRunner:
                         dep_b = np.clip(np.rint(d640 * 1000.0), 0.0, 65535.0).astype(np.uint16).tobytes()
                     else:
                         dep_b = b""
-                    proc.stdin.write(hdr_s.pack(len(rgb_b), len(dep_b), int(dcol), 1 if unmir else 0))
+                    proc.stdin.write(hdr_s.pack(len(rgb_b), len(dep_b), int(dcol), _SKEL_FLAG_UNMIRROR if unmir else 0))
                     proc.stdin.write(rgb_b)
                     if dep_b:
                         proc.stdin.write(dep_b)
@@ -1445,6 +1737,8 @@ class _StudioSkeletonRunner:
                 with self._lock:
                     self._latest = ov
                     self._latest_gen += 1
+                    if "calib_loaded" in res:
+                        self._calib_loaded = bool(res["calib_loaded"])
                     self._status = f"{ov.backend} ({ov.infer_ms:.1f} ms)" if ov.active else f"{ov.backend} (searching...)"
         except Exception as exc:
             with self._lock:
@@ -1471,6 +1765,149 @@ class _StudioSkeletonRunner:
                     shm.unlink()
                 except Exception:
                     pass
+
+
+class _StudioCalibratorWorker:
+    """Background 360-degree TurnaroundBodyCalibrator worker (keeps GUI _tick <0.5ms even during Numba JIT / pure-Python!)."""
+
+    def __init__(self, on_update: Any = None, dcol: int = 0) -> None:
+        self._on_update = on_update
+        self._init_dcol = int(dcol)
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._stop = False
+        self._busy = False
+        self._finalize_req = False
+        self._finished = False
+        self._pending: tuple[np.ndarray, np.ndarray | None, int] | None = None
+        self._dep_buf: np.ndarray | None = None
+        self._overlay = StudioCalibrationOverlay(active=True, guidance="Stand upright and turn slowly in a circle")
+        self._gen = 1
+        self._final_profile: Any = None
+        self._error: str = ""
+        self._thread = threading.Thread(target=self._loop, name="StudioCalibratorWorker", daemon=True)
+        self._thread.start()
+
+    def submit(self, depth_m: np.ndarray, joints_3d_hint: np.ndarray | None, dcol: int) -> bool:
+        """Non-blocking latest-frame submit (drops when busy so GUI never stalls or builds backlog)."""
+        with self._cond:
+            if self._stop or self._finished or self._finalize_req or self._busy or self._pending is not None:
+                return False
+            if self._dep_buf is None or self._dep_buf.shape != depth_m.shape or self._dep_buf.dtype != np.float32:
+                self._dep_buf = np.empty(depth_m.shape, dtype=np.float32)
+            if depth_m.dtype == np.float32:
+                np.copyto(self._dep_buf, depth_m)
+            else:
+                self._dep_buf[...] = depth_m.astype(np.float32, copy=False)
+            j_copy = np.array(joints_3d_hint, dtype=np.float32, copy=True) if joints_3d_hint is not None else None
+            self._pending = (self._dep_buf, j_copy, int(dcol))
+            self._cond.notify()
+            return True
+
+    def request_finalize(self) -> None:
+        with self._cond:
+            if not self._finished and not self._stop:
+                self._finalize_req = True
+                self._pending = None
+                self._cond.notify()
+
+    def poll(self) -> tuple[StudioCalibrationOverlay, int, Any, str, bool]:
+        with self._lock:
+            return self._overlay, self._gen, self._final_profile, self._error, self._finished
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._cond.notify_all()
+        self._thread.join(timeout=1.5)
+
+    def _emit_update(self) -> None:
+        cb = self._on_update
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _loop(self) -> None:
+        try:
+            # Lazy import preserves instant Studio startup and STUDIO_LIGHTWEIGHT_PURITY_OK!
+            from .silhouette_skeleton import DepthCameraIntrinsics, TurnaroundBodyCalibrator
+
+            cur_dcol = self._init_dcol
+            cal = TurnaroundBodyCalibrator(
+                intrinsics=DepthCameraIntrinsics.kinect_ir_vga(dcol=cur_dcol, flip_depth_x=False),
+                use_motion_lock=True,
+            )
+            min_fps = int(cal.min_frames_per_sector)
+            while True:
+                with self._cond:
+                    while not self._stop and not self._finalize_req and self._pending is None:
+                        self._cond.wait(timeout=0.1)
+                    if self._stop:
+                        return
+                    do_fin = self._finalize_req
+                    job = None if do_fin else self._pending
+                    self._pending = None
+                    if job is not None:
+                        self._busy = True
+
+                if do_fin:
+                    prof = cal.finalize() if cal.total_samples > 0 else None
+                    with self._lock:
+                        self._final_profile = prof
+                        self._finished = True
+                        self._gen += 1
+                    self._emit_update()
+                    return
+
+                assert job is not None
+                dep_m, j3_hint, dcol = job
+                try:
+                    if dcol != cur_dcol:
+                        cur_dcol = int(dcol)
+                        cal.intrinsics = DepthCameraIntrinsics.kinect_ir_vga(dcol=cur_dcol, flip_depth_x=False)
+                    prog = cal.update(dep_m, joints_3d_hint=j3_hint)
+                    ov = StudioCalibrationOverlay(
+                        active=True,
+                        sector_counts=tuple(int(x) for x in prog.sector_counts),
+                        min_frames_per_sector=min_fps,
+                        sectors_covered=int(prog.sectors_covered),
+                        total_sectors=len(prog.sector_counts),
+                        current_sector=int(prog.sector_idx),
+                        yaw_deg=float(prog.yaw_deg),
+                        progress_pct=float(prog.progress_pct),
+                        ready_to_finalize=bool(prog.ready_to_finalize),
+                        guidance=str(prog.guidance),
+                        estimated_height_m=float(prog.estimated_height_m),
+                        frames_used=int(cal.total_samples),
+                    )
+                    if prog.ready_to_finalize:
+                        prof = cal.finalize()
+                        with self._lock:
+                            self._overlay = ov
+                            self._final_profile = prof
+                            self._finished = True
+                            self._busy = False
+                            self._gen += 1
+                        self._emit_update()
+                        return
+                    with self._lock:
+                        self._overlay = ov
+                        self._busy = False
+                        self._gen += 1
+                    self._emit_update()
+                finally:
+                    with self._lock:
+                        self._busy = False
+        except Exception as exc:
+            with self._lock:
+                self._error = str(exc)
+                self._finished = True
+                self._busy = False
+                self._gen += 1
+            self._emit_update()
 
 
 class _StudioRenderWorker:
@@ -1585,6 +2022,7 @@ def launch_fluent_studio(
     _test_rgb: np.ndarray | None = None,
     _test_depth: np.ndarray | None = None,
     _test_skeleton: StudioSkeletonOverlay | None = None,
+    _test_calibration: StudioCalibrationOverlay | None = None,
     _grab_screenshot: Path | None = None,
     _grab_all_tabs_dir: Path | None = None,
 ) -> int:
@@ -1741,6 +2179,7 @@ def launch_fluent_studio(
 
     class KononectStudioWindow(MSFluentWindow):
         _render_ready_sig = Signal()
+        _calib_update_sig = Signal()
 
         def __init__(self) -> None:
             super().__init__()
@@ -1790,11 +2229,19 @@ def launch_fluent_studio(
             self._last_skel_submitted_gen: int = -1
             self._skel_ready_announced: bool = False
             self._skel_err_shown: str = ""
+            self._calib_worker: _StudioCalibratorWorker | None = None
+            self._calib_active: bool = _test_calibration is not None and _test_calibration.active
+            self._last_calib_overlay: StudioCalibrationOverlay | None = _test_calibration
+            self._last_calib_gen: int = 1 if self._calib_active else 0
+            self._last_calib_submitted_gen: int = -1
+            self._last_calib_submit_ts: float = 0.0
+            self._calib_summary: dict[str, Any] | None = None
             self._pane_rects: dict[str, tuple[int, int, int, int]] = {}
             self._canvas_buf: np.ndarray | None = None
             self._rgb_flip_ring: list[np.ndarray | None] = [None, None, None]
             self._rgb_flip_idx: int = 0
             self._render_ready_sig.connect(self._present_ready_frame, Qt.ConnectionType.QueuedConnection)
+            self._calib_update_sig.connect(self._on_calib_worker_update, Qt.ConnectionType.QueuedConnection)
             self._render_worker: _StudioRenderWorker = _StudioRenderWorker(on_ready=self._render_ready_sig.emit)
             self._last_submitted_render_key: tuple[Any, ...] | None = None
             self._last_render_key: tuple[Any, ...] | None = None
@@ -1820,6 +2267,8 @@ def launch_fluent_studio(
             self._cam_specs: list[tuple[str, str]] = []
             self._save_dir = Path.home() / "Documents" / "KononectRecordings"
             self._save_dir.mkdir(parents=True, exist_ok=True)
+            self._calib_path = self._save_dir / "body_calibration.json"
+            self._calib_summary = _inspect_calibration_file(self._calib_path)
             self._install_proc: QProcess | None = None
             local_root = Path(__file__).resolve().parent.parent
             self._default_install_dir = (
@@ -1843,6 +2292,7 @@ def launch_fluent_studio(
 
             self._rescan_cameras()
             self._refresh_clips_list()
+            self._refresh_calibration_ui()
 
             self._timer = QTimer(self)
             self._timer.timeout.connect(self._tick)
@@ -1866,12 +2316,12 @@ def launch_fluent_studio(
             # Top Fluent Command Bar Card
             top_card = SimpleCardWidget(page)
             top_l = QHBoxLayout(top_card)
-            top_l.setContentsMargins(12, 8, 12, 8)
-            top_l.setSpacing(8)
+            top_l.setContentsMargins(10, 8, 10, 8)
+            top_l.setSpacing(6)
 
             self._cam_combo = ComboBox(top_card)
-            self._cam_combo.setMinimumWidth(195)
-            self._cam_combo.setMaximumWidth(275)
+            self._cam_combo.setMinimumWidth(145)
+            self._cam_combo.setMaximumWidth(205)
             top_l.addWidget(self._cam_combo)
 
             btn_rescan = ToolButton(FIF.SYNC, top_card)
@@ -1883,7 +2333,8 @@ def launch_fluent_studio(
             self._btn_connect.clicked.connect(self._toggle_connect)
             top_l.addWidget(self._btn_connect)
 
-            self._btn_record = PushButton(FIF.VIDEO, "Record (.zip)", top_card)
+            self._btn_record = PushButton(FIF.VIDEO, "Record", top_card)
+            self._btn_record.setToolTip("Record raw/blurred/depth-only RGB-D clip (.zip)")
             self._btn_record.clicked.connect(self._toggle_record)
             top_l.addWidget(self._btn_record)
 
@@ -1891,7 +2342,8 @@ def launch_fluent_studio(
             btn_open.clicked.connect(self._on_open_clip)
             top_l.addWidget(btn_open)
 
-            btn_snap = PushButton(FIF.PHOTO, "Snap + .PLY", top_card)
+            btn_snap = PushButton(FIF.PHOTO, "Snap .PLY", top_card)
+            btn_snap.setToolTip("Save RGB PNG, 16-bit depth PNG, depth colormap, and colored 3D .PLY cloud")
             btn_snap.clicked.connect(self._on_snapshot)
             top_l.addWidget(btn_snap)
 
@@ -1900,6 +2352,14 @@ def launch_fluent_studio(
             self._btn_skeleton.setChecked(self._skel_enabled)
             self._btn_skeleton.toggled.connect(self._toggle_skeleton)
             top_l.addWidget(self._btn_skeleton)
+
+            self._btn_calibrate = TogglePushButton(FIF.ROTATE, "360° Calibrate", top_card)
+            self._btn_calibrate.setToolTip(
+                "360° Turnaround Body Calibration — turn slowly in a full circle to calibrate height, bone lengths & clothing bulk"
+            )
+            self._btn_calibrate.setChecked(self._calib_active)
+            self._btn_calibrate.toggled.connect(self._toggle_calibration)
+            top_l.addWidget(self._btn_calibrate)
 
             btn_install = PushButton(FIF.DOWNLOAD, "Install", top_card)
             btn_install.setToolTip("One-Click Install Kononect SDK, FP16 GPU Tracking Models & Amethyst VR Plugin")
@@ -2042,6 +2502,14 @@ def launch_fluent_studio(
             )
             self._telem_lbl.setWordWrap(True)
             tel_l.addWidget(self._telem_lbl)
+
+            self._calib_badge_lbl = CaptionLabel("360° Calib: Default proportions", c_tel)
+            self._calib_badge_lbl.setWordWrap(True)
+            tel_l.addWidget(self._calib_badge_lbl)
+            self._btn_clear_calib = PushButton(FIF.DELETE, "Clear 360° Calib", c_tel)
+            self._btn_clear_calib.setToolTip("Delete saved body_calibration.json and reset skeleton tracker to default proportions")
+            self._btn_clear_calib.clicked.connect(self._clear_body_calibration)
+            tel_l.addWidget(self._btn_clear_calib)
             insp_l.addWidget(c_tel)
             insp_l.addStretch(1)
 
@@ -2407,11 +2875,224 @@ def launch_fluent_studio(
             self._cam_hint.setText(hint_txt)
             self._diag_report.setText("\n".join(diag_lines))
 
+        def _refresh_calibration_ui(self) -> None:
+            self._calib_summary = _inspect_calibration_file(self._calib_path)
+            if not hasattr(self, "_calib_badge_lbl"):
+                return
+            if self._calib_summary is not None:
+                h = float(self._calib_summary["height_m"])
+                blk = float(self._calib_summary["clothing_bulk_index"])
+                q_pct = float(self._calib_summary["calibration_quality"]) * 100.0
+                auto_ok = bool(self._calib_summary["autoload_ok"])
+                tag = "ACTIVE" if auto_ok else "LOW-Q"
+                self._calib_badge_lbl.setText(f"360° Calib ({tag}): {h:.2f}m · bulk {blk:.2f}x · Q {q_pct:.0f}%")
+                self._calib_badge_lbl.setStyleSheet("color: #58d5a8;" if auto_ok else "color: #f0b85a;")
+                self._btn_clear_calib.setEnabled(True)
+            else:
+                self._calib_badge_lbl.setText("360° Calib: Not calibrated")
+                self._calib_badge_lbl.setStyleSheet("color: #9aa7b8;")
+                self._btn_clear_calib.setEnabled(self._calib_path.exists())
+
+        def _toggle_calibration(self, checked: bool) -> None:
+            if checked:
+                has_depth_source = (
+                    (self._last_depth is not None and self._last_depth.size > 0)
+                    or (self._rig is not None and any(isinstance(n, KinectNode) for n in self._nodes))
+                    or (self._player is not None)
+                )
+                if not has_depth_source:
+                    self._btn_calibrate.blockSignals(True)
+                    self._btn_calibrate.setChecked(False)
+                    self._btn_calibrate.blockSignals(False)
+                    InfoBar.warning(
+                        "Depth Stream Required",
+                        "Connect a Kinect or open an RGB-D .zip clip before starting 360° Body Calibration.",
+                        duration=4500,
+                        position=InfoBarPosition.TOP,
+                        parent=self,
+                    )
+                    return
+                if self._player is not None and self._play_paused:
+                    self._play_paused = False
+                    self._btn_play.setIcon(FIF.PAUSE)
+                    self._play_last_t = time.perf_counter()
+                    self._update_timer_pacing()
+                if self._calib_worker is not None:
+                    self._calib_worker.stop()
+                self._calib_worker = _StudioCalibratorWorker(
+                    on_update=self._calib_update_sig.emit,
+                    dcol=self._last_dcol,
+                )
+                self._calib_active = True
+                self._last_calib_overlay = StudioCalibrationOverlay(
+                    active=True,
+                    guidance="Stand upright and turn slowly in a circle",
+                )
+                self._last_calib_gen += 1
+                self._last_calib_submitted_gen = -1
+                self._last_calib_submit_ts = 0.0
+                self._btn_calibrate.setText("Finish 360°")
+                InfoBar.info(
+                    "360° Calibration Active",
+                    "Stand upright in full view and turn slowly in a circle (12 sectors). Auto-finishes when ready!",
+                    duration=5000,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                self._request_redraw()
+            else:
+                if self._calib_worker is not None:
+                    ov, _, final_prof, cerr, fin = self._calib_worker.poll()
+                    if fin:
+                        # Worker already auto-finalized before Qt delivered _calib_update_sig: preserve result!
+                        self._on_calibration_finished(final_prof, cerr)
+                        return
+                    if ov.frames_used >= 6 and ov.sectors_covered >= 4:
+                        self._btn_calibrate.setEnabled(False)
+                        self._calib_worker.request_finalize()
+                        return
+                was_active = self._abort_active_calibration()
+                if was_active:
+                    InfoBar.info(
+                        "360° Calibration Cancelled",
+                        "Turnaround stopped before enough sectors were captured — previous calibration unchanged.",
+                        duration=3500,
+                        position=InfoBarPosition.TOP,
+                        parent=self,
+                    )
+                self._request_redraw()
+
+        def _abort_active_calibration(self) -> bool:
+            """Stop any in-progress 360° calibration worker and reset calibration UI cleanly."""
+            was_active = bool(self._calib_active or self._calib_worker is not None)
+            if self._calib_worker is not None:
+                self._calib_worker.stop()
+                self._calib_worker = None
+            self._calib_active = False
+            self._last_calib_overlay = None
+            if hasattr(self, "_btn_calibrate"):
+                self._btn_calibrate.blockSignals(True)
+                self._btn_calibrate.setChecked(False)
+                self._btn_calibrate.setEnabled(True)
+                self._btn_calibrate.setText("360° Calibrate")
+                self._btn_calibrate.blockSignals(False)
+            return was_active
+
+        def _on_calib_worker_update(self) -> None:
+            self._poll_calibration_worker()
+            self._request_redraw()
+
+        def _poll_calibration_worker(self) -> None:
+            worker = self._calib_worker
+            if worker is None:
+                return
+            ov, cgen, final_prof, cerr, finished = worker.poll()
+            self._last_calib_overlay = ov
+            self._last_calib_gen = cgen
+            if finished:
+                self._on_calibration_finished(final_prof, cerr)
+
+        def _on_calibration_finished(self, profile: Any, err: str) -> None:
+            if self._calib_worker is not None:
+                self._calib_worker.stop()
+                self._calib_worker = None
+            self._calib_active = False
+            self._last_calib_overlay = None
+            self._btn_calibrate.blockSignals(True)
+            self._btn_calibrate.setChecked(False)
+            self._btn_calibrate.setEnabled(True)
+            self._btn_calibrate.setText("360° Calibrate")
+            self._btn_calibrate.blockSignals(False)
+
+            if err:
+                InfoBar.error(
+                    "360° Calibration Failed",
+                    err[:180],
+                    duration=6000,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                self._request_redraw()
+                return
+
+            if profile is None or int(getattr(profile, "frames_used", 0)) < 1:
+                InfoBar.warning(
+                    "360° Calibration Incomplete",
+                    "No valid body frames were captured. Step into full camera view and try again.",
+                    duration=4500,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                self._request_redraw()
+                return
+
+            try:
+                saved_path = profile.save(self._calib_path)
+            except OSError as exc:
+                InfoBar.error(
+                    "360° Calibration Save Failed",
+                    f"Could not write {self._calib_path}: {str(exc)[:140]}",
+                    duration=6000,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                self._request_redraw()
+                return
+            self._refresh_calibration_ui()
+            hot_note = ""
+            if self._skel_runner is not None:
+                self._skel_runner.set_body_calibration(saved_path)
+                hot_note = " · Applied live to Skeleton Tracker!"
+            InfoBar.success(
+                "360° Body Calibration Saved!",
+                (
+                    f"Height {profile.height_m:.2f}m · Clothing bulk {profile.clothing_bulk_index:.2f}x · "
+                    f"Quality {profile.calibration_quality * 100.0:.0f}% ({profile.sectors_covered}/12 sectors) -> "
+                    f"{saved_path}{hot_note}"
+                ),
+                duration=7500,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            self._refresh_telemetry_label(time.perf_counter(), force=True)
+            self._request_redraw()
+
+        def _clear_body_calibration(self) -> None:
+            self._abort_active_calibration()
+            existed = self._calib_path.exists()
+            try:
+                self._calib_path.unlink(missing_ok=True)
+            except Exception as exc:
+                InfoBar.warning("Clear Calibration Failed", str(exc), duration=4500, position=InfoBarPosition.TOP, parent=self)
+                return
+            self._refresh_calibration_ui()
+            if self._skel_runner is not None:
+                self._skel_runner.set_body_calibration(None)
+            InfoBar.info(
+                "360° Calibration Cleared",
+                (
+                    "Deleted body_calibration.json and reset tracker to default proportions."
+                    if existed
+                    else "Tracker calibration reset to default proportions."
+                ),
+                duration=4000,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            self._refresh_telemetry_label(time.perf_counter(), force=True)
+            self._request_redraw()
+
         def _toggle_skeleton(self, checked: bool) -> None:
             if checked:
                 if self._skel_runner is None:
                     inst_dir = Path(self._inst_dir_edit.text().strip()) if hasattr(self, "_inst_dir_edit") else self._default_install_dir
-                    runner = _StudioSkeletonRunner(preferred_install_dir=inst_dir)
+                    self._refresh_calibration_ui()
+                    init_calib = (
+                        self._calib_path
+                        if (self._calib_summary is not None and bool(self._calib_summary.get("autoload_ok", False)))
+                        else None
+                    )
+                    runner = _StudioSkeletonRunner(preferred_install_dir=inst_dir, body_calibration_path=init_calib)
                     ok, msg = runner.start()
                     if not ok:
                         self._btn_skeleton.blockSignals(True)
@@ -2429,9 +3110,14 @@ def launch_fluent_studio(
                 self._skel_err_shown = ""
                 self._skel_ready_announced = False
                 self._last_skel_submitted_gen = -1
+                cal_note = (
+                    f" Auto-loading 360° calibration ({self._calib_summary['height_m']:.2f}m, Q={self._calib_summary['calibration_quality'] * 100.0:.0f}%)."
+                    if (self._calib_summary is not None and bool(self._calib_summary.get("autoload_ok", False)))
+                    else ""
+                )
                 InfoBar.info(
                     "Loading Skeleton Tracker...",
-                    "Starting isolated GPU BodyTracker in background (~5-8s first load). Video stays live at full speed!",
+                    f"Starting isolated GPU BodyTracker in background (~5-8s first load). Video stays live at full speed!{cal_note}",
                     duration=5000,
                     position=InfoBarPosition.TOP,
                     parent=self,
@@ -2541,6 +3227,7 @@ def launch_fluent_studio(
                 MessageBox("Connection Error", str(exc), self).exec()
 
         def _disconnect_live(self) -> None:
+            self._abort_active_calibration()
             if self._recorder is not None:
                 self._stop_recording()
             if self._rig is not None:
@@ -2616,7 +3303,7 @@ def launch_fluent_studio(
             target = self._rec_zip_target
             self._recorder = None
             self._rec_zip_target = None
-            self._btn_record.setText("Record (.zip)")
+            self._btn_record.setText("Record")
             if rec.frames_written <= 0 or target is None:
                 rec.finalize_bundle(target)
                 InfoBar.warning("Empty Recording", "0 frames captured.", duration=3500, position=InfoBarPosition.TOP, parent=self)
@@ -2692,6 +3379,7 @@ def launch_fluent_studio(
             self._request_redraw()
 
         def _close_player(self) -> None:
+            self._abort_active_calibration()
             if self._player is not None:
                 try:
                     self._player.close()
@@ -2873,7 +3561,18 @@ def launch_fluent_studio(
             else:
                 ui_str = "UI: Idle"
 
-            txt = f"{self._last_model_line}\n{self._last_fps_line}\n{ui_str} | Valid: {val_txt}{self._last_skel_line}\n{probe_line}"
+            cal_line = ""
+            if self._calib_active and self._last_calib_overlay is not None:
+                ov_c = self._last_calib_overlay
+                cal_line = f"\n360° Calib: {ov_c.sectors_covered}/{ov_c.total_sectors} ({ov_c.progress_pct:.0f}%)"
+            elif self._calib_summary is not None:
+                h_c = float(self._calib_summary["height_m"])
+                b_c = float(self._calib_summary["clothing_bulk_index"])
+                q_c = float(self._calib_summary["calibration_quality"]) * 100.0
+                live_tag = " [LIVE]" if (self._skel_runner is not None and self._skel_runner.calib_loaded) else ""
+                cal_line = f"\n360° Calib: {h_c:.2f}m | bulk {b_c:.2f}x | Q={q_c:.0f}%{live_tag}"
+
+            txt = f"{self._last_model_line}\n{self._last_fps_line}\n{ui_str} | Valid: {val_txt}{self._last_skel_line}{cal_line}\n{probe_line}"
             if txt != self._last_telem_txt:
                 self._last_telem_txt = txt
                 self._telem_lbl.setText(txt)
@@ -3065,6 +3764,24 @@ def launch_fluent_studio(
             self._last_fps_line = fps_line
             self._last_skel_line = skel_line
 
+            # Feed non-blocking background 360° turnaround calibrator when active (up to ~30 Hz, <0.15ms GUI cost!)
+            if self._calib_active and self._calib_worker is not None:
+                if (
+                    self._last_depth is not None
+                    and self._last_depth.size > 0
+                    and self._frame_gen != self._last_calib_submitted_gen
+                    and (now - self._last_calib_submit_ts) >= 0.030
+                ):
+                    j3_hint = (
+                        self._last_skeleton.joints_3d
+                        if (self._skel_enabled and self._last_skeleton is not None and self._last_skeleton.active)
+                        else None
+                    )
+                    if self._calib_worker.submit(self._last_depth, j3_hint, self._last_dcol):
+                        self._last_calib_submitted_gen = self._frame_gen
+                        self._last_calib_submit_ts = now
+                self._poll_calibration_worker()
+
             # Skip heavy viewport compositing when hidden on Clips/Install tab or when nothing changed!
             vp_visible = force_render or self._viewport.isVisible()
             if vp_visible:
@@ -3082,6 +3799,8 @@ def launch_fluent_studio(
                     self._frame_gen,
                     self._last_skel_gen if self._skel_enabled else -1,
                     self._skel_enabled,
+                    self._calib_active,
+                    self._last_calib_gen if self._calib_active else -1,
                     badge_key,
                     layout_s,
                     cmap,
@@ -3115,6 +3834,7 @@ def launch_fluent_studio(
                     "error_banner": err_banner,
                     "skeleton": self._last_skeleton if self._skel_enabled else None,
                     "skel_status": skel_badge,
+                    "calibration": self._last_calib_overlay if self._calib_active else None,
                     "canvas_w": vw,
                     "canvas_h": vh,
                 }
@@ -3141,6 +3861,9 @@ def launch_fluent_studio(
             self._timer.stop()
             self._set_win_hi_res_timer(False)
             self._render_worker.stop()
+            if self._calib_worker is not None:
+                self._calib_worker.stop()
+                self._calib_worker = None
             if self._skel_runner is not None:
                 self._skel_runner.stop()
                 self._skel_runner = None
@@ -3192,12 +3915,13 @@ def main() -> int:
     ap.add_argument("--smoke-out", type=Path, default=None, help="Optional file path to write smoke-test status line (for --windowed CI checks)")
     ap.add_argument("--skeleton-worker", action="store_true", help="Internal lightweight BodyTracker worker bridge for Studio")
     ap.add_argument("--skeleton-shm", type=str, default="", help="Internal SharedMemory buffer name for zero-copy skeleton worker IPC")
+    ap.add_argument("--body-calibration", type=str, default="", help="Internal optional BodyCalibrationProfile JSON path for skeleton worker")
     ap.add_argument("--open", type=Path, default=None, help="Open a recorded kononect_clip_*.zip clip immediately on launch")
     ap.add_argument("--connect", action="store_true", help="Auto-connect to the first detected camera on launch")
     args = ap.parse_args()
 
     if args.skeleton_worker:
-        return _run_skeleton_worker_stdio(shm_name=args.skeleton_shm)
+        return _run_skeleton_worker_stdio(shm_name=args.skeleton_shm, body_calibration=args.body_calibration)
 
     if args.smoke_test:
         assert is_fluent_ui_available(), "PySide6 / PySide6-Fluent-Widgets missing!"

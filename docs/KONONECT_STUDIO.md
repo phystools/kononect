@@ -20,7 +20,7 @@ Kononect ships a complete zero-install Windows desktop suite built with **Window
 | **2×2 Quad View + 5 Extra Layouts** | Switch live between **Quad (`RGB | Depth | 3D | Align`, `7.83 ms / 127.7 Hz`)**, **Split (`RGB | Depth`, `2.38 ms`)**, **Full 3D Point Cloud (`5.86 ms`)**, **RGB-D Stereo Alignment Overlay (`4.30 ms`)**, **RGB Only (`0.51 ms`)**, and **Depth Only (`2.09 ms`)**. |
 | **Interactive 3D Point Cloud & `.ply` Export** | Left-drag to orbit, scroll wheel to zoom, double-click to reset view; click **`Snapshot + .PLY`** to export RGB PNG + lossless 16-bit millimeter depth PNG + colorized depth PNG + colored ASCII **`.ply` 3D point cloud** (opens directly in MeshLab, CloudCompare, or Blender!). |
 | **Live 3D Cursor Probe & Separated Telemetry** | Hover anywhere on RGB, Depth, or Alignment to read live `(u, v)` pixel, metric `Z`, and right-handed Kononect 3D world `(X, Y, Z)` meters, paired with a live metric depth histogram sparkline, adjustable `Z_min` / `Z_max` clipping, and clearly separated **`Sensor: RGB Hz | Dep Hz`**, **`UI: Hz (ms) | Valid %`**, and **`Skel: vis | Hz (ms) | backend`** telemetry. |
-| **Isolated `SharedMemory` Live Skeleton Overlay Toggle** | Toggle **`Show Skeleton`** in the top bar to project the live 20-joint 3D skeleton (`VISIBLE` / `RAY_SOLVED` / `OCCLUDED`) across RGB, Depth, Stereo Alignment, and the 3D Point Cloud! Runs `BodyTracker` in an **isolated `--skeleton-worker --skeleton-shm` subprocess** (**zero Python GIL freeze** during GPU/Numba init — display stays **`58.9 Hz`** vs prior `630.7 ms` freeze!), displays a live on-pane countdown badge (`Loading GPU tracker (3.2s)...` → `Searching...` → `SKELETON 16/20`), preserves `cv2.getNumThreads()`, and keeps lightweight builds free of ML weights/runtimes. |
+| **Isolated `SharedMemory` Live Skeleton Overlay + `360° Calibrate` Wizard** | Toggle **`Show Skeleton`** in the top bar to project the live 20-joint 3D skeleton (`VISIBLE` / `RAY_SOLVED` / `OCCLUDED`) across all 4 panes via an **isolated `--skeleton-worker --skeleton-shm` subprocess** (**zero Python GIL freeze** during init — display stays **`58.9–62.7 Hz`**!). Click **`360° Calibrate`** to run a non-blocking 12-sector turnaround scan (`_StudioCalibratorWorker`) saving `Documents\KononectRecordings\body_calibration.json` with **zero-restart live hot-reload** into the running skeleton worker (`61.3 Hz` Quad + Skeleton, `0.30–0.36 ms` GUI tick)! |
 | **Avalonia 11 1-Copy GPU Shader Prototype (`studio_avalonia/`)** | Optional native `.NET 8` Avalonia 11.2.3 + SkiaSharp 2.88.9 (`SKRuntimeEffect` SkSL) GPU-accelerated viewer over lock-free triple-buffered `Local\KononectVideoShmV1`: **`171 FPS`** Quad+Skel, **`566 FPS`** Depth Only, **`456 FPS`** Stereo Align, and **`0` GC collections** across 2,400 frames! |
 | **Live Modded Sensor Controls** | Hot-switch **Optical Near Mode** (`normal` / `near` / `ultra_near`) and toggle the **830 nm IR Laser** via firmware-safe PS1080 **`OP 0x1F`** (with automatic clean stream re-arm on restore) without dropping frames. |
 | **Raw / Blurred / Depth-Only `.zip` Recording & Scrubber** | Record `.zip` clips (`.kdepz` 8–12× lossless 16-bit depth) directly from the top bar, or open any saved `kononect_clip_*.zip` clip to scrub frame-by-frame (`Space` play/pause, `←`/`→` step, `0.25x–2.0x` playback speed) and verify SHA-256 checksums. |
@@ -79,7 +79,21 @@ with kononect.KinectCamera(profile="auto") as cam:
 
 ---
 
-## 5. Why Standalone `KononectStudio-Windows-x64.exe` Shows `MODDED RAW 42+45 Hz` (`87 Hz`)
+## 5. `360° Calibrate` Depth-Silhouette Body Calibration Wizard (v3.6.0)
+
+Kononect Studio includes a built-in **`360° Calibrate`** wizard backed by the pure-NumPy/OpenCV `kononect.silhouette_skeleton` module (`STUDIO_LIGHTWEIGHT_PURITY_OK`, `0.0001 mm` `@njit` vs. pure-Python parity):
+
+1. Click **`360° Calibrate`** in the top bar and slowly turn a full `360°` circle in front of your Kinect.
+2. A translucent **12-sector circular yaw HUD** (`30°` wedges: mint = covered, amber = partial, cyan = active + yaw dot, slate = uncovered, plus center `%` & `k/12` and status banner) tracks coverage in real time from a non-blocking **`_StudioCalibratorWorker`** background thread — keeping live Quad + Skeleton rendering smooth at **`61.3 Hz`** (`0.30–0.36 ms` GUI tick, zero freezes).
+3. On completion (auto-finalizing on `ready_to_finalize`, or early finalize on toggle OFF with `>= 6` frames & `>= 4` sectors), Studio saves **`Documents\KononectRecordings\body_calibration.json`** containing:
+   - Personalized standing height (`height_m`) and calibrated floor plane (`floor_y` / `floor_plane`).
+   - Clothing-envelope bulk index (`clothing_bulk_index`), 17 per-joint front/back & lateral surface-to-core radii (`joint_surface_radius_m`), and a 24-slice volumetric hull (`height_slices_radius_xy`).
+   - 19 anatomical bone lengths (`bone_lengths_m`), seeded into `BodyTracker` **strictly when `calibration_quality >= 0.80`** (preventing partial/noisy scans from biasing bone lengths).
+4. **Auto-Load, Clear & Zero-Restart Live Hot-Reload:** On future launches, Studio automatically loads `body_calibration.json` into the skeleton worker whenever `calibration_quality >= 0.70`. Clicking **`360° Calibrate`** or **`Clear 360° Calib`** (in the Telemetry card) sends a control packet directly over the isolated `SharedMemory` / stdio channel (`_SKEL_FLAG_CALIB_CTRL`), updating `BodyTracker.set_body_calibration()` immediately with **zero GPU engine restarts**.
+
+---
+
+## 6. Why Standalone `KononectStudio-Windows-x64.exe` Shows `MODDED RAW 42+45 Hz` (`87 Hz`)
 
 On a modded `bulk_3072_v3` Kinect, Kononect Studio clearly distinguishes the active USB transport and sensor streams in the status pill and telemetry card:
 
@@ -91,7 +105,7 @@ Meanwhile, Studio's **triple-buffered background compositor (`_StudioRenderWorke
 
 ---
 
-## 6. Avalonia 11 1-Copy GPU Shader Prototype (`studio_avalonia/`)
+## 7. Avalonia 11 1-Copy GPU Shader Prototype (`studio_avalonia/`)
 
 Alongside the Python/Fluent UI Studio, Kononect v3.5.0 includes a self-contained **Avalonia 11.2.3 + SkiaSharp 2.88.9 (`ISkiaSharpApiLeaseFeature` + `SKRuntimeEffect` SkSL)** hardware-accelerated RGB-D viewer prototype in [`studio_avalonia/`](../studio_avalonia/README.md):
 
@@ -105,6 +119,6 @@ dotnet build studio_avalonia\KononectStudioHw.csproj -c Release
 
 ---
 
-## 7. Troubleshooting Common Xbox 360 Kinect Errors
+## 8. Troubleshooting Common Xbox 360 Kinect Errors
 
 Every Kononect tool (**Kononect Studio**, **Kononect Data Collector**, `kononect-track`, `kononect-multikonnect`, and the Python `KinectCamera` SDK) raises structured **`KinectError`** diagnostics with plain-English fix steps. See [CONTRIBUTE_DATA.md](CONTRIBUTE_DATA.md) for the complete error code table (`KINECT_NO_12V_POWER`, `KINECT_DRIVER_NOT_WINUSB`, `KINECT_BUSY`, `KINECT_ISO_BANDWIDTH`, `KINECT_USB_STALL`, `KINECT_STREAM_NO_FRAMES`, and `KINECT_STOCK_FW_LOCKED`).

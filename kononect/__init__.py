@@ -9,7 +9,7 @@ sanity checking, multi-Kinect IR sync, and `kononect-record` community dataset c
 
 from __future__ import annotations
 
-__version__ = "3.5.0"
+__version__ = "3.6.0"
 
 from . import multikonnect
 from .camera import (
@@ -106,6 +106,20 @@ from .ik_solver import (
     solve_constrained_fabrik,
     solve_dls_limb_ik,
 )
+from .silhouette_skeleton import (
+    BodyCalibrationProfile,
+    DepthBackgroundModel,
+    DepthCameraIntrinsics,
+    FloorPlane,
+    SilhouetteRefinementReport,
+    SilhouetteSkeletonEstimate,
+    SilhouetteSkeletonEstimate as SilhouetteSkeletonResult,
+    TurnaroundBodyCalibrator,
+    TurnaroundProgress,
+    estimate_skeleton_from_depth_silhouette,
+    refine_joints_with_silhouette_volume,
+    warmup_silhouette_jit,
+)
 
 __all__ = [
     "__version__",
@@ -119,11 +133,15 @@ __all__ = [
     "AmethystBridge",
     "AutoRecalibrator",
     "BiomechanicalSanityChecker",
+    "BodyCalibrationProfile",
     "BodyTracker",
     "CameraExtrinsics",
     "CameraHealthStatus",
     "CameraIntrinsics",
     "CameraModality",
+    "DepthBackgroundModel",
+    "DepthCameraIntrinsics",
+    "FloorPlane",
     "FramePacket",
     "GpuProfile",
     "HardwareProfile",
@@ -150,8 +168,13 @@ __all__ = [
     "Pose2DResult",
     "PoseSanityReport",
     "RigCalibration",
+    "SilhouetteRefinementReport",
+    "SilhouetteSkeletonEstimate",
+    "SilhouetteSkeletonResult",
     "Skeleton3DFrame",
     "StudioSkeletonOverlay",
+    "TurnaroundBodyCalibrator",
+    "TurnaroundProgress",
     "UDPSkeletonSink",
     "UVCCameraNode",
     "analyze_kinect_ir_overlap",
@@ -168,6 +191,7 @@ __all__ = [
     "discover_all_cameras",
     "draw_skeleton_2d_overlay",
     "enumerate_dxgi_adapters",
+    "estimate_skeleton_from_depth_silhouette",
     "export_point_cloud_ply",
     "is_fluent_ui_available",
     "list_kinect_devices",
@@ -176,6 +200,7 @@ __all__ = [
     "overlay_vr_headset_rgbd",
     "pixel_depth_to_world_xyz",
     "preview_dataset_bundle",
+    "refine_joints_with_silhouette_volume",
     "render_depth_colormap",
     "render_point_cloud_view",
     "render_rgbd_alignment_overlay",
@@ -185,4 +210,5 @@ __all__ = [
     "solve_constrained_fabrik",
     "solve_dls_limb_ik",
     "verify_dataset_bundle",
+    "warmup_silhouette_jit",
 ]

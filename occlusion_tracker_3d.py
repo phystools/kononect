@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import onnxruntime as ort
@@ -46,6 +46,26 @@ try:
 except Exception:
     apply_sota_limb_ik_fallback = None  # type: ignore[assignment]
     warmup_ik_jit = None  # type: ignore[assignment]
+try:
+    from kononect.silhouette_skeleton import (
+        BONE_ABS_BOUNDS as _SIL_BONE_ABS_BOUNDS,
+        BodyCalibrationProfile,
+        DepthBackgroundModel,
+        DepthCameraIntrinsics,
+        SilhouetteSkeletonEstimate,
+        estimate_skeleton_from_depth_silhouette,
+        refine_joints_with_silhouette_volume,
+        warmup_silhouette_jit,
+    )
+except Exception:
+    _SIL_BONE_ABS_BOUNDS = None  # type: ignore[assignment]
+    BodyCalibrationProfile = None  # type: ignore[assignment,misc]
+    DepthBackgroundModel = None  # type: ignore[assignment,misc]
+    DepthCameraIntrinsics = None  # type: ignore[assignment,misc]
+    SilhouetteSkeletonEstimate = None  # type: ignore[assignment,misc]
+    estimate_skeleton_from_depth_silhouette = None  # type: ignore[assignment]
+    refine_joints_with_silhouette_volume = None  # type: ignore[assignment]
+    warmup_silhouette_jit = None  # type: ignore[assignment]
 try:
     from gpu_autotune import create_optimized_ort_session, detect_gpu_profile
 except Exception:
@@ -593,6 +613,19 @@ REST_LOCAL_OFFSET: dict[int, np.ndarray] = {
 _BONE_P = np.array([b[0] for b in BONES], dtype=np.int32)
 _BONE_C = np.array([b[1] for b in BONES], dtype=np.int32)
 _BONE_DEF = np.array([b[2] for b in BONES], dtype=np.float32)
+_BONE_BOUNDS_DEF: tuple[tuple[float, float], ...] = (
+    (0.14, 0.42), (0.14, 0.42), (0.08, 0.34), (0.10, 0.30), (0.10, 0.30),
+    (0.16, 0.44), (0.16, 0.44), (0.14, 0.39), (0.14, 0.39), (0.05, 0.22),
+    (0.05, 0.22), (0.24, 0.58), (0.24, 0.58), (0.22, 0.56), (0.22, 0.56),
+    (0.01, 0.14), (0.01, 0.14), (0.02, 0.18), (0.02, 0.18),
+)
+_BONE_BOUNDS_SRC = (
+    _SIL_BONE_ABS_BOUNDS
+    if (_SIL_BONE_ABS_BOUNDS is not None and len(_SIL_BONE_ABS_BOUNDS) == len(BONES))
+    else _BONE_BOUNDS_DEF
+)
+_BONE_LO_ARR = np.array([b[0] for b in _BONE_BOUNDS_SRC], dtype=np.float32)
+_BONE_HI_ARR = np.array([b[1] for b in _BONE_BOUNDS_SRC], dtype=np.float32)
 _BILAT_A = np.array([a for a, _ in BILATERAL_BONE_PAIRS], dtype=np.int32)
 _BILAT_B = np.array([b for _, b in BILATERAL_BONE_PAIRS], dtype=np.int32)
 _PARENT_ARR = np.full(NUM_JOINTS, -1, dtype=np.int32)
@@ -3004,6 +3037,58 @@ def _biomech_and_bone_proj_kf_njit(
 
 
 @_maybe_njit
+def _build_sil_ir_depth_mask_njit(
+    pm_rgb_120: np.ndarray,
+    om_rgb_120: np.ndarray,
+    has_om: bool,
+    depth_m: np.ndarray,
+    du_120: int,
+    dv_120: int,
+    z_lo: float,
+    z_hi: float,
+    has_floor: bool,
+    floor_y_cut: float,
+    cy_ir: float,
+    inv_fy_ir: float,
+    ty: float,
+    out_240: np.ndarray,
+) -> int:
+    """Build IR-aligned (240, 320) valid-depth person mask excluding IR holes, occluders & floor (~0.04 ms!)."""
+    dh = depth_m.shape[0]
+    dw = depth_m.shape[1]
+    cnt = 0
+    for y in range(240):
+        sy = (y >> 1) - dv_120
+        dy = y << 1
+        if sy < 0 or sy >= 120 or dy >= dh:
+            for x in range(320):
+                out_240[y, x] = 0
+            continue
+        y_ray = -(float(dy) - cy_ir) * inv_fy_ir
+        for x in range(320):
+            sx = (x >> 1) - du_120
+            dx = x << 1
+            if 0 <= sx < 160 and dx < dw and pm_rgb_120[sy, sx]:
+                if has_om and om_rgb_120[sy, sx]:
+                    out_240[y, x] = 0
+                    continue
+                d = depth_m[dy, dx]
+                if z_lo <= d <= z_hi:
+                    if has_floor:
+                        y_w = y_ray * float(d) - ty
+                        if y_w <= floor_y_cut:
+                            out_240[y, x] = 0
+                            continue
+                    out_240[y, x] = 255
+                    cnt += 1
+                else:
+                    out_240[y, x] = 0
+            else:
+                out_240[y, x] = 0
+    return cnt
+
+
+@_maybe_njit
 def _predict_120hz_core_njit(
     do_predict: bool,
     dt: float,
@@ -3035,6 +3120,8 @@ def _predict_120hz_core_njit(
     fy_rgb: float,
     cx_rgb: float,
     cy_rgb: float,
+    sil_delta: np.ndarray,
+    has_sil_delta: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compiled full 120 Hz predictive rollout: KF predict + biomechanics + bone proj + OneEuro + foot-plant + 2D proj."""
     if do_predict:
@@ -3140,6 +3227,13 @@ def _predict_120hz_core_njit(
                     raw_3d[c, 0] = px + dx * sc
                     raw_3d[c, 1] = py + dy * sc
                     raw_3d[c, 2] = pz + dz * sc
+
+    if has_sil_delta and active:
+        for j in range(NUM_JOINTS):
+            if kf_init[j]:
+                raw_3d[j, 0] += sil_delta[j, 0]
+                raw_3d[j, 1] += sil_delta[j, 1]
+                raw_3d[j, 2] += sil_delta[j, 2]
 
     joints_3d = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
     joints_2d = np.zeros((NUM_JOINTS, 2), dtype=np.float32)
@@ -3337,6 +3431,10 @@ class OcclusionAwareTracker3D:
         use_ik_fallback: bool = True,
         st_model_name: str | None = None,
         gpu_backend: str = "auto",
+        body_calibration: Any = None,
+        use_silhouette_refinement: bool = True,
+        use_silhouette_dark_fallback: bool = True,
+        flip_depth_x: bool = True,
     ) -> None:
         self.auto_near_mode = auto_near_mode
         self.use_st_occnet = use_st_occnet
@@ -3344,6 +3442,7 @@ class OcclusionAwareTracker3D:
         self.use_chrono_gpu = use_chrono_gpu
         self.gpu_backend = gpu_backend
         self.smart_st_gate = smart_st_gate
+        self.flip_depth_x: bool = bool(flip_depth_x)
         self._st_cooldown = 0
         self._st_infer_calls = 0
         self._st_skipped_calls = 0
@@ -3481,7 +3580,146 @@ class OcclusionAwareTracker3D:
         self._extra_conf = np.zeros(6, dtype=np.float32)
         self._extra_filters = [OneEuroAniso(xy_min=7.5, xy_beta=2.4, z_min=3.5, z_beta=0.4) for _ in range(6)]
         self._has_extra: bool = False
+
+        # 360-degree Volumetric Silhouette Calibration, Refinement & Pitch-Dark Depth-Only Fallback
+        self.use_silhouette_refinement: bool = bool(use_silhouette_refinement)
+        self.use_silhouette_dark_fallback: bool = bool(use_silhouette_dark_fallback)
+        self.body_calibration: Any = None
+        self._default_body_cal: Any = (
+            BodyCalibrationProfile.default_profile() if BodyCalibrationProfile is not None else None
+        )
+        self._surf_rad_arr: np.ndarray = _SURF_RAD_ARR.copy()
+        self._calib_seeded_bones: bool = False
+        self._calib_seeded_floor: bool = False
+        self._calib_floor_val: float | None = None
+        self._sil_mask_buf = np.empty((240, 320), dtype=np.uint8)
+        self._sil_delta = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+        self._sil_delta_active: bool = False
+        self._sil_last_report: Any = None
+        self._sil_bg_model: Any = None
+        self._last_sil_est: Any = None
+        self._dark_fallback_active: bool = False
+        if body_calibration is not None:
+            self.set_body_calibration(body_calibration)
         self._warmup_jit_once()
+
+    @staticmethod
+    def _resolve_and_validate_calibration(
+        profile: Any,
+    ) -> tuple[Any, np.ndarray, np.ndarray, float, float] | None:
+        """Resolve a profile object/path and strictly validate all numeric arrays before mutating tracker state."""
+        prof_obj: Any = None
+        if BodyCalibrationProfile is not None and isinstance(profile, BodyCalibrationProfile):
+            prof_obj = profile
+        elif isinstance(profile, (str, Path)):
+            if BodyCalibrationProfile is None:
+                return None
+            p = Path(profile)
+            if not p.exists():
+                return None
+            try:
+                prof_obj = BodyCalibrationProfile.load(p)
+            except Exception:
+                return None
+        elif hasattr(profile, "joint_surface_radius_m") and hasattr(profile, "bone_lengths_m"):
+            prof_obj = profile
+        else:
+            return None
+
+        try:
+            r17 = np.asarray(prof_obj.joint_surface_radius_m, dtype=np.float64).reshape(17)
+            if not np.all(np.isfinite(r17)) or np.any(r17 <= 0.0) or np.any(r17 >= 0.50):
+                return None
+            if hasattr(prof_obj, "joint_side_radius_m"):
+                rs17 = np.asarray(prof_obj.joint_side_radius_m, dtype=np.float64).reshape(17)
+                if not np.all(np.isfinite(rs17)) or np.any(rs17 <= 0.0) or np.any(rs17 >= 0.60):
+                    return None
+            if hasattr(prof_obj, "height_slices_radius_xy"):
+                hs = np.asarray(prof_obj.height_slices_radius_xy, dtype=np.float64)
+                if hs.ndim != 2 or hs.shape[0] == 0 or hs.shape[1] != 2:
+                    return None
+                if not np.all(np.isfinite(hs)) or np.any(hs <= 0.0) or np.any(hs >= 1.0):
+                    return None
+            bl = np.asarray(prof_obj.bone_lengths_m, dtype=np.float32).reshape(len(BONES))
+            if not np.all(np.isfinite(bl)) or np.any(bl <= 0.0) or np.any(bl >= 1.5):
+                return None
+            qual = float(getattr(prof_obj, "calibration_quality", 0.0))
+            if not math.isfinite(qual):
+                return None
+            if hasattr(prof_obj, "height_m"):
+                hm = float(getattr(prof_obj, "height_m"))
+                if not math.isfinite(hm) or hm < 0.40 or hm > 2.60:
+                    return None
+            if hasattr(prof_obj, "floor_plane"):
+                fp = getattr(prof_obj, "floor_plane")
+                if fp is not None:
+                    fp_arr = np.asarray(fp, dtype=np.float64).reshape(3)
+                    if not np.all(np.isfinite(fp_arr)):
+                        return None
+            if hasattr(prof_obj, "floor_y"):
+                fl_p = float(getattr(prof_obj, "floor_y"))
+                if not math.isfinite(fl_p):
+                    return None
+            else:
+                fl_p = -10.0
+        except Exception:
+            return None
+        return prof_obj, r17, bl, qual, fl_p
+
+    def set_body_calibration(self, profile: Any) -> bool:
+        """Hot-load or clear a 360-deg `BodyCalibrationProfile` (instance, JSON path, or None).
+
+        Validates all numeric fields atomically before mutating tracker state. Applies calibrated
+        `joint_surface_radius_m` for clothing-envelope depth-to-core offsets, seeds anatomically
+        clamped `bone_lengths` when `profile.calibration_quality >= 0.80`, and cleanly resets
+        calibration-seeded `bone_lengths`/`bone_samples`/silhouette delta on clear or low-quality swap.
+        """
+        if profile is None:
+            self.body_calibration = None
+            self._surf_rad_arr[:] = _SURF_RAD_ARR
+            if self._calib_seeded_bones:
+                self.bone_lengths[:] = _BONE_DEF
+                self.bone_samples[:] = 0
+                self._calib_seeded_bones = False
+            if self._calib_seeded_floor and self._calib_floor_val is not None and self.floor_y == self._calib_floor_val:
+                self.floor_y = None
+            self._calib_seeded_floor = False
+            self._calib_floor_val = None
+            self._sil_delta.fill(0.0)
+            self._sil_delta_active = False
+            self._sil_last_report = None
+            return True
+
+        validated = self._resolve_and_validate_calibration(profile)
+        if validated is None:
+            return False
+        prof_obj, r17, bl, qual, fl_p = validated
+
+        self.body_calibration = prof_obj
+        self._surf_rad_arr[:] = np.clip(r17, 0.015, 0.22)
+        self._sil_delta.fill(0.0)
+        self._sil_delta_active = False
+        self._sil_last_report = None
+
+        if qual >= 0.80:
+            self.bone_lengths[:] = np.clip(bl, _BONE_LO_ARR, _BONE_HI_ARR)
+            self.bone_samples[:] = 40
+            self._calib_seeded_bones = True
+        elif self._calib_seeded_bones:
+            self.bone_lengths[:] = _BONE_DEF
+            self.bone_samples[:] = 0
+            self._calib_seeded_bones = False
+
+        if math.isfinite(fl_p) and qual >= 0.50 and (-1.80 <= fl_p <= -0.35):
+            if self.floor_y is None or (self._calib_seeded_floor and self.floor_y == self._calib_floor_val):
+                self.floor_y = fl_p
+                self._calib_seeded_floor = True
+                self._calib_floor_val = fl_p
+        elif self._calib_seeded_floor and self.floor_y == self._calib_floor_val:
+            self.floor_y = None
+            self._calib_seeded_floor = False
+            self._calib_floor_val = None
+        return True
 
     def _sync_states_from_codes(self) -> None:
         sc = self._states_code
@@ -3591,7 +3829,15 @@ class OcclusionAwareTracker3D:
                 True, 0.008, 1.0, True, False, -1.0, False, self._st_sigma, sc, np.zeros(NUM_JOINTS, dtype=np.float64),
                 bl, self.leg_fwd, _BONE_P, _BONE_C, kf_x, kf_p00, kf_p01, kf_p11, kf_in,
                 flt_x, flt_dx, flt_in, flt_p, 0.36, 0.22, 22.0, FX_RGB, FY_RGB, CX_RGB, CY_RGB,
+                self._sil_delta, False,
             )
+            if self.use_silhouette_refinement or self.use_silhouette_dark_fallback:
+                _build_sil_ir_depth_mask_njit(
+                    _DUMMY_MASK_120, _DUMMY_MASK_120, False, dep, 0, 0, 0.35, 4.2,
+                    False, -1.0, CY_IR, 1.0 / FY_IR, _T_IR_Y, self._sil_mask_buf,
+                )
+                if warmup_silhouette_jit is not None:
+                    warmup_silhouette_jit()
         except Exception:
             pass
 
@@ -3873,7 +4119,7 @@ class OcclusionAwareTracker3D:
 
         # Convert front-surface Kinect depth to true anatomical joint-center depth (exact parity with MultikonnectSolver3D!)
         if 0 <= joint_idx < 17:
-            z_est += _JOINT_SURFACE_RADIUS_M[joint_idx]
+            z_est += float(self._surf_rad_arr[joint_idx])
 
         fg_occluded = False
         if self.active and joint_idx >= 7:
@@ -4290,7 +4536,7 @@ class OcclusionAwareTracker3D:
             valid = patch[(patch > 0.28) & (patch <= self.torso_z + 0.50)]
             if valid.size < 10 or (float(valid.size) / float(patch.size)) < 0.25:
                 continue
-            z_d = _fast_pct(valid, 0.42) + _JOINT_SURFACE_RADIUS_M[j]
+            z_d = _fast_pct(valid, 0.42) + float(self._surf_rad_arr[j])
             if abs(z_d - z_p) < 0.14:
                 vratio = float(valid.size) / float(patch.size)
                 z_std = max(0.018, 0.012 * (z_d * z_d) / (vratio if vratio > 0.25 else 0.25))
@@ -4311,6 +4557,169 @@ class OcclusionAwareTracker3D:
             if self.kfs[17].initialized and self.kfs[18].initialized and self.kfs[19].initialized:
                 self.kfs[19].update_z_only(0.48 * float(self.kfs[17].x[2, 0]) + 0.52 * float(self.kfs[18].x[2, 0]), 0.020)
         return updated >= 1
+
+    def _make_sil_intrinsics(self, dcol: int) -> Any:
+        """Build exact DepthCameraIntrinsics matching tracker's mirrored (`flip_depth_x=True`) or raw IR space."""
+        if DepthCameraIntrinsics is None:
+            return None
+        if self.flip_depth_x:
+            cx_mir = 639.0 - CX_IR + (2.0 * CX_RGB - 639.0) * (FX_IR / FX_RGB)
+            return DepthCameraIntrinsics(
+                fx=FX_IR,
+                fy=FY_IR,
+                cx=cx_mir,
+                cy=CY_IR,
+                width=640,
+                height=480,
+                t_ir_to_rgb=(-_T_IR_X, _T_IR_Y, _T_IR_Z),
+                depth_aligned_to_rgb=False,
+                dcol=-int(dcol),
+                flip_depth_x=False,
+            )
+        return DepthCameraIntrinsics.kinect_ir_vga(dcol=int(dcol), flip_depth_x=False)
+
+    def _apply_silhouette_dark_fallback(self, depth_m: np.ndarray, dcol: int, ts: float) -> bool:
+        """Depth-silhouette 3D body fallback for pitch-dark / zero-RGB frames (`luma ~ 0.07` or lost RGB detector)."""
+        if estimate_skeleton_from_depth_silhouette is None or DepthCameraIntrinsics is None:
+            return False
+        intr = self._make_sil_intrinsics(dcol)
+        prior_c: np.ndarray | None = None
+        if bool(self._kf_init[18]) and float(self._kf_x[18, 2, 0]) > 0.35:
+            prior_c = self._kf_x[18, :, 0].astype(np.float32)
+        elif self._last_sil_est is not None and self._last_sil_est.active:
+            prior_c = self._last_sil_est.joints_3d[18]
+
+        bg_m = mot_m = span_m = None
+        if DepthBackgroundModel is not None:
+            if self._sil_bg_model is None:
+                self._sil_bg_model = DepthBackgroundModel()
+            bg_raw, mot_raw = self._sil_bg_model.update(depth_m)
+            if self._sil_bg_model.frame_count >= 5:
+                bg_m = bg_raw
+                mot_m = mot_raw
+                span_m = self._sil_bg_model.depth_span_half
+
+        est = estimate_skeleton_from_depth_silhouette(
+            depth_m,
+            person_mask=None,
+            profile=self.body_calibration,
+            intrinsics=intr,
+            background_depth_m=bg_m,
+            motion_map_half=mot_m,
+            depth_span_half=span_m,
+            prior_center_3d=prior_c,
+            prev_estimate=self._last_sil_est,
+        )
+        if not est.active:
+            return False
+        self._last_sil_est = est
+        if 0.35 <= float(est.torso_z) <= 5.0:
+            self.torso_z = float(est.torso_z) if not self.active else (0.70 * self.torso_z + 0.30 * float(est.torso_z))
+        if self.floor_y is None and est.floor_y is not None and (-1.80 <= float(est.floor_y) <= -0.35):
+            self.floor_y = float(est.floor_y)
+
+        j3 = est.joints_3d
+        cf = est.confidence
+        fused = 0
+        for j in range(NUM_JOINTS):
+            cj = float(cf[j])
+            pz = float(j3[j, 2])
+            if cj >= 0.35 and pz > 0.30:
+                px, py = float(j3[j, 0]), float(j3[j, 1])
+                if not bool(self._kf_init[j]):
+                    _kf_init_one_njit(
+                        self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_psign, self._kf_init,
+                        j, px, py, pz, 0.07,
+                    )
+                    self._flt_init[j] = False
+                    self._flt_dx[j, 0] = self._flt_dx[j, 1] = self._flt_dx[j, 2] = 0.0
+                else:
+                    std_xy = 0.045 if j in (0, 5, 6, 11, 12, 17, 18, 19) else 0.065
+                    std_z = 0.055 if j in (0, 5, 6, 11, 12, 17, 18, 19) else 0.075
+                    _kf_update_one_njit(
+                        self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_psign, self._kf_init,
+                        j, px, py, pz, std_xy, std_xy, std_z, 0.45, False,
+                    )
+                self._states_code[j] = 1  # RAY_SOLVED: preserves active lock without polluting RGB bone learning
+                self.conf[j] = max(float(self.conf[j]) * 0.5, cj * 0.75)
+                self.last_obs_ts[j] = ts
+                fused += 1
+        if fused >= 5:
+            self._sync_states_from_codes()
+            self.active = True
+            self.last_meas_ts = ts
+            self._dark_fallback_active = True
+            self._sil_delta.fill(0.0)
+            self._sil_delta_active = False
+            self._apply_occlusion_kinematics(ts, peek_feet_3d=None)
+            return True
+        return False
+
+    def _apply_silhouette_refinement(self, pose: Pose2DResult, depth_m: np.ndarray, dcol: int) -> None:
+        """Physics-safe volumetric depth-core & free-space-carving post-stage (~0.60 ms CPU)."""
+        if refine_joints_with_silhouette_volume is None or DepthCameraIntrinsics is None:
+            self._sil_delta.fill(0.0)
+            self._sil_delta_active = False
+            return
+        pts_pre = self._pts_ik
+        np.copyto(pts_pre, self._kf_x[:, :, 0], casting="unsafe")
+        if not bool(self._kf_init.all()):
+            pts_pre[~self._kf_init] = 0.0
+
+        prof_eff = self.body_calibration
+        if prof_eff is None and self._default_body_cal is not None:
+            prof_eff = self._default_body_cal
+            if self.floor_y is not None:
+                prof_eff.floor_y = float(self.floor_y)
+                prof_eff.floor_plane = (0.0, 0.0, float(self.floor_y))
+
+        dmask: np.ndarray | None = None
+        pm = pose.person_mask
+        if pm is not None and pm.shape == (120, 160):
+            z_ref = self.torso_z if self.torso_z > 0.35 else 1.8
+            ud, vd = _rgb_to_depth_px_njit(
+                320.0, 240.0, z_ref, int(dcol), self.flip_depth_x, depth_m.shape[1],
+                FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
+                _T_IR_X, _T_IR_Y, _T_IR_Z,
+            )
+            du = int(round((ud - 320.0) * 0.25))
+            dv = int(round((vd - 240.0) * 0.25))
+            om = pose.occluder_mask
+            has_om = (om is not None) and (om.shape == (120, 160))
+            has_fl = self.floor_y is not None
+            fl_cut = (float(self.floor_y) + 0.035) if has_fl else -10.0
+            cnt = _build_sil_ir_depth_mask_njit(
+                pm,
+                om if has_om else _DUMMY_MASK_120,
+                has_om,
+                depth_m,
+                du,
+                dv,
+                max(0.35, z_ref - 0.80),
+                z_ref + 0.65,
+                has_fl,
+                fl_cut,
+                CY_IR,
+                1.0 / FY_IR,
+                _T_IR_Y,
+                self._sil_mask_buf,
+            )
+            if cnt >= 120:
+                dmask = self._sil_mask_buf
+
+        intr = self._make_sil_intrinsics(dcol)
+        pts_ref, rep = refine_joints_with_silhouette_volume(
+            pts_pre,
+            self.conf,
+            depth_m,
+            person_mask=dmask,
+            profile=prof_eff,
+            intrinsics=intr,
+            states=self.states,
+        )
+        np.subtract(pts_ref, pts_pre, out=self._sil_delta)
+        self._sil_delta_active = bool(rep.max_shift_m > 1e-4)
+        self._sil_last_report = rep
 
     def ingest_measurement(
         self,
@@ -4335,6 +4744,7 @@ class OcclusionAwareTracker3D:
         self._fg_occ_flag[:] = False
         self._self_occ_flag[:] = False
         self._out_of_frame_bot[:] = False
+        self._dark_fallback_active = False
         self._cur_ray_u.fill(0.0)
         self._cur_ray_v.fill(0.0)
         self._cur_luma.fill(0.50)
@@ -4345,6 +4755,11 @@ class OcclusionAwareTracker3D:
             self._sync_states_from_codes()
             self.conf *= 0.85
             self.neural_aligned = False
+            self._sil_delta.fill(0.0)
+            self._sil_delta_active = False
+            if self.use_silhouette_dark_fallback and depth_m is not None:
+                if self._apply_silhouette_dark_fallback(depth_m, dcol, ts):
+                    return
             if self.active:
                 self._raw_obs_pos.fill(0.0)
                 self._has_raw_obs.fill(False)
@@ -4424,7 +4839,7 @@ class OcclusionAwareTracker3D:
             raw_obs_pos, has_raw_obs,
             self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_psign, self._kf_init,
             self._flt_init, self._flt_dx,
-            _PARENT_ARR, _BONE_IDX_ARR, _SURF_RAD_ARR, _INGEST_ORDER,
+            _PARENT_ARR, _BONE_IDX_ARR, self._surf_rad_arr, _INGEST_ORDER,
             _BONE_P, _BONE_C, _BONE_DEF, _BILAT_A, _BILAT_B,
             FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
             _T_IR_X, _T_IR_Y, _T_IR_Z,
@@ -4436,9 +4851,20 @@ class OcclusionAwareTracker3D:
         if has_fl_out:
             self.floor_y = float(fl_out)
 
+        if visible_count < 3 and self.use_silhouette_dark_fallback and depth_m is not None:
+            mean_luma = float(np.mean(pose.kpts_luma)) if pose.kpts_luma is not None else 128.0
+            if visible_count == 0 or mean_luma < 42.0:
+                if self._apply_silhouette_dark_fallback(depth_m, dcol, ts):
+                    return
+
         if self.active:
             self._run_st_occnet(ts, raw_obs_pos, has_raw_obs)
             self._apply_occlusion_kinematics(ts, peek_feet_3d=pose.peek_feet_3d)
+            if self.use_silhouette_refinement and depth_m is not None:
+                self._apply_silhouette_refinement(pose, depth_m, dcol)
+            else:
+                self._sil_delta.fill(0.0)
+                self._sil_delta_active = False
 
         if self.auto_near_mode and self.active:
             z = self.torso_z
@@ -4534,6 +4960,8 @@ class OcclusionAwareTracker3D:
             FY_RGB,
             CX_RGB,
             CY_RGB,
+            self._sil_delta,
+            bool(self._sil_delta_active and self.use_silhouette_refinement and (now - self.last_meas_ts) <= 0.25),
         )
 
         extra_3d = None
@@ -4587,6 +5015,10 @@ class MultiPersonTracker3D:
         device_id: int = 0,
         use_chrono_gpu: bool = True,
         gpu_backend: str = "auto",
+        body_calibration: Any = None,
+        use_silhouette_refinement: bool = True,
+        use_silhouette_dark_fallback: bool = True,
+        flip_depth_x: bool = True,
     ) -> None:
         self.max_people = max(1, int(max_people))
         self.auto_near_mode = auto_near_mode
@@ -4594,10 +5026,34 @@ class MultiPersonTracker3D:
         self.device_id = device_id
         self.use_chrono_gpu = use_chrono_gpu
         self.gpu_backend = gpu_backend
+        self.body_calibration = None
+        self.use_silhouette_refinement = bool(use_silhouette_refinement)
+        self.use_silhouette_dark_fallback = bool(use_silhouette_dark_fallback)
+        self.flip_depth_x: bool = bool(flip_depth_x)
         self.tracks: dict[int, OcclusionAwareTracker3D] = {}
         self._last_boxes: dict[int, np.ndarray] = {}
         self._last_seen: dict[int, float] = {}
         self._next_id = 0
+        if body_calibration is not None:
+            self.set_body_calibration(body_calibration)
+
+    def set_body_calibration(self, profile: Any) -> bool:
+        if profile is None:
+            self.body_calibration = None
+            for trk in self.tracks.values():
+                trk.set_body_calibration(None)
+            return True
+        validated = OcclusionAwareTracker3D._resolve_and_validate_calibration(profile)
+        if validated is None:
+            return False
+        prof_obj = validated[0]
+        ok = True
+        for trk in self.tracks.values():
+            if not trk.set_body_calibration(prof_obj):
+                ok = False
+        if ok:
+            self.body_calibration = prof_obj
+        return ok
 
     @staticmethod
     def _iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -4660,6 +5116,10 @@ class MultiPersonTracker3D:
                     device_id=self.device_id,
                     use_chrono_gpu=self.use_chrono_gpu,
                     gpu_backend=self.gpu_backend,
+                    body_calibration=self.body_calibration,
+                    use_silhouette_refinement=self.use_silhouette_refinement,
+                    use_silhouette_dark_fallback=self.use_silhouette_dark_fallback,
+                    flip_depth_x=self.flip_depth_x,
                 )
                 trk.ingest_measurement(pose, depth_m, dcol, ts)
                 self.tracks[tid] = trk
