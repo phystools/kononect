@@ -32,17 +32,20 @@ from bench_stream import (
     Timeval,
     list_kinect_devices,
 )
-from overclock_ir_bench import read_ahb, write_ahb, write_mt9m001
+from overclock_ir_bench import read_ahb, read_mt9m001, write_ahb, write_mt9m001
 
 LIBUSB_TRANSFER_TYPE_BULK = 2
 
 RangeMode = Literal["normal", "near", "ultra_near"]
 
-# Empirically verified exact optical Near Mode presets (d_hw = d_true + 4 * dCol)
+# Empirically verified exact optical Near Mode presets (d_hw = d_true + 4 * dCol).
+# MT9M001 Reg 0x35 (Global Gain) datasheet & factory DEPTH_CMOS LUT (id=25/id=9, CRC 0xD6AE):
+# legal gain encodings are 0x08..0x20 (1.0..4.0x), 0x51..0x60 (4.25..8.0x), 0x61..0x67 (9..15x).
+# 0x40..0x50 is an unspecified gap; ultra_near uses legal 0x0052 (4.50x) + inverse-square matched 0x01C0 (448 lines).
 RANGE_PRESETS: dict[RangeMode, dict[str, int | float]] = {
     "normal":     {"col_start": 20, "dcol":  0, "d_shift":   0, "exp": 0x03E8, "gain": 0x0064, "z_min": 0.65, "z_max": 5.0},
     "near":       {"col_start": 52, "dcol": 32, "d_shift": 128, "exp": 0x0280, "gain": 0x0058, "z_min": 0.36, "z_max": 3.6},
-    "ultra_near": {"col_start": 68, "dcol": 48, "d_shift": 192, "exp": 0x0140, "gain": 0x0048, "z_min": 0.28, "z_max": 2.0},
+    "ultra_near": {"col_start": 68, "dcol": 48, "d_shift": 192, "exp": 0x01C0, "gain": 0x0052, "z_min": 0.28, "z_max": 2.0},
 }
 
 # Empirically refined Xbox 360 Kinect (Model 1473) stereo intrinsics & extrinsics
@@ -628,7 +631,8 @@ def read_mt9m112(b: KinectIsoBench, reg8: int, page: int | None = None) -> int:
     """Direct 8-bit register / 16-bit value I2C read from Model 1414 Aptina MT9M112 RGB CMOS (bus=1, slave=0x48, ID=0x148C)."""
     if page is not None:
         write_mt9m112(b, 0xF0, page)
-    err, rep = b.send_cmd(0x0B, struct.pack("<HHHH", 1, 0x48, 1, reg8 & 0xFF))
+    # PS1080 OP 0x0B takes (bus, slave, n_read_bytes, reg_addr); 16-bit MT9M112 regs require n_read_bytes=2 (4B reply).
+    err, rep = b.send_cmd(0x0B, struct.pack("<HHHH", 1, 0x48, 2, reg8 & 0xFF))
     if err != 0 or len(rep) < 4:
         return -1
     hi, lo = struct.unpack_from("<HH", rep, 0)
@@ -646,25 +650,33 @@ def write_mt9m112(b: KinectIsoBench, reg8: int, val16: int, page: int | None = N
     return err
 
 
-def detect_rgb_cmos_sensor(b: KinectIsoBench) -> tuple[str, int]:
+def detect_rgb_cmos_sensor(b: KinectIsoBench, kinect_model: str = "unknown") -> tuple[str, int]:
     """Identify the onboard Kinect RGB CMOS sensor cleanly without corrupting MT9M112 registers.
 
     Returns `("MT9M114", 0x2481)` for Model 1473, `("MT9M112", 0x148C)` for Model 1414, or `("UNKNOWN", -1)`.
     """
+    if kinect_model == "1414":
+        try:
+            cid8 = read_mt9m112(b, 0x00)
+            if cid8 == 0x148C:
+                return "MT9M112", cid8
+        except Exception:
+            pass
     try:
-        # 1. Check 16-bit addr 0x0000 read first (read-only I2C transaction) -> 0x2481 on MT9M114 (1473)
+        # Check 16-bit addr 0x0000 read (read-only I2C transaction) -> 0x2481 on MT9M114 (1473)
         cid16 = read_mt9m114(b, 0x0000)
         if cid16 == 0x2481:
             return "MT9M114", cid16
     except Exception:
         pass
-    try:
-        # 2. Check 8-bit addr 0x00 read -> 0x148C on MT9M112 (1414)
-        cid8 = read_mt9m112(b, 0x00)
-        if cid8 == 0x148C:
-            return "MT9M112", cid8
-    except Exception:
-        pass
+    if kinect_model != "1414":
+        try:
+            # Check 8-bit addr 0x00 read -> 0x148C on MT9M112 (1414)
+            cid8 = read_mt9m112(b, 0x00)
+            if cid8 == 0x148C:
+                return "MT9M112", cid8
+        except Exception:
+            pass
     return "UNKNOWN", -1
 
 
@@ -766,6 +778,7 @@ class KinectTurboCapture:
         self.transport: str = "bulk"
         self.debug_unlocked: bool = False
         self.stock_mode: bool = False
+        self.near_mode_supported: bool = False
         self.ep_max_pkt: dict[int, int] = {0x81: 1920, 0x82: 1920}
         self.last_error: KinectError | None = None
         self._stream_start_ts: float = 0.0
@@ -773,6 +786,9 @@ class KinectTurboCapture:
         self._luts: dict[RangeMode, np.ndarray] = {
             m: build_disparity_to_meters_lut(int(cfg["d_shift"])) for m, cfg in RANGE_PRESETS.items()
         }
+        self._active_dcol: int = int(RANGE_PRESETS[range_mode]["dcol"])
+        self._active_lut: np.ndarray = self._luts[range_mode]
+        self._last_range_hw_col: int = int(RANGE_PRESETS["normal"]["col_start"])
         if self.depth_compressed:
             # Warmup cached Numba native decoder before USB streaming starts
             _d_in = np.array([0xF0, 0x42, 0x36], dtype=np.uint8)
@@ -786,6 +802,9 @@ class KinectTurboCapture:
         self._b: KinectIsoBench | None = None
         self._orig_pll = 0x00040013
         self._orig_cdiv = 4
+        self._orig_rdiv = 10
+        self._orig_idiv = 5
+        self._orig_hblank = 19  # Factory REG_PARAMS (id=23/id=14) Reg 0x05 = 0x0013 (19)
         self._cur_n = 0x13
 
         self._lock = threading.Lock()
@@ -836,31 +855,111 @@ class KinectTurboCapture:
                 self._dep_m_ring[0],
             )
 
+    @property
+    def active_dcol(self) -> int:
+        """Verified hardware MT9M001 Reg 0x02 (ColStart) offset relative to factory baseline 20."""
+        return self._active_dcol
+
     def _set_pll(self, n: int) -> None:
         assert self._b is not None
         write_ahb(self._b, 0x2A00141C, 0x00040000 | n)
         time.sleep(0.015)
         self._cur_n = n
 
-    def _apply_range_mode_hw(self, mode: RangeMode) -> None:
+    def _write_mt9m001_checked(self, reg: int, val: int, *, verify_readback: bool = False) -> tuple[bool, int]:
         assert self._b is not None
-        cfg = RANGE_PRESETS[mode]
-        with self._cmd_lock:
-            write_mt9m001(self._b, 0x02, int(cfg["col_start"]))
-            exp_val = int(cfg["exp"])
-            gain_val = int(cfg["gain"])
-            if self.depth_height < 480:
-                ir_h = self.depth_height * 2 + 16
-                exp_val = min(exp_val, ir_h - 8)
-                gain_val = max(gain_val, 0x0064)
-            write_mt9m001(self._b, 0x09, exp_val)
-            write_mt9m001(self._b, 0x35, gain_val)
-        self.range_mode = mode
+        err = write_mt9m001(self._b, reg, val)
+        if err != 0:
+            return False, -1
+        if not verify_readback:
+            return True, val
+        rb = read_mt9m001(self._b, reg)
+        if rb < 0:
+            return False, -1
+        return True, rb
 
-    def set_range_mode(self, mode: RangeMode) -> None:
+    def _apply_range_mode_hw_locked(self, mode: RangeMode) -> bool:
+        """Write & verify MT9M001 Optical Near Mode registers (`self._cmd_lock` MUST be held).
+
+        Handles PS1080 `DW_apb_i2c` NACK/TX_ABRT retries (briefly slowing IR_DIV then CPU_DIV to stock ~60 MHz
+        APB rate on retry while overclocked, strictly preserving IR_CLK <= CPU_CLK at every step!), verifies
+        `Reg 0x02` readback, and auto-calibrates the depth LUT if silicon clamps `ColStart` — never updating
+        `self.range_mode` or LUT if hardware rejected the write!
+        """
+        b = self._b
+        if b is None or (not self.near_mode_supported) or (mode not in RANGE_PRESETS):
+            return False
+        cfg = RANGE_PRESETS[mode]
+        base_col = int(RANGE_PRESETS["normal"]["col_start"])
+        target_dcol = int(cfg["dcol"])
+        target_col = base_col + target_dcol
+        exp_val = int(cfg["exp"])
+        gain_val = int(cfg["gain"])
+        if self.depth_height < 480:
+            ir_h = self.depth_height * 2 + 16
+            exp_val = min(exp_val, max(ir_h - 8, 32))
+            gain_val = max(gain_val, 0x0064)
+
+        for attempt in range(3):
+            slowed_clks = False
+            if attempt >= 1 and self._cur_n > 0x13 and (not self.stock_mode):
+                # DW_apb_i2c SCL scales with CPU_CLK (F_PLL / CPU_DIV). Lower IR_DIV FIRST then CPU_DIV
+                # so IR_CLK <= CPU_CLK holds at every instant, bringing I2C back to stock ~60 MHz APB timing!
+                safe_div = max(int(self.cpu_div), int(self.ir_div), 8)
+                write_ahb(b, 0x2A001408, safe_div)
+                write_ahb(b, 0x2A001400, safe_div)
+                slowed_clks = True
+                time.sleep(0.002)
+            try:
+                ok_col, rb_col = self._write_mt9m001_checked(0x02, target_col, verify_readback=True)
+                if not ok_col:
+                    continue
+                if (target_dcol != 0 and rb_col == base_col) or (target_dcol == 0 and rb_col != base_col):
+                    # Sensor ignored ColStart write -> retry (with stock-rate APB clock on next attempt)
+                    continue
+                ok_exp, _ = self._write_mt9m001_checked(0x09, exp_val)
+                ok_gain, _ = self._write_mt9m001_checked(0x35, gain_val)
+                if not (ok_exp and ok_gain):
+                    continue
+                actual_dcol = int(rb_col - base_col)
+                if actual_dcol == target_dcol:
+                    active_lut = self._luts[mode]
+                else:
+                    # Hardware silicon clamped ColStart -> calibrate LUT to exact hardware disparity shift!
+                    active_lut = build_disparity_to_meters_lut(4 * actual_dcol)
+                with self._lock:
+                    self._active_dcol = actual_dcol
+                    self._active_lut = active_lut
+                    self._last_range_hw_col = int(rb_col)
+                    self.range_mode = mode
+                return True
+            finally:
+                if slowed_clks:
+                    # Restore CPU_DIV FIRST then IR_DIV so IR_CLK <= CPU_CLK holds at every instant!
+                    write_ahb(b, 0x2A001400, int(self.cpu_div))
+                    write_ahb(b, 0x2A001408, int(self.ir_div))
+                if attempt < 2:
+                    time.sleep(0.003)
+        return False
+
+    def _apply_range_mode_hw(self, mode: RangeMode) -> bool:
+        with self._cmd_lock:
+            return self._apply_range_mode_hw_locked(mode)
+
+    def set_range_mode(self, mode: RangeMode) -> bool:
         """Hot-switch hardware Optical Near Mode live without interrupting USB streaming."""
+        if mode not in RANGE_PRESETS:
+            return False
+        if self._b is None:
+            self.range_mode = mode
+            self._active_dcol = int(RANGE_PRESETS[mode]["dcol"])
+            self._active_lut = self._luts[mode]
+            return True
+        if not self.near_mode_supported:
+            return mode == "normal"
         if mode != self.range_mode:
             self._pending_mode = mode
+        return True
 
     def _apply_depth_roi_hw(self, dep_h: int) -> None:
         """Hot-switch top-anchored MT9M001 + PRIME_PROCESSOR vertical ROI live (~17 ms, zero USB reopen!)."""
@@ -949,22 +1048,19 @@ class KinectTurboCapture:
             with self._cmd_lock:
                 if want_on:
                     err = b.write_reg(0x0006, 0x0002)
-                    if err == 0 and self.debug_unlocked and not self.stock_mode:
-                        time.sleep(0.06)
-                        write_mt9m001(b, 0x01, 36)
-                        write_mt9m001(b, 0x05, self.hblank)
-                        write_mt9m001(b, 0x06, self.vblank)
-                        cfg = RANGE_PRESETS[self.range_mode]
-                        write_mt9m001(b, 0x02, int(cfg["col_start"]))
-                        exp_v = int(cfg["exp"])
-                        gain_v = int(cfg["gain"])
-                        if self.depth_height < 480:
-                            ir_h = self.depth_height * 2 + 16
-                            exp_v = min(exp_v, max(ir_h - 8, 32))
-                            gain_v = max(gain_v, 0x0064)
-                            write_mt9m001(b, 0x03, ir_h - 1)
-                        write_mt9m001(b, 0x09, exp_v)
-                        write_mt9m001(b, 0x35, gain_v)
+                    if err == 0 and self.debug_unlocked:
+                        if not self.stock_mode:
+                            time.sleep(0.06)
+                            write_mt9m001(b, 0x01, 36)
+                            write_mt9m001(b, 0x05, self.hblank)
+                            write_mt9m001(b, 0x06, self.vblank)
+                            if self.depth_height < 480:
+                                ir_h = self.depth_height * 2 + 16
+                                write_mt9m001(b, 0x03, ir_h - 1)
+                            self._apply_range_mode_hw_locked(self.range_mode)
+                        elif self.near_mode_supported and self.range_mode != "normal":
+                            time.sleep(0.06)
+                            self._apply_range_mode_hw_locked(self.range_mode)
                 else:
                     err = b.write_reg(0x0006, 0x0000)
             if err == 0:
@@ -1024,6 +1120,55 @@ class KinectTurboCapture:
             if self.last_error is None:
                 self.last_error = err
 
+    def _wait_for_reenum(
+        self,
+        initial_settle_s: float = 2.5,
+        max_total_s: float = 7.0,
+        poll_s: float = 0.25,
+    ) -> bool:
+        """Adaptive USB re-enumeration wait after `OP 0x06(4)` soft-reboot (handles slow Model 1414 / xHCI hosts)."""
+        t0 = time.perf_counter()
+        if initial_settle_s > 0.0:
+            time.sleep(initial_settle_s)
+        deadline = t0 + max(float(max_total_s), float(initial_settle_s))
+        while True:
+            try:
+                devs = list_kinect_devices()
+            except Exception:
+                devs = []
+            matched = False
+            if devs:
+                if self.serial:
+                    matched = any(
+                        str(d.get("serial") or "") == str(self.serial)
+                        and d.get("status", "ok") == "ok"
+                        for d in devs
+                    )
+                elif self.bus is not None:
+                    matched = any(
+                        int(d.get("bus", -1)) == int(self.bus)
+                        and (self.address is None or int(d.get("address", -1)) == int(self.address))
+                        and d.get("status", "ok") == "ok"
+                        for d in devs
+                    )
+                    if not matched and self.address is not None:
+                        # USB soft-reboot may assign a new address on the same bus
+                        matched = any(
+                            int(d.get("bus", -1)) == int(self.bus)
+                            and d.get("status", "ok") == "ok"
+                            for d in devs
+                        )
+                else:
+                    ready = [d for d in devs if d.get("status", "ok") == "ok"]
+                    matched = len(ready) > self.device_index
+            if matched:
+                time.sleep(0.20)
+                return True
+            rem = deadline - time.perf_counter()
+            if rem <= 0.0:
+                return False
+            time.sleep(min(float(poll_s), rem))
+
     def start(self) -> None:
         self.last_error = None
         for attempt in range(2):
@@ -1049,7 +1194,7 @@ class KinectTurboCapture:
                     except Exception:
                         pass
                     self._b = None
-                    time.sleep(3.8)
+                    self._wait_for_reenum(initial_settle_s=2.5, max_total_s=7.0)
                     continue
                 try:
                     b.close()
@@ -1070,6 +1215,10 @@ class KinectTurboCapture:
         self.kinect_model = str(ver_info.get("model", "unknown"))
         self._orig_pll = 0x00040013
         self._orig_cdiv = 4
+        # Model 1414 FIXED_PARAMS[29] uses RGB_DIV=5 (48 MHz for MT9M112) vs Model 1473 RGB_DIV=10 (24 MHz for MT9M114)!
+        self._orig_rdiv = 5 if self.kinect_model == "1414" else 10
+        self._orig_idiv = 5
+        self._orig_hblank = 19
 
         # Auto-detect Stock Microsoft ISO firmware vs Modded Kononect `bulk_3072_v3` BULK firmware!
         ep_info = b.get_endpoint_transports()
@@ -1078,18 +1227,45 @@ class KinectTurboCapture:
         self.transport = "iso" if (t81 == "iso" or t82 == "iso") else "bulk"
         self.ep_max_pkt = {0x81: int(m81), 0x82: int(m82)}
 
-        # Probe DEBUG_PARAMS unlock safely (stock untouched Kinects reject AHB read without crashing!)
+        # Probe DEBUG_PARAMS unlock safely: read_ahb() returns -1 (does NOT raise!) on NACK_INVALID_COMMAND!
         try:
-            self._cur_n = read_ahb(b, 0x2A00141C) & 0xFFFF
-            self.debug_unlocked = True
+            raw_pll = read_ahb(b, 0x2A00141C)
+            if raw_pll >= 0 and (raw_pll & 0xFFFF) <= 0x40:
+                self._cur_n = raw_pll & 0xFFFF
+                self.debug_unlocked = True
+            else:
+                self._cur_n = 0x13
+                self.debug_unlocked = False
         except Exception:
             self._cur_n = 0x13
             self.debug_unlocked = False
 
-        # Fall back cleanly to Stock 30 Hz ISO / 240 MHz mode whenever hardware is stock ISO, locked, or 240 MHz!
+        # Save true factory clock dividers when starting cleanly at stock 240 MHz PLL (N=0x13)
+        if self.debug_unlocked and self._cur_n == 0x13:
+            cdiv_hw = read_ahb(b, 0x2A001400)
+            rdiv_hw = read_ahb(b, 0x2A001404)
+            idiv_hw = read_ahb(b, 0x2A001408)
+            if 1 <= cdiv_hw <= 32:
+                self._orig_cdiv = cdiv_hw
+            if 1 <= rdiv_hw <= 32:
+                self._orig_rdiv = rdiv_hw
+            if 1 <= idiv_hw <= 32:
+                self._orig_idiv = idiv_hw
+
+        # Fall back cleanly to Stock 30 Hz ISO / 240 MHz clock mode whenever hardware is stock ISO, locked, or 240 MHz.
+        # Optical Near / Ultra Near Mode only requires DEBUG_PARAMS (I2C unlock) + Depth stream — NOT PLL overclocking!
         self.stock_mode = (self.transport == "iso") or (not self.debug_unlocked) or (self.pll_mhz <= 240)
-        if self.stock_mode:
+        self.near_mode_supported = bool(self.debug_unlocked and self.stream_depth)
+        if not self.near_mode_supported:
             self.range_mode = "normal"
+            self._active_dcol = 0
+            self._active_lut = self._luts["normal"]
+        else:
+            if self.range_mode not in RANGE_PRESETS:
+                self.range_mode = "normal"
+            self._active_dcol = int(RANGE_PRESETS[self.range_mode]["dcol"])
+            self._active_lut = self._luts[self.range_mode]
+        if self.stock_mode:
             self.depth_height = 480
             self.rgb_width = 640
             self.rgb_height = 480
@@ -1099,7 +1275,7 @@ class KinectTurboCapture:
                 self.depth_compressed = False
 
         # If recovering from an ungraceful previous exit while still overclocked, safely ramp down to 240 MHz first
-        # so RGB CMOS phase lock and IR laser ignition ALWAYS happen at stock 24 MHz!
+        # so RGB CMOS phase lock and IR laser ignition ALWAYS happen at stock clocks!
         if self.debug_unlocked and self._cur_n > 0x13:
             b.write_reg(0x0005, 0x0000)
             b.write_reg(0x0006, 0x0000)
@@ -1108,11 +1284,11 @@ class KinectTurboCapture:
             write_ahb(b, 0x2A001400, 6)
             for n in range(self._cur_n - 1, 0x12, -1):
                 self._set_pll(n)
-            write_ahb(b, 0x2A001404, 10)
-            write_ahb(b, 0x2A001408, 5)
-            write_ahb(b, 0x2A001400, 4)
+            write_ahb(b, 0x2A001404, self._orig_rdiv)
+            write_ahb(b, 0x2A001408, self._orig_idiv)
+            write_ahb(b, 0x2A001400, self._orig_cdiv)
 
-        # Start requested Depth / RGB streams at stock 240 MHz FIRST so IR laser ignites cleanly and RGB CMOS locks at 24 MHz!
+        # Start requested Depth / RGB streams at stock 240 MHz FIRST so IR laser ignites cleanly and RGB CMOS locks at stock clock!
         b.write_reg(0x0005, 0x0000)
         b.write_reg(0x0006, 0x0000)
         if self.stream_depth:
@@ -1120,6 +1296,13 @@ class KinectTurboCapture:
             b.write_reg(0x0013, 0x0001)  # 640x480 VGA
             b.write_reg(0x0014, 0x001E)  # 30 Hz nominal
             err_d = b.write_reg(0x0006, 0x0002)  # Depth ON
+            if err_d == 0x000D:
+                # Transient PS1080 NACK_NOT_READY backoff retries before escalating to KINECT_EMITTER_LATCH soft-reboot
+                for retry_s in (0.15, 0.35):
+                    time.sleep(retry_s)
+                    err_d = b.write_reg(0x0006, 0x0002)
+                    if err_d != 0x000D:
+                        break
             if err_d != 0:
                 raise diagnose_ps1080_protocol_error(0x03, err_code=err_d, reason="failed to enable Depth stream (0x0006=2)")
         if self.stream_rgb:
@@ -1134,7 +1317,7 @@ class KinectTurboCapture:
         # Auto-detect onboard RGB CMOS sensor: MT9M114 (Model 1473, ID 0x2481) vs MT9M112 (Model 1414, ID 0x148C)!
         if self.stream_rgb:
             if self.debug_unlocked:
-                self.rgb_sensor, self.rgb_sensor_id = detect_rgb_cmos_sensor(b)
+                self.rgb_sensor, self.rgb_sensor_id = detect_rgb_cmos_sensor(b, kinect_model=self.kinect_model)
             if self.rgb_sensor == "UNKNOWN" and self.kinect_model == "1414":
                 self.rgb_sensor = "MT9M112"
             elif self.rgb_sensor == "UNKNOWN" and self.kinect_model == "1473":
@@ -1148,19 +1331,22 @@ class KinectTurboCapture:
                 b.write_reg(0x0005, 0x0001)
                 time.sleep(0.08)
 
-        # Always restore MT9M001 back to factory normal framing when running stock_mode on a modded Kinect
-        # (prevents garbled/shifted depth if a previous session left col_start=52 or cropped height!)
+        # Restore factory MT9M001 vertical framing & blanking on debug-unlocked stock-clock sessions (240 MHz / ISO),
+        # while still honoring the requested Optical Range Mode (`normal` / `near` / `ultra_near`)!
         if self.debug_unlocked and self.stock_mode and self.stream_depth:
             try:
                 write_mt9m001(b, 0x01, 36)
-                write_mt9m001(b, 0x02, int(RANGE_PRESETS["normal"]["col_start"]))
                 write_mt9m001(b, 0x03, 975)
-                write_mt9m001(b, 0x05, 90)
+                write_mt9m001(b, 0x05, self._orig_hblank)
                 write_mt9m001(b, 0x06, 74)
-                write_mt9m001(b, 0x09, int(RANGE_PRESETS["normal"]["exp"]))
-                write_mt9m001(b, 0x35, int(RANGE_PRESETS["normal"]["gain"]))
+                if not self._apply_range_mode_hw(self.range_mode) and self.range_mode != "normal":
+                    self.range_mode = "normal"
+                    self._active_dcol = 0
+                    self._active_lut = self._luts["normal"]
             except Exception:
-                pass
+                self.range_mode = "normal"
+                self._active_dcol = 0
+                self._active_lut = self._luts["normal"]
 
         # Overclock / MT9M114 VBlank / MT9M001 Near Mode — ONLY on debug-unlocked non-stock modded Kinects!
         if self.debug_unlocked and not self.stock_mode:
@@ -1199,7 +1385,10 @@ class KinectTurboCapture:
                 write_mt9m001(b, 0x01, 36)
                 write_mt9m001(b, 0x05, self.hblank)
                 write_mt9m001(b, 0x06, self.vblank)
-                self._apply_range_mode_hw(self.range_mode)
+                if not self._apply_range_mode_hw(self.range_mode) and self.range_mode != "normal":
+                    self.range_mode = "normal"
+                    self._active_dcol = 0
+                    self._active_lut = self._luts["normal"]
 
             target_n = (self.pll_mhz // 12) - 1
             safe_ramp_cdiv = max(self.cpu_div, 6)
@@ -1519,6 +1708,15 @@ class KinectTurboCapture:
                             last_transfer_status=last_bad_status[0],
                         )
                     )
+            # Support live Optical Near / Ultra Near hot-switch on DEBUG_PARAMS-unlocked ISO Kinects!
+            pm = self._pending_mode
+            if pm is not None:
+                self._pending_mode = None
+                if self.near_mode_supported:
+                    try:
+                        self._apply_range_mode_hw(pm)
+                    except Exception:
+                        pass
 
         stopping[0] = True
         for xp in xfers:
@@ -1750,7 +1948,7 @@ class KinectTurboCapture:
             if dep_job is not None:
                 buf, ts, fps, lost = dep_job
                 try:
-                    lut = self._luts[self.range_mode]
+                    lut = self._active_lut
                     raw11 = None
                     z_m = None
                     if self.depth_compressed:
@@ -1817,7 +2015,7 @@ class KinectTurboCapture:
             depth_ts=self._depth_ts,
             depth_seq=self._depth_seq,
             range_mode=mode,
-            dcol=int(RANGE_PRESETS[mode]["dcol"]),
+            dcol=int(self._active_dcol),
             rgb_fps=self._rgb_fps,
             depth_fps=self._depth_fps,
             rgb_lost=self._rgb_lost,
@@ -1897,20 +2095,22 @@ class KinectTurboCapture:
                     if self._cur_n > target_n:
                         for n in range(self._cur_n - 1, target_n - 1, -1):
                             self._set_pll(n)
-                    write_ahb(b, 0x2A001404, 10)
-                    write_ahb(b, 0x2A001408, 5)
+                    write_ahb(b, 0x2A001404, self._orig_rdiv)
+                    write_ahb(b, 0x2A001408, self._orig_idiv)
                     write_ahb(b, 0x2A001400, self._orig_cdiv)
+                if self.debug_unlocked and self.stream_depth:
                     # Restore MT9M001 IR sensor back to factory normal framing so subsequent stock/normal sessions start clean!
                     try:
                         write_mt9m001(b, 0x01, 36)
                         write_mt9m001(b, 0x02, int(RANGE_PRESETS["normal"]["col_start"]))
                         write_mt9m001(b, 0x03, 975)
-                        write_mt9m001(b, 0x05, 90)
+                        write_mt9m001(b, 0x05, self._orig_hblank)
                         write_mt9m001(b, 0x06, 74)
                         write_mt9m001(b, 0x09, int(RANGE_PRESETS["normal"]["exp"]))
-                        write_mt9m001(b, 0x35, int(RANGE_PRESETS["normal"]["gain"]))
+                        write_mt9m001(b, 0x35, 0x0054)  # Factory REG_PARAMS (id=23/id=14) gain = 5.0x
                     except Exception:
                         pass
+                if self.debug_unlocked and not self.stock_mode:
                     if self.stream_rgb and self.rgb_sensor == "MT9M114" and (self.rgb_height < 480 or self.rgb_width < 640):
                         # Clean soft reboot so MT9M114 MCU RAM returns to pristine 640x480 factory state!
                         try:

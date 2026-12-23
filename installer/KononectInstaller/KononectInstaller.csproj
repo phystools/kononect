@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>KononectInstaller-Windows-x64</AssemblyName>
     <RootNamespace>KononectInstaller</RootNamespace>
-    <Version>3.4.1</Version>
+    <Version>3.8.0</Version>
     <Authors>phystools</Authors>
     <Product>Kononect One-Click Installer (Avalonia UI)</Product>
     <Description>Standalone Avalonia 11 One-Click Installer for Kononect SDK, GPU Models, Amethyst VR Plugin, Kononect Studio &amp; Data Collector.</Description>

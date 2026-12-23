@@ -163,6 +163,16 @@ class KinectCamera:
         return self._cap.stock_mode
 
     @property
+    def near_mode_supported(self) -> bool:
+        """True if Optical Near / Ultra Near Mode (MT9M001 I2C ColStart shift) is unlocked on this Kinect."""
+        return self._cap.near_mode_supported
+
+    @property
+    def active_dcol(self) -> int:
+        """Verified hardware MT9M001 Reg 0x02 (ColStart) offset relative to factory baseline 20."""
+        return self._cap.active_dcol
+
+    @property
     def last_error(self) -> KinectError | None:
         """Most recent actionable `KinectError` if streaming stalled, failed, or disconnected."""
         return self._cap.last_error
@@ -183,8 +193,8 @@ class KinectCamera:
     def get_latest(self) -> FramePacket:
         return self._cap.get_latest()
 
-    def set_range_mode(self, mode: RangeMode) -> None:
-        self._cap.set_range_mode(mode)
+    def set_range_mode(self, mode: RangeMode) -> bool:
+        return self._cap.set_range_mode(mode)
 
     def set_depth_roi_height(self, dep_h: int) -> None:
         self._cap.set_depth_roi_height(dep_h)

@@ -138,12 +138,42 @@ public partial class MainWindow : Window
         }
     }
 
+    private const string ProbeGpuPowerShellScript =
+        "$virtRe = '(?i)(parsec|virtual|indirect|basic display|basic render|iddsample|spacedesk|citrix|luminon|sunshine|displaylink|teamviewer|anydesk|meta virtual|oculus|hyper-v|vmware|qxl|rdp|mirror|remote display)'\n" +
+        "$pciRe  = '(?i)^PCI\\\\VEN_(10DE|1002|8086|5143)'\n" +
+        "$swPnp  = '(?i)^(ROOT|SWD)\\\\'\n" +
+        "$all = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object Name, PNPDeviceID, AdapterRAM, AdapterCompatibility, Status)\n" +
+        "$real = @($all | Where-Object {\n" +
+        "    $n = [string]$_.Name\n" +
+        "    $p = [string]$_.PNPDeviceID\n" +
+        "    $c = [string]$_.AdapterCompatibility\n" +
+        "    $n -and ($p -notmatch $swPnp) -and ($n -notmatch $virtRe) -and ($c -notmatch $virtRe -or $p -match $pciRe)\n" +
+        "})\n" +
+        "$pci = @($real | Where-Object { ([string]$_.PNPDeviceID) -match $pciRe })\n" +
+        "$pick = if ($pci.Count -gt 0) { $pci } else { $real }\n" +
+        "$sorted = @($pick | Sort-Object -Property @(\n" +
+        "    @{ Expression = { if ([string]$_.Status -eq 'OK') { 1 } else { 0 } }; Descending = $true },\n" +
+        "    @{ Expression = {\n" +
+        "        $n = [string]$_.Name\n" +
+        "        $p = [string]$_.PNPDeviceID\n" +
+        "        $vram = if ($null -ne $_.AdapterRAM) { [uint64]$_.AdapterRAM } else { [uint64]0 }\n" +
+        "        if ($p -match '(?i)^PCI\\\\VEN_10DE') { 3 }\n" +
+        "        elseif ($p -match '(?i)^PCI\\\\VEN_1002' -and $n -match '(?i)(RX\\s*\\d|Radeon\\s+PRO|Radeon\\s+VII|Radeon\\s+R[79]|Instinct|Fury|Vega\\s*(56|64))') { 3 }\n" +
+        "        elseif ($p -match '(?i)^PCI\\\\VEN_8086' -and $n -match '(?i)\\bArc(?:\\(TM\\))?\\s+(?:Pro\\s+)?[AB]\\d{3}') { 3 }\n" +
+        "        elseif ($p -match $pciRe -and $vram -ge 2147483648 -and $n -notmatch '(?i)(Radeon\\(TM\\)\\s+Graphics|UHD\\s+Graphics|Iris|HD\\s+Graphics)') { 2 }\n" +
+        "        elseif ($p -match $pciRe) { 1 }\n" +
+        "        else { 0 }\n" +
+        "    }; Descending = $true },\n" +
+        "    @{ Expression = { if ($null -ne $_.AdapterRAM) { [uint64]$_.AdapterRAM } else { [uint64]0 } }; Descending = $true },\n" +
+        "    @{ Expression = { [string]$_.Name }; Descending = $false }\n" +
+        "))\n" +
+        "($sorted | ForEach-Object { ([string]$_.Name).Trim() } | Select-Object -Unique) -join ' + '";
+
     private static string ProbeGpu()
     {
         if (!OperatingSystem.IsWindows()) return Environment.OSVersion.Platform.ToString();
-        var raw = RunQuickCapture(
-            "powershell.exe",
-            "-NoProfile -Command \"(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join ' + '\"");
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(ProbeGpuPowerShellScript));
+        var raw = RunQuickCapture("powershell.exe", $"-NoProfile -EncodedCommand {encoded}");
         return string.IsNullOrWhiteSpace(raw) ? "Auto-detect at runtime" : raw;
     }
 
@@ -259,7 +289,7 @@ public partial class MainWindow : Window
         try
         {
             Directory.CreateDirectory(installDir);
-            AppendLog($"=== Kononect v3.4 Avalonia One-Click Installer -> {installDir} ===");
+            AppendLog($"=== Kononect v3.8 Avalonia One-Click Installer -> {installDir} ===");
 
             // Step 1: Download standalone Fluent UI Desktop Apps (Kononect Studio + Data Collector)
             if (doTools)
@@ -268,7 +298,7 @@ public partial class MainWindow : Window
                 var toolsDir = Path.Combine(installDir, "tools");
                 Directory.CreateDirectory(toolsDir);
                 using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/3.4");
+                http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/3.8");
 
                 var studioPath = Path.Combine(toolsDir, "KononectStudio-Windows-x64.exe");
                 var recPath = Path.Combine(toolsDir, "KononectRecorder-Windows-x64.exe");
@@ -306,7 +336,7 @@ public partial class MainWindow : Window
                     {
                         AppendLog($"[2/4] Downloading source archive {RepoZipUrl} ...");
                         using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-                        http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/3.4");
+                        http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/3.8");
                         var tmpZip = Path.Combine(Path.GetTempPath(), "kononect_main.zip");
                         var tmpDir = Path.Combine(Path.GetTempPath(), "kononect_main_extract");
                         await DownloadFileAsync(http, RepoZipUrl, tmpZip);
@@ -350,7 +380,7 @@ public partial class MainWindow : Window
                 else
                 {
                     using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-                    http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/3.4");
+                    http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/3.8");
                     var tmpZip = Path.Combine(Path.GetTempPath(), "plugin_Kinect1473Turbo.zip");
                     await DownloadFileAsync(http, PluginZipUrl, tmpZip);
                     var target = Path.Combine(plugRoot, "plugin_Kinect1473Turbo");

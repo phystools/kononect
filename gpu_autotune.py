@@ -28,17 +28,19 @@ microarchitectural silicon registry in `chrono/native/gpu_runtime.hpp` & `chrono
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import importlib.util
 import json
 import os
 import platform
 import re
+import struct
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -46,6 +48,55 @@ try:
     import onnxruntime as ort
 except Exception:
     ort = None  # type: ignore[assignment]
+
+try:
+    import chrono_engine as _ce  # optional: pip install phystools-kononect[chrono]
+except Exception:
+    _ce = None  # type: ignore[assignment]
+
+
+def _get_chrono_engine() -> Any | None:
+    """Return optional `chrono_engine` module when installed and not disabled in `sys.modules`."""
+    if "chrono_engine" in sys.modules:
+        mod = sys.modules["chrono_engine"]
+        return mod if mod is not None else None
+    return _ce
+
+
+def is_chrono_engine_available() -> bool:
+    """Return True when optional `phystools-chrono-engine` is importable."""
+    return _get_chrono_engine() is not None
+
+
+# Per-process registry of Windows DirectML adapter indices initialized via Kononect.
+# Lets `check_wddm_directml_safety(device_id=0)` distinguish safe secondary-iGPU DML (`device_id=1`)
+# from an actual `device_id=0` DirectML + ROCm-HIP WDDM collision!
+_DML_ACTIVE_DEVICE_IDS: set[int] = set()
+
+
+def register_active_dml_device(device_id: int) -> None:
+    """Record a DirectML adapter index initialized in this process for per-device WDDM safety."""
+    try:
+        _DML_ACTIVE_DEVICE_IDS.add(int(device_id))
+    except Exception:
+        pass
+
+
+def get_active_dml_devices() -> frozenset[int]:
+    """Return all DirectML adapter indices registered in this process."""
+    return frozenset(_DML_ACTIVE_DEVICE_IDS)
+
+
+def _is_chrono_hip_active_on(device_id: int) -> bool:
+    """Return True if `kinect_chrono_gpu._HipRuntime._instances` already holds `device_id` (zero eager import)."""
+    mod = sys.modules.get("kinect_chrono_gpu")
+    if mod is None:
+        return False
+    hip_cls = getattr(mod, "_HipRuntime", None)
+    insts = getattr(hip_cls, "_instances", None)
+    if isinstance(insts, dict):
+        return int(device_id) in insts
+    return False
 
 
 VENDOR_IDS = {
@@ -129,6 +180,9 @@ class GpuProfile:
     has_npu: bool = False
     l2_cache_bytes: int = 0
     arch_tag: str = ""
+    apple_gpu_family: int | None = None
+    has_fast_fp64: bool = False
+    chrono_engine_version: str = ""
 
     @property
     def vram_gb(self) -> float:
@@ -378,6 +432,62 @@ def _is_integrated_gpu_name(name: str, dedicated_vram_bytes: int) -> bool:
     return any(tok in lname for tok in igpu_tokens)
 
 
+_PHYSICAL_GPU_VENDOR_IDS = frozenset((0x10DE, 0x1002, 0x8086, 0x5143))
+
+_VIRTUAL_ADAPTER_TOKENS = (
+    "parsec",
+    "virtual display",
+    "virtual desktop",
+    "virtual monitor",
+    "indirect display",
+    "iddsample",
+    "basic render",
+    "basic display",
+    "microsoft remote",
+    "remote display",
+    "citrix",
+    "spacedesk",
+    "luminon",
+    "sunshine",
+    "displaylink",
+    "teamviewer",
+    "anydesk",
+    "meta virtual",
+    "oculus virtual",
+    "hyper-v",
+    "vmware",
+    "virtualbox",
+    "parallels",
+    "qxl",
+    "rdp",
+    "mirror driver",
+    "dummy display",
+    "headless",
+)
+
+
+def _is_virtual_or_software_adapter(
+    name: str,
+    vendor_id: int = 0,
+    flags: int = 0,
+    dedicated_vram_bytes: int = 0,
+) -> bool:
+    """Return True for software, indirect, remote, or virtual display adapters (e.g. Parsec, WARP, IDD)."""
+    if bool(flags & 0x2) or vendor_id == 0x1414:
+        return True
+    lname = (name or "").strip().lower()
+    if not lname:
+        return True
+    if any(tok in lname for tok in _VIRTUAL_ADAPTER_TOKENS):
+        return True
+    # Indirect Display Drivers (IDDs) often report VendorId=0 or a non-GPU PCI vendor with 0 dedicated VRAM
+    if vendor_id != 0 and vendor_id not in _PHYSICAL_GPU_VENDOR_IDS and dedicated_vram_bytes < (128 << 20):
+        return True
+    if vendor_id == 0 and dedicated_vram_bytes < (128 << 20):
+        return True
+    return False
+
+
 def enumerate_dxgi_adapters() -> list[AdapterInfo]:
     """Zero-dependency Windows DXGI 1.1 adapter enumeration via `dxgi.dll` ctypes COM vtable."""
     if sys.platform != "win32":
@@ -439,10 +549,15 @@ def enumerate_dxgi_adapters() -> list[AdapterInfo]:
                 get_desc1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DXGI_ADAPTER_DESC1))(avtbl[10])
                 desc = DXGI_ADAPTER_DESC1()
                 if get_desc1(adp, ctypes.byref(desc)) == 0:
-                    is_sw = bool(desc.Flags & 0x2) or (desc.VendorId == 0x1414)
+                    name = desc.Description.strip()
+                    is_sw = _is_virtual_or_software_adapter(
+                        name,
+                        vendor_id=int(desc.VendorId),
+                        flags=int(desc.Flags),
+                        dedicated_vram_bytes=int(desc.DedicatedVideoMemory),
+                    )
                     if not is_sw:
                         vendor = VENDOR_IDS.get(desc.VendorId, f"0x{desc.VendorId:04x}")
-                        name = desc.Description.strip()
                         is_igpu = _is_integrated_gpu_name(name, int(desc.DedicatedVideoMemory))
                         adapters.append(
                             AdapterInfo(
@@ -575,7 +690,7 @@ def _probe_amd_hip(device_id: int = 0, *, prefer_igpu: bool = False) -> dict[str
         if getp is None:
             return None
 
-        def _inspect_dev(di: int) -> dict[str, Any] | None:
+        def _peek_dev_readonly(di: int) -> dict[str, Any] | None:
             buf = ctypes.create_string_buffer(4096)
             if getp(buf, di) != 0:
                 return None
@@ -607,6 +722,32 @@ def _probe_amd_hip(device_id: int = 0, *, prefer_igpu: bool = False) -> dict[str
             if is_apu_arch:
                 is_igpu = True
 
+            is_cdna = arch.startswith(("gfx908", "gfx90a", "gfx94", "gfx95"))
+            is_rdna = arch.startswith(("gfx10", "gfx11", "gfx12"))
+            is_rdna34 = arch.startswith(("gfx11", "gfx12"))
+            cu_count = (mp_raw * 2) if (is_rdna and mp_raw > 0) else mp_raw
+            wave = warp_live if warp_live in (32, 64) else (64 if (is_cdna or arch.startswith("gfx9")) else 32)
+            has_fp16_tc = not arch.startswith(("gfx101", "gfx900", "gfx90c", "gfx8"))
+            has_bf16_tc = is_rdna34 or arch.startswith(("gfx90a", "gfx94", "gfx95"))
+            has_fp8_tc = arch.startswith(("gfx12", "gfx94", "gfx95"))
+            return {
+                "device_id": di,
+                "device_name": name or f"AMD {arch}",
+                "arch_name": arch,
+                "num_multiprocessors": cu_count,
+                "clock_mhz": max(0, clk_khz // 1000),
+                "l2_cache_bytes": l2_bytes,
+                "integrated": is_igpu,
+                "wave_size": wave,
+                "total_vram_bytes": 0,
+                "has_fp16_tc": has_fp16_tc,
+                "has_bf16_tc": has_bf16_tc,
+                "has_fp8_tc": has_fp8_tc,
+                "chrono_hip_available": False,
+            }
+
+        def _finalize_dev(info: dict[str, Any]) -> dict[str, Any]:
+            di = int(info["device_id"])
             free_b = ctypes.c_size_t(0)
             tot_b = ctypes.c_size_t(0)
             prev_dev = ctypes.c_int(-1)
@@ -627,59 +768,51 @@ def _probe_amd_hip(device_id: int = 0, *, prefer_igpu: bool = False) -> dict[str
                     except Exception:
                         pass
 
-            is_cdna = arch.startswith(("gfx908", "gfx90a", "gfx94", "gfx95"))
-            is_rdna = arch.startswith(("gfx10", "gfx11", "gfx12"))
-            is_rdna34 = arch.startswith(("gfx11", "gfx12"))
-            cu_count = (mp_raw * 2) if (is_rdna and mp_raw > 0) else mp_raw
-            wave = warp_live if warp_live in (32, 64) else (64 if (is_cdna or arch.startswith("gfx9")) else 32)
-            has_fp16_tc = not arch.startswith(("gfx101", "gfx900", "gfx90c", "gfx8"))
-            has_bf16_tc = is_rdna34 or arch.startswith(("gfx90a", "gfx94", "gfx95"))
-            has_fp8_tc = arch.startswith(("gfx12", "gfx94", "gfx95"))
+            # WDDM DirectML + ROCm-HIP collision guard: never initialize Chrono-ROCm HIP on device_id=0
+            # when DirectML is already loaded in the same Windows process (prevents amdkmdag.sys TDR!).
             chrono_ok = False
-            try:
-                from kinect_chrono_gpu import is_chrono_rocm_available
-                chrono_ok = bool(is_chrono_rocm_available(di))
-            except Exception:
-                chrono_ok = False
-            return {
-                "device_id": di,
-                "device_name": name or f"AMD {arch}",
-                "arch_name": arch,
-                "num_multiprocessors": cu_count,
-                "clock_mhz": max(0, clk_khz // 1000),
-                "l2_cache_bytes": l2_bytes,
-                "integrated": is_igpu,
-                "wave_size": wave,
-                "total_vram_bytes": int(tot_b.value),
-                "has_fp16_tc": has_fp16_tc,
-                "has_bf16_tc": has_bf16_tc,
-                "has_fp8_tc": has_fp8_tc,
-                "chrono_hip_available": chrono_ok,
-            }
+            wddm_safe = check_wddm_directml_safety(device_id=di)
+            allow_mixed = os.environ.get("CHRONO_ALLOW_MIXED_DML") == "1"
+            if wddm_safe["safe_for_rocm_dgpu"] or allow_mixed:
+                try:
+                    from kinect_chrono_gpu import is_chrono_rocm_available
+                    chrono_ok = bool(is_chrono_rocm_available(di))
+                except Exception:
+                    chrono_ok = False
+            out = dict(info)
+            out["total_vram_bytes"] = int(tot_b.value)
+            out["chrono_hip_available"] = chrono_ok
+            return out
 
         if prefer_igpu:
-            for di in range(cnt.value):
-                info = _inspect_dev(di)
+            # Check requested device_id first when positive so an active device_id=0 dGPU is never touched.
+            order: list[int] = []
+            if 0 <= device_id < cnt.value and device_id > 0:
+                order.append(device_id)
+            order.extend(di for di in range(cnt.value) if di not in order)
+            for di in order:
+                info = _peek_dev_readonly(di)
                 if info is not None and info["integrated"]:
-                    return info
+                    return _finalize_dev(info)
             return None
 
         if device_id < 0:
-            # Chrono best-device scoring: prefer discrete / highest CU count
+            # Chrono best-device scoring via read-only attributes (only activates the winning device).
             best: dict[str, Any] | None = None
             best_score = -1
             for di in range(cnt.value):
-                info = _inspect_dev(di)
+                info = _peek_dev_readonly(di)
                 if info is None:
                     continue
                 sc = int(info["num_multiprocessors"]) * 10 + (0 if info["integrated"] else 1000)
                 if sc > best_score:
                     best_score = sc
                     best = info
-            return best
+            return _finalize_dev(best) if best is not None else None
 
         dev_idx = max(0, min(device_id, cnt.value - 1))
-        return _inspect_dev(dev_idx)
+        chosen_info = _peek_dev_readonly(dev_idx)
+        return _finalize_dev(chosen_info) if chosen_info is not None else None
     except Exception:
         return None
 
@@ -718,13 +851,18 @@ def _probe_apple_silicon() -> dict[str, Any] | None:
             arch = f"Apple-{tok}{tier}"
             break
     is_high_tier = any(t in brand for t in ("Pro", "Max", "Ultra")) or gpu_cores >= 24
+    apple_family = detect_apple_gpu_family(arch_name=f"{arch} {brand}")
+    has_bf16 = (apple_family is not None and apple_family >= 9) or any(
+        t in arch for t in ("M2", "M3", "M4", "M5", "M6")
+    )
     return {
         "device_name": brand,
         "arch_name": arch,
         "num_multiprocessors": gpu_cores,
         "total_vram_bytes": mem_bytes,
         "is_high_tier": is_high_tier,
-        "has_bf16_tc": any(t in arch for t in ("M2", "M3", "M4", "M5", "M6")),
+        "has_bf16_tc": has_bf16,
+        "apple_gpu_family": apple_family,
     }
 
 
@@ -792,8 +930,14 @@ def _probe_intel_linux_or_ov(ov_ok: bool) -> dict[str, Any] | None:
 
 
 def _finalize_profile(prof: GpuProfile) -> GpuProfile:
-    """Attach Chrono microarchitectural `arch_tag` cleanly to a GpuProfile."""
+    """Attach Chrono microarchitectural `arch_tag` & optional ChronoEngine metadata cleanly to a GpuProfile."""
     tun = query_arch_tuning(prof)
+    ce = _get_chrono_engine()
+    ce_ver = str(getattr(ce, "__version__", "")) if ce is not None else ""
+    apple_fam = prof.apple_gpu_family
+    if apple_fam is None and prof.vendor == "apple":
+        apple_fam = detect_apple_gpu_family(prof)
+    fast_fp64 = has_fast_fp64(prof)
     return GpuProfile(
         vendor=prof.vendor,
         backend=prof.backend,
@@ -820,20 +964,30 @@ def _finalize_profile(prof: GpuProfile) -> GpuProfile:
         has_npu=prof.has_npu,
         l2_cache_bytes=prof.l2_cache_bytes,
         arch_tag=tun.arch_tag,
+        apple_gpu_family=apple_fam,
+        has_fast_fp64=fast_fp64,
+        chrono_engine_version=ce_ver,
     )
 
 
 def detect_gpu_profile(preferred_backend: str = "auto", device_id: int = 0) -> GpuProfile:
     """Auto-detect live GPU/iGPU silicon, secondary offload iGPU, and Chrono-tuned runtime parameters."""
     provs = _available_ort_providers()
-    adapters = tuple(enumerate_dxgi_adapters())
+    adapters = tuple(
+        a for a in enumerate_dxgi_adapters()
+        if not a.is_software and not _is_virtual_or_software_adapter(
+            a.name,
+            vendor_id=a.vendor_id,
+            dedicated_vram_bytes=a.dedicated_vram_bytes,
+        )
+    )
     pref = preferred_backend.lower()
 
     primary_adp: AdapterInfo | None = None
     sec_igpu: AdapterInfo | None = None
     if adapters:
         discrete = [a for a in adapters if not a.is_integrated]
-        integrated = [a for a in adapters if a.is_integrated]
+        integrated = [a for a in adapters if a.is_integrated and a.vendor in ("amd", "intel", "qualcomm")]
         if discrete:
             primary_adp = max(discrete, key=lambda a: a.dedicated_vram_bytes)
             if integrated:
@@ -950,12 +1104,21 @@ def detect_gpu_profile(preferred_backend: str = "auto", device_id: int = 0) -> G
             vram_gb = nv["total_vram_bytes"] / float(1024 ** 3)
             rec_q = "mocap" if (nv["num_multiprocessors"] >= 36 and vram_gb >= 7.5) else "balanced"
             seg_prov = "DmlExecutionProvider" if (sec_id is not None and dml_ok) else (pose_prov if pose_prov != "ChronoCUDAGraph" else "CUDAExecutionProvider")
+            # For DirectML on Windows, `device_id` MUST be the physical DXGI adapter index (not CUDA 0!)
+            # so virtual adapters like Parsec at DXGI index 0 are never targeted!
+            eff_dev_id = nv["device_id"]
+            if backend == "directml":
+                nv_dxgi = [a for a in adapters if a.vendor == "nvidia"]
+                if nv_dxgi:
+                    eff_dev_id = max(nv_dxgi, key=lambda a: a.dedicated_vram_bytes).index
+                elif primary_adp is not None:
+                    eff_dev_id = primary_adp.index
             return _finalize_profile(GpuProfile(
                 vendor="nvidia",
                 backend=backend,
                 device_name=nv["device_name"],
                 arch_name=nv["arch_name"],
-                device_id=nv["device_id"],
+                device_id=eff_dev_id,
                 secondary_igpu_id=sec_id,
                 secondary_igpu_name=sec_name,
                 num_multiprocessors=nv["num_multiprocessors"],
@@ -992,7 +1155,11 @@ def detect_gpu_profile(preferred_backend: str = "auto", device_id: int = 0) -> G
             elif rocm_ort_ok and pref in ("auto", "rocm", "amd"):
                 backend = "rocm"
                 pose_prov = "ROCMExecutionProvider"
-            elif dml_ok:
+            elif dml_ok and (
+                sys.platform != "win32"
+                or os.environ.get("CHRONO_ALLOW_MIXED_DML") == "1"
+                or not _is_chrono_hip_active_on(int(amd["device_id"]))
+            ):
                 backend = "directml"
                 pose_prov = "DmlExecutionProvider"
             else:
@@ -1012,12 +1179,19 @@ def detect_gpu_profile(preferred_backend: str = "auto", device_id: int = 0) -> G
             eff_sec_id = None if is_apu else sec_id
             eff_sec_name = "" if is_apu else sec_name
             seg_prov = "DmlExecutionProvider" if (eff_sec_id is not None and dml_ok) else "CPUExecutionProvider"
+            eff_amd_dev_id = amd["device_id"]
+            if backend == "directml":
+                amd_dxgi = [a for a in adapters if a.vendor == "amd" and a.is_integrated == is_apu]
+                if not amd_dxgi:
+                    amd_dxgi = [a for a in adapters if a.vendor == "amd"]
+                if amd_dxgi:
+                    eff_amd_dev_id = max(amd_dxgi, key=lambda a: a.dedicated_vram_bytes).index
             return _finalize_profile(GpuProfile(
                 vendor="amd",
                 backend=backend,
                 device_name=amd["device_name"],
                 arch_name=amd["arch_name"],
-                device_id=amd["device_id"],
+                device_id=eff_amd_dev_id,
                 secondary_igpu_id=eff_sec_id,
                 secondary_igpu_name=eff_sec_name,
                 num_multiprocessors=cu_cnt,
@@ -1214,10 +1388,20 @@ def build_ort_providers(
         if "DmlExecutionProvider" in provs:
             return [("DmlExecutionProvider", {"device_id": profile.secondary_igpu_id}), "CPUExecutionProvider"]
 
-    # WDDM Safety Guard: when Chrono-HIP owns the primary AMD GPU and there is NO secondary iGPU,
-    # NEVER place DirectML segmentation on the same GPU (prevents amdkmdag.sys WDDM contention/TDR!).
-    if role == "seg" and profile.backend == "chrono_rocm" and profile.secondary_igpu_id is None and device_id_override is None:
-        return ["CPUExecutionProvider"]
+    # WDDM Safety Guard: when Chrono-HIP owns the primary AMD GPU, NEVER place DirectML segmentation
+    # on device_id=0 in the same Windows process (prevents amdkmdag.sys WDDM contention/TDR!).
+    if role == "seg" and profile.backend == "chrono_rocm":
+        if profile.secondary_igpu_id is None and device_id_override is None:
+            return ["CPUExecutionProvider"]
+        if (
+            sys.platform == "win32"
+            and device_id_override is not None
+            and int(device_id_override) == 0
+            and os.environ.get("CHRONO_ALLOW_MIXED_DML") != "1"
+        ):
+            if profile.secondary_igpu_id is not None and "DmlExecutionProvider" in provs:
+                return [("DmlExecutionProvider", {"device_id": profile.secondary_igpu_id}), "CPUExecutionProvider"]
+            return ["CPUExecutionProvider"]
 
     # 1. NVIDIA TensorRT (sm_75..sm_120+ Turing/Ampere/Ada/Hopper/Blackwell)
     if profile.backend == "tensorrt" and "TensorrtExecutionProvider" in provs:
@@ -1312,10 +1496,20 @@ def build_ort_providers(
             cm_opts["ModelCacheDirectory"] = str(cm_cache)
         chain.append(("CoreMLExecutionProvider", cm_opts))
 
-    # 6. Windows DirectML fallback
+    # 6. Windows DirectML fallback (with WDDM DirectML + ROCm-HIP collision guard on AMD device_id=0)
     if "DmlExecutionProvider" in provs and profile.backend != "cpu":
         dml_dev = _resolve_dml_device_id(profile, device_id_override)
-        chain.append(("DmlExecutionProvider", {"device_id": dml_dev}))
+        block_mixed_dml = (
+            sys.platform == "win32"
+            and dml_dev == 0
+            and os.environ.get("CHRONO_ALLOW_MIXED_DML") != "1"
+            and (
+                (role == "seg" and profile.vendor == "amd" and profile.backend == "chrono_rocm")
+                or _is_chrono_hip_active_on(0)
+            )
+        )
+        if not block_mixed_dml:
+            chain.append(("DmlExecutionProvider", {"device_id": dml_dev}))
 
     chain.append("CPUExecutionProvider")
     return chain
@@ -1411,6 +1605,7 @@ def create_optimized_ort_session(
 
     last_err: Exception | None = None
     sess = None
+    used_provs: list[Any] = []
     for opt_lvl, prov_list, dis_opt, log_sev in attempts:
         try:
             so = _make_so(opt_lvl, log_sev=log_sev)
@@ -1418,6 +1613,7 @@ def create_optimized_ort_session(
                 sess = ort.InferenceSession(mpath_s, sess_options=so, providers=prov_list, disabled_optimizers=dis_opt)
             else:
                 sess = ort.InferenceSession(mpath_s, sess_options=so, providers=prov_list)
+            used_provs = prov_list
             break
         except Exception as e:
             last_err = e
@@ -1428,6 +1624,14 @@ def create_optimized_ort_session(
 
     active_list = sess.get_providers()
     active = active_list[0] if active_list else "CPUExecutionProvider"
+    if active == "DmlExecutionProvider":
+        dml_dev_used = 0 if device_id_override is None else int(device_id_override)
+        for p in used_provs:
+            if _provider_name(p) == "DmlExecutionProvider":
+                if isinstance(p, (tuple, list)) and len(p) >= 2 and isinstance(p[1], dict) and "device_id" in p[1]:
+                    dml_dev_used = int(p[1]["device_id"])
+                break
+        register_active_dml_device(dml_dev_used)
     return sess, active
 
 
@@ -1490,9 +1694,962 @@ class AcceleratedORTSession:
         return self.sess.run(None, feed)
 
 
-if __name__ == "__main__":
-    p = detect_gpu_profile()
+# ---------------------------------------------------------------------------
+# Optional phystools/ChronoEngine Integration (100% Standalone Fallback Safe)
+# ---------------------------------------------------------------------------
+
+def check_wddm_directml_safety(device_id: int = 0) -> dict[str, Any]:
+    """Detect Windows DirectML + AMD ROCm-HIP mixed-backend collisions (`amdkmdag.sys` TDR guard).
+
+    Per-adapter aware: when DirectML is ONLY registered on a secondary iGPU (e.g. `device_id=1`)
+    or `kinect_chrono_gpu._HipRuntime._instances` ALREADY holds `device_id=0`, re-initializing
+    Chrono-ROCm HIP on `device_id=0` is safe (and avoids falling back onto `DML[0]` over active HIP!).
+    Delegates DLL probing to `chrono_engine.check_wddm_directml_safety` when installed, with an
+    identical zero-dependency `kernel32.GetModuleHandleA` fallback when `chrono_engine` is absent.
+    """
+    dev_i = int(device_id)
+    dml_active_devs = get_active_dml_devices()
+    hip_active_on_dev = _is_chrono_hip_active_on(dev_i)
+    rocm_loaded = False
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.GetModuleHandleA.argtypes = [ctypes.c_char_p]
+            k32.GetModuleHandleA.restype = ctypes.c_void_p
+            rocm_loaded = bool(
+                k32.GetModuleHandleA(b"amdhip64_6.dll")
+                or k32.GetModuleHandleA(b"amdhip64.dll")
+            )
+        except Exception:
+            rocm_loaded = False
+
+    def _eval_per_device_safety(dml_loaded_flag: bool, raw_rec: str, source: str, plat: str) -> dict[str, Any]:
+        if plat != "win32":
+            return {
+                "platform": plat,
+                "device_id": dev_i,
+                "directml_loaded": False,
+                "rocm_hip_loaded": False,
+                "active_dml_devices": sorted(dml_active_devs),
+                "hip_active_on_device": hip_active_on_dev,
+                "safe_for_rocm_dgpu": True,
+                "safe_for_directml_dgpu": True,
+                "recommendation": "Non-Windows platform; no WDDM DirectML conflict.",
+                "source": source,
+            }
+        # Only collide on device_id=0 when DirectML is active on device 0 (or loaded externally with no registry)
+        # AND Chrono-HIP does NOT already own device 0!
+        dml_only_other_adapters = bool(dml_active_devs) and (dev_i not in dml_active_devs)
+        if dev_i != 0:
+            safe_rocm = True
+            safe_dml = True
+        else:
+            safe_rocm = (not dml_loaded_flag) or hip_active_on_dev or dml_only_other_adapters
+            safe_dml = not (rocm_loaded or hip_active_on_dev)
+        if not safe_rocm:
+            rec = raw_rec or (
+                "DirectML is loaded on device_id=0 in this process. Do NOT initialize ROCm HIP on device_id=0 "
+                "simultaneously; route auxiliary work to device_id=1 (iGPU) or isolate in a subprocess."
+            )
+        elif dml_loaded_flag and dev_i == 0 and (hip_active_on_dev or dml_only_other_adapters):
+            rec = (
+                f"Safe to reuse ROCm HIP on device_id=0 (DirectML active only on adapters {sorted(dml_active_devs)}; "
+                f"hip_active={hip_active_on_dev}). Never bind DirectML onto device_id=0."
+            )
+        elif not safe_dml:
+            rec = (
+                "ROCm HIP is loaded in this process. Avoid binding DirectML onto device_id=0 "
+                "simultaneously; route auxiliary DirectML workloads to device_id=1 (iGPU) or CPU."
+            )
+        else:
+            rec = raw_rec or "Safe to run ROCm HIP."
+        return {
+            "platform": plat,
+            "device_id": dev_i,
+            "directml_loaded": dml_loaded_flag,
+            "rocm_hip_loaded": rocm_loaded,
+            "active_dml_devices": sorted(dml_active_devs),
+            "hip_active_on_device": hip_active_on_dev,
+            "safe_for_rocm_dgpu": safe_rocm,
+            "safe_for_directml_dgpu": safe_dml,
+            "recommendation": rec,
+            "source": source,
+        }
+
+    ce = _get_chrono_engine()
+    if ce is not None and hasattr(ce, "check_wddm_directml_safety"):
+        try:
+            rep = ce.check_wddm_directml_safety(device_id=dev_i)
+            return _eval_per_device_safety(
+                bool(rep.directml_loaded),
+                str(rep.recommendation),
+                "chrono_engine",
+                str(rep.platform),
+            )
+        except Exception:
+            pass
+
+    if sys.platform != "win32":
+        return _eval_per_device_safety(False, "", "builtin", sys.platform)
+
+    dml_loaded = False
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetModuleHandleA.argtypes = [ctypes.c_char_p]
+        k32.GetModuleHandleA.restype = ctypes.c_void_p
+        dml_loaded = bool(
+            k32.GetModuleHandleA(b"DirectML.dll")
+            or k32.GetModuleHandleA(b"onnxruntime_providers_dml.dll")
+        )
+    except Exception:
+        dml_loaded = False
+
+    return _eval_per_device_safety(dml_loaded, "", "builtin", "win32")
+
+
+def detect_apple_gpu_family(
+    profile: GpuProfile | None = None,
+    arch_name: str = "",
+) -> int | None:
+    """Return Apple GPU family generation (`7`=M1, `8`=M2, `9`=M3/M4, `10`=M5/M6+) if identifiable."""
+    def _gen_to_family(gen: int) -> int | None:
+        if gen == 1:
+            return 7
+        if gen == 2:
+            return 8
+        if gen in (3, 4):
+            return 9
+        if gen >= 5:
+            return 10
+        return None
+
+    probe_text = " ".join(
+        s for s in (
+            profile.arch_name if profile is not None else "",
+            profile.device_name if profile is not None else "",
+            arch_name,
+        )
+        if s
+    )
+
+    ce = _get_chrono_engine()
+    if ce is not None and hasattr(ce, "detect_apple_gpu_family"):
+        try:
+            ce_prof = profile if (profile is not None and hasattr(profile, "cc_major")) else None
+            fam = ce.detect_apple_gpu_family(profile=ce_prof, arch_name=arch_name)
+            if fam is not None:
+                return int(fam)
+        except Exception:
+            pass
+
+    if probe_text:
+        m_ap = re.search(r"apple(\d+)", probe_text, flags=re.IGNORECASE)
+        if m_ap:
+            return int(m_ap.group(1))
+        m_chip = re.search(r"\bM(\d+)\b", probe_text, flags=re.IGNORECASE)
+        if m_chip:
+            return _gen_to_family(int(m_chip.group(1)))
+
+    if profile is not None and profile.vendor == "apple" and profile.has_bf16_tc:
+        return 9
+
+    if sys.platform == "darwin":
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).strip()
+            m_chip = re.search(r"\bM(\d+)\b", brand, flags=re.IGNORECASE)
+            if m_chip:
+                return _gen_to_family(int(m_chip.group(1)))
+        except Exception:
+            pass
+    return None
+
+
+def has_fast_fp64(profile: GpuProfile | None) -> bool:
+    """Return True ONLY on 1/2-rate FP64 datacenter silicon (A100/H100/B100-B300, CDNA2/3/4)."""
+    if profile is None:
+        return False
+    ce = _get_chrono_engine()
+    if ce is not None and hasattr(ce, "has_fast_fp64") and hasattr(profile, "cc_major"):
+        try:
+            return bool(ce.has_fast_fp64(profile))
+        except Exception:
+            pass
+    arch = profile.arch_name.lower()
+    if profile.vendor == "nvidia" or profile.backend in ("cuda", "tensorrt", "chrono_cuda"):
+        m = re.match(r"^(?:sm|compute)_(\d+)$", arch)
+        if m:
+            return int(m.group(1)) in (80, 90, 100, 103)
+        return False
+    if profile.vendor == "amd" or profile.backend in ("rocm", "chrono_rocm", "migraphx"):
+        return arch.startswith(("gfx908", "gfx90a", "gfx94", "gfx95"))
+    return False
+
+
+def resolve_cuda_ptx_fallback_arch(
+    arch_name: str,
+    supported_archs: Sequence[str] | None = None,
+) -> str:
+    """Select native SM target if supported, else forward-JIT PTX fallback (e.g. `sm_120 -> compute_90`)."""
+    sup_seq: Sequence[str] = (
+        ("sm_75", "sm_80", "sm_86", "sm_89", "sm_90")
+        if supported_archs is None
+        else supported_archs
+    )
+    ce = _get_chrono_engine()
+    if ce is not None and hasattr(ce, "resolve_cuda_ptx_fallback_arch"):
+        try:
+            return str(ce.resolve_cuda_ptx_fallback_arch(arch_name, sup_seq))
+        except Exception:
+            pass
+
+    clean = arch_name.strip().lower()
+    if clean.startswith("compute_"):
+        sm = "sm_" + clean[len("compute_"):]
+    elif clean.startswith("sm_"):
+        sm = clean
+    else:
+        sm = f"sm_{clean}"
+    sup = {s.strip().lower() for s in sup_seq}
+    if sm in sup:
+        return sm
+    try:
+        target_num = int(sm.split("_")[1])
+    except (IndexError, ValueError):
+        target_num = 90
+    best = 80
+    for s in sup:
+        m = re.match(r"^(?:sm|compute)_(\d+)$", s)
+        if m:
+            v = int(m.group(1))
+            if v <= target_num and v > best:
+                best = v
+    return f"compute_{best}"
+
+
+def probe_chrono_engine_profile(
+    backend: str = "auto",
+    device_id: int = -1,
+) -> dict[str, Any] | None:
+    """Query live hardware profile via optional `chrono_engine.detect_gpu_profile` (WDDM-safe)."""
+    ce = _get_chrono_engine()
+    if ce is None or not hasattr(ce, "detect_gpu_profile"):
+        return None
+    be = backend.strip().lower() if backend else "auto"
+    dev_i = int(device_id)
+    # Guard against mixed DirectML + ROCm-HIP on Windows device_id=0
+    if sys.platform == "win32" and be in ("auto", "rocm", "hip") and dev_i <= 0:
+        if os.environ.get("CHRONO_ALLOW_MIXED_DML") != "1":
+            safety = check_wddm_directml_safety(device_id=0)
+            if not safety["safe_for_rocm_dgpu"]:
+                return None
+    try:
+        prof = ce.detect_gpu_profile(backend=be, device_id=dev_i)
+        if prof is None:
+            return None
+        d = asdict(prof)
+        d["vram_gb"] = float(prof.vram_gb)
+        d["has_fast_fp64"] = bool(ce.has_fast_fp64(prof)) if hasattr(ce, "has_fast_fp64") else False
+        d["summary"] = str(prof.summary())
+        return d
+    except Exception:
+        return None
+
+
+def probe_vulkan_compute() -> dict[str, Any]:
+    """Read-only Vulkan 1.x hardware compute queue enumeration (zero-ROCm / zero-CUDA / zero-DirectML)."""
+    ce = _get_chrono_engine()
+    if ce is not None and hasattr(ce, "probe_vulkan_compute"):
+        try:
+            rep = ce.probe_vulkan_compute()
+            out = rep.to_dict() if hasattr(rep, "to_dict") else asdict(rep)
+            out["source"] = "chrono_engine"
+            return out
+        except Exception as exc:
+            err_msg = str(exc)
+    else:
+        err_msg = "Optional phystools-chrono-engine not installed; install via `pip install phystools-kononect[chrono]`."
+
+    loader_present = False
+    if sys.platform == "win32":
+        sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        loader_present = (sys_root / "System32" / "vulkan-1.dll").is_file()
+    elif sys.platform == "darwin":
+        loader_present = any(
+            Path(p).exists()
+            for p in ("/usr/local/lib/libMoltenVK.dylib", "/opt/homebrew/lib/libMoltenVK.dylib")
+        )
+    else:
+        loader_present = any(
+            Path(p).exists()
+            for p in ("/usr/lib/x86_64-linux-gnu/libvulkan.so.1", "/usr/lib64/libvulkan.so.1", "/usr/lib/libvulkan.so.1")
+        )
+    return {
+        "available": False,
+        "loader_loaded": loader_present,
+        "devices": [],
+        "error": err_msg,
+        "source": "builtin",
+    }
+
+
+@dataclass(frozen=True)
+class GemmTileConfig:
+    """Per-architecture GEMM tile parameters persisted in `~/.cache/chrono/gemm_autotune.json`."""
+
+    bm: int
+    bn: int
+    bk: int
+    lds_pad: int
+    vec_width: int
+    isa_path: str
+    tflops_measured: float = 0.0
+
+
+def gemm_autotune_cache_path() -> Path:
+    """Return persistent GEMM autotune JSON cache path (`~/.cache/chrono/gemm_autotune.json`)."""
+    ce = _get_chrono_engine()
+    if ce is not None and hasattr(ce, "gemm_autotune_cache_path"):
+        try:
+            return Path(ce.gemm_autotune_cache_path())
+        except Exception:
+            pass
+    base = Path(os.environ.get("CHRONO_CACHE_DIR", Path.home() / ".cache" / "chrono"))
+    return base / "gemm_autotune.json"
+
+
+def load_gemm_autotune_cache(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load persisted per-architecture GEMM tile autotune entries from JSON cache."""
+    p = Path(path) if path is not None else None
+    ce = _get_chrono_engine()
+    if ce is not None and hasattr(ce, "load_gemm_autotune_cache"):
+        try:
+            data = ce.load_gemm_autotune_cache(p)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            pass
+    target = p or gemm_autotune_cache_path()
+    if not target.exists():
+        return {}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_gemm_autotune_cache(
+    arch_name: str,
+    m: int,
+    n: int,
+    k: int,
+    cfg: GemmTileConfig | dict[str, Any],
+    path: str | Path | None = None,
+) -> Path:
+    """Atomically persist a tuned GEMM tile config into `~/.cache/chrono/gemm_autotune.json`."""
+    if isinstance(cfg, dict):
+        norm_cfg = GemmTileConfig(
+            bm=int(cfg["bm"]),
+            bn=int(cfg["bn"]),
+            bk=int(cfg["bk"]),
+            lds_pad=int(cfg["lds_pad"]),
+            vec_width=int(cfg["vec_width"]),
+            isa_path=str(cfg["isa_path"]),
+            tflops_measured=float(cfg.get("tflops_measured", 0.0)),
+        )
+    else:
+        norm_cfg = GemmTileConfig(
+            bm=int(cfg.bm),
+            bn=int(cfg.bn),
+            bk=int(cfg.bk),
+            lds_pad=int(cfg.lds_pad),
+            vec_width=int(cfg.vec_width),
+            isa_path=str(cfg.isa_path),
+            tflops_measured=float(getattr(cfg, "tflops_measured", 0.0)),
+        )
+    p = Path(path) if path is not None else None
+    ce = _get_chrono_engine()
+    if ce is not None and hasattr(ce, "save_gemm_autotune_cache") and hasattr(ce, "GemmTileConfig"):
+        try:
+            ce_cfg = ce.GemmTileConfig(
+                bm=norm_cfg.bm,
+                bn=norm_cfg.bn,
+                bk=norm_cfg.bk,
+                lds_pad=norm_cfg.lds_pad,
+                vec_width=norm_cfg.vec_width,
+                isa_path=norm_cfg.isa_path,
+                tflops_measured=norm_cfg.tflops_measured,
+            )
+            return Path(ce.save_gemm_autotune_cache(arch_name, int(m), int(n), int(k), ce_cfg, p))
+        except Exception:
+            pass
+
+    target = p or gemm_autotune_cache_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cache = load_gemm_autotune_cache(target)
+    key = f"{arch_name.lower()}|{int(m)}x{int(n)}x{int(k)}"
+    cache[key] = asdict(norm_cfg)
+    tmp = target.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(cache, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def get_recommended_gemm_tile(
+    arch_name: str,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    cache_path: str | Path | None = None,
+) -> GemmTileConfig:
+    """Look up persisted autotuned GEMM tile for `(arch, M, N, K)` or return silicon-tuned default."""
+    p = Path(cache_path) if cache_path is not None else None
+    ce = _get_chrono_engine()
+    if ce is not None and hasattr(ce, "get_recommended_gemm_tile"):
+        try:
+            c = ce.get_recommended_gemm_tile(arch_name, int(m), int(n), int(k), cache_path=p)
+            return GemmTileConfig(
+                bm=int(c.bm),
+                bn=int(c.bn),
+                bk=int(c.bk),
+                lds_pad=int(c.lds_pad),
+                vec_width=int(c.vec_width),
+                isa_path=str(c.isa_path),
+                tflops_measured=float(getattr(c, "tflops_measured", 0.0)),
+            )
+        except Exception:
+            pass
+
+    a = arch_name.lower()
+    cache = load_gemm_autotune_cache(p)
+    key = f"{a}|{int(m)}x{int(n)}x{int(k)}"
+    if key in cache:
+        c = cache[key]
+        return GemmTileConfig(
+            bm=int(c["bm"]),
+            bn=int(c["bn"]),
+            bk=int(c["bk"]),
+            lds_pad=int(c["lds_pad"]),
+            vec_width=int(c["vec_width"]),
+            isa_path=str(c["isa_path"]),
+            tflops_measured=float(c.get("tflops_measured", 0.0)),
+        )
+    if a.startswith("gfx103"):
+        return GemmTileConfig(bm=64, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="v_dot2c_f32_f16")
+    if a.startswith(("gfx11", "gfx12")):
+        return GemmTileConfig(bm=128, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="wmma_f16")
+    if a.startswith("gfx9"):
+        return GemmTileConfig(bm=128, bn=128, bk=32, lds_pad=8, vec_width=4, isa_path="mfma_f16")
+    if a.startswith("apple"):
+        return GemmTileConfig(bm=64, bn=64, bk=32, lds_pad=4, vec_width=4, isa_path="simdgroup_f16")
+    if a.startswith(("sm_90", "sm_100", "sm_103", "sm_120")):
+        return GemmTileConfig(bm=128, bn=128, bk=64, lds_pad=8, vec_width=4, isa_path="mma_sync_tc")
+    return GemmTileConfig(bm=128, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="mma_sync_tc")
+
+
+def inspect_windows_gpu_env(device_id: int = 0) -> dict[str, Any]:
+    """Strictly READ-ONLY inspection of Windows WDDM/HAGS/TDR, power scheme, and GPU runtime DLLs.
+
+    Never modifies the Windows Registry, power plans, drivers, or environment variables.
+    """
+    dev_i = int(device_id)
+    ce = _get_chrono_engine()
+    if ce is not None:
+        try:
+            from chrono_engine import win_env_tune as _wet
+
+            insp = _wet.inspect_windows_gpu_env()
+            out = insp.to_dict()
+            out["directml_safety"] = check_wddm_directml_safety(device_id=dev_i)
+            out["source"] = "chrono_engine"
+            return out
+        except Exception:
+            pass
+
+    fields = ("HwSchMode", "TdrDelay", "TdrDdiDelay", "TdrLevel")
+    gd: dict[str, int | None] = {k: None for k in fields}
+    pwr: dict[str, str | None] = {"guid": None, "name": None, "raw": None}
+    dll_names = (
+        "amdhip64_6.dll",
+        "amdhip64_7.dll",
+        "vulkan-1.dll",
+        "d3d12.dll",
+        "nvcuda.dll",
+        "DirectML.dll",
+    )
+    dlls: dict[str, bool] = {name: False for name in dll_names}
+    gpu_prefs_cnt = 0
+    dml = check_wddm_directml_safety(device_id=dev_i)
+    warnings: list[str] = []
+
+    if sys.platform == "win32":
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+                0,
+                winreg.KEY_READ,
+            ) as key:
+                for name in fields:
+                    try:
+                        val, _ = winreg.QueryValueEx(key, name)
+                        gd[name] = int(val)
+                    except FileNotFoundError:
+                        gd[name] = None
+        except OSError:
+            pass
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\DirectX\UserGpuPreferences",
+                0,
+                winreg.KEY_READ,
+            ) as key:
+                _, num_values, _ = winreg.QueryInfoKey(key)
+                gpu_prefs_cnt = int(num_values)
+        except OSError:
+            gpu_prefs_cnt = 0
+
+        try:
+            proc = subprocess.run(
+                ["powercfg", "/getactivescheme"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            raw = (proc.stdout or "").strip()
+            m = re.search(r"([0-9a-fA-F-]{36})\s*\(([^)]+)\)", raw)
+            if m:
+                pwr = {"guid": m.group(1), "name": m.group(2).strip(), "raw": raw}
+            else:
+                pwr = {"guid": None, "name": None, "raw": raw}
+        except OSError as exc:
+            pwr = {"guid": None, "name": None, "raw": str(exc)}
+
+        sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        sys32 = sys_root / "System32"
+        dlls = {name: (sys32 / name).is_file() for name in dll_names}
+
+        if gd.get("TdrLevel") == 0:
+            warnings.append(
+                "TdrLevel=0 disables WDDM TDR recovery completely; restore TdrLevel=3 (Recover) to avoid hard freezes."
+            )
+        if dlls.get("amdhip64_7.dll"):
+            warnings.append(
+                "amdhip64_7.dll detected in System32; Chrono strictly binds amdhip64_6.dll only (NEVER load amdhip64_7.dll)."
+            )
+        if not dlls.get("amdhip64_6.dll") and not dlls.get("nvcuda.dll") and dlls.get("vulkan-1.dll"):
+            warnings.append(
+                "Neither amdhip64_6.dll nor nvcuda.dll found; Vulkan hardware compute queue (vulkan-1.dll) is available."
+            )
+        if not dml.get("safe_for_rocm_dgpu", True):
+            warnings.append(str(dml.get("recommendation", "")))
+        scheme_name = (pwr.get("name") or "").lower()
+        if "balanced" in scheme_name or "power saver" in scheme_name:
+            warnings.append(
+                f"Active power scheme is '{pwr.get('name')}'; High Performance reduces PCIe/GPU clock ramp latency."
+            )
+
+    return {
+        "platform": sys.platform,
+        "dry_run": True,
+        "read_only_verified": True,
+        "graphics_drivers": gd,
+        "power_scheme": pwr,
+        "runtime_dlls": dlls,
+        "directml_safety": dml,
+        "user_gpu_preferences_count": gpu_prefs_cnt,
+        "warnings": warnings,
+        "source": "builtin",
+    }
+
+
+def _decode_msgpack(buf: bytes, pos: int = 0) -> tuple[Any, int]:
+    """Minimal zero-dependency MsgPack decoder for AMDGPU Code Object V3/V5 `.note` metadata."""
+    b = buf[pos]
+    pos += 1
+    if b <= 0x7F:
+        return b, pos
+    if b >= 0xE0:
+        return b - 256, pos
+    if 0xA0 <= b <= 0xBF:
+        n = b & 0x1F
+        return buf[pos : pos + n].decode("utf-8", errors="replace"), pos + n
+    if 0x90 <= b <= 0x9F:
+        n = b & 0x0F
+        out: list[Any] = []
+        for _ in range(n):
+            v, pos = _decode_msgpack(buf, pos)
+            out.append(v)
+        return out, pos
+    if 0x80 <= b <= 0x8F:
+        n = b & 0x0F
+        out_d: dict[Any, Any] = {}
+        for _ in range(n):
+            k, pos = _decode_msgpack(buf, pos)
+            v, pos = _decode_msgpack(buf, pos)
+            out_d[k] = v
+        return out_d, pos
+    if b == 0xC0:
+        return None, pos
+    if b == 0xC2:
+        return False, pos
+    if b == 0xC3:
+        return True, pos
+    if b == 0xC4:
+        n = buf[pos]
+        return buf[pos + 1 : pos + 1 + n], pos + 1 + n
+    if b == 0xC5:
+        n = struct.unpack_from(">H", buf, pos)[0]
+        return buf[pos + 2 : pos + 2 + n], pos + 2 + n
+    if b == 0xC6:
+        n = struct.unpack_from(">I", buf, pos)[0]
+        return buf[pos + 4 : pos + 4 + n], pos + 4 + n
+    if b == 0xCA:
+        return struct.unpack_from(">f", buf, pos)[0], pos + 4
+    if b == 0xCB:
+        return struct.unpack_from(">d", buf, pos)[0], pos + 8
+    if b == 0xCC:
+        return buf[pos], pos + 1
+    if b == 0xCD:
+        return struct.unpack_from(">H", buf, pos)[0], pos + 2
+    if b == 0xCE:
+        return struct.unpack_from(">I", buf, pos)[0], pos + 4
+    if b == 0xCF:
+        return struct.unpack_from(">Q", buf, pos)[0], pos + 8
+    if b == 0xD0:
+        return struct.unpack_from(">b", buf, pos)[0], pos + 1
+    if b == 0xD1:
+        return struct.unpack_from(">h", buf, pos)[0], pos + 2
+    if b == 0xD2:
+        return struct.unpack_from(">i", buf, pos)[0], pos + 4
+    if b == 0xD3:
+        return struct.unpack_from(">q", buf, pos)[0], pos + 8
+    if b == 0xD9:
+        n = buf[pos]
+        return buf[pos + 1 : pos + 1 + n].decode("utf-8", errors="replace"), pos + 1 + n
+    if b == 0xDA:
+        n = struct.unpack_from(">H", buf, pos)[0]
+        return buf[pos + 2 : pos + 2 + n].decode("utf-8", errors="replace"), pos + 2 + n
+    if b == 0xDB:
+        n = struct.unpack_from(">I", buf, pos)[0]
+        return buf[pos + 4 : pos + 4 + n].decode("utf-8", errors="replace"), pos + 4 + n
+    if b == 0xDC:
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        out = []
+        for _ in range(n):
+            v, pos = _decode_msgpack(buf, pos)
+            out.append(v)
+        return out, pos
+    if b == 0xDD:
+        n = struct.unpack_from(">I", buf, pos)[0]
+        pos += 4
+        out = []
+        for _ in range(n):
+            v, pos = _decode_msgpack(buf, pos)
+            out.append(v)
+        return out, pos
+    if b == 0xDE:
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        out_d = {}
+        for _ in range(n):
+            k, pos = _decode_msgpack(buf, pos)
+            v, pos = _decode_msgpack(buf, pos)
+            out_d[k] = v
+        return out_d, pos
+    if b == 0xDF:
+        n = struct.unpack_from(">I", buf, pos)[0]
+        pos += 4
+        out_d = {}
+        for _ in range(n):
+            k, pos = _decode_msgpack(buf, pos)
+            v, pos = _decode_msgpack(buf, pos)
+            out_d[k] = v
+        return out_d, pos
+    raise ValueError(f"Unsupported msgpack tag 0x{b:02x} at {pos - 1}")
+
+
+def _extract_amdgpu_metadata_notes(hsaco_bytes: bytes) -> list[dict[str, Any]]:
+    """Extract all `NT_AMDGPU_METADATA` (type=32) MsgPack maps from a raw ELF or Clang Offload Bundle."""
+    needle = b"AMDGPU\x00"
+    notes: list[dict[str, Any]] = []
+    idx = 0
+    while True:
+        p = hsaco_bytes.find(needle, idx)
+        if p < 0:
+            break
+        if p >= 12:
+            namesz, descsz, ntype = struct.unpack_from("<III", hsaco_bytes, p - 12)
+            if namesz == 7 and ntype == 32 and descsz > 0 and p + 8 + descsz <= len(hsaco_bytes):
+                desc = hsaco_bytes[p + 8 : p + 8 + descsz]
+                try:
+                    val, _ = _decode_msgpack(desc, 0)
+                    if isinstance(val, dict) and "amdhsa.kernels" in val:
+                        notes.append(val)
+                except Exception:
+                    pass
+        idx = p + 1
+    return notes
+
+
+def audit_hsaco_file(path: str | Path) -> dict[str, Any]:
+    """Static zero-GPU AMDGPU `.hsaco` register & scratch-spill auditor (pure Python MsgPack parser).
+
+    Reads `NT_AMDGPU_METADATA` directly from raw AMDGPU ELFs or Clang Offload Bundles without
+    touching any GPU or requiring `llvm-readobj`.
+    """
+    p = Path(path)
+    raw = p.read_bytes()
+    notes = _extract_amdgpu_metadata_notes(raw)
+    if not notes:
+        raise RuntimeError(f"No AMDGPU MsgPack metadata note found in HSACO: {p}")
+
+    kernels: list[dict[str, Any]] = []
+    for meta in notes:
+        for k in meta.get("amdhsa.kernels", []):
+            scratch = int(k.get(".private_segment_fixed_size", 0))
+            vgpr = int(k.get(".vgpr_count", 0))
+            sgpr = int(k.get(".sgpr_count", 0))
+            lds = int(k.get(".group_segment_fixed_size", 0))
+            kernels.append(
+                {
+                    "name": str(k.get(".name", "?")),
+                    "vgpr": vgpr,
+                    "sgpr": sgpr,
+                    "lds_bytes": lds,
+                    "scratch_bytes": scratch,
+                    "spill_free": scratch == 0,
+                }
+            )
+    spills = [k for k in kernels if not k["spill_free"]]
+    return {
+        "path": str(p),
+        "filename": p.name,
+        "size_bytes": len(raw),
+        "kernel_count": len(kernels),
+        "spill_count": len(spills),
+        "total_spill_bytes": sum(int(k["scratch_bytes"]) for k in kernels),
+        "max_vgpr": max((int(k["vgpr"]) for k in kernels), default=0),
+        "max_sgpr": max((int(k["sgpr"]) for k in kernels), default=0),
+        "max_lds_bytes": max((int(k["lds_bytes"]) for k in kernels), default=0),
+        "spill_free": len(spills) == 0,
+        "kernels": kernels,
+    }
+
+
+def diagnose_gpu_environment(
+    preferred_backend: str = "auto",
+    device_id: int = 0,
+    *,
+    hsaco_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run a comprehensive, strictly READ-ONLY multi-vendor GPU, WDDM, Vulkan & HSACO diagnostic."""
+    prof = detect_gpu_profile(preferred_backend=preferred_backend, device_id=device_id)
+    tun = query_arch_tuning(prof)
+    pref = preferred_backend.strip().lower() if preferred_backend else "auto"
+    ce_backend = "igpu" if pref in ("igpu", "amd_igpu") else pref
+    ce_prof = probe_chrono_engine_profile(backend=ce_backend, device_id=device_id)
+    wddm_safety = check_wddm_directml_safety(device_id=device_id)
+    win_env = inspect_windows_gpu_env(device_id=device_id)
+    vk = probe_vulkan_compute()
+    gemm_path = gemm_autotune_cache_path()
+    gemm_entries = load_gemm_autotune_cache(gemm_path)
+    rec_tile = get_recommended_gemm_tile(prof.arch_name, 192, 384, 384, cache_path=gemm_path)
+    cuda_ptx_target = prof.arch_name if prof.arch_name.lower().startswith("sm_") else "sm_120"
+    cuda_ptx_fb = resolve_cuda_ptx_fallback_arch(cuda_ptx_target)
+
+    target_hsaco_dir = (
+        Path(hsaco_dir)
+        if hsaco_dir is not None
+        else Path(__file__).resolve().parent / "models" / "chrono_hsaco_cache"
+    )
+    hsaco_reports: list[dict[str, Any]] = []
+    if target_hsaco_dir.is_dir():
+        for hp in sorted(target_hsaco_dir.glob("*.hsaco")):
+            try:
+                rep = audit_hsaco_file(hp)
+                hsaco_reports.append(
+                    {
+                        "filename": rep["filename"],
+                        "kernel_count": rep["kernel_count"],
+                        "spill_count": rep["spill_count"],
+                        "total_spill_bytes": rep["total_spill_bytes"],
+                        "max_vgpr": rep["max_vgpr"],
+                        "max_sgpr": rep["max_sgpr"],
+                        "max_lds_bytes": rep["max_lds_bytes"],
+                        "spill_free": rep["spill_free"],
+                    }
+                )
+            except Exception as exc:
+                hsaco_reports.append({"filename": hp.name, "error": str(exc), "spill_free": False})
+
+    return {
+        "profile_summary": prof.summary(),
+        "profile": {
+            "vendor": prof.vendor,
+            "backend": prof.backend,
+            "device_name": prof.device_name,
+            "arch_name": prof.arch_name,
+            "arch_tag": prof.arch_tag,
+            "device_id": prof.device_id,
+            "secondary_igpu_id": prof.secondary_igpu_id,
+            "secondary_igpu_name": prof.secondary_igpu_name,
+            "num_multiprocessors": prof.num_multiprocessors,
+            "wave_size": prof.wave_size,
+            "clock_mhz": prof.clock_mhz,
+            "vram_gb": round(prof.vram_gb, 2),
+            "unified_memory": prof.unified_memory,
+            "has_fp16_tc": prof.has_fp16_tc,
+            "has_bf16_tc": prof.has_bf16_tc,
+            "has_fp8_tc": prof.has_fp8_tc,
+            "has_fast_fp64": prof.has_fast_fp64,
+            "apple_gpu_family": prof.apple_gpu_family,
+            "recommended_quality": prof.recommended_quality,
+            "recommended_pose_provider": prof.recommended_pose_provider,
+            "recommended_seg_provider": prof.recommended_seg_provider,
+            "available_ort_providers": list(prof.available_ort_providers),
+        },
+        "arch_tuning": asdict(tun),
+        "cpu": {
+            "physical_cores": get_physical_cpu_count(),
+            "simd": _detect_cpu_simd()[0],
+        },
+        "chrono_engine": {
+            "available": is_chrono_engine_available(),
+            "version": prof.chrono_engine_version,
+            "native_profile": ce_prof,
+        },
+        "wddm_directml_safety": wddm_safety,
+        "windows_env": win_env,
+        "vulkan_compute": vk,
+        "gemm_autotune": {
+            "cache_path": str(gemm_path),
+            "cached_entries": len(gemm_entries),
+            "recommended_tile_192x384x384": asdict(rec_tile),
+        },
+        "cuda_ptx_fallback": {
+            "query_arch": cuda_ptx_target,
+            "resolved_arch": cuda_ptx_fb,
+        },
+        "hsaco_audit": {
+            "cache_dir": str(target_hsaco_dir),
+            "files_audited": len(hsaco_reports),
+            "all_spill_free": all(bool(r.get("spill_free", False)) for r in hsaco_reports) if hsaco_reports else True,
+            "files": hsaco_reports,
+        },
+    }
+
+
+def _main_cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Kononect Multi-Vendor GPU Auto-Detection & Read-Only ChronoEngine Diagnostics"
+    )
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        default=False,
+        help="Run strictly read-only WDDM/HAGS/TDR, Vulkan compute, ChronoEngine, GEMM cache & HSACO spill diagnostics.",
+    )
+    parser.add_argument(
+        "--backend",
+        default="auto",
+        help="Preferred backend ('auto', 'igpu', 'chrono_rocm', 'cuda', 'directml', 'cpu', etc.).",
+    )
+    parser.add_argument(
+        "--device-id",
+        type=int,
+        default=0,
+        help="Target GPU device index (default: 0; pass --backend igpu --device-id 1 for secondary APU iGPU).",
+    )
+    parser.add_argument(
+        "--audit-hsaco",
+        type=Path,
+        default=None,
+        help="Statically audit a specific AMDGPU .hsaco file for VGPR/SGPR/LDS and scratch register spills (0%% GPU).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON output.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.audit_hsaco is not None:
+        rep = audit_hsaco_file(args.audit_hsaco)
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(
+                f"[HSACO AUDIT] {rep['filename']}: {rep['kernel_count']} kernels, "
+                f"{rep['spill_count']} spills ({rep['total_spill_bytes']} B), "
+                f"max_vgpr={rep['max_vgpr']}, max_sgpr={rep['max_sgpr']}, max_lds={rep['max_lds_bytes']} B"
+            )
+            for k in rep["kernels"]:
+                tag = "OK" if k["spill_free"] else "SPILL!"
+                print(
+                    f"  [{tag:6s}] {k['name']:36s} spill={k['scratch_bytes']:4d}B  "
+                    f"vgpr={k['vgpr']:3d}  sgpr={k['sgpr']:3d}  lds={k['lds_bytes']:5d}B"
+                )
+        return 0 if rep["spill_free"] else 1
+
+    if args.diagnose:
+        diag = diagnose_gpu_environment(preferred_backend=args.backend, device_id=args.device_id)
+        if args.json:
+            print(json.dumps(diag, indent=2))
+            return 0
+        print(f"[Kononect GPU Diagnose] {diag['profile_summary']}")
+        ce_info = diag["chrono_engine"]
+        print(f"  ChronoEngine            : available={ce_info['available']} version={ce_info['version'] or 'none'}")
+        if ce_info["native_profile"]:
+            print(f"  ChronoEngine Native     : {ce_info['native_profile']['summary']}")
+        wddm = diag["wddm_directml_safety"]
+        print(
+            f"  WDDM DirectML Guard     : dml_loaded={wddm['directml_loaded']} "
+            f"safe_rocm={wddm['safe_for_rocm_dgpu']} ({wddm['source']})"
+        )
+        wenv = diag["windows_env"]
+        print(
+            f"  Windows WDDM Env        : read_only={wenv['read_only_verified']} "
+            f"GraphicsDrivers={wenv['graphics_drivers']} Power={wenv['power_scheme'].get('name')}"
+        )
+        vk = diag["vulkan_compute"]
+        print(
+            f"  Vulkan Compute          : available={vk['available']} loader={vk['loader_loaded']} "
+            f"devices={len(vk['devices'])} ({vk['source']})"
+        )
+        for d in vk["devices"]:
+            print(
+                f"    Vulkan [{d['device_index']}] {d['device_name']} ({d['device_type_name']}) "
+                f"API={d['api_version_str']} qf={d['compute_queue_family']}x{d['compute_queue_count']} "
+                f"ded_compute={d['has_dedicated_compute_queue']}"
+            )
+        ga = diag["gemm_autotune"]
+        print(f"  GEMM Autotune Cache     : {ga['cache_path']} ({ga['cached_entries']} entries)")
+        ha = diag["hsaco_audit"]
+        print(
+            f"  HSACO Spill Audit       : {ha['files_audited']} files, all_spill_free={ha['all_spill_free']}"
+        )
+        for w in wenv.get("warnings", []):
+            print(f"  [WARN] {w}")
+        return 0
+
+    p = detect_gpu_profile(preferred_backend=args.backend, device_id=args.device_id)
     t = query_arch_tuning(p)
+    if args.json:
+        print(json.dumps({"summary": p.summary(), "arch_tuning": asdict(t)}, indent=2))
+        return 0
     print(f"[Kononect GPU Auto-Detect] {p.summary()}")
     print(f"  Chrono Arch Tuning      : tag={t.arch_tag} is_igpu={t.is_igpu} max_batch={t.recommended_max_batch} yield={t.sync_yield_ms:.0f}ms")
     print(f"  Available ORT providers : {list(p.available_ort_providers)}")
@@ -1500,3 +2657,8 @@ if __name__ == "__main__":
     for a in p.adapters:
         kind = "iGPU" if a.is_integrated else "dGPU"
         print(f"  Adapter [{a.index}] ({kind:4s}, {a.vendor:6s}): {a.name} ({a.vram_gb:.1f} GB)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main_cli())

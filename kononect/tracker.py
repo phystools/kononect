@@ -93,6 +93,147 @@ _VITPOSE_BACKBONES = (
     "vitpose-small",
 )
 
+_MODELS_DIR = _ROOT / "models"
+
+
+def resolve_st_model_path(
+    st_model: str = "auto",
+    model_name: str | None = None,
+    models_dir: Path | None = None,
+) -> Path | None:
+    """Resolve ST-OccNet ONNX path for `auto`/`v11`/`v10`/`v8`/`v7`/`v6`/`v5` or explicit file path.
+
+    Preserves `"auto"` default priority (`v8` -> `v10` -> `v7` -> `v6` -> `v5` -> legacy) while
+    explicitly routing `st_model="v11"` to `kinect_st_occnet_v11.onnx` (or latest `v11*.onnx`).
+    """
+    mdir = Path(models_dir) if models_dir is not None else _MODELS_DIR
+    spec = (model_name if (model_name is not None and str(model_name).strip() != "") else st_model) or "auto"
+    spec_s = str(spec).strip()
+    spec_l = spec_s.lower()
+    if spec_l == "auto":
+        for fname in (
+            "kinect_st_occnet_v8.onnx",
+            "kinect_st_occnet_v10.onnx",
+            "kinect_st_occnet_v7.onnx",
+            "kinect_st_occnet_v6.onnx",
+            "kinect_st_occnet_v5.onnx",
+            "kinect_st_occnet.onnx",
+        ):
+            cand = mdir / fname
+            if cand.exists():
+                return cand
+        return None
+    if spec_l == "v11":
+        cand = mdir / "kinect_st_occnet_v11.onnx"
+        if cand.exists():
+            return cand
+        v11_cands = sorted(mdir.glob("kinect_st_occnet_v11*.onnx"), reverse=True)
+        return v11_cands[0] if v11_cands else None
+    if spec_l == "v10":
+        cand = mdir / "kinect_st_occnet_v10.onnx"
+        if cand.exists():
+            return cand
+        v10_cands = sorted(mdir.glob("kinect_st_occnet_v10*.onnx"), reverse=True)
+        return v10_cands[0] if v10_cands else None
+    if spec_l in ("v8", "v7", "v6", "v5"):
+        cand = mdir / f"kinect_st_occnet_{spec_l}.onnx"
+        return cand if cand.exists() else None
+    p = Path(spec_s)
+    if not p.is_absolute() and not p.exists():
+        p = mdir / spec_s
+    return p if p.exists() else None
+
+
+def _probe_st_onnx_in_dim(onnx_path: Path, st_model: str = "auto") -> int | None:
+    """Lightweight ONNX input-channel probe for ST-OccNet engine selection (`32` v11 / `25` v10 / `12|16` v5..v8)."""
+    try:
+        import onnx  # type: ignore[import-not-found]
+        m = onnx.load(str(onnx_path), load_external_data=False)
+        if m.graph.input:
+            dims = m.graph.input[0].type.tensor_type.shape.dim
+            if len(dims) >= 4 and int(dims[3].dim_value) > 0:
+                return int(dims[3].dim_value)
+    except Exception:
+        pass
+    tag = f"{st_model} {onnx_path.name}".lower()
+    if "v11" in tag or "oof" in tag:
+        return 32
+    if "v10" in tag or "biohybrid" in tag:
+        return 25
+    if "v8" in tag or "v9" in tag:
+        return 16
+    if any(k in tag for k in ("v7", "v6", "v5")):
+        return 12
+    return None
+
+
+def create_chrono_st_occnet(
+    onnx_path: str | Path,
+    *,
+    st_model: str = "auto",
+    device_id: int = 0,
+    backend: str = "rocm",
+) -> Any:
+    """Instantiate the exact Chrono HIP/CUDA single-graph ST-OccNet engine (`V11`, `V10`, or `V5`).
+
+    Routes `32-ch`/`v11` -> `ChronoSTOccNetV11HIP`/`CUDA`, `25-ch`/`v10` -> `ChronoSTOccNetV10HIP`/`CUDA`,
+    and `12/16-ch`/`v5..v8` -> `ChronoSTOccNetV5HIP`/`CUDA` without altering v5..v10 paths.
+    """
+    import kinect_chrono_gpu as kcg
+
+    p = Path(onnx_path)
+    in_dim = _probe_st_onnx_in_dim(p, st_model=st_model)
+    be = str(backend).strip().lower()
+    is_cuda = be in ("cuda", "chrono_cuda", "nvidia")
+    if in_dim == 32 or str(st_model).strip().lower() == "v11":
+        return kcg.ChronoSTOccNetV11CUDA(p, device_id=device_id) if is_cuda else kcg.ChronoSTOccNetV11HIP(p, device_id=device_id)
+    if in_dim == 25 or str(st_model).strip().lower() == "v10":
+        return kcg.ChronoSTOccNetV10CUDA(p, device_id=device_id) if is_cuda else kcg.ChronoSTOccNetV10HIP(p, device_id=device_id)
+    return kcg.ChronoSTOccNetV5CUDA(p, device_id=device_id) if is_cuda else kcg.ChronoSTOccNetV5HIP(p, device_id=device_id)
+
+
+def _maybe_attach_chrono_st_v11(
+    tracker_obj: Any,
+    *,
+    st_model: str,
+    st_model_path: Path | None,
+    use_chrono: bool,
+    device_id: int,
+    gpu_backend: str,
+) -> None:
+    """Upgrade an explicit `st_model="v11"` tracker to `ChronoSTOccNetV11HIP`/`CUDA` when ORT fallback was selected."""
+    if not use_chrono or st_model_path is None or not st_model_path.exists():
+        return
+    if str(st_model).strip().lower() != "v11" and "v11" not in st_model_path.name.lower():
+        return
+    sess_info = getattr(tracker_obj, "_st_sess_info", None)
+    if sess_info is None or sess_info[1] == "__chrono_hip__":
+        return
+    # Only attach ChronoSTOccNetV11 when tracker buffer is already 32-ch aligned (safety guard!)
+    st_in_dim = int(sess_info[4]) if len(sess_info) >= 5 else int(getattr(tracker_obj, "_st_in_dim", 0))
+    if st_in_dim != 32:
+        return
+    try:
+        import kinect_chrono_gpu as kcg
+
+        want_cuda = gpu_backend in ("chrono_cuda", "cuda", "nvidia")
+        want_rocm = gpu_backend in ("chrono_rocm", "rocm", "hip", "amd", "igpu", "amd_igpu")
+        eng = None
+        label = ""
+        if want_cuda and kcg.is_chrono_cuda_available(device_id):
+            eng = kcg.ChronoSTOccNetV11CUDA(st_model_path, device_id=device_id)
+            label = "Chrono-CUDA-v11"
+        elif want_rocm and kcg.is_chrono_rocm_available(device_id):
+            eng = kcg.ChronoSTOccNetV11HIP(st_model_path, device_id=device_id)
+            label = "Chrono-ROCm-v11"
+        if eng is not None:
+            tracker_obj._st_sess_info = (eng, "__chrono_hip__", 48, 5, 32)
+            tracker_obj._st_feed_dict = None
+            if hasattr(tracker_obj, "st_backend_label"):
+                tracker_obj.st_backend_label = label
+    except Exception:
+        pass
+
 
 def _clamp_f(v: float, lo: float, hi: float) -> float:
     return lo if v < lo else (hi if v > hi else v)
@@ -148,14 +289,21 @@ class BodyTracker:
         self.multi_person = bool(multi_person)
         self.max_people = int(max_people)
         self.async_vitpose = bool(async_vitpose)
+        self.st_model = str(st_model)
         self._sil_spec_mask_buf = np.empty((240, 320), dtype=np.uint8)
+        eff_st_model_name = st_model_name
+        resolved_v11_path: Path | None = None
+        if str(st_model).strip().lower() == "v11":
+            resolved_v11_path = resolve_st_model_path("v11", model_name=st_model_name)
+            if eff_st_model_name is None and resolved_v11_path is not None:
+                eff_st_model_name = str(resolved_v11_path)
         self.tracker = OcclusionAwareTracker3D(
             auto_near_mode=auto_near_mode,
             device_id=self.gpu_profile.device_id,
             use_chrono_gpu=use_chrono,
             smart_st_gate=smart_st_gate,
             use_ik_fallback=use_ik_fallback,
-            st_model_name=st_model_name,
+            st_model_name=eff_st_model_name,
             gpu_backend=self.gpu_profile.backend,
             body_calibration=body_calibration,
             use_silhouette_refinement=use_silhouette_refinement,
@@ -163,6 +311,15 @@ class BodyTracker:
             st_model=st_model,
             zero_lag_stabilizer=zero_lag_stabilizer,
         )
+        if resolved_v11_path is not None:
+            _maybe_attach_chrono_st_v11(
+                self.tracker,
+                st_model=st_model,
+                st_model_path=resolved_v11_path,
+                use_chrono=use_chrono,
+                device_id=self.gpu_profile.device_id,
+                gpu_backend=self.gpu_profile.backend,
+            )
         self.multi_tracker = (
             MultiPersonTracker3D(
                 max_people=self.max_people,
@@ -179,6 +336,16 @@ class BodyTracker:
             if self.multi_person
             else None
         )
+        if self.multi_tracker is not None and resolved_v11_path is not None:
+            for slot in getattr(self.multi_tracker, "_slots", ()):
+                _maybe_attach_chrono_st_v11(
+                    slot,
+                    st_model=st_model,
+                    st_model_path=resolved_v11_path,
+                    use_chrono=use_chrono,
+                    device_id=self.gpu_profile.device_id,
+                    gpu_backend=self.gpu_profile.backend,
+                )
         self.last_pose: Pose2DResult | None = None
         self.async_seg = bool(async_seg) and (self.pose_engine.det_sess is not None) and (not self.multi_person)
         self._seg_stop = threading.Event()
@@ -752,4 +919,10 @@ class BodyTracker:
         self.close()
 
 
-__all__ = ["BodyTracker", "Pose2DResult", "Skeleton3DFrame"]
+__all__ = [
+    "BodyTracker",
+    "Pose2DResult",
+    "Skeleton3DFrame",
+    "resolve_st_model_path",
+    "create_chrono_st_occnet",
+]

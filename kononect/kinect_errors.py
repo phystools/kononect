@@ -53,7 +53,7 @@ PS1080_ERROR_NAMES: dict[int, str] = {
     0x000A: "NOT_IMPLEMENTED",
     0x000B: "INVALID_OPCODE",
     0x000C: "BAD_DATA_SIZE",
-    0x000D: "EMITTER_SAFETY_LATCH",
+    0x000D: "EMITTER_SAFETY_LATCH / NACK_NOT_READY",
 }
 
 
@@ -437,16 +437,20 @@ def diagnose_ps1080_protocol_error(
         if err_code == 0x000D:
             return KinectIOError(
                 code="KINECT_EMITTER_LATCH",
-                title="Kinect IR Laser Safety Latch Triggered",
+                title="Kinect IR Laser Not Ready / Safety Latch (0x000D)",
                 summary=(
-                    f"The Kinect firmware rejected {op_hex} with EMITTER_SAFETY_LATCH (0x000D) — "
-                    "its onboard 830 nm laser safety controller tripped and locked depth streaming."
+                    f"The Kinect firmware rejected {op_hex} with 0x000D (EMITTER_SAFETY_LATCH / NACK_NOT_READY) — "
+                    "its 830 nm IR laser safety controller tripped, is not ready, or is missing 12V wall power."
                 ),
                 fixes=(
-                    "Click 'Connect Live' again (Kononect automatically sends a safe soft-reset to clear the latch).",
-                    "If the latch persists, unplug the Kinect's 12V wall power and USB cable for 5 seconds, then reconnect.",
+                    "Check the Kinect's external 12V wall power brick and confirm its LED is solid green "
+                    "(the Kinect enumerates on USB over 5V alone, but the IR laser & depth sensor require 12V power!).",
+                    "Reseat the orange/grey breakaway connector and click 'Connect Live' again "
+                    "(Kononect automatically retries and sends a safe soft-reset to clear the latch).",
+                    "If 0x000D persists, unplug BOTH the 12V wall power brick and USB cable for 5 seconds, "
+                    "then reconnect directly to a PC USB port.",
                 ),
-                detail=f"PS1080 opcode={op_hex} returned NACK EMITTER_SAFETY_LATCH (0x000D)" + (f" ({reason})" if reason else ""),
+                detail=f"PS1080 opcode={op_hex} returned NACK EMITTER_SAFETY_LATCH / NACK_NOT_READY (0x000D)" + (f" ({reason})" if reason else ""),
             )
         return KinectIOError(
             code="KINECT_FW_NACK",

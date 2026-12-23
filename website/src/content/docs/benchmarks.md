@@ -1,9 +1,9 @@
 ---
 title: "Benchmarks & Silicon Roofline"
-description: "Primary-source v3.7.0 Xbox 360 Kinect 1473 silicon roofline, 174.7 Hz async-overlapped BodyTracker, single-graph ChronoSTOccNetV10HIP (0.673 ms RX 6800S / 0.854 ms 680M iGPU), Zero-Lag Predictive Stabilizer, 360° depth-silhouette calibration, 60 Hz zero-copy Studio, and 120 Hz headless Recorder."
+description: "Primary-source v3.8.0 Xbox 360 Kinect 1473 silicon roofline, 186.8 Hz BodyTracker, opt-in 32-ch KinectBioHybrid-OOF v11, CUDA/ROCm-SDK-less kononect.chrono_e2e on ChronoEngine v0.1.2, ViTPose VGPR push, 360° calibration, 60 Hz Studio, and 120 Hz Recorder."
 ---
 
-Every measurement reported below was captured directly from live **Xbox 360 Kinect 1473 (`PS1080A6`, FW `5.1.4` + Bank B `bulk_3072_v3` `CRC 0x34A6`)** hardware, **strictly unseen temporal holdouts (`8,765` real RGB-D frames + trenchcoat/baggy blind-25% 3-cam GT clips + pitch-dark `r10` clip + 480-window friend Blind25)**, and live GPU/Studio/Recorder benchmarks on **AMD Ryzen 9 6900HS + AMD Radeon RX 6800S (`gfx1032`) + Radeon 680M iGPU (`gfx1035`)**.
+Every measurement reported below was captured directly from live **Xbox 360 Kinect 1473 (`PS1080A6`, FW `5.1.4` + Bank B `bulk_3072_v3` `CRC 0x34A6`)** hardware, **strictly unseen temporal holdouts (`8,765` real RGB-D frames + trenchcoat/baggy blind-25% 3-cam GT clips + pitch-dark `r10` clip + 480-window friend Blind25 + OOF/swap/Necker benchmarks)**, and live GPU/Studio/Recorder benchmarks on **AMD Ryzen 9 6900HS + AMD Radeon RX 6800S (`gfx1032`) + Radeon 680M iGPU (`gfx1035`)**.
 
 ---
 
@@ -307,3 +307,45 @@ Verified across all 4 Stage-2 release gates (`STAGE2_AUDIT_VERIFIED_OK`, **`41/4
 | **Blind25 Clip A Baggy (`v8 + ZLS`)** | `KH 48.3%`, `All13 159.7 mm` | **`KH 2.7%` (`17.9×` lower!)**, `All13 160.9 mm`, `fMax 69.3` (`>100: 0`) | Zero hard-jump outliers |
 | **Blind25 Clip B Trenchcoat (`v8 + ZLS`)** | `KH 45.4%`, `Lag +64.8 ms`, `All13 162.0 mm` | **`KH 1.4%` (`32.4×` lower!)**, **`Lag +60.4 ms` (`-4.4 ms`)**, **`All13 161.5 mm` (`-0.5 mm`)** | `Knees 238.2 mm`, `Imp 68.3%` |
 | **Blind25 Clip B Trenchcoat (`v10 + ZLS`)** | `Lag +64.8 ms` | **`Lag +47.9 ms` (`-16.9 ms` lower!)**, **`KH 1.9%`**, `zocc=0`, `p50=6.29 ms` | Full 25-ch `v10.3` + predictive stabilizer at `~159 Hz` |
+
+---
+
+## 12. v3.8.0 `186.8 Hz` `BodyTracker`, Opt-In `32-Ch` `KinectBioHybrid-OOF v11`, Zero-SDK `kononect.chrono_e2e` & ViTPose VGPR Push
+
+### 12.1 Default Runtime Speedups, CPU Ingest, Multi-Cam ORT & ViTPose VGPR Push (Zero-Regression Parity)
+
+| Subsystem / Kernel | Prior Baseline (`v3.7.0`) | **`v3.8.0` Verified** | Speedup / Parity |
+|---|---:|---:|---|
+| **`BodyTracker` E2E (`v8` default, RX 6800S, `async_seg=True`)** | `5.72 ms` (`174.7 Hz`) | **`5.35 ms` (`186.8 Hz`, `p50=5.38`, `p95=6.42 ms`)** | `0.000000` async parity; `BUG-WDDM-DML1-REINIT` & FP32 NEP-50 parity closed |
+| **`OcclusionAwareTracker3D.ingest_measurement()` (`v8` 16-ch / `DEFAULT`)** | `1,326.2 µs` / `967.8 µs` | **`371.7 µs` (`p50=353.0`) / `296.5 µs` (`p50=274.0`)** | **`3.57×` / `3.26×`** (`sil_refine` **`6.24×`**; `0.000e+00` golden parity) |
+| **Multi-Cam ORT (`pose_estimator_dml.py` `B=4`, `B=8`, `YOLO11n-Seg`)** | Baseline | **`-4.07 ms` (`3.26×`) / `-8.25 ms` (`3.26×`) / `-3.34 ms` (`2.93×`)** | `0.00e+00` parity |
+| **ViTPose VGPR Push — Radeon 680M `ViTPose-Small` (`B=1` / `B=2`)** | `7.34 ms` / `12.59 ms` | **`6.16 ms` (`162.4 Hz`) / `10.17 ms` (`196.7 v/s`)** | **`1.19×` / `1.24×`** (`434/434` kernels `0 B` spills across `14/14` targets!) |
+| **ViTPose VGPR Push — Radeon 680M `ViTPose-Base` (`B=1` / `B=2`)** | `23.59 ms` / `35.85 ms` | **`15.53 ms` (`-8.06 ms`) / `24.62 ms` (`-11.23 ms`)** | **`1.52×` / `1.46×`** (`k_flash_sdpa_192_f16` `166→111 VGPR`) |
+| **ViTPose VGPR Push — RX 6800S `ViTPose-Small` (`B=1` / `B=2`)** | `3.34 ms` / `5.15 ms` | **`3.225 ms` p50 (`min 2.68`) / `4.900 ms` p50 (`min 4.27`)** | `0.000000 px` batch parity |
+| **`MultikonnectRig` O(1) `@njit` Ring (`32-ch` `v11`)** | — | **`20.40 µs` p50** (`_mk_sample_v11_depth_cues` `13.20 µs`) | `0.000e+00` prefix parity vs `12/16/22/25-ch` |
+
+### 12.2 Opt-In `32-Ch` `KinectBioHybrid-OOF v11` (`st_model="v11"`, 5th `contact_out` Head; `v8` Remains Default)
+
+Trained **100% locally on RX 6800S** in **`4.56 min` (`273.8 s`)** on `ChronoHipV11UnifiedTrainer` (**`7,700 eff seqs/s` sustained** / up to `8,858 eff/s` pure unified = **`34.6×–39.8×` vs DirectML**, **`38/38` kernels `0 B` spills**, `0.00` Colab CU; `models/kinect_st_occnet_v11.onnx`, `4,182,267` bytes, `download_models.py --v11`):
+
+| Unseen Holdout Metric (6-Way Ship-Gate) | `v8` (`16-ch`) | `v10.3` (`25-ch`) | **`v11` (`32-ch` OOF+Depth+Contact)** | Delta |
+|---|---:|---:|---:|---|
+| **`ChronoSTOccNetV11HIP` Latency (RX 6800S / Radeon 680M)** | `0.60 ms` / `0.77 ms` | `0.67 ms` / `0.85 ms` | **`0.702 ms` (`min 0.595`) / `0.885 ms`** | `<= 1.67e-6` 7-regime parity vs ORT-CPU |
+| **OOF Missing-Limb MPJPE (Modes 30–34, 5/5 swept!)** | `393.8 mm` | `288.8 mm` | **`206.0 mm`** | **`-47.7%` vs `v8` / `-28.7%` vs `v10.3`** |
+| **OOF Frustum Violation (`%` inside FOV)** | `13.12%` | `7.65%` | **`3.14%`** | **`-76.1%` vs `v8` / `-59.0%` vs `v10.3`** |
+| **Stance Foot-Skate / 3-Bit `contact_out` Accuracy** | `18.38 mm/f` / — | `14.38 mm/f` / — | **`12.46 mm/f` / `91.26%` CT** (`-45.8%` live stance jitter) | **`-32.2%` vs `v8`** |
+| **Crossed-Limb L/R Swap Recovery (`Mode 35A`)** | `342.3 mm (2.5%)` | `329.0 mm (3.8%)` | **`172.8 mm (78.8% recovery!)`** | **`+75.0 pp` / `-47.5%` MPJPE** |
+| **Side-Turn Necker-Flip Recovery (`Mode 36`)** | `339.6 mm (5.4%)` | `319.0 mm (10.3%)` | **`113.5 mm (91.2% Z-Acc!)`** | **`+80.9 pp` / `-64.4%` MPJPE** |
+| **Clip B `+1.8 m` Single-Joint Nose Glitch Immunity** | `535.5 mm` | `1,005.4 mm` | **`140.7 mm`** | **`-86.0%` vs `v10.3` / `-73.7%` vs `v8`** |
+| **Open-Room Anti-FP Wall Guard & `2.5 s` Rigid Walk TW** | `Wall 26.7%` / `404.4 mm` | `Wall 3.87%` / `246.6 mm` | **`0/180` phantom walls · `245.5 mm` (`Wall 0.76%`)** | **`35×` less wall clip vs `v8`**, `0.0%` KH |
+
+### 12.3 CUDA/ROCm-SDK-Less E2E Compute Engine (`kononect.chrono_e2e` on `phystools/ChronoEngine v0.1.2`)
+
+Strictly **ZERO** `nvrtc`, `hiprtc`, `clang++`, `nvcc`, `torch`, `onnxruntime`, or `DirectML` — **`0 B` spills** across **`16/16`** portable PTX 8.0→RDNA2 kernels (`4` kernels × `gfx1030/1032/1035/1036`) + **`51/51`** prebuilt `ChronoEngine v0.1.2` `.hsaco`s:
+
+| Portable PTX 8.0 / Single-`cuGraphLaunch` Stage | RX 6800S (`gfx1032`) | Radeon 680M (`gfx1035`) | Max Error vs FP32 Ref |
+|---|---:|---:|---:|
+| **10-Stage Single-`cuGraphLaunch` E2E `ST-OccNet` $O(T)$ Block** *(H2D + 2× PTX GEMM + 5× `ChronoMLOps` + 4-op `ChronoVM` + D2H)* | **`0.387 ms` p50** (`min 0.303 ms`, `2.78×` WDDM amort.) | **`0.502 ms` p50** (`min 0.422 ms`, `2.62×` WDDM amort.) | **`1.192e-06`** (`post250: 8.35e-7`) |
+| **PTX `32×32` LDS-GEMM (`40 VGPR`, `(960×96)@(96×96)`)** | **`0.105 ms`** | `0.162 ms` | `2.86e-06` |
+| **PTX RGB Bilinear Affine + ImageNet Norm (`640×480→3×256×192`)** | **`0.118 ms`** | `0.150 ms` | **`0.000e+00` (bit-exact)** |
+| **PTX Heatmap Argmax + DARK Sub-Pixel Peak (`17×64×48`)** | **`0.096–0.105 ms`** | `0.125–0.141 ms` | **`0.000e+00` (bit-exact)** |

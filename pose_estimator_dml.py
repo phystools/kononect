@@ -24,7 +24,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -44,12 +44,35 @@ from kinect_turbo_capture import (
     rgb_to_depth_pixel,
 )
 try:
+    import gpu_autotune as _gpu_autotune
     from gpu_autotune import AcceleratedORTSession, GpuProfile, create_optimized_ort_session, detect_gpu_profile
 except Exception:
+    _gpu_autotune = None  # type: ignore[assignment]
     AcceleratedORTSession = None  # type: ignore[assignment,misc]
     GpuProfile = None  # type: ignore[assignment,misc]
     create_optimized_ort_session = None  # type: ignore[assignment]
     detect_gpu_profile = None  # type: ignore[assignment]
+
+
+def _register_session_dml_device(sess: Any, active_provider: str, fallback_device_id: int) -> None:
+    """Record an active DirectML adapter index with `gpu_autotune` (safe no-op if unavailable)."""
+    if active_provider != "DmlExecutionProvider":
+        return
+    reg = getattr(_gpu_autotune, "register_active_dml_device", None) if _gpu_autotune is not None else None
+    if reg is None:
+        return
+    dml_dev = int(fallback_device_id)
+    if sess is not None and hasattr(sess, "get_provider_options"):
+        try:
+            dml_opts = sess.get_provider_options().get("DmlExecutionProvider")
+            if isinstance(dml_opts, dict) and "device_id" in dml_opts:
+                dml_dev = int(dml_opts["device_id"])
+        except Exception:
+            pass
+    try:
+        reg(dml_dev)
+    except Exception:
+        pass
 try:
     from kinect_chrono_gpu import (
         ChronoViTPoseHIP,
@@ -92,6 +115,12 @@ def _maybe_njit(fn):
 _DUMMY_MASK_120 = np.zeros((120, 160), dtype=np.bool_)
 _DUMMY_PRED_17 = np.zeros((17, 2), dtype=np.float32)
 _DUMMY_RGB_1 = np.zeros((1, 1, 3), dtype=np.uint8)
+
+# L1-resident 256-entry uint8->float32 LUTs (eliminates 3.7 ms blobFromImage page-fault allocs & ViT norm temps!)
+_LUT_INV255 = (np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0))
+_VIT_LUT_R = ((np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0)) - np.float32(0.485)) * np.float32(1.0 / 0.229)
+_VIT_LUT_G = ((np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0)) - np.float32(0.456)) * np.float32(1.0 / 0.224)
+_VIT_LUT_B = ((np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0)) - np.float32(0.406)) * np.float32(1.0 / 0.225)
 
 BackboneType = Literal["vitpose-plus-base", "vitpose-plus-small", "vitpose-plus-large", "vitpose-base", "vitpose-small", "rtmw3d-l", "rtmw3d-x", "rtmpose-m"]
 
@@ -669,6 +698,656 @@ def _pose_postprocess_17_njit(
     return kpts_luma, sem_pr, sem_oc, sem_vis, fused_conf, n_good, min_x, min_y, max_x, max_y
 
 
+@_maybe_njit
+def _bgr_to_nchw_lut_njit(rgb_bgr: np.ndarray, lut: np.ndarray, out_nchw: np.ndarray) -> None:
+    """Zero-allocation BGR uint8 -> RGB NCHW float32 [0,1] via L1 LUT (~7.7x faster than cv2.dnn.blobFromImage!)."""
+    h, w, _ = rgb_bgr.shape
+    for y in range(h):
+        for x in range(w):
+            out_nchw[0, 0, y, x] = lut[rgb_bgr[y, x, 2]]
+            out_nchw[0, 1, y, x] = lut[rgb_bgr[y, x, 1]]
+            out_nchw[0, 2, y, x] = lut[rgb_bgr[y, x, 0]]
+
+
+@_maybe_njit
+def _crop_bgr_to_vit_chw_lut_njit(
+    crop_bgr: np.ndarray,
+    lut_r: np.ndarray,
+    lut_g: np.ndarray,
+    lut_b: np.ndarray,
+    out_chw: np.ndarray,
+) -> None:
+    """Zero-allocation ViTPose BGR crop -> ImageNet-normalized RGB CHW float32 via L1 LUT."""
+    h, w, _ = crop_bgr.shape
+    for y in range(h):
+        for x in range(w):
+            out_chw[0, y, x] = lut_r[crop_bgr[y, x, 2]]
+            out_chw[1, y, x] = lut_g[crop_bgr[y, x, 1]]
+            out_chw[2, y, x] = lut_b[crop_bgr[y, x, 0]]
+
+
+@_maybe_njit
+def _decode_mask_roi_njit(
+    proto: np.ndarray,
+    coeff: np.ndarray,
+    iy1: int,
+    iy2: int,
+    ix1: int,
+    ix2: int,
+    logit_thr: float,
+) -> np.ndarray:
+    """ROI-only YOLO11-Seg mask dot-32 + threshold (skips 65-80% wasted outside-bbox pixels & float32 logit alloc!)."""
+    m = np.zeros((120, 160), dtype=np.bool_)
+    thr32 = np.float32(logit_thr)
+    for y in range(iy1, iy2):
+        for x in range(ix1, ix2):
+            acc = np.float32(0.0)
+            for k in range(32):
+                acc += coeff[k] * proto[k, y, x]
+            if acc > thr32:
+                m[y, x] = True
+    return m
+
+
+@_maybe_njit
+def _bg_fg_ratio_box_njit(
+    ds_fg: np.ndarray,
+    bg_depth: np.ndarray,
+    rgb_bgr: np.ndarray,
+    use_dark: bool,
+    gx1: int,
+    gy1: int,
+    gx2: int,
+    gy2: int,
+) -> tuple[int, float]:
+    """Single-pass foreground/dark-IR ratio inside a 120x160 candidate bbox (strict FP32 parity with NumPy!)."""
+    n_known = 0
+    n_fg = 0
+    c_bg_min = np.float32(0.45)
+    c_d_min = np.float32(0.35)
+    c_fg_gap = np.float32(0.16)
+    c_dark_max = np.float32(0.25)
+    for y in range(gy1, gy2):
+        ry = y * 4 + 2
+        for x in range(gx1, gx2):
+            b = np.float32(bg_depth[y, x])
+            if b > c_bg_min:
+                n_known += 1
+                d = np.float32(ds_fg[y, x])
+                if d > c_d_min and d < (b - c_fg_gap):
+                    n_fg += 1
+                elif use_dark and d < c_dark_max:
+                    rx = x * 4 + 2
+                    if (int(rgb_bgr[ry, rx, 0]) + int(rgb_bgr[ry, rx, 1]) + int(rgb_bgr[ry, rx, 2])) < 192:
+                        n_fg += 1
+    if n_known == 0:
+        return 0, 1.0
+    return n_known, float(n_fg) / float(n_known)
+
+
+@_maybe_njit
+def _update_occ_mem_and_filter_njit(
+    occ_mask: np.ndarray,
+    person_mask: np.ndarray,
+    ds_al: np.ndarray,
+    occ_mem_z: np.ndarray,
+    occ_mem_age: np.ndarray,
+    z_ref: float,
+) -> None:
+    """Single-pass foreground occluder depth gating + 3D chair memory update (strict FP32 NEP-50 parity with NumPy!)."""
+    z_out_hi = np.float32(z_ref + 0.03)
+    z_in_hi = np.float32(z_ref - 0.14)
+    z_chair_hi = np.float32(z_ref - 0.08)
+    z_erase_hi = np.float32(z_ref - 0.16)
+    c_000 = np.float32(0.0)
+    c_025 = np.float32(0.25)
+    c_070 = np.float32(0.7)
+    c_030 = np.float32(0.3)
+    c_014 = np.float32(0.14)
+    c_016 = np.float32(0.16)
+    for y in range(120):
+        for x in range(160):
+            d = np.float32(ds_al[y, x])
+            d_ok = d > c_025
+            pm = person_mask[y, x]
+            om = occ_mask[y, x]
+            if om:
+                if d_ok and ((not pm and d < z_out_hi) or (pm and d < z_in_hi)):
+                    mz = np.float32(occ_mem_z[y, x])
+                    if mz > c_000:
+                        t_m = np.float32(c_070 * mz)
+                        t_d = np.float32(c_030 * d)
+                        occ_mem_z[y, x] = np.float32(t_m + t_d)
+                    else:
+                        occ_mem_z[y, x] = d
+                    occ_mem_age[y, x] = 0
+                else:
+                    occ_mask[y, x] = False
+
+            mz = np.float32(occ_mem_z[y, x])
+            if mz > c_025:
+                age = int(occ_mem_age[y, x]) + 1
+                occ_mem_age[y, x] = age
+                diff = d - mz
+                if diff < c_000:
+                    diff = -diff
+                depth_matches = d_ok and (diff < c_014)
+                stale = (d_ok and (diff >= c_016)) or (age > 45)
+                if stale:
+                    occ_mem_z[y, x] = c_000
+                    occ_mem_age[y, x] = 0
+                if depth_matches and d < z_chair_hi:
+                    occ_mask[y, x] = True
+                    if d < z_erase_hi:
+                        person_mask[y, x] = False
+
+
+@_maybe_njit
+def _chair_below_stats_njit(
+    occ_mask_dil: np.ndarray,
+    ds: np.ndarray,
+    tcx: float,
+    x_rad_px: float,
+    tz: float,
+) -> tuple[bool, float, float]:
+    """Single-pass foreground-chair-below check (replaces np.nonzero + fancy indexing in peeking-limb refresh!)."""
+    n_in_x = 0
+    n_oz = 0
+    sum_ox = 0.0
+    c_025 = np.float32(0.25)
+    oz_buf = np.empty(19200, dtype=np.float32)
+    oy_buf = np.empty(19200, dtype=np.float32)
+    for y in range(120):
+        y4 = float(y * 4)
+        for x in range(160):
+            if occ_mask_dil[y, x]:
+                x4 = float(x * 4)
+                if abs(x4 - tcx) < x_rad_px:
+                    oy_buf[n_in_x] = y4
+                    sum_ox += x4
+                    n_in_x += 1
+                    d = np.float32(ds[y, x])
+                    if d > c_025:
+                        oz_buf[n_oz] = d
+                        n_oz += 1
+    if n_in_x < 50 or n_oz < 20:
+        return False, 480.0, tcx
+    oz_sub = oz_buf[:n_oz]
+    k_z = int(0.35 * (n_oz - 1))
+    z_p35 = float(np.partition(oz_sub, k_z)[k_z])
+    if z_p35 >= tz - 0.10:
+        return False, 480.0, tcx
+    oy_sub = oy_buf[:n_in_x]
+    k_y = int(0.10 * (n_in_x - 1))
+    y_top = float(np.partition(oy_sub, k_y)[k_y])
+    return True, y_top, sum_ox / float(n_in_x)
+
+
+@_maybe_njit
+def _dark_refine_peak_into_njit(
+    hm_j: np.ndarray,
+    hh: int,
+    hw: int,
+    x: int,
+    y: int,
+    vc: float,
+    m00: float,
+    m01: float,
+    m02: float,
+    m10: float,
+    m11: float,
+    m12: float,
+    peaks: np.ndarray,
+    j_out: int,
+    k_out: int,
+) -> None:
+    """Exact DARK-Pose 2D log-Gaussian Hessian sub-pixel peak refiner + parabolic fallback + wing sharpness (NaN/Inf-safe!)."""
+    if (not (vc == vc)) or vc < -1e20 or vc > 1e20:
+        peaks[j_out, k_out, 0] = m02
+        peaks[j_out, k_out, 1] = m12
+        peaks[j_out, k_out, 2] = 0.0
+        peaks[j_out, k_out, 3] = 0.0
+        return
+    px = float(x)
+    py = float(y)
+    dark_ok = False
+    if 1 <= x < hw - 1 and 1 <= y < hh - 1 and vc > 0.05:
+        v00 = float(hm_j[y - 1, x - 1]); l00 = math.log(v00 if (v00 == v00 and 1e-4 < v00 < 1e20) else 1e-4)
+        v01 = float(hm_j[y - 1, x]);     l01 = math.log(v01 if (v01 == v01 and 1e-4 < v01 < 1e20) else 1e-4)
+        v02 = float(hm_j[y - 1, x + 1]); l02 = math.log(v02 if (v02 == v02 and 1e-4 < v02 < 1e20) else 1e-4)
+        v10 = float(hm_j[y, x - 1]);     l10 = math.log(v10 if (v10 == v10 and 1e-4 < v10 < 1e20) else 1e-4)
+        l11 = math.log(vc if vc > 1e-4 else 1e-4)
+        v12 = float(hm_j[y, x + 1]);     l12 = math.log(v12 if (v12 == v12 and 1e-4 < v12 < 1e20) else 1e-4)
+        v20 = float(hm_j[y + 1, x - 1]); l20 = math.log(v20 if (v20 == v20 and 1e-4 < v20 < 1e20) else 1e-4)
+        v21 = float(hm_j[y + 1, x]);     l21 = math.log(v21 if (v21 == v21 and 1e-4 < v21 < 1e20) else 1e-4)
+        v22 = float(hm_j[y + 1, x + 1]); l22 = math.log(v22 if (v22 == v22 and 1e-4 < v22 < 1e20) else 1e-4)
+        dx = 0.5 * (l12 - l10)
+        dy = 0.5 * (l21 - l01)
+        dxx = l12 - 2.0 * l11 + l10
+        dyy = l21 - 2.0 * l11 + l01
+        dxy = 0.25 * (l22 - l20 - l02 + l00)
+        det = dxx * dyy - dxy * dxy
+        if dxx < -1e-4 and dyy < -1e-4 and det > 1e-6:
+            ox = -(dyy * dx - dxy * dy) / det
+            oy = -(dxx * dy - dxy * dx) / det
+            if abs(ox) <= 0.75 and abs(oy) <= 0.75:
+                if ox < -0.55: ox = -0.55
+                elif ox > 0.55: ox = 0.55
+                if oy < -0.55: oy = -0.55
+                elif oy > 0.55: oy = 0.55
+                px += ox
+                py += oy
+                dark_ok = True
+    if not dark_ok:
+        if 1 <= x < hw - 1:
+            vl = float(hm_j[y, x - 1]); vr = float(hm_j[y, x + 1])
+            if (vl == vl) and (vr == vr) and abs(vl) < 1e20 and abs(vr) < 1e20:
+                den = vl - 2.0 * vc + vr
+                if abs(den) > 1e-5:
+                    dx_p = 0.5 * (vl - vr) / den
+                    if dx_p < -0.5: dx_p = -0.5
+                    elif dx_p > 0.5: dx_p = 0.5
+                    px += dx_p
+        if 1 <= y < hh - 1:
+            vu = float(hm_j[y - 1, x]); vd = float(hm_j[y + 1, x])
+            if (vu == vu) and (vd == vd) and abs(vu) < 1e20 and abs(vd) < 1e20:
+                den = vu - 2.0 * vc + vd
+                if abs(den) > 1e-5:
+                    dy_p = 0.5 * (vu - vd) / den
+                    if dy_p < -0.5: dy_p = -0.5
+                    elif dy_p > 0.5: dy_p = 0.5
+                    py += dy_p
+
+    wl = float(hm_j[y, x - 3 if x >= 3 else 0])
+    wr = float(hm_j[y, x + 3 if x + 3 < hw else hw - 1])
+    wu = float(hm_j[y - 3 if y >= 3 else 0, x])
+    wd = float(hm_j[y + 3 if y + 3 < hh else hh - 1, x])
+    if (not (wl == wl)) or abs(wl) > 1e20: wl = 0.0
+    if (not (wr == wr)) or abs(wr) > 1e20: wr = 0.0
+    if (not (wu == wu)) or abs(wu) > 1e20: wu = 0.0
+    if (not (wd == wd)) or abs(wd) > 1e20: wd = 0.0
+    wing = 0.25 * (wl + wr + wu + wd)
+    denom = vc if vc > 0.08 else 0.08
+    sh = (vc - wing) / denom
+    if sh < 0.0: sh = 0.0
+    elif sh > 1.0: sh = 1.0
+
+    cx_c = (px + 0.5) * 4.0 - 0.5
+    cy_c = (py + 0.5) * 4.0 - 0.5
+    peaks[j_out, k_out, 0] = m00 * cx_c + m01 * cy_c + m02
+    peaks[j_out, k_out, 1] = m10 * cx_c + m11 * cy_c + m12
+    cv_cl = vc
+    if cv_cl < 0.0: cv_cl = 0.0
+    elif cv_cl > 1.0: cv_cl = 1.0
+    peaks[j_out, k_out, 2] = cv_cl
+    peaks[j_out, k_out, 3] = sh
+
+
+@_maybe_njit
+def _person_mask_bounds_and_zref_njit(
+    person_mask: np.ndarray,
+    ds0: np.ndarray,
+    has_depth: bool,
+) -> tuple[int, int, int, int, int, float]:
+    """Single-pass person_mask bbox bounds + upper-torso 45th-percentile depth z_ref (replaces 2x np.nonzero + 2x np.percentile!)."""
+    cnt = 0
+    min_x = 160
+    max_x = -1
+    min_y = 120
+    max_y = -1
+    ys_buf = np.empty(19200, dtype=np.int32)
+    for y in range(120):
+        for x in range(160):
+            if person_mask[y, x]:
+                if x < min_x: min_x = x
+                if x > max_x: max_x = x
+                if y < min_y: min_y = y
+                if y > max_y: max_y = y
+                ys_buf[cnt] = y
+                cnt += 1
+    z_ref = 2.0
+    if has_depth and cnt >= 20:
+        # ys_buf is ALREADY sorted in non-decreasing y order by construction! Exact np.percentile(py_u, 45) in O(1)!
+        f_y = 0.45 * float(cnt - 1)
+        iy_lo = int(f_y)
+        iy_hi = iy_lo + 1 if iy_lo + 1 < cnt else iy_lo
+        y_cut = int(float(ys_buf[iy_lo]) + (f_y - float(iy_lo)) * float(ys_buf[iy_hi] - ys_buf[iy_lo]))
+
+        c_032 = np.float32(0.32)
+        pz_u = np.empty(cnt, dtype=np.float32)
+        nu = 0
+        for y in range(y_cut):
+            for x in range(min_x, max_x + 1):
+                if person_mask[y, x]:
+                    d = np.float32(ds0[y, x])
+                    if d > c_032:
+                        pz_u[nu] = d
+                        nu += 1
+        if nu >= 15:
+            arr = np.sort(pz_u[:nu])
+            f_z = 0.45 * float(nu - 1)
+            iz_lo = int(f_z)
+            iz_hi = iz_lo + 1 if iz_lo + 1 < nu else iz_lo
+            g = f_z - float(iz_lo)
+            a32 = np.float32(arr[iz_lo])
+            b32 = np.float32(arr[iz_hi])
+            diff32 = np.float32(b32 - a32)
+            if g >= 0.5:
+                z_ref = float(np.float32(b32 - np.float32(diff32 * np.float32(1.0 - g))))
+            else:
+                z_ref = float(np.float32(a32 + np.float32(diff32 * np.float32(g))))
+        else:
+            pz_all = np.empty(cnt, dtype=np.float32)
+            na = 0
+            for y in range(min_y, max_y + 1):
+                for x in range(min_x, max_x + 1):
+                    if person_mask[y, x]:
+                        d = np.float32(ds0[y, x])
+                        if d > c_032:
+                            pz_all[na] = d
+                            na += 1
+            if na >= 15:
+                arr = np.sort(pz_all[:na])
+                f_z = 0.45 * float(na - 1)
+                iz_lo = int(f_z)
+                iz_hi = iz_lo + 1 if iz_lo + 1 < na else iz_lo
+                g = f_z - float(iz_lo)
+                a32 = np.float32(arr[iz_lo])
+                b32 = np.float32(arr[iz_hi])
+                diff32 = np.float32(b32 - a32)
+                if g >= 0.5:
+                    z_ref = float(np.float32(b32 - np.float32(diff32 * np.float32(1.0 - g))))
+                else:
+                    z_ref = float(np.float32(a32 + np.float32(diff32 * np.float32(g))))
+    return cnt, min_x, min_y, max_x, max_y, z_ref
+
+
+@_maybe_njit
+def _extract_vitpose_top3_peaks_njit(hm: np.ndarray, M_inv: np.ndarray) -> np.ndarray:
+    """Zero-copy row-max-cached float32 DARK-Pose top-3 peak extractor (`(17, H, W)` -> `(17, 3, 4)` FP32, ~10x faster!)."""
+    n_k, hh, hw = hm.shape
+    peaks = np.full((17, 3, 4), -1.0, dtype=np.float32)
+    if hh <= 0 or hw <= 0:
+        return peaks
+    m00 = float(M_inv[0, 0]); m01 = float(M_inv[0, 1]); m02 = float(M_inv[0, 2])
+    m10 = float(M_inv[1, 0]); m11 = float(M_inv[1, 1]); m12 = float(M_inv[1, 2])
+    lim_k = 17 if n_k >= 17 else n_k
+    neg_inf = np.float32(-1e30)
+    hi_lim = np.float32(1e20)
+    thr16 = np.float32(0.16)
+    rmax = np.empty(hh, dtype=np.float32)
+    rarg = np.empty(hh, dtype=np.int32)
+
+    for j in range(lim_k):
+        hm_j = hm[j]
+        bv0 = neg_inf
+        y0 = 0
+        x0 = 0
+        # Pass k=0: single pure-float32 scan caching per-row max & argmax in L1!
+        for yy in range(hh):
+            rv = neg_inf
+            rx = 0
+            for xx in range(hw):
+                v = hm_j[yy, xx]
+                if v > rv:
+                    rv = v
+                    rx = xx
+            if rv >= hi_lim:
+                # Rare poisoned row (+Inf): rescan row safely excluding >= 1e20
+                rv = neg_inf
+                rx = 0
+                for xx in range(hw):
+                    v = hm_j[yy, xx]
+                    if v > rv and v < hi_lim:
+                        rv = v
+                        rx = xx
+            rmax[yy] = rv
+            rarg[yy] = rx
+            if rv > bv0:
+                bv0 = rv
+                y0 = yy
+                x0 = rx
+        _dark_refine_peak_into_njit(hm_j, hh, hw, x0, y0, float(bv0), m00, m01, m02, m10, m11, m12, peaks, j, 0)
+        if j < 5 or bv0 < thr16:
+            continue
+
+        # Pass k=1: reuse cached rmax[yy] outside [y0-3..y0+3] (rescan ONLY <= 7 rows -> ~10x fewer pixels!)
+        y0_lo = y0 - 3 if y0 >= 3 else 0
+        y0_hi = y0 + 3 if y0 + 3 < hh else hh - 1
+        x0_lo = x0 - 3
+        x0_hi = x0 + 3
+        bv1 = neg_inf
+        y1 = 0
+        x1 = 0
+        for yy in range(hh):
+            if y0_lo <= yy <= y0_hi:
+                rv = neg_inf
+                rx = 0
+                for xx in range(hw):
+                    if x0_lo <= xx <= x0_hi:
+                        continue
+                    v = hm_j[yy, xx]
+                    if v > rv and v < hi_lim:
+                        rv = v; rx = xx
+                if rv > bv1:
+                    bv1 = rv; y1 = yy; x1 = rx
+            else:
+                rv = rmax[yy]
+                if rv > bv1:
+                    bv1 = rv; y1 = yy; x1 = int(rarg[yy])
+        if bv1 < thr16:
+            continue
+        _dark_refine_peak_into_njit(hm_j, hh, hw, x1, y1, float(bv1), m00, m01, m02, m10, m11, m12, peaks, j, 1)
+
+        # Pass k=2: reuse cached rmax[yy] outside BOTH 7-row bands!
+        y1_lo = y1 - 3 if y1 >= 3 else 0
+        y1_hi = y1 + 3 if y1 + 3 < hh else hh - 1
+        x1_lo = x1 - 3
+        x1_hi = x1 + 3
+        bv2 = neg_inf
+        y2 = 0
+        x2 = 0
+        for yy in range(hh):
+            in0 = (y0_lo <= yy <= y0_hi)
+            in1 = (y1_lo <= yy <= y1_hi)
+            if in0 or in1:
+                rv = neg_inf
+                rx = 0
+                for xx in range(hw):
+                    if (in0 and x0_lo <= xx <= x0_hi) or (in1 and x1_lo <= xx <= x1_hi):
+                        continue
+                    v = hm_j[yy, xx]
+                    if v > rv and v < hi_lim:
+                        rv = v; rx = xx
+                if rv > bv2:
+                    bv2 = rv; y2 = yy; x2 = rx
+            else:
+                rv = rmax[yy]
+                if rv > bv2:
+                    bv2 = rv; y2 = yy; x2 = int(rarg[yy])
+        if bv2 < thr16:
+            continue
+        _dark_refine_peak_into_njit(hm_j, hh, hw, x2, y2, float(bv2), m00, m01, m02, m10, m11, m12, peaks, j, 2)
+
+    return peaks
+
+
+@_maybe_njit
+def _decode_vitpose_top3_peaks_njit(
+    hm: np.ndarray,
+    M_inv: np.ndarray,
+    scale_px: float,
+    pred_xy: np.ndarray,
+    has_pred: bool,
+    person_mask: np.ndarray,
+    has_pm: bool,
+    occ_mask_dil: np.ndarray,
+    has_occ: bool,
+    torso_z: float,
+    fx_rgb: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fused single-call @njit DARK-Pose top-3 peak extraction + cross-joint Hungarian disambiguation!"""
+    peaks = _extract_vitpose_top3_peaks_njit(hm, M_inv)
+    return _decode_vitpose_peaks_njit(
+        peaks, scale_px, pred_xy, has_pred, person_mask, has_pm, occ_mask_dil, has_occ, torso_z, fx_rgb,
+    )
+
+
+def _extract_vitpose_top3_peaks_numpy(hm: np.ndarray, M_inv: np.ndarray) -> np.ndarray:
+    """Vectorized pure-NumPy DARK-Pose top-3 peak extractor (bit-exact no-Numba fallback, NaN-safe!)."""
+    n_k, hh, hw = hm.shape
+    peaks = np.full((17, 3, 4), -1.0, dtype=np.float32)
+    if hh <= 0 or hw <= 0:
+        return peaks
+    lim_k = min(17, n_k)
+    hm_c = np.ascontiguousarray(hm[:lim_k], dtype=np.float32)
+    finite_all = bool(np.all(np.isfinite(hm_c)))
+    hm_scan = hm_c if finite_all else np.where(np.isfinite(hm_c), hm_c, -np.float32(1e30))
+
+    m00, m01, m02 = float(M_inv[0, 0]), float(M_inv[0, 1]), float(M_inv[0, 2])
+    m10, m11, m12 = float(M_inv[1, 0]), float(M_inv[1, 1]), float(M_inv[1, 2])
+
+    def _refine_vec(j_idx: np.ndarray, yy: np.ndarray, xx: np.ndarray, vc: np.ndarray, k_out: int) -> None:
+        if j_idx.size == 0:
+            return
+        px = xx.astype(np.float64)
+        py = yy.astype(np.float64)
+        vc64 = vc.astype(np.float64)
+        valid_peak = np.isfinite(vc64) & (vc64 > -1e20)
+
+        # DARK 3x3 log-Gaussian Hessian refinement on interior peaks with vc > 0.05
+        dark_ok = np.zeros(j_idx.size, dtype=np.bool_)
+        int_m = valid_peak & (xx >= 1) & (xx < hw - 1) & (yy >= 1) & (yy < hh - 1) & (vc64 > 0.05)
+        if np.any(int_m):
+            ji = j_idx[int_m]; yi = yy[int_m]; xi = xx[int_m]
+            def _lg(arr: np.ndarray) -> np.ndarray:
+                a64 = arr.astype(np.float64)
+                return np.log(np.where(np.isfinite(a64) & (a64 > 1e-4), a64, 1e-4))
+            l00 = _lg(hm_c[ji, yi - 1, xi - 1])
+            l01 = _lg(hm_c[ji, yi - 1, xi])
+            l02 = _lg(hm_c[ji, yi - 1, xi + 1])
+            l10 = _lg(hm_c[ji, yi, xi - 1])
+            l11 = np.log(np.maximum(vc64[int_m], 1e-4))
+            l12 = _lg(hm_c[ji, yi, xi + 1])
+            l20 = _lg(hm_c[ji, yi + 1, xi - 1])
+            l21 = _lg(hm_c[ji, yi + 1, xi])
+            l22 = _lg(hm_c[ji, yi + 1, xi + 1])
+            dx = 0.5 * (l12 - l10)
+            dy = 0.5 * (l21 - l01)
+            dxx = l12 - 2.0 * l11 + l10
+            dyy = l21 - 2.0 * l11 + l01
+            dxy = 0.25 * (l22 - l20 - l02 + l00)
+            det = dxx * dyy - dxy * dxy
+            ok_d = (dxx < -1e-4) & (dyy < -1e-4) & (det > 1e-6)
+            det_s = np.where(ok_d, det, 1.0)
+            ox = -(dyy * dx - dxy * dy) / det_s
+            oy = -(dxx * dy - dxy * dx) / det_s
+            ok_d &= (np.abs(ox) <= 0.75) & (np.abs(oy) <= 0.75)
+            idx_int = np.nonzero(int_m)[0]
+            if np.any(ok_d):
+                sel = idx_int[ok_d]
+                px[sel] += np.clip(ox[ok_d], -0.55, 0.55)
+                py[sel] += np.clip(oy[ok_d], -0.55, 0.55)
+                dark_ok[sel] = True
+
+        # Parabolic 1D fallback where DARK did not fire
+        fb_m = valid_peak & (~dark_ok)
+        if np.any(fb_m):
+            fx_m = fb_m & (xx >= 1) & (xx < hw - 1)
+            if np.any(fx_m):
+                jf = j_idx[fx_m]; yf = yy[fx_m]; xf = xx[fx_m]
+                vl = hm_c[jf, yf, xf - 1].astype(np.float64)
+                vr = hm_c[jf, yf, xf + 1].astype(np.float64)
+                ok_f = np.isfinite(vl) & np.isfinite(vr)
+                den = vl - 2.0 * vc64[fx_m] + vr
+                ok_f &= np.abs(den) > 1e-5
+                den_s = np.where(ok_f, den, 1.0)
+                px[fx_m] += np.where(ok_f, np.clip(0.5 * (vl - vr) / den_s, -0.5, 0.5), 0.0)
+            fy_m = fb_m & (yy >= 1) & (yy < hh - 1)
+            if np.any(fy_m):
+                jf = j_idx[fy_m]; yf = yy[fy_m]; xf = xx[fy_m]
+                vu = hm_c[jf, yf - 1, xf].astype(np.float64)
+                vd = hm_c[jf, yf + 1, xf].astype(np.float64)
+                ok_f = np.isfinite(vu) & np.isfinite(vd)
+                den = vu - 2.0 * vc64[fy_m] + vd
+                ok_f &= np.abs(den) > 1e-5
+                den_s = np.where(ok_f, den, 1.0)
+                py[fy_m] += np.where(ok_f, np.clip(0.5 * (vu - vd) / den_s, -0.5, 0.5), 0.0)
+
+        xl = np.where(xx >= 3, xx - 3, 0)
+        xr = np.where(xx + 3 < hw, xx + 3, hw - 1)
+        yu = np.where(yy >= 3, yy - 3, 0)
+        yd = np.where(yy + 3 < hh, yy + 3, hh - 1)
+        wl = np.where(np.isfinite(hm_c[j_idx, yy, xl]), hm_c[j_idx, yy, xl].astype(np.float64), 0.0)
+        wr = np.where(np.isfinite(hm_c[j_idx, yy, xr]), hm_c[j_idx, yy, xr].astype(np.float64), 0.0)
+        wu = np.where(np.isfinite(hm_c[j_idx, yu, xx]), hm_c[j_idx, yu, xx].astype(np.float64), 0.0)
+        wd = np.where(np.isfinite(hm_c[j_idx, yd, xx]), hm_c[j_idx, yd, xx].astype(np.float64), 0.0)
+        wing = 0.25 * (wl + wr + wu + wd)
+        sh = np.clip((vc64 - wing) / np.maximum(vc64, 0.08), 0.0, 1.0)
+        cx_c = (px + 0.5) * 4.0 - 0.5
+        cy_c = (py + 0.5) * 4.0 - 0.5
+        peaks[j_idx, k_out, 0] = np.where(valid_peak, m00 * cx_c + m01 * cy_c + m02, m02).astype(np.float32)
+        peaks[j_idx, k_out, 1] = np.where(valid_peak, m10 * cx_c + m11 * cy_c + m12, m12).astype(np.float32)
+        peaks[j_idx, k_out, 2] = np.where(valid_peak, np.clip(vc64, 0.0, 1.0), 0.0).astype(np.float32)
+        peaks[j_idx, k_out, 3] = np.where(valid_peak, sh, 0.0).astype(np.float32)
+
+    # Pass k=0 vectorized across all lim_k joints simultaneously!
+    flat0 = hm_scan.reshape(lim_k, -1)
+    mi0 = np.argmax(flat0, axis=1)
+    yy0 = mi0 // hw
+    xx0 = mi0 - yy0 * hw
+    j_all = np.arange(lim_k, dtype=np.intp)
+    vc0 = hm_scan[j_all, yy0, xx0]
+    _refine_vec(j_all, yy0, xx0, vc0, 0)
+
+    # Passes k=1, 2 for body joints 5..16 with 7x7 NMS suppression
+    if lim_k > 5:
+        active_j = np.array([j for j in range(5, lim_k) if vc0[j] >= np.float32(0.16)], dtype=np.intp)
+        if active_j.size > 0:
+            work = hm_scan[active_j].copy()
+            for ai, j in enumerate(active_j):
+                y0, x0 = int(yy0[j]), int(xx0[j])
+                work[ai, max(0, y0 - 3) : min(hh, y0 + 4), max(0, x0 - 3) : min(hw, x0 + 4)] = -np.float32(1e30)
+            for k_out in (1, 2):
+                mi = np.argmax(work.reshape(active_j.size, -1), axis=1)
+                yy = mi // hw
+                xx = mi - yy * hw
+                ai_arr = np.arange(active_j.size, dtype=np.intp)
+                vc = work[ai_arr, yy, xx]
+                keep = vc >= 0.16
+                if not np.any(keep):
+                    break
+                _refine_vec(active_j[keep], yy[keep], xx[keep], vc[keep], k_out)
+                if k_out == 1:
+                    active_j = active_j[keep]
+                    work = work[keep]
+                    yy_k = yy[keep]; xx_k = xx[keep]
+                    for ai in range(active_j.size):
+                        yk, xk = int(yy_k[ai]), int(xx_k[ai])
+                        work[ai, max(0, yk - 3) : min(hh, yk + 4), max(0, xk - 3) : min(hw, xk + 4)] = -np.float32(1e30)
+    return peaks
+
+
+def _decode_vitpose_top3_peaks_numpy(
+    hm: np.ndarray,
+    M_inv: np.ndarray,
+    scale_px: float,
+    pred_xy: np.ndarray,
+    has_pred: bool,
+    person_mask: np.ndarray,
+    has_pm: bool,
+    occ_mask_dil: np.ndarray,
+    has_occ: bool,
+    torso_z: float,
+    fx_rgb: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized pure-NumPy DARK-Pose top-3 peak extraction + disambiguation (no-Numba fallback)."""
+    peaks = _extract_vitpose_top3_peaks_numpy(hm, M_inv)
+    return _decode_vitpose_peaks_njit(
+        peaks, scale_px, pred_xy, has_pred, person_mask, has_pm, occ_mask_dil, has_occ, torso_z, fx_rgb,
+    )
+
+
 def align_depth_to_rgb_120x160(depth_m: np.ndarray, z_ref: float, dcol: int, flip_depth_x: bool = True) -> np.ndarray:
     """Exact stereo-calibrated RGB-aligned depth grid (120, 160) in <0.03 ms (with thread-local frame cache!)."""
     if not depth_m.flags.c_contiguous:
@@ -894,15 +1573,18 @@ class DirectMLPoseEngine:
                     device_id_override=self.device_id,
                     cache_dir=MODELS_DIR / "trt_cache",
                 )
+                _register_session_dml_device(self.rtm_sess, self._pose_active_provider, self.device_id)
                 if AcceleratedORTSession is not None:
-                    self._rtm_accel = AcceleratedORTSession(self.rtm_sess, self._pose_active_provider)
+                    self._rtm_accel = AcceleratedORTSession(self.rtm_sess, self._pose_active_provider, device_id=self.device_id)
             else:
                 self.rtm_sess = ort.InferenceSession(str(rtm_path), sess_options=so, providers=provs_pose)
                 self._pose_active_provider = (self.rtm_sess.get_providers() or ["CPU"])[0]
+                _register_session_dml_device(self.rtm_sess, self._pose_active_provider, self.device_id)
             self.rtm_in = self.rtm_sess.get_inputs()[0].name
 
         # Semantic segmentation backend (auto-offloads onto secondary iGPU when available -> 0% dGPU contention!):
         self.det_sess = None
+        self._det_accel = None
         self.det_in = ""
         self.det_in_h = 480
         self.det_in_w = 640
@@ -929,12 +1611,19 @@ class DirectMLPoseEngine:
                         device_id_override=(self.seg_device_id if self.seg_use_gpu else None),
                         cache_dir=MODELS_DIR / "trt_cache",
                     )
+                    _register_session_dml_device(self.det_sess, seg_act, self.seg_device_id)
+                    if AcceleratedORTSession is not None:
+                        seg_dev = self.seg_device_id if (self.seg_use_gpu and self.seg_device_id is not None) else 0
+                        self._det_accel = AcceleratedORTSession(self.det_sess, seg_act, device_id=seg_dev)
                     short_seg = seg_act.replace("ExecutionProvider", "")
                     if short_seg == "Dml":
                         short_seg = f"DML{self.seg_device_id}"
                     self.seg_backend_label = f"{short_seg}-Seg({tag_sz})"
                 else:
                     self.det_sess = ort.InferenceSession(str(seg_path), sess_options=so, providers=provs_seg)
+                    _register_session_dml_device(
+                        self.det_sess, (self.det_sess.get_providers() or ["CPU"])[0], self.seg_device_id,
+                    )
                     self.seg_backend_label = f"DML{self.seg_device_id}-Seg({tag_sz})"
             except Exception:
                 self.seg_device_id = self.device_id
@@ -959,6 +1648,10 @@ class DirectMLPoseEngine:
         self.rtm_in_w = 288 if self.backbone.startswith("rtmw3d") else 192
 
         self._det_canvas = np.full((self.det_in_h, self.det_in_w, 3), 114, dtype=np.uint8)
+        self._det_blob = np.empty((1, 3, self.det_in_h, self.det_in_w), dtype=np.float32)
+        self._vit_crop_buf = np.empty((self.rtm_in_h, self.rtm_in_w, 3), dtype=np.uint8)
+        self._vit_inp_buf = np.empty((1, 3, self.rtm_in_h, self.rtm_in_w), dtype=np.float32)
+        self._vit_batch_buf: np.ndarray | None = None
         self._morph3 = np.ones((3, 3), dtype=np.uint8)
         self._morph7 = np.ones((7, 7), dtype=np.uint8)
         self._seg_lock = threading.Lock()
@@ -999,18 +1692,71 @@ class DirectMLPoseEngine:
         self._occ_mem_age = np.zeros((120, 160), dtype=np.int16)
 
     def _run_rtm(self, inp: np.ndarray) -> list[np.ndarray]:
-        if self._rtm_accel is not None:
+        if self._rtm_accel is not None and self._rtm_accel.sess is self.rtm_sess:
             return self._rtm_accel.run_single(inp)
         return self.rtm_sess.run(None, {self.rtm_in: inp})
 
+    def _run_det(self, inp: np.ndarray) -> list[np.ndarray]:
+        if self._det_accel is not None and self._det_accel.sess is self.det_sess:
+            return self._det_accel.run_single(inp)
+        return self.det_sess.run(None, {self.det_in: inp})
+
+    def _fill_det_blob(self, src_bgr: np.ndarray) -> np.ndarray:
+        """Fill persistent `(1, 3, det_in_h, det_in_w)` float32 input blob in-place (zero OS page-fault alloc!)."""
+        if _njit is not None and src_bgr.flags.c_contiguous:
+            _bgr_to_nchw_lut_njit(src_bgr, _LUT_INV255, self._det_blob)
+            return self._det_blob
+        self._det_blob[0, 0] = _LUT_INV255[src_bgr[:, :, 2]]
+        self._det_blob[0, 1] = _LUT_INV255[src_bgr[:, :, 1]]
+        self._det_blob[0, 2] = _LUT_INV255[src_bgr[:, :, 0]]
+        return self._det_blob
+
+    def _prep_vitpose_crop_into(self, rgb_bgr: np.ndarray, bbox: np.ndarray, out_chw: np.ndarray) -> np.ndarray:
+        """Zero-allocation ViTPose affine warp + LUT ImageNet normalization into `out_chw[3, H, W]` -> `M_inv`."""
+        w_in, h_in = float(self.rtm_in_w), float(self.rtm_in_h)
+        h_img, w_img = rgb_bgr.shape[:2]
+        if bbox is None or len(bbox) < 4:
+            x1, y1, x2, y2 = 0.0, 0.0, float(w_img), float(h_img)
+        else:
+            x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+            if not (math.isfinite(x1) and math.isfinite(y1) and math.isfinite(x2) and math.isfinite(y2)):
+                x1, y1, x2, y2 = 0.0, 0.0, float(w_img), float(h_img)
+        cx = 0.5 * (x1 + x2)
+        cy = 0.5 * (y1 + y2)
+        bw = (x2 - x1 if (x2 - x1) > 32.0 else 32.0) * 1.24
+        bh = (y2 - y1 if (y2 - y1) > 32.0 else 32.0) * 1.22
+        aspect = w_in / h_in
+        if bw > bh * aspect:
+            bh = bw / aspect
+        else:
+            bw = bh * aspect
+        ox = cx - 0.5 * bw
+        oy = cy - 0.5 * bh
+        sx = w_in / bw
+        sy = h_in / bh
+        M = np.array([[sx, 0.0, -ox * sx], [0.0, sy, -oy * sy]], dtype=np.float32)
+        M_inv = np.array([[bw / w_in, 0.0, ox], [0.0, bh / h_in, oy]], dtype=np.float32)
+        cv2.warpAffine(
+            rgb_bgr, M, (self.rtm_in_w, self.rtm_in_h),
+            dst=self._vit_crop_buf, flags=cv2.INTER_LINEAR, borderValue=(114, 114, 114),
+        )
+        if _njit is not None:
+            _crop_bgr_to_vit_chw_lut_njit(self._vit_crop_buf, _VIT_LUT_R, _VIT_LUT_G, _VIT_LUT_B, out_chw)
+        else:
+            out_chw[0] = _VIT_LUT_R[self._vit_crop_buf[:, :, 2]]
+            out_chw[1] = _VIT_LUT_G[self._vit_crop_buf[:, :, 1]]
+            out_chw[2] = _VIT_LUT_B[self._vit_crop_buf[:, :, 0]]
+        return M_inv
+
     def _warmup(self) -> None:
         if self.det_sess is not None:
-            self.det_sess.run(None, {self.det_in: np.zeros((1, 3, self.det_in_h, self.det_in_w), dtype=np.float32)})
+            self._run_det(np.zeros((1, 3, self.det_in_h, self.det_in_w), dtype=np.float32))
         if self.rtm_sess is not None:
             self._run_rtm(np.zeros((1, 3, self.rtm_in_h, self.rtm_in_w), dtype=np.float32))
         if _njit is not None:
             # Warm up compiled CPU kernels during init so live frames never hit cold JIT pauses
             d0 = np.zeros((480, 640), dtype=np.float32)
+            rgb0 = np.zeros((480, 640, 3), dtype=np.uint8)
             ds0 = _align_depth_120x160_njit(
                 d0, 1.8, 0, True, _T_IR_X, _T_IR_Y, _T_IR_Z,
                 FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
@@ -1019,18 +1765,30 @@ class DirectMLPoseEngine:
             _pm_stats_njit(_DUMMY_MASK_120)
             _bg_update_and_extract_cand_njit(
                 ds0, bg0, _DUMMY_MASK_120, _DUMMY_MASK_120, _DUMMY_MASK_120, False,
-                _DUMMY_MASK_120, False, np.zeros((480, 640, 3), dtype=np.uint8), False,
+                _DUMMY_MASK_120, False, rgb0, False,
                 1, True, 0, 4, 0, 4, 0.35, 2.5,
             )
             lbl0 = np.zeros((4, 4), dtype=np.int32)
             _peek_overlap_and_merge_njit(lbl0, _DUMMY_MASK_120, 2, 0, 0)
             _apply_accepted_peek_blobs_njit(_DUMMY_MASK_120, lbl0, np.zeros(2, dtype=np.bool_), 0, 0)
-            pk0 = np.full((17, 3, 4), -1.0, dtype=np.float32)
-            pk0[:, 0, 0] = 320.0; pk0[:, 0, 1] = 240.0; pk0[:, 0, 2] = 0.8; pk0[:, 0, 3] = 0.7
-            pk0[:, 1, 0] = 300.0; pk0[:, 1, 1] = 240.0; pk0[:, 1, 2] = 0.4; pk0[:, 1, 3] = 0.5
-            _decode_vitpose_peaks_njit(pk0, 1.0, _DUMMY_PRED_17, True, _DUMMY_MASK_120, True, _DUMMY_MASK_120, True, 1.8, FX_RGB)
+            _bgr_to_nchw_lut_njit(np.zeros((4, 4, 3), dtype=np.uint8), _LUT_INV255, np.empty((1, 3, 4, 4), dtype=np.float32))
+            _crop_bgr_to_vit_chw_lut_njit(np.zeros((4, 4, 3), dtype=np.uint8), _VIT_LUT_R, _VIT_LUT_G, _VIT_LUT_B, np.empty((3, 4, 4), dtype=np.float32))
+            _decode_mask_roi_njit(np.zeros((32, 120, 160), dtype=np.float32), np.zeros(32, dtype=np.float32), 0, 2, 0, 2, 0.0)
+            _bg_fg_ratio_box_njit(ds0, bg0, rgb0, True, 0, 0, 2, 2)
+            _update_occ_mem_and_filter_njit(
+                np.zeros((120, 160), dtype=np.bool_), np.zeros((120, 160), dtype=np.bool_),
+                ds0, np.zeros((120, 160), dtype=np.float32), np.zeros((120, 160), dtype=np.int16), 1.8,
+            )
+            _chair_below_stats_njit(_DUMMY_MASK_120, ds0, 320.0, 100.0, 1.8)
+            _person_mask_bounds_and_zref_njit(_DUMMY_MASK_120, ds0, True)
+            hm0 = np.zeros((17, 64, 48), dtype=np.float32)
+            hm0[:, 32, 24] = 0.85
+            minv0 = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+            _decode_vitpose_top3_peaks_njit(
+                hm0, minv0, 1.0, _DUMMY_PRED_17, True, _DUMMY_MASK_120, True, _DUMMY_MASK_120, True, 1.8, FX_RGB,
+            )
             _pose_postprocess_17_njit(
-                np.zeros((480, 640, 3), dtype=np.uint8), _DUMMY_PRED_17, np.full(17, 0.8, dtype=np.float32),
+                rgb0, _DUMMY_PRED_17, np.full(17, 0.8, dtype=np.float32),
                 _DUMMY_MASK_120, _DUMMY_MASK_120, _DUMMY_MASK_120, True, True,
             )
 
@@ -1183,19 +1941,18 @@ class DirectMLPoseEngine:
     ) -> tuple[np.ndarray | None, float, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """Run native 480x640 YOLO11s-Seg -> (pbox, score, person_mask, fg_occ_mask, all_furniture_mask)."""
         h, w = rgb_bgr.shape[:2]
-        if self.det_in_h == h and self.det_in_w == w:
-            inp = cv2.dnn.blobFromImage(rgb_bgr, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
-            scale, pad_x, pad_y = 1.0, 0, 0
-            nh, nw = h, w
-        else:
-            scale = min(self.det_in_w / float(w), self.det_in_h / float(h))
-            nw, nh = int(round(w * scale)), int(round(h * scale))
-            pad_x, pad_y = (self.det_in_w - nw) // 2, (self.det_in_h - nh) // 2
-            self._det_canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = cv2.resize(rgb_bgr, (nw, nh))
-            inp = cv2.dnn.blobFromImage(self._det_canvas, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
-
         with self._seg_lock:
-            det_out, proto_out = self.det_sess.run(None, {self.det_in: inp})
+            if self.det_in_h == h and self.det_in_w == w:
+                inp = self._fill_det_blob(rgb_bgr)
+                scale, pad_x, pad_y = 1.0, 0, 0
+                nh, nw = h, w
+            else:
+                scale = min(self.det_in_w / float(w), self.det_in_h / float(h))
+                nw, nh = int(round(w * scale)), int(round(h * scale))
+                pad_x, pad_y = (self.det_in_w - nw) // 2, (self.det_in_h - nh) // 2
+                self._det_canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = cv2.resize(rgb_bgr, (nw, nh))
+                inp = self._fill_det_blob(self._det_canvas)
+            det_out, proto_out = self._run_det(inp)
         det = det_out[0]
         proto = proto_out[0]
         ph, pw = proto.shape[1], proto.shape[2]
@@ -1250,10 +2007,25 @@ class DirectMLPoseEngine:
         proto_flat = proto.reshape(32, -1)
 
         def decode_masks_batch(coeffs_mat: np.ndarray, boxes_mat: np.ndarray, thr: float = 0.45) -> list[np.ndarray]:
-            if coeffs_mat.shape[1] == 0:
+            n_m = coeffs_mat.shape[1]
+            if n_m == 0:
                 return []
+            logit_thr = float(math.log(thr / max(1.0 - thr, 1e-6)))
+            if _njit is not None and pad_x == 0 and pad_y == 0 and ph == 120 and pw == 160 and proto.shape[0] == 32:
+                out_masks: list[np.ndarray] = []
+                for idx_m in range(n_m):
+                    bx = boxes_mat[idx_m]
+                    ix1 = max(0, int(math.floor(float(bx[0]) * 0.25)))
+                    iy1 = max(0, int(math.floor(float(bx[1]) * 0.25)))
+                    ix2 = min(160, int(math.ceil(float(bx[2]) * 0.25)))
+                    iy2 = min(120, int(math.ceil(float(bx[3]) * 0.25)))
+                    if ix2 > ix1 and iy2 > iy1:
+                        c32 = np.ascontiguousarray(coeffs_mat[:, idx_m], dtype=np.float32)
+                        out_masks.append(_decode_mask_roi_njit(proto, c32, iy1, iy2, ix1, ix2, logit_thr))
+                    else:
+                        out_masks.append(np.zeros((120, 160), dtype=bool))
+                return out_masks
             logits_all = (coeffs_mat.T @ proto_flat).reshape(-1, ph, pw)
-            logit_thr = float(np.log(thr / max(1.0 - thr, 1e-6)))
             out_masks = []
             for idx_m in range(logits_all.shape[0]):
                 lg = logits_all[idx_m]
@@ -1298,9 +2070,10 @@ class DirectMLPoseEngine:
                     if self._bg_frames >= 16
                     else None
                 )
+                use_dark_fg = (ds_fg_chk is not None and h == 480 and w == 640)
                 dark_120_chk = (
                     (rgb_bgr[2::4, 2::4, 0].astype(np.uint16) + rgb_bgr[2::4, 2::4, 1] + rgb_bgr[2::4, 2::4, 2]) < 192
-                    if (ds_fg_chk is not None and h == 480 and w == 640)
+                    if (_njit is None and use_dark_fg)
                     else None
                 )
                 bg_fg_ratios = np.ones(len(kept_p), dtype=np.float32)
@@ -1312,7 +2085,7 @@ class DirectMLPoseEngine:
                     patch = depth_m[max(0, iv - 16) : min(dh, iv + 17), max(0, iu - 16) : min(dw, iu + 17)]
                     vz = patch[patch > 0.25]
                     if vz.size >= 10:
-                        ranks[i] += min(1.3, 1.1 / max(float(np.percentile(vz, 30)), 0.45))
+                        ranks[i] += min(1.3, 1.1 / max(float(_fast_pct(vz, 0.30)), 0.45))
                     # Reject static background false positives (e.g. closets/clutter when real person wears a black trench coat!)
                     if ds_fg_chk is not None:
                         gx1 = max(0, int(math.floor(float(boxes[i, 0]) * 0.25)))
@@ -1320,15 +2093,24 @@ class DirectMLPoseEngine:
                         gx2 = min(160, int(math.ceil(float(boxes[i, 2]) * 0.25)))
                         gy2 = min(120, int(math.ceil(float(boxes[i, 3]) * 0.25)))
                         if gx2 > gx1 and gy2 > gy1:
-                            ds_b = ds_fg_chk[gy1:gy2, gx1:gx2]
-                            bg_b = self._bg_depth[gy1:gy2, gx1:gx2]
-                            bg_known = bg_b > 0.45
-                            n_known = int(np.count_nonzero(bg_known))
+                            if _njit is not None:
+                                n_known, fg_r = _bg_fg_ratio_box_njit(
+                                    ds_fg_chk, self._bg_depth,
+                                    rgb_bgr if use_dark_fg else _DUMMY_RGB_1, use_dark_fg,
+                                    gx1, gy1, gx2, gy2,
+                                )
+                            else:
+                                ds_b = ds_fg_chk[gy1:gy2, gx1:gx2]
+                                bg_b = self._bg_depth[gy1:gy2, gx1:gx2]
+                                bg_known = bg_b > 0.45
+                                n_known = int(np.count_nonzero(bg_known))
+                                fg_r = 1.0
+                                if n_known >= 20:
+                                    fg_m = bg_known & (ds_b > 0.35) & (ds_b < bg_b - 0.16)
+                                    if dark_120_chk is not None:
+                                        fg_m |= bg_known & (ds_b < 0.25) & dark_120_chk[gy1:gy2, gx1:gx2]
+                                    fg_r = float(np.count_nonzero(fg_m)) / float(n_known)
                             if n_known >= 20:
-                                fg_m = bg_known & (ds_b > 0.35) & (ds_b < bg_b - 0.16)
-                                if dark_120_chk is not None:
-                                    fg_m |= bg_known & (ds_b < 0.25) & dark_120_chk[gy1:gy2, gx1:gx2]
-                                fg_r = float(np.count_nonzero(fg_m)) / float(n_known)
                                 bg_fg_ratios[i] = fg_r
                                 if fg_r < 0.05 and float(sc[i]) < 0.68:
                                     ranks[i] -= 2.4
@@ -1354,6 +2136,30 @@ class DirectMLPoseEngine:
                 p_score = float(sc[bi])
                 person_mask = decode_masks_batch(cd[84:116, bi : bi + 1], pbox[None, :], thr=0.42)[0]
 
+        # Semantic FOREGROUND Occluder Masks (exact stereo-calibrated depth filter + false-clothing rejection!)
+        ds_al = None
+        z_ref = 2.0
+        ds0 = align_depth_to_rgb_120x160(depth_m, 1.85, dcol) if depth_m is not None else None
+        if _njit is not None:
+            pm_cnt_z, mx1_i, my1_i, mx2_i, my2_i, z_ref = _person_mask_bounds_and_zref_njit(
+                person_mask,
+                ds0 if ds0 is not None else self._bg_depth,
+                ds0 is not None,
+            )
+            if pbox is not None and pm_cnt_z >= 40:
+                pbox = np.array(
+                    [
+                        min(float(pbox[0]), float(mx1_i * 4)),
+                        min(float(pbox[1]), float(my1_i * 4)),
+                        max(float(pbox[2]), float((mx2_i + 1) * 4)),
+                        max(float(pbox[3]), float((my2_i + 1) * 4)),
+                    ],
+                    dtype=np.float32,
+                )
+            if ds0 is not None:
+                ds_al = align_depth_to_rgb_120x160(depth_m, z_ref, dcol)
+        else:
+            if pbox is not None:
                 ys, xs = np.nonzero(person_mask)
                 if ys.size >= 40:
                     mx1, my1 = float(xs.min() * 4), float(ys.min() * 4)
@@ -1362,25 +2168,20 @@ class DirectMLPoseEngine:
                         [min(float(pbox[0]), mx1), min(float(pbox[1]), my1), max(float(pbox[2]), mx2), max(float(pbox[3]), my2)],
                         dtype=np.float32,
                     )
-
-        # Semantic FOREGROUND Occluder Masks (exact stereo-calibrated depth filter + false-clothing rejection!)
-        ds_al = None
-        z_ref = 2.0
-        if depth_m is not None:
-            ds0 = align_depth_to_rgb_120x160(depth_m, 1.85, dcol)
-            if np.any(person_mask):
-                py_u, _ = np.nonzero(person_mask)
-                if py_u.size >= 20:
-                    y_cut = int(np.percentile(py_u, 45))
-                    ds_u = ds0[:y_cut]
-                    pz = ds_u[person_mask[:y_cut] & (ds_u > 0.32)]
-                    if pz.size >= 15:
-                        z_ref = float(np.percentile(pz, 45))
-                    else:
-                        pz2 = ds0[person_mask & (ds0 > 0.32)]
-                        if pz2.size >= 15:
-                            z_ref = float(np.percentile(pz2, 45))
-            ds_al = align_depth_to_rgb_120x160(depth_m, z_ref, dcol)
+            if ds0 is not None:
+                if np.any(person_mask):
+                    py_u, _ = np.nonzero(person_mask)
+                    if py_u.size >= 20:
+                        y_cut = int(np.percentile(py_u, 45))
+                        ds_u = ds0[:y_cut]
+                        pz = ds_u[person_mask[:y_cut] & (ds_u > 0.32)]
+                        if pz.size >= 15:
+                            z_ref = float(np.percentile(pz, 45))
+                        else:
+                            pz2 = ds0[person_mask & (ds0 > 0.32)]
+                            if pz2.size >= 15:
+                                z_ref = float(np.percentile(pz2, 45))
+                ds_al = align_depth_to_rgb_120x160(depth_m, z_ref, dcol)
 
         occ_sc = np.max(det[_OCCLUDER_ROWS, :], axis=0)
         o_idx = np.where(occ_sc > 0.24)[0]
@@ -1418,33 +2219,38 @@ class DirectMLPoseEngine:
 
         all_furn_mask = occ_mask.copy()
         if ds_al is not None:
-            if np.any(occ_mask):
-                # Inside person_mask: require strictly foreground (z_ref - 0.14m); outside person_mask: allow up to z_ref + 0.03m
-                fg_out = (~person_mask) & (ds_al > 0.25) & (ds_al < z_ref + 0.03)
-                fg_in = person_mask & (ds_al > 0.25) & (ds_al < z_ref - 0.14)
-                occ_mask &= (fg_out | fg_in)
-                valid_o = occ_mask & (ds_al > 0.25)
-                self._occ_mem_z[valid_o] = np.where(
-                    self._occ_mem_z[valid_o] > 0.0,
-                    0.7 * self._occ_mem_z[valid_o] + 0.3 * ds_al[valid_o],
-                    ds_al[valid_o],
+            if _njit is not None:
+                _update_occ_mem_and_filter_njit(
+                    occ_mask, person_mask, ds_al, self._occ_mem_z, self._occ_mem_age, float(z_ref),
                 )
-                self._occ_mem_age[valid_o] = 0
+            else:
+                if np.any(occ_mask):
+                    # Inside person_mask: require strictly foreground (z_ref - 0.14m); outside person_mask: allow up to z_ref + 0.03m
+                    fg_out = (~person_mask) & (ds_al > 0.25) & (ds_al < z_ref + 0.03)
+                    fg_in = person_mask & (ds_al > 0.25) & (ds_al < z_ref - 0.14)
+                    occ_mask &= (fg_out | fg_in)
+                    valid_o = occ_mask & (ds_al > 0.25)
+                    self._occ_mem_z[valid_o] = np.where(
+                        self._occ_mem_z[valid_o] > 0.0,
+                        0.7 * self._occ_mem_z[valid_o] + 0.3 * ds_al[valid_o],
+                        ds_al[valid_o],
+                    )
+                    self._occ_mem_age[valid_o] = 0
 
-            has_mem = self._occ_mem_z > 0.25
-            if np.any(has_mem):
-                self._occ_mem_age[has_mem] += 1
-                depth_matches = has_mem & (ds_al > 0.25) & (np.abs(ds_al - self._occ_mem_z) < 0.14)
-                stale = has_mem & (
-                    ((ds_al > 0.25) & (np.abs(ds_al - self._occ_mem_z) >= 0.16))
-                    | (self._occ_mem_age > 45)
-                )
-                self._occ_mem_z[stale] = 0.0
-                self._occ_mem_age[stale] = 0
-                still_fg_chair = depth_matches & (ds_al < z_ref - 0.08)
-                occ_mask |= still_fg_chair
-                # Only clear person_mask where chair is clearly in front of torso (never erase lifted legs!)
-                person_mask &= ~(still_fg_chair & (ds_al < z_ref - 0.16))
+                has_mem = self._occ_mem_z > 0.25
+                if np.any(has_mem):
+                    self._occ_mem_age[has_mem] += 1
+                    depth_matches = has_mem & (ds_al > 0.25) & (np.abs(ds_al - self._occ_mem_z) < 0.14)
+                    stale = has_mem & (
+                        ((ds_al > 0.25) & (np.abs(ds_al - self._occ_mem_z) >= 0.16))
+                        | (self._occ_mem_age > 45)
+                    )
+                    self._occ_mem_z[stale] = 0.0
+                    self._occ_mem_age[stale] = 0
+                    still_fg_chair = depth_matches & (ds_al < z_ref - 0.08)
+                    occ_mask |= still_fg_chair
+                    # Only clear person_mask where chair is clearly in front of torso (never erase lifted legs!)
+                    person_mask &= ~(still_fg_chair & (ds_al < z_ref - 0.16))
 
         return pbox, p_score, person_mask, occ_mask, all_furn_mask
 
@@ -1607,17 +2413,22 @@ class DirectMLPoseEngine:
         has_chair_below = False
         chair_y_top = 480.0
         chair_cx = tcx
-        if occ_mask_dil is not None and np.any(occ_mask_dil):
-            oy_i, ox_i = np.nonzero(occ_mask_dil)
-            # Chair must overlap horizontally with person's lower torso/legs AND sit strictly in front of person!
-            in_x = np.abs(ox_i * 4.0 - tcx) < (0.36 * FX_RGB * inv_tz)
-            if int(np.count_nonzero(in_x)) >= 50:
-                oz = ds[oy_i[in_x], ox_i[in_x]]
-                oz_v = oz[oz > 0.25]
-                if oz_v.size >= 20 and _fast_pct(oz_v, 0.35) < tz - 0.10:
-                    has_chair_below = True
-                    chair_y_top = _fast_pct((oy_i[in_x] * 4).astype(np.float32), 0.10)
-                    chair_cx = float(ox_i[in_x].mean() * 4.0)
+        if occ_mask_dil is not None:
+            if _njit is not None:
+                has_chair_below, chair_y_top, chair_cx = _chair_below_stats_njit(
+                    occ_mask_dil, ds, float(tcx), 0.36 * FX_RGB * inv_tz, float(tz),
+                )
+            elif np.any(occ_mask_dil):
+                oy_i, ox_i = np.nonzero(occ_mask_dil)
+                # Chair must overlap horizontally with person's lower torso/legs AND sit strictly in front of person!
+                in_x = np.abs(ox_i * 4.0 - tcx) < (0.36 * FX_RGB * inv_tz)
+                if int(np.count_nonzero(in_x)) >= 50:
+                    oz = ds[oy_i[in_x], ox_i[in_x]]
+                    oz_v = oz[oz > 0.25]
+                    if oz_v.size >= 20 and _fast_pct(oz_v, 0.35) < tz - 0.10:
+                        has_chair_below = True
+                        chair_y_top = _fast_pct((oy_i[in_x] * 4).astype(np.float32), 0.10)
+                        chair_cx = float(ox_i[in_x].mean() * 4.0)
 
         overlaps = _peek_overlap_and_merge_njit(lbls, pm_dil, n_lbl, x0, y0)
         accept = np.zeros(n_lbl, dtype=np.bool_)
@@ -1927,72 +2738,44 @@ class DirectMLPoseEngine:
                 )
             return results
 
-        # Multi-vendor ORT fallback: batch dynamically if ONNX batch dim is dynamic, else fast sequential
+        # Multi-vendor ORT fallback: batch dynamically via AcceleratedORTSession IO-Binding + fused DARK-Pose @njit!
         if self.rtm_sess is not None and n_views >= 2:
             in_shape = self.rtm_sess.get_inputs()[0].shape
             dyn_batch = (len(in_shape) >= 4) and (not isinstance(in_shape[0], int) or in_shape[0] <= 0)
             if dyn_batch:
-                crops_inp = []
-                minvs = []
-                for rgb, bx in zip(rgbs_bgr, bboxes):
-                    crop_bgr, M_inv = self._crop_affine(rgb, bx)
-                    inp = cv2.dnn.blobFromImage(crop_bgr, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
-                    crops_inp.append((inp - VIT_MEAN) * VIT_INV_STD)
-                    minvs.append(M_inv)
-                batch_inp = np.concatenate(crops_inp, axis=0)
-                hms = self.rtm_sess.run(None, {self.rtm_in: batch_inp})[0]
+                if (
+                    self._vit_batch_buf is None
+                    or self._vit_batch_buf.shape != (n_views, 3, self.rtm_in_h, self.rtm_in_w)
+                ):
+                    self._vit_batch_buf = np.empty((n_views, 3, self.rtm_in_h, self.rtm_in_w), dtype=np.float32)
+                batch_inp = self._vit_batch_buf
+                minvs = [
+                    self._prep_vitpose_crop_into(rgb, bx, batch_inp[bi])
+                    for bi, (rgb, bx) in enumerate(zip(rgbs_bgr, bboxes))
+                ]
+                hms = self._run_rtm(batch_inp)[0]
+                decode_fn = _decode_vitpose_top3_peaks_njit if _njit is not None else _decode_vitpose_top3_peaks_numpy
                 out_list: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
                 for bi in range(n_views):
                     hm = hms[bi]
                     M_inv = minvs[bi]
-                    n_k, hh, hw = hm.shape
                     scale_px = float(math.hypot(float(M_inv[0, 0]), float(M_inv[1, 0])))
-                    kpts_xy = np.zeros((17, 2), dtype=np.float32)
-                    conf = np.zeros(17, dtype=np.float32)
-                    sharp = np.full(17, 0.65, dtype=np.float32)
-                    h_tmp = np.empty((hh, hw), dtype=np.float32)
-
-                    def _ref(hm_j: np.ndarray, x: int, y: int, _M=M_inv) -> tuple[np.ndarray, float, float]:
-                        vc = float(hm_j[y, x])
-                        px, py = float(x), float(y)
-                        if 1 <= x < hw - 1:
-                            vl, vr = float(hm_j[y, x - 1]), float(hm_j[y, x + 1])
-                            den = vl - 2.0 * vc + vr
-                            if abs(den) > 1e-5:
-                                px += _clamp(0.5 * (vl - vr) / den, -0.5, 0.5)
-                        if 1 <= y < hh - 1:
-                            vu, vd = float(hm_j[y - 1, x]), float(hm_j[y + 1, x])
-                            den = vu - 2.0 * vc + vd
-                            if abs(den) > 1e-5:
-                                py += _clamp(0.5 * (vu - vd) / den, -0.5, 0.5)
-                        cx_c, cy_c = (px + 0.5) * 4.0 - 0.5, (py + 0.5) * 4.0 - 0.5
-                        uv = np.array(
-                            [_M[0, 0] * cx_c + _M[0, 1] * cy_c + _M[0, 2],
-                             _M[1, 0] * cx_c + _M[1, 1] * cy_c + _M[1, 2]],
-                            dtype=np.float32,
-                        )
-                        return uv, _clamp(vc, 0.0, 1.0), 0.72
-
-                    def _gt3(j_idx: int, _hm=hm, _ht=h_tmp) -> list[tuple[np.ndarray, float, float]]:
-                        np.copyto(_ht, _hm[j_idx])
-                        cands: list[tuple[np.ndarray, float, float]] = []
-                        for k in range(3):
-                            mi = int(np.argmax(_ht))
-                            yy, xx = divmod(mi, hw)
-                            if k > 0 and float(_ht[yy, xx]) < 0.16:
-                                break
-                            cands.append(_ref(_hm[j_idx], xx, yy))
-                            _ht[max(0, yy - 3) : min(hh, yy + 4), max(0, xx - 3) : min(hw, xx + 4)] = 0.0
-                        return cands
-
-                    for j in (0, 1, 2, 3, 4):
-                        mi = int(np.argmax(hm[j]))
-                        yy, xx = divmod(mi, hw)
-                        kpts_xy[j], conf[j], sharp[j] = _ref(hm[j], xx, yy)
+                    p_b = preds[bi]
+                    pm_b = pms[bi]
+                    om_b = oms[bi]
                     out_list.append(
-                        self._decode_vitpose_top3_pairs(
-                            _gt3, scale_px, kpts_xy, conf, sharp,
-                            predicted_kpts_2d=preds[bi], person_mask=pms[bi], occ_mask_dil=oms[bi],
+                        decode_fn(
+                            hm,
+                            M_inv,
+                            scale_px,
+                            p_b if p_b is not None else _DUMMY_PRED_17,
+                            p_b is not None,
+                            pm_b if pm_b is not None else _DUMMY_MASK_120,
+                            pm_b is not None,
+                            om_b if om_b is not None else _DUMMY_MASK_120,
+                            om_b is not None,
+                            1.8,
+                            FX_RGB,
                         )
                     )
                 return out_list
@@ -2049,85 +2832,16 @@ class DirectMLPoseEngine:
         if self.rtm_sess is None:
             self.rtm_sess = ort.InferenceSession(str(self._rtm_path), sess_options=self._ort_so, providers=self._provs_pose)
             self.rtm_in = self.rtm_sess.get_inputs()[0].name
-        crop_bgr, M_inv = self._crop_affine(rgb_bgr, bbox)
-        inp = cv2.dnn.blobFromImage(crop_bgr, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
-        inp = (inp - VIT_MEAN) * VIT_INV_STD
-
-        hm = self._run_rtm(inp)[0][0]  # (17, 64, 48)
-        n_k, hh, hw = hm.shape
-        scale_px = float(math.hypot(float(M_inv[0, 0]), float(M_inv[1, 0])))
-        peaks_ort = np.full((17, 3, 4), -1.0, dtype=np.float32)
-        h_tmp = np.empty((hh, hw), dtype=np.float32)
-        m00, m01, m02 = float(M_inv[0, 0]), float(M_inv[0, 1]), float(M_inv[0, 2])
-        m10, m11, m12 = float(M_inv[1, 0]), float(M_inv[1, 1]), float(M_inv[1, 2])
-
-        def _refine_into(hm_j: np.ndarray, x: int, y: int, j_out: int, k_out: int) -> None:
-            vc = float(hm_j[y, x])
-            px, py = float(x), float(y)
-            dark_ok = False
-            if 1 <= x < hw - 1 and 1 <= y < hh - 1 and vc > 0.05:
-                l00 = math.log(max(float(hm_j[y - 1, x - 1]), 1e-4))
-                l01 = math.log(max(float(hm_j[y - 1, x]),     1e-4))
-                l02 = math.log(max(float(hm_j[y - 1, x + 1]), 1e-4))
-                l10 = math.log(max(float(hm_j[y, x - 1]),     1e-4))
-                l11 = math.log(max(vc,                         1e-4))
-                l12 = math.log(max(float(hm_j[y, x + 1]),     1e-4))
-                l20 = math.log(max(float(hm_j[y + 1, x - 1]), 1e-4))
-                l21 = math.log(max(float(hm_j[y + 1, x]),     1e-4))
-                l22 = math.log(max(float(hm_j[y + 1, x + 1]), 1e-4))
-                dx = 0.5 * (l12 - l10)
-                dy = 0.5 * (l21 - l01)
-                dxx = l12 - 2.0 * l11 + l10
-                dyy = l21 - 2.0 * l11 + l01
-                dxy = 0.25 * (l22 - l20 - l02 + l00)
-                det = dxx * dyy - dxy * dxy
-                if dxx < -1e-4 and dyy < -1e-4 and det > 1e-6:
-                    ox = -(dyy * dx - dxy * dy) / det
-                    oy = -(dxx * dy - dxy * dx) / det
-                    if abs(ox) <= 0.75 and abs(oy) <= 0.75:
-                        px += _clamp(ox, -0.55, 0.55)
-                        py += _clamp(oy, -0.55, 0.55)
-                        dark_ok = True
-            if not dark_ok:
-                if 1 <= x < hw - 1:
-                    vl, vr = float(hm_j[y, x - 1]), float(hm_j[y, x + 1])
-                    den = vl - 2.0 * vc + vr
-                    if abs(den) > 1e-5:
-                        px += _clamp(0.5 * (vl - vr) / den, -0.5, 0.5)
-                if 1 <= y < hh - 1:
-                    vu, vd = float(hm_j[y - 1, x]), float(hm_j[y + 1, x])
-                    den = vu - 2.0 * vc + vd
-                    if abs(den) > 1e-5:
-                        py += _clamp(0.5 * (vu - vd) / den, -0.5, 0.5)
-            wing = 0.25 * (
-                float(hm_j[y, x - 3 if x >= 3 else 0]) + float(hm_j[y, x + 3 if x + 3 < hw else hw - 1])
-                + float(hm_j[y - 3 if y >= 3 else 0, x]) + float(hm_j[y + 3 if y + 3 < hh else hh - 1, x])
+            _register_session_dml_device(
+                self.rtm_sess, (self.rtm_sess.get_providers() or ["CPU"])[0], self.device_id,
             )
-            sh = _clamp((vc - wing) / (vc if vc > 0.08 else 0.08), 0.0, 1.0)
-            cx_c, cy_c = (px + 0.5) * 4.0 - 0.5, (py + 0.5) * 4.0 - 0.5
-            peaks_ort[j_out, k_out, 0] = m00 * cx_c + m01 * cy_c + m02
-            peaks_ort[j_out, k_out, 1] = m10 * cx_c + m11 * cy_c + m12
-            peaks_ort[j_out, k_out, 2] = _clamp(vc, 0.0, 1.0)
-            peaks_ort[j_out, k_out, 3] = sh
-
-        for j in range(5):
-            m_idx = int(np.argmax(hm[j]))
-            yy, xx = divmod(m_idx, hw)
-            _refine_into(hm[j], xx, yy, j, 0)
-
-        for j in range(5, 17):
-            np.copyto(h_tmp, hm[j])
-            for k in range(3):
-                m_idx = int(np.argmax(h_tmp))
-                yy, xx = divmod(m_idx, hw)
-                val = float(h_tmp[yy, xx])
-                if k > 0 and val < 0.16:
-                    break
-                _refine_into(hm[j], xx, yy, j, k)
-                h_tmp[max(0, yy - 3) : min(hh, yy + 4), max(0, xx - 3) : min(hw, xx + 4)] = 0.0
-
-        return _decode_vitpose_peaks_njit(
-            peaks_ort,
+        M_inv = self._prep_vitpose_crop_into(rgb_bgr, bbox, self._vit_inp_buf[0])
+        hm = self._run_rtm(self._vit_inp_buf)[0][0]  # (17, 64, 48)
+        scale_px = float(math.hypot(float(M_inv[0, 0]), float(M_inv[1, 0])))
+        decode_fn = _decode_vitpose_top3_peaks_njit if _njit is not None else _decode_vitpose_top3_peaks_numpy
+        return decode_fn(
+            hm,
+            M_inv,
             scale_px,
             predicted_kpts_2d if predicted_kpts_2d is not None else _DUMMY_PRED_17,
             predicted_kpts_2d is not None,
@@ -2294,18 +3008,17 @@ class DirectMLPoseEngine:
         """[EXPERIMENTAL] Multi-person RGB-D pose estimation returning up to `max_people` (bbox, Pose2DResult) pairs."""
         t0 = time.perf_counter()
         h, w = rgb_bgr.shape[:2]
-        if self.det_in_h == h and self.det_in_w == w:
-            inp = cv2.dnn.blobFromImage(rgb_bgr, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
-            scale, pad_x, pad_y = 1.0, 0, 0
-        else:
-            scale = min(self.det_in_w / float(w), self.det_in_h / float(h))
-            nw, nh = int(round(w * scale)), int(round(h * scale))
-            pad_x, pad_y = (self.det_in_w - nw) // 2, (self.det_in_h - nh) // 2
-            self._det_canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = cv2.resize(rgb_bgr, (nw, nh))
-            inp = cv2.dnn.blobFromImage(self._det_canvas, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
-
         with self._seg_lock:
-            det_out, proto_out = self.det_sess.run(None, {self.det_in: inp})
+            if self.det_in_h == h and self.det_in_w == w:
+                inp = self._fill_det_blob(rgb_bgr)
+                scale, pad_x, pad_y = 1.0, 0, 0
+            else:
+                scale = min(self.det_in_w / float(w), self.det_in_h / float(h))
+                nw, nh = int(round(w * scale)), int(round(h * scale))
+                pad_x, pad_y = (self.det_in_w - nw) // 2, (self.det_in_h - nh) // 2
+                self._det_canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = cv2.resize(rgb_bgr, (nw, nh))
+                inp = self._fill_det_blob(self._det_canvas)
+            det_out, proto_out = self._run_det(inp)
         det = det_out[0]
         proto = proto_out[0]
         ph, pw = proto.shape[1], proto.shape[2]

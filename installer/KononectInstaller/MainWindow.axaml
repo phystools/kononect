@@ -1,7 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="KononectInstaller.MainWindow"
-        Title="Kononect One-Click Installer — phystools | Kononect v3.4"
+        Title="Kononect One-Click Installer — phystools | Kononect v3.8"
         Width="940"
         Height="805"
         MinWidth="820"
@@ -58,7 +58,7 @@
           <TextBlock Text="phystools | Kononect One-Click Installer"
                      FontSize="22" FontWeight="Bold" Foreground="#F0F6FC" VerticalAlignment="Center" />
           <Border Classes="pill" VerticalAlignment="Center">
-            <TextBlock Text="v3.4 · Avalonia UI" Foreground="#58D5A8" FontSize="12" FontWeight="SemiBold" />
+            <TextBlock Text="v3.8 · Avalonia UI" Foreground="#58D5A8" FontSize="12" FontWeight="SemiBold" />
           </Border>
         </StackPanel>
         <TextBlock Text="Zero-hassle Windows setup for Kononect SDK (129 Hz Kinect 1414/1473 + Multikonnect), GPU FP16 models, Amethyst VR plugin, Kononect Studio &amp; Data Collector."

@@ -16,9 +16,53 @@ $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 $PluginZipUrl = "https://github.com/phystools/kononectplugin/releases/download/v1.0.0/plugin_Kinect1473Turbo-v1.0.0-win-x64.zip"
 
 Write-Host "========================================================================" -ForegroundColor Cyan
-Write-Host "  KONONECT v3.4 — One-Click Installer (129 Hz Kinect SDK + Auto Multi-GPU)" -ForegroundColor Cyan
+Write-Host "  KONONECT v3.8 — One-Click Installer (129 Hz Kinect SDK + Auto Multi-GPU)" -ForegroundColor Cyan
 Write-Host "  https://github.com/phystools/kononect" -ForegroundColor DarkCyan
 Write-Host "========================================================================" -ForegroundColor Cyan
+
+# Helper: Enumerate physical PCI GPUs (excludes Parsec / Virtual Desktop / indirect / software display adapters)
+function Get-KononectPhysicalGpus {
+    param([object[]]$Adapters = $null)
+    $virtRe = '(?i)(parsec|virtual|indirect|basic display|basic render|iddsample|spacedesk|citrix|luminon|sunshine|displaylink|teamviewer|anydesk|meta virtual|oculus|hyper-v|vmware|qxl|rdp|mirror|remote display)'
+    $pciRe  = '(?i)^PCI\\VEN_(10DE|1002|8086|5143)'
+    $swPnp  = '(?i)^(ROOT|SWD)\\'
+    $all = if ($null -ne $Adapters) {
+        @($Adapters)
+    } else {
+        @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object Name, PNPDeviceID, AdapterRAM, AdapterCompatibility, Status)
+    }
+    $real = @($all | Where-Object {
+        $n = [string]$_.Name
+        $p = [string]$_.PNPDeviceID
+        $c = [string]$_.AdapterCompatibility
+        $n -and ($p -notmatch $swPnp) -and ($n -notmatch $virtRe) -and ($c -notmatch $virtRe -or $p -match $pciRe)
+    })
+    $pci = @($real | Where-Object { ([string]$_.PNPDeviceID) -match $pciRe })
+    $pick = if ($pci.Count -gt 0) { $pci } else { $real }
+    $sorted = @($pick | Sort-Object -Property @(
+        @{ Expression = { if ([string]$_.Status -eq 'OK') { 1 } else { 0 } }; Descending = $true },
+        @{ Expression = {
+            $n = [string]$_.Name
+            $p = [string]$_.PNPDeviceID
+            $vram = if ($null -ne $_.AdapterRAM) { [uint64]$_.AdapterRAM } else { [uint64]0 }
+            if ($p -match '(?i)^PCI\\VEN_10DE') { 3 }
+            elseif ($p -match '(?i)^PCI\\VEN_1002' -and $n -match '(?i)(RX\s*\d|Radeon\s+PRO|Radeon\s+VII|Radeon\s+R[79]|Instinct|Fury|Vega\s*(56|64))') { 3 }
+            elseif ($p -match '(?i)^PCI\\VEN_8086' -and $n -match '(?i)\bArc(?:\(TM\))?\s+(?:Pro\s+)?[AB]\d{3}') { 3 }
+            elseif ($p -match $pciRe -and $vram -ge 2147483648 -and $n -notmatch '(?i)(Radeon\(TM\)\s+Graphics|UHD\s+Graphics|Iris|HD\s+Graphics)') { 2 }
+            elseif ($p -match $pciRe) { 1 }
+            else { 0 }
+        }; Descending = $true },
+        @{ Expression = { if ($null -ne $_.AdapterRAM) { [uint64]$_.AdapterRAM } else { [uint64]0 } }; Descending = $true },
+        @{ Expression = { [string]$_.Name }; Descending = $false }
+    ))
+    $ignoredCount = [Math]::Max(0, $all.Count - $real.Count)
+    return [pscustomobject]@{
+        Adapters     = $sorted
+        Names        = @($sorted | ForEach-Object { ([string]$_.Name).Trim() } | Select-Object -Unique)
+        IgnoredCount = $ignoredCount
+        HasNvidia    = (@($sorted | Where-Object { ([string]$_.PNPDeviceID) -match '(?i)^PCI\\VEN_10DE' }).Count -gt 0)
+    }
+}
 
 # 1. Locate Python 3.10 - 3.12
 function Find-Python {
@@ -63,6 +107,16 @@ if (-not (Test-Path $VenvPy)) {
 & $VenvPy -m pip install -r (Join-Path $Root "requirements.txt")
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 & $VenvPy -m pip install -e $Root --no-deps --quiet
+$GpuProbe = Get-KononectPhysicalGpus
+if ($GpuProbe.Names.Count -gt 0) {
+    Write-Host ("  [Physical GPU]    " + ($GpuProbe.Names -join " + ")) -ForegroundColor Green
+    if ($GpuProbe.IgnoredCount -gt 0) {
+        Write-Host ("  [Physical GPU]    Ignored $($GpuProbe.IgnoredCount) virtual/software display adapter(s)") -ForegroundColor DarkGray
+    }
+    if ($GpuProbe.HasNvidia) {
+        Write-Host "  [NVIDIA Hint]     Physical NVIDIA GPU detected -> DirectML targets its DXGI index (virtual displays skipped); optional CUDA/TensorRT wheel also supported." -ForegroundColor DarkCyan
+    }
+}
 & $VenvPy -c "import kononect; print('  [GPU Auto-Detect]', kononect.detect_gpu_profile().summary())"
 
 # 3. Download verified FP16 ONNX tracking models from GitHub Releases

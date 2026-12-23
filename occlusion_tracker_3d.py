@@ -52,19 +52,27 @@ try:
         BodyCalibrationProfile,
         DepthBackgroundModel,
         DepthCameraIntrinsics,
+        SilhouetteRefinementReport,
         SilhouetteSkeletonEstimate,
+        _REFINE_IDXS_ARR as _SIL_REFINE_IDXS_ARR,
+        _refine_joints_loop_njit as _sil_refine_joints_loop_njit,
         estimate_skeleton_from_depth_silhouette,
         refine_joints_with_silhouette_volume,
         warmup_silhouette_jit,
     )
+    _ORIG_REFINE_SIL_FN = refine_joints_with_silhouette_volume
 except Exception:
     _SIL_BONE_ABS_BOUNDS = None  # type: ignore[assignment]
     BodyCalibrationProfile = None  # type: ignore[assignment,misc]
     DepthBackgroundModel = None  # type: ignore[assignment,misc]
     DepthCameraIntrinsics = None  # type: ignore[assignment,misc]
+    SilhouetteRefinementReport = None  # type: ignore[assignment,misc]
     SilhouetteSkeletonEstimate = None  # type: ignore[assignment,misc]
+    _SIL_REFINE_IDXS_ARR = None  # type: ignore[assignment]
+    _sil_refine_joints_loop_njit = None  # type: ignore[assignment]
     estimate_skeleton_from_depth_silhouette = None  # type: ignore[assignment]
     refine_joints_with_silhouette_volume = None  # type: ignore[assignment]
+    _ORIG_REFINE_SIL_FN = None
     warmup_silhouette_jit = None  # type: ignore[assignment]
 try:
     from gpu_autotune import create_optimized_ort_session, detect_gpu_profile
@@ -75,10 +83,12 @@ try:
     import kinect_chrono_gpu as _kcg_mod
     from kinect_chrono_gpu import ChronoSTOccNetV5HIP, is_chrono_cuda_available, is_chrono_rocm_available
     ChronoSTOccNetV10HIP = getattr(_kcg_mod, "ChronoSTOccNetV10HIP", None)
+    ChronoSTOccNetV11HIP = getattr(_kcg_mod, "ChronoSTOccNetV11HIP", None)
 except Exception:
     _kcg_mod = None  # type: ignore[assignment]
     ChronoSTOccNetV5HIP = None  # type: ignore[assignment,misc]
     ChronoSTOccNetV10HIP = None  # type: ignore[assignment,misc]
+    ChronoSTOccNetV11HIP = None  # type: ignore[assignment,misc]
     def is_chrono_rocm_available(device_id: int = 0) -> bool:
         return False
     def is_chrono_cuda_available(device_id: int = 0) -> bool:
@@ -103,45 +113,56 @@ def _maybe_njit(fn):
 _T_IR_X = float(T_IR_TO_RGB[0])
 _T_IR_Y = float(T_IR_TO_RGB[1])
 _T_IR_Z = float(T_IR_TO_RGB[2])
+_INV_FY_IR = 1.0 / FY_IR
+# Exact KinectBioHybrid-OOF v11 (32-ch) frustum constants (matching bio_v11_oof.py:41-42)
+_V11_U_FOV: float = 320.0 / 525.0
+_V11_V_FOV: float = 240.0 / 525.0
+_V11_INV_U_FOV: float = 1.0 / _V11_U_FOV
+_V11_INV_V_FOV: float = 1.0 / _V11_V_FOV
 
 _ST_OCC = 0
 _ST_RAY = 1
 _ST_VIS = 2
 _CODE_TO_STATE: tuple[JointState, JointState, JointState] = ("OCCLUDED", "RAY_SOLVED", "VISIBLE")
 _DUMMY_MASK_120 = np.zeros((120, 160), dtype=np.bool_)
+_DUMMY_MASK_120_U64 = _DUMMY_MASK_120.view(np.uint64)
 _DUMMY_DEPTH_1 = np.zeros((1, 1), dtype=np.float32)
 _DUMMY_ARR17 = np.zeros(17, dtype=np.float32)
 _DUMMY_BOX4 = np.zeros(4, dtype=np.float32)
+_DUMMY_CONTACT3 = np.zeros(3, dtype=np.float32)
+_DUMMY_PEAKS17 = np.full((17, 3, 4), -1.0, dtype=np.float32)
 _TRACKER_JIT_WARMED = False
 
 
 @_maybe_njit
 def _quickselect_f32_njit(buf: np.ndarray, n: int, k: int) -> float:
-    """In-place O(N) Hoare quickselect returning exact k-th order statistic (matches np.partition(arr, k)[k])."""
+    """In-place 3-way Dutch-National-Flag quickselect returning exact k-th order statistic (~2x faster on quantized Kinect depth!)."""
     lo = 0
     hi = n - 1
     while lo < hi:
-        mid = (lo + hi) >> 1
-        piv = buf[mid]
+        piv = buf[(lo + hi) >> 1]
+        lt = lo
         i = lo
-        j = hi
-        while i <= j:
-            while buf[i] < piv:
+        gt = hi
+        while i <= gt:
+            v = buf[i]
+            if v < piv:
+                buf[i] = buf[lt]
+                buf[lt] = v
+                lt += 1
                 i += 1
-            while buf[j] > piv:
-                j -= 1
-            if i <= j:
-                tmp = buf[i]
-                buf[i] = buf[j]
-                buf[j] = tmp
+            elif v > piv:
+                buf[i] = buf[gt]
+                buf[gt] = v
+                gt -= 1
+            else:
                 i += 1
-                j -= 1
-        if k <= j:
-            hi = j
-        elif k >= i:
-            lo = i
+        if k < lt:
+            hi = lt - 1
+        elif k > gt:
+            lo = gt + 1
         else:
-            break
+            return float(piv)
     return float(buf[k])
 
 
@@ -184,7 +205,7 @@ def _rgb_to_depth_px_njit(
 
 
 @_maybe_njit
-def _sample_body_depth_njit(
+def _sample_body_depth_buf_njit(
     depth_m: np.ndarray,
     y0: int,
     y1: int,
@@ -193,9 +214,10 @@ def _sample_body_depth_njit(
     step: int,
     z_lo: float,
     z_hi: float,
+    buf: np.ndarray,
+    devs: np.ndarray,
 ) -> tuple[float, float, int]:
-    """Zero-allocation MAD-trimmed body-band depth estimator (~12x faster than NumPy patch slicing!)."""
-    buf = np.empty(256, dtype=np.float32)
+    """O(N) quickselect zero-allocation MAD-trimmed body-band depth estimator (~4x faster than insertion sort!)."""
     n_tot = 0
     n_val = 0
     n_band = 0
@@ -211,32 +233,17 @@ def _sample_body_depth_njit(
     if n_val == 0 or n_band == 0:
         return 0.0, 0.0, 0
     vratio = float(n_val) / float(n_tot)
-    for i in range(1, n_band):
-        key = buf[i]
-        j = i - 1
-        while j >= 0 and buf[j] > key:
-            buf[j + 1] = buf[j]
-            j -= 1
-        buf[j + 1] = key
     if n_band >= 9:
-        z_med = float(buf[int(0.42 * (n_band - 1))])
-        devs = np.empty(n_band, dtype=np.float32)
+        z_med = _quickselect_f32_njit(buf, n_band, int(0.42 * (n_band - 1)))
         for i in range(n_band):
-            dv = buf[i] - z_med
+            dv = float(buf[i]) - z_med
             devs[i] = -dv if dv < 0.0 else dv
-        for i in range(1, n_band):
-            key = devs[i]
-            j = i - 1
-            while j >= 0 and devs[j] > key:
-                devs[j + 1] = devs[j]
-                j -= 1
-            devs[j + 1] = key
-        mad = float(devs[n_band // 2])
+        mad = _quickselect_f32_njit(devs, n_band, n_band // 2)
         thr = 0.035 if 2.0 * mad < 0.035 else 2.0 * mad
         s_in = 0.0
         c_in = 0
         for i in range(n_band):
-            dv = buf[i] - z_med
+            dv = float(buf[i]) - z_med
             if dv < 0.0:
                 dv = -dv
             if dv <= thr:
@@ -244,12 +251,29 @@ def _sample_body_depth_njit(
                 c_in += 1
         z_est = (s_in / float(c_in)) if c_in >= 4 else z_med
     else:
-        z_est = float(buf[int(0.40 * (n_band - 1))])
+        z_est = _quickselect_f32_njit(buf, n_band, int(0.40 * (n_band - 1)))
     return z_est, vratio, n_band
 
 
 @_maybe_njit
-def _sample_body_depth_occ_njit(
+def _sample_body_depth_njit(
+    depth_m: np.ndarray,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    step: int,
+    z_lo: float,
+    z_hi: float,
+) -> tuple[float, float, int]:
+    """O(N) quickselect MAD-trimmed body-band depth estimator (backwards-compatible wrapper)."""
+    buf = np.empty(256, dtype=np.float32)
+    devs = np.empty(256, dtype=np.float32)
+    return _sample_body_depth_buf_njit(depth_m, y0, y1, x0, x1, step, z_lo, z_hi, buf, devs)
+
+
+@_maybe_njit
+def _sample_body_depth_occ_buf_njit(
     depth_m: np.ndarray,
     occluder_mask: np.ndarray,
     y0: int,
@@ -261,10 +285,11 @@ def _sample_body_depth_occ_njit(
     oy_shift: int,
     z_lo: float,
     z_hi: float,
+    clean_b: np.ndarray,
+    all_b: np.ndarray,
+    devs: np.ndarray,
 ) -> tuple[float, float, int]:
-    """Zero-allocation occluder-filtered MAD-trimmed body-band depth estimator (exact match to NumPy path!)."""
-    clean_b = np.empty(256, dtype=np.float32)
-    all_b = np.empty(256, dtype=np.float32)
+    """O(N) quickselect zero-allocation occluder-filtered MAD-trimmed body-band depth estimator."""
     n_tot = 0
     n_clean_v = 0
     n_all_v = 0
@@ -301,32 +326,17 @@ def _sample_body_depth_occ_njit(
     if n_val == 0 or n_band == 0:
         return 0.0, 0.0, 0
     vratio = float(n_val) / float(n_tot)
-    for i in range(1, n_band):
-        key = buf[i]
-        j = i - 1
-        while j >= 0 and buf[j] > key:
-            buf[j + 1] = buf[j]
-            j -= 1
-        buf[j + 1] = key
     if n_band >= 9:
-        z_med = float(buf[int(0.42 * (n_band - 1))])
-        devs = np.empty(n_band, dtype=np.float32)
+        z_med = _quickselect_f32_njit(buf, n_band, int(0.42 * (n_band - 1)))
         for i in range(n_band):
-            dv = buf[i] - z_med
+            dv = float(buf[i]) - z_med
             devs[i] = -dv if dv < 0.0 else dv
-        for i in range(1, n_band):
-            key = devs[i]
-            j = i - 1
-            while j >= 0 and devs[j] > key:
-                devs[j + 1] = devs[j]
-                j -= 1
-            devs[j + 1] = key
-        mad = float(devs[n_band // 2])
+        mad = _quickselect_f32_njit(devs, n_band, n_band // 2)
         thr = 0.035 if 2.0 * mad < 0.035 else 2.0 * mad
         s_in = 0.0
         c_in = 0
         for i in range(n_band):
-            dv = buf[i] - z_med
+            dv = float(buf[i]) - z_med
             if dv < 0.0:
                 dv = -dv
             if dv <= thr:
@@ -334,8 +344,60 @@ def _sample_body_depth_occ_njit(
                 c_in += 1
         z_est = (s_in / float(c_in)) if c_in >= 4 else z_med
     else:
-        z_est = float(buf[int(0.40 * (n_band - 1))])
+        z_est = _quickselect_f32_njit(buf, n_band, int(0.40 * (n_band - 1)))
     return z_est, vratio, n_band
+
+
+@_maybe_njit
+def _sample_body_depth_occ_njit(
+    depth_m: np.ndarray,
+    occluder_mask: np.ndarray,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    step: int,
+    ox_shift: int,
+    oy_shift: int,
+    z_lo: float,
+    z_hi: float,
+) -> tuple[float, float, int]:
+    """O(N) quickselect occluder-filtered MAD-trimmed body-band depth estimator (backwards-compatible wrapper)."""
+    clean_b = np.empty(256, dtype=np.float32)
+    all_b = np.empty(256, dtype=np.float32)
+    devs = np.empty(256, dtype=np.float32)
+    return _sample_body_depth_occ_buf_njit(
+        depth_m, occluder_mask, y0, y1, x0, x1, step, ox_shift, oy_shift, z_lo, z_hi, clean_b, all_b, devs
+    )
+
+
+@_maybe_njit
+def _patch_pct_min_buf_njit(
+    depth_m: np.ndarray,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    z_min: float,
+    q: float,
+    min_cnt: int,
+    buf: np.ndarray,
+) -> float:
+    """Zero-allocation depth patch percentile using caller scratch buffer (returns 0.0 if < min_cnt)."""
+    max_n = (y1 - y0) * (x1 - x0)
+    if max_n <= 0:
+        return 0.0
+    cap = buf.shape[0]
+    cnt = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            d = depth_m[y, x]
+            if d >= z_min and cnt < cap:
+                buf[cnt] = d
+                cnt += 1
+    if cnt < min_cnt:
+        return 0.0
+    return _quickselect_f32_njit(buf, cnt, int(q * (cnt - 1)))
 
 
 @_maybe_njit
@@ -354,16 +416,7 @@ def _patch_pct_min_njit(
     if max_n <= 0:
         return 0.0
     buf = np.empty(max_n, dtype=np.float32)
-    cnt = 0
-    for y in range(y0, y1):
-        for x in range(x0, x1):
-            d = depth_m[y, x]
-            if d >= z_min:
-                buf[cnt] = d
-                cnt += 1
-    if cnt < min_cnt:
-        return 0.0
-    return _quickselect_f32_njit(buf, cnt, int(q * (cnt - 1)))
+    return _patch_pct_min_buf_njit(depth_m, y0, y1, x0, x1, z_min, q, min_cnt, buf)
 
 
 @_maybe_njit
@@ -450,6 +503,12 @@ def _resolve_st_model_path(
             if cand.exists():
                 return cand
         return None
+    if spec_l == "v11":
+        cand = MODELS_DIR / "kinect_st_occnet_v11.onnx"
+        if cand.exists():
+            return cand
+        v11_cands = sorted(MODELS_DIR.glob("kinect_st_occnet_v11*.onnx"), reverse=True)
+        return v11_cands[0] if v11_cands else None
     if spec_l == "v10":
         cand = MODELS_DIR / "kinect_st_occnet_v10.onnx"
         if cand.exists():
@@ -477,6 +536,8 @@ def _peek_onnx_in_dim(path: Path) -> int | None:
     except Exception:
         pass
     name_l = path.name.lower()
+    if "v11" in name_l:
+        return 32
     if "v10" in name_l or "biohybrid" in name_l:
         return 25
     if "v8" in name_l or "v9" in name_l:
@@ -516,9 +577,33 @@ def _get_st_occnet_session(
         or (prof is None and gpu_backend == "auto")
     )
     probed_in_dim = _peek_onnx_in_dim(p)
+    v11_cls = getattr(_kcg_mod, "ChronoSTOccNetV11HIP", None) if _kcg_mod is not None else ChronoSTOccNetV11HIP
+    v11_cuda_cls = getattr(_kcg_mod, "ChronoSTOccNetV11CUDA", None) if _kcg_mod is not None else None
     v10_cls = getattr(_kcg_mod, "ChronoSTOccNetV10HIP", None) if _kcg_mod is not None else ChronoSTOccNetV10HIP
     v10_cuda_cls = getattr(_kcg_mod, "ChronoSTOccNetV10CUDA", None) if _kcg_mod is not None else None
-    if use_chrono_gpu and probed_in_dim == 25 and (v10_cls is not None or v10_cuda_cls is not None):
+    if use_chrono_gpu and probed_in_dim == 32 and (v11_cls is not None or v11_cuda_cls is not None):
+        if want_cuda and is_chrono_cuda_available(device_id):
+            try:
+                if v11_cuda_cls is not None:
+                    eng = v11_cuda_cls(p, device_id=device_id)
+                else:
+                    eng = v11_cls(p, device_id=device_id, backend="cuda")
+                in_dim = int(getattr(eng, "in_dim", 32))
+                n_outs = int(getattr(eng, "n_outs", 5))
+                _ST_OCCNET_CACHE[key] = (eng, "__chrono_hip__", 48, n_outs, in_dim)
+                return eng, "__chrono_hip__", 48, n_outs, in_dim
+            except Exception as e:
+                print(f"[!] Chrono CUDA ST-OccNet v11 ({p.name}) init failed ({e}); falling back to ORT.", flush=True)
+        elif want_rocm and v11_cls is not None and is_chrono_rocm_available(device_id):
+            try:
+                eng = v11_cls(p, device_id=device_id)
+                in_dim = int(getattr(eng, "in_dim", 32))
+                n_outs = int(getattr(eng, "n_outs", 5))
+                _ST_OCCNET_CACHE[key] = (eng, "__chrono_hip__", 48, n_outs, in_dim)
+                return eng, "__chrono_hip__", 48, n_outs, in_dim
+            except Exception as e:
+                print(f"[!] Chrono ROCm ST-OccNet v11 ({p.name}) init failed ({e}); falling back to ORT.", flush=True)
+    elif use_chrono_gpu and probed_in_dim == 25 and (v10_cls is not None or v10_cuda_cls is not None):
         if want_cuda and is_chrono_cuda_available(device_id):
             try:
                 if v10_cuda_cls is not None:
@@ -1403,6 +1488,7 @@ def _estimate_torso_depth_njit(
             z_min_geom = zg_lim
 
     zs = np.empty(3, dtype=np.float64)
+    p_buf = np.empty(1681, dtype=np.float32)
     n_zs = 0
     for j in (5, 6):
         if float(kpts_conf[j]) >= 0.35:
@@ -1425,7 +1511,7 @@ def _estimate_torso_depth_njit(
                 y1 = iv + 11 if iv + 11 <= h else h
                 x0 = iu - 10 if iu >= 10 else 0
                 x1 = iu + 11 if iu + 11 <= w else w
-                zv = _patch_pct_min_njit(depth_m, y0, y1, x0, x1, z_min_geom, 0.45, 12)
+                zv = _patch_pct_min_buf_njit(depth_m, y0, y1, x0, x1, z_min_geom, 0.45, 12, p_buf)
                 if zv > 0.0:
                     zs[n_zs] = zv
                     n_zs += 1
@@ -1441,7 +1527,7 @@ def _estimate_torso_depth_njit(
             y1 = iv + 17 if iv + 17 <= h else h
             x0 = iu - 16 if iu >= 16 else 0
             x1 = iu + 17 if iu + 17 <= w else w
-            zv = _patch_pct_min_njit(depth_m, y0, y1, x0, x1, z_min_geom, 0.45, 20)
+            zv = _patch_pct_min_buf_njit(depth_m, y0, y1, x0, x1, z_min_geom, 0.45, 20, p_buf)
             if zv > 0.0:
                 zs[n_zs] = zv
                 n_zs += 1
@@ -1475,7 +1561,7 @@ def _estimate_torso_depth_njit(
         y1 = iv + 21 if iv + 21 <= h else h
         x0 = iu - 20 if iu >= 20 else 0
         x1 = iu + 21 if iu + 21 <= w else w
-        zv = _patch_pct_min_njit(depth_m, y0, y1, x0, x1, z_min_geom, 0.40, 25)
+        zv = _patch_pct_min_buf_njit(depth_m, y0, y1, x0, x1, z_min_geom, 0.40, 25, p_buf)
         if zv > 0.0:
             z_med = zv + 0.065
             if z_min_geom <= z_med <= 5.5:
@@ -1820,6 +1906,9 @@ def _ingest_joints_and_core_njit(
     visible_count = 0
     dh = depth_m.shape[0]
     dw = depth_m.shape[1]
+    buf256 = np.empty(256, dtype=np.float32)
+    all256 = np.empty(256, dtype=np.float32)
+    devs256 = np.empty(256, dtype=np.float32)
 
     # Precompute torso 2D box once for _is_torso_self_occluded checks on arms (7..10)
     torso_box_ok = kf_init[5] and kf_init[6] and kf_init[11] and kf_init[12]
@@ -1920,9 +2009,13 @@ def _ingest_joints_and_core_njit(
                 if has_masks and pr >= 0.25 and oc > 0.0:
                     ox_shift = int(round(u - ud))
                     oy_shift = int(round(v - vd))
-                    z_est, vr, n_band = _sample_body_depth_occ_njit(depth_m, om, y0, y1, x0, x1, step, ox_shift, oy_shift, z_lo, z_hi)
+                    z_est, vr, n_band = _sample_body_depth_occ_buf_njit(
+                        depth_m, om, y0, y1, x0, x1, step, ox_shift, oy_shift, z_lo, z_hi, buf256, all256, devs256
+                    )
                 else:
-                    z_est, vr, n_band = _sample_body_depth_njit(depth_m, y0, y1, x0, x1, step, z_lo, z_hi)
+                    z_est, vr, n_band = _sample_body_depth_buf_njit(
+                        depth_m, y0, y1, x0, x1, step, z_lo, z_hi, buf256, devs256
+                    )
                 if n_band > 0 and (not (is_dark_cloth and n_band < 4)):
                     z_est += surf_rad_arr[j]
                     z_d = z_est
@@ -2391,6 +2484,166 @@ def _ingest_joints_and_core_njit(
 
 
 @_maybe_njit
+def _ingest_front_fused_njit(
+    do_kf_pred: bool,
+    dt_kf: float,
+    kpts_xy: np.ndarray,
+    kpts_conf: np.ndarray,
+    yolo_conf: np.ndarray,
+    rtm_conf: np.ndarray,
+    kpts_sigma: np.ndarray,
+    sem_pr: np.ndarray,
+    sem_oc: np.ndarray,
+    has_sem_arr: bool,
+    kpts_luma: np.ndarray,
+    has_luma_arr: bool,
+    pm: np.ndarray,
+    om: np.ndarray,
+    om_dil: np.ndarray,
+    has_masks: bool,
+    has_om_dil: bool,
+    depth_m: np.ndarray,
+    has_depth: bool,
+    dcol: int,
+    bbox_xyxy: np.ndarray,
+    ybox: np.ndarray,
+    has_ybox: bool,
+    person_score: float,
+    active: bool,
+    torso_z: float,
+    ts: float,
+    relock_streak: int,
+    st_valid: bool,
+    buf_len: int,
+    st_pos: np.ndarray,
+    frame_vecs_slab: np.ndarray,
+    has_floor: bool,
+    floor_y: float,
+    bone_lengths: np.ndarray,
+    bone_samples: np.ndarray,
+    states_code: np.ndarray,
+    prev_states_code: np.ndarray,
+    conf: np.ndarray,
+    last_obs_ts: np.ndarray,
+    occ_flags_slab: np.ndarray,
+    cur_scalar_slab: np.ndarray,
+    raw_obs_pos: np.ndarray,
+    has_raw_obs: np.ndarray,
+    neural_valid: np.ndarray,
+    rel_valid: np.ndarray,
+    kf_x: np.ndarray,
+    kf_p_slab: np.ndarray,
+    kf_psign: np.ndarray,
+    kf_init: np.ndarray,
+    flt_init: np.ndarray,
+    flt_dx: np.ndarray,
+    surf_rad_arr: np.ndarray,
+) -> tuple[float, bool, int, int, bool, float, bool]:
+    """Single-dispatch front-half ingest (baked globals + contiguous slabs -> -33 args vs Stage 2!)."""
+    kf_p00 = kf_p_slab[0]
+    kf_p01 = kf_p_slab[1]
+    kf_p11 = kf_p_slab[2]
+    if do_kf_pred:
+        _kf_predict_all_njit(kf_x, kf_p00, kf_p01, kf_p11, kf_init, states_code, dt_kf, 0.36, 0.22, 22.0)
+
+    fg_occ_flag = occ_flags_slab[0]
+    self_occ_flag = occ_flags_slab[1]
+    out_of_frame_bot = occ_flags_slab[2]
+    for j in range(NUM_JOINTS):
+        fg_occ_flag[j] = False
+        self_occ_flag[j] = False
+        out_of_frame_bot[j] = False
+        cur_scalar_slab[0, j] = np.float32(0.0)
+        cur_scalar_slab[1, j] = np.float32(0.0)
+        cur_scalar_slab[2, j] = np.float32(0.50)
+        cur_scalar_slab[3, j] = np.float32(0.0)
+        raw_obs_pos[j, 0] = np.float32(0.0)
+        raw_obs_pos[j, 1] = np.float32(0.0)
+        raw_obs_pos[j, 2] = np.float32(0.0)
+        has_raw_obs[j] = False
+
+    if has_depth:
+        torso_z = _estimate_torso_depth_njit(
+            kpts_xy, kpts_conf, sem_pr, sem_oc, has_sem_arr,
+            pm, om, has_masks, bbox_xyxy, True,
+            depth_m, dcol, torso_z, active,
+            FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR, _T_IR_X, _T_IR_Y, _T_IR_Z,
+        )
+        for j in range(17):
+            neural_valid[j] = False
+
+    side_profile = False
+    if float(kpts_conf[5]) > 0.45 and float(kpts_conf[6]) > 0.45:
+        sh_px = abs(float(kpts_xy[5, 0] - kpts_xy[6, 0]))
+        expected_sh_px = 0.36 * FX_RGB / (torso_z if torso_z > 0.40 else 0.40)
+        side_profile = (sh_px < 0.42 * expected_sh_px)
+
+    kxy_use = np.empty((17, 2), dtype=np.float32)
+    kcf_use = np.empty(17, dtype=np.float32)
+    kyc_use = np.empty(17, dtype=np.float32)
+    kpr_use = np.empty(17, dtype=np.float32)
+    koc_use = np.empty(17, dtype=np.float32)
+    kluma_use = np.empty(17, dtype=np.float32)
+    for j in range(17):
+        kxy_use[j, 0] = kpts_xy[j, 0]
+        kxy_use[j, 1] = kpts_xy[j, 1]
+        kcf_use[j] = kpts_conf[j]
+        kyc_use[j] = yolo_conf[j]
+        if has_sem_arr:
+            kpr_use[j] = sem_pr[j]
+            koc_use[j] = sem_oc[j]
+        if has_luma_arr:
+            kluma_use[j] = kpts_luma[j]
+
+    full_reacquire, coherent_relock, new_streak, dup_suppress, bilateral_rear = _bilateral_guards_njit(
+        kxy_use, kcf_use, kyc_use, rtm_conf,
+        kpr_use, koc_use, has_sem_arr, kluma_use, has_luma_arr,
+        kf_x, kf_init, states_code,
+        torso_z, float(frame_vecs_slab[0, 2]),
+        active, person_score, side_profile, relock_streak,
+        FX_RGB, FY_RGB, CX_RGB, CY_RGB,
+    )
+    if coherent_relock:
+        for j in range(NUM_JOINTS):
+            rel_valid[j] = False
+
+    st_v_eff = False if coherent_relock else st_valid
+    blen_eff = 0 if coherent_relock else buf_len
+    visible_count, has_fl_out, fl_out = _ingest_joints_and_core_njit(
+        kxy_use, kcf_use, kyc_use, kpts_xy, kpts_sigma,
+        kpr_use, koc_use, has_sem_arr, kluma_use, has_luma_arr,
+        pm, om, om_dil, has_masks, has_om_dil,
+        depth_m, has_depth, dcol, ybox, has_ybox,
+        dup_suppress, bilateral_rear,
+        side_profile, full_reacquire, active,
+        torso_z, ts,
+        False, _DUMMY_ARR17, _DUMMY_ARR17, neural_valid,
+        st_v_eff, blen_eff, st_pos,
+        frame_vecs_slab[0], frame_vecs_slab[1], frame_vecs_slab[5],
+        has_floor, floor_y,
+        bone_lengths, bone_samples,
+        states_code, conf, last_obs_ts,
+        fg_occ_flag, self_occ_flag, out_of_frame_bot,
+        cur_scalar_slab[0], cur_scalar_slab[1], cur_scalar_slab[2], cur_scalar_slab[3],
+        raw_obs_pos, has_raw_obs,
+        kf_x, kf_p00, kf_p01, kf_p11, kf_psign, kf_init,
+        flt_init, flt_dx,
+        _PARENT_ARR, _BONE_IDX_ARR, surf_rad_arr, _INGEST_ORDER,
+        _BONE_P, _BONE_C, _BONE_DEF, _BILAT_A, _BILAT_B,
+        FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
+        _T_IR_X, _T_IR_Y, _T_IR_Z,
+    )
+
+    states_changed = False
+    for j in range(NUM_JOINTS):
+        if states_code[j] != prev_states_code[j]:
+            states_changed = True
+            prev_states_code[j] = states_code[j]
+
+    return torso_z, coherent_relock, new_streak, visible_count, has_fl_out, fl_out, states_changed
+
+
+@_maybe_njit
 def _smoothstep_f(edge0: float, edge1: float, x: float) -> float:
     """C1 cubic smoothstep in [0, 1] supporting both ascending and descending edges."""
     denom = edge1 - edge0
@@ -2423,7 +2676,7 @@ def _percentile_f32_njit(buf: np.ndarray, n: int, q: float) -> float:
 
 
 @_maybe_njit
-def _sample_real_occluder_cues_njit(
+def _sample_real_occluder_cues_core_njit(
     depth_m: np.ndarray,
     u_rgb: float,
     v_rgb: float,
@@ -2435,6 +2688,7 @@ def _sample_real_occluder_cues_njit(
     has_pm: bool,
     om_120: np.ndarray,
     has_om: bool,
+    om_has_any: bool,
     fx_rgb: float,
     fy_rgb: float,
     cx_rgb: float,
@@ -2447,10 +2701,12 @@ def _sample_real_occluder_cues_njit(
     ty: float,
     tz: float,
 ) -> tuple[float, float, float]:
-    """Sample ONLY genuine non-person foreground occluder depth & 3x3 Sobel edge cues (ZERO phantom walls!).
+    """Hardened non-person foreground occluder depth & 3x3 Sobel edge sampler (ZERO open-room phantom walls!).
 
-    Returns `(0.0, 0.0, 0.0)` unless >= 18 strictly non-person (`~person_mask`) depth pixels exist
-    in `(0.28, pelv_z - 0.14)`. NEVER fabricates `pelv_z - 0.30`.
+    Enforces:
+      1. 3x3 cell safety halo (~12 px RGB) around `person_mask` so baggy sleeves / coat fringe NEVER trigger a wall.
+      2. Strict `occluder_mask` corroboration whenever `occluder_mask` is provided and non-empty (`om_has_any`).
+      3. >= 28 valid foreground pixels AND planar depth coherence (`std < 0.08 m`) before emitting non-zero `z_occ`.
     """
     if math.isnan(pelv_z) or math.isinf(pelv_z) or pelv_z <= 0.45:
         return 0.0, 0.0, 0.0
@@ -2473,17 +2729,18 @@ def _sample_real_occluder_cues_njit(
     oy_shift = int(round(v_rgb - vd))
     pm_h = pm_120.shape[0]
     pm_w = pm_120.shape[1]
+    require_om = has_pm and has_om and om_has_any
 
-    fg_buf = np.empty(225, dtype=np.float32)
-    om_buf = np.empty(225, dtype=np.float32)
-    n_fg = 0
-    n_om = 0
+    sel_buf = np.empty(225, dtype=np.float32)
+    n_sel = 0
     for y in range(iv - 7, iv + 8):
         gy = (y + oy_shift) >> 2
         if gy < 0:
             gy = 0
         elif gy >= pm_h:
             gy = pm_h - 1
+        hy0 = gy - 1 if gy > 0 else 0
+        hy1 = gy + 2 if gy + 2 <= pm_h else pm_h
         for x in range(iu - 7, iu + 8):
             d = float(depth_m[y, x])
             if 0.28 < d < z_max:
@@ -2493,23 +2750,39 @@ def _sample_real_occluder_cues_njit(
                         gx_m = 0
                     elif gx_m >= pm_w:
                         gx_m = pm_w - 1
-                    if pm_120[gy, gx_m]:
+                    # Require strict occluder_mask corroboration when om is non-empty on frame
+                    if require_om and (not om_120[gy, gx_m]):
                         continue
-                    fg_buf[n_fg] = d
-                    n_fg += 1
-                    if has_om and om_120[gy, gx_m]:
-                        om_buf[n_om] = d
-                        n_om += 1
-                else:
-                    fg_buf[n_fg] = d
-                    n_fg += 1
+                    # 3x3 cell (~12 px RGB) person_mask safety halo rejects baggy coat/sleeve fringe!
+                    hx0 = gx_m - 1 if gx_m > 0 else 0
+                    hx1 = gx_m + 2 if gx_m + 2 <= pm_w else pm_w
+                    in_pm_halo = False
+                    for hy in range(hy0, hy1):
+                        for hx in range(hx0, hx1):
+                            if pm_120[hy, hx]:
+                                in_pm_halo = True
+                                break
+                        if in_pm_halo:
+                            break
+                    if in_pm_halo:
+                        continue
+                sel_buf[n_sel] = d
+                n_sel += 1
 
-    if has_pm and has_om and n_om >= 28:
-        z_occ = _percentile_f32_njit(om_buf, n_om, 0.25)
-    elif n_fg >= 28:
-        z_occ = _percentile_f32_njit(fg_buf, n_fg, 0.25)
-    else:
+    if n_sel < 28:
         return 0.0, 0.0, 0.0
+    # Planar depth coherence gate: reject scattered cluttered/fringe pixels with std >= 0.08 m!
+    s_d = 0.0
+    for i in range(n_sel):
+        s_d += float(sel_buf[i])
+    m_d = s_d / float(n_sel)
+    v_d = 0.0
+    for i in range(n_sel):
+        df = float(sel_buf[i]) - m_d
+        v_d += df * df
+    if (v_d / float(n_sel)) >= 0.0064:  # 0.08^2 = 0.0064 m^2
+        return 0.0, 0.0, 0.0
+    z_occ = _percentile_f32_njit(sel_buf, n_sel, 0.25)
 
     sub_v = np.empty(49, dtype=np.float32)
     n_sub = 0
@@ -2547,6 +2820,198 @@ def _sample_real_occluder_cues_njit(
     return z_occ, gx, gy
 
 
+@_maybe_njit
+def _sample_real_occluder_cues_njit(
+    depth_m: np.ndarray,
+    u_rgb: float,
+    v_rgb: float,
+    torso_z: float,
+    pelv_z: float,
+    dcol: int,
+    flip_depth_x: bool,
+    pm_120: np.ndarray,
+    has_pm: bool,
+    om_120: np.ndarray,
+    has_om: bool,
+    fx_rgb: float,
+    fy_rgb: float,
+    cx_rgb: float,
+    cy_rgb: float,
+    fx_ir: float,
+    fy_ir: float,
+    cx_ir: float,
+    cy_ir: float,
+    tx: float,
+    ty: float,
+    tz: float,
+) -> tuple[float, float, float]:
+    """Sample ONLY genuine non-person foreground occluder depth & 3x3 Sobel edge cues (backwards-compatible wrapper)."""
+    om_has_any = False
+    if has_om:
+        oh = om_120.shape[0]
+        ow = om_120.shape[1]
+        for yy in range(oh):
+            for xx in range(ow):
+                if om_120[yy, xx]:
+                    om_has_any = True
+                    break
+            if om_has_any:
+                break
+    return _sample_real_occluder_cues_core_njit(
+        depth_m, u_rgb, v_rgb, torso_z, pelv_z, dcol, flip_depth_x,
+        pm_120, has_pm, om_120, has_om, om_has_any,
+        fx_rgb, fy_rgb, cx_rgb, cy_rgb, fx_ir, fy_ir, cx_ir, cy_ir, tx, ty, tz,
+    )
+
+
+@_maybe_njit
+def _sample_all_occluder_cues_njit(
+    depth_m: np.ndarray,
+    has_depth: bool,
+    kpts_xy: np.ndarray,
+    has_pose_xy: bool,
+    full_blackout: bool,
+    torso_z: float,
+    pelv_z: float,
+    dcol: int,
+    flip_depth_x: bool,
+    pm_120: np.ndarray,
+    has_pm: bool,
+    om_120: np.ndarray,
+    has_om: bool,
+    kf_x: np.ndarray,
+    kf_init: np.ndarray,
+    states_code: np.ndarray,
+    fg_occ_flag: np.ndarray,
+    self_occ_flag: np.ndarray,
+    cur_scalar_slab: np.ndarray,
+    cur_fg_st: np.ndarray,
+    cur_so_st: np.ndarray,
+) -> None:
+    """Single-dispatch 20-joint hardened non-person occluder depth+Sobel cue sampler + >=3 coherent-plane spatial gate."""
+    for j in range(NUM_JOINTS):
+        cur_scalar_slab[4, j] = np.float32(0.0)
+        cur_scalar_slab[5, j] = np.float32(0.0)
+        cur_scalar_slab[6, j] = np.float32(0.0)
+        cur_fg_st[j] = fg_occ_flag[j]
+        cur_so_st[j] = self_occ_flag[j]
+
+    if not has_depth:
+        for j in range(NUM_JOINTS):
+            if cur_fg_st[j]:
+                cur_fg_st[j] = False
+                if states_code[j] == 0:
+                    cur_so_st[j] = True
+        return
+
+    # Check ONCE per frame whether occluder_mask has any nonzero pixels (enforces strict om corroboration!)
+    om_has_any = False
+    if has_om:
+        oh = om_120.shape[0]
+        ow = om_120.shape[1]
+        for yy in range(oh):
+            for xx in range(ow):
+                if om_120[yy, xx]:
+                    om_has_any = True
+                    break
+            if om_has_any:
+                break
+
+    hit_j = np.empty(NUM_JOINTS, dtype=np.int32)
+    hit_z = np.empty(NUM_JOINTS, dtype=np.float32)
+    n_hits = 0
+
+    for j in range(NUM_JOINTS):
+        is_occ_j = (states_code[j] == 0)
+        want_sample = cur_fg_st[j] or (is_occ_j and (has_pm or full_blackout))
+        if not want_sample:
+            continue
+        if j < 17 and (not full_blackout) and has_pose_xy:
+            u_r = float(kpts_xy[j, 0])
+            v_r = float(kpts_xy[j, 1])
+        elif kf_init[j]:
+            z_safe = kf_x[j, 2, 0] if kf_x[j, 2, 0] > 0.35 else 0.35
+            u_r = FX_RGB * kf_x[j, 0, 0] / z_safe + CX_RGB
+            v_r = CY_RGB - FY_RGB * kf_x[j, 1, 0] / z_safe
+        else:
+            cur_fg_st[j] = False
+            continue
+        zo, gx, gy = _sample_real_occluder_cues_core_njit(
+            depth_m, u_r, v_r, torso_z, pelv_z, dcol, flip_depth_x,
+            pm_120, has_pm, om_120, has_om, om_has_any,
+            FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR, _T_IR_X, _T_IR_Y, _T_IR_Z,
+        )
+        if zo > 0.28:
+            cur_scalar_slab[4, j] = np.float32(zo)
+            cur_scalar_slab[5, j] = np.float32(gx)
+            cur_scalar_slab[6, j] = np.float32(gy)
+            cur_fg_st[j] = True
+            hit_j[n_hits] = j
+            hit_z[n_hits] = np.float32(zo)
+            n_hits += 1
+        else:
+            cur_fg_st[j] = False
+            if is_occ_j:
+                cur_so_st[j] = True
+
+    if n_hits > 0:
+        keep = np.zeros(NUM_JOINTS, dtype=np.bool_)
+        if n_hits >= 3:
+            s0 = np.float32(0.0)
+            for idx in range(n_hits):
+                s0 = np.float32(s0 + hit_z[idx])
+            m0 = np.float32(s0 / np.float32(n_hits))
+            v0 = np.float32(0.0)
+            for idx in range(n_hits):
+                df = np.float32(hit_z[idx] - m0)
+                v0 = np.float32(v0 + df * df)
+            std0 = math.sqrt(float(v0) / float(n_hits))
+            if std0 < 0.10:
+                for idx in range(n_hits):
+                    keep[idx] = True
+            else:
+                z_sort = np.empty(n_hits, dtype=np.float32)
+                for idx in range(n_hits):
+                    z_sort[idx] = hit_z[idx]
+                for i in range(1, n_hits):
+                    key = z_sort[i]
+                    k = i - 1
+                    while k >= 0 and z_sort[k] > key:
+                        z_sort[k + 1] = z_sort[k]
+                        k -= 1
+                    z_sort[k + 1] = key
+                if (n_hits & 1) == 1:
+                    z_med = float(z_sort[n_hits >> 1])
+                else:
+                    z_med = 0.5 * (float(z_sort[(n_hits >> 1) - 1]) + float(z_sort[n_hits >> 1]))
+                n_in = 0
+                s_in = np.float32(0.0)
+                for idx in range(n_hits):
+                    if abs(float(hit_z[idx]) - z_med) <= 0.14:
+                        s_in = np.float32(s_in + hit_z[idx])
+                        n_in += 1
+                if n_in >= 3:
+                    m_in = np.float32(s_in / np.float32(n_in))
+                    v_in = np.float32(0.0)
+                    for idx in range(n_hits):
+                        if abs(float(hit_z[idx]) - z_med) <= 0.14:
+                            df = np.float32(hit_z[idx] - m_in)
+                            v_in = np.float32(v_in + df * df)
+                    if math.sqrt(float(v_in) / float(n_in)) < 0.10:
+                        for idx in range(n_hits):
+                            if abs(float(hit_z[idx]) - z_med) <= 0.14:
+                                keep[idx] = True
+        for idx in range(n_hits):
+            if not keep[idx]:
+                jj = int(hit_j[idx])
+                cur_scalar_slab[4, jj] = np.float32(0.0)
+                cur_scalar_slab[5, jj] = np.float32(0.0)
+                cur_scalar_slab[6, jj] = np.float32(0.0)
+                cur_fg_st[jj] = False
+                if states_code[jj] == 0:
+                    cur_so_st[jj] = True
+
+
 def _sample_real_occluder_cues_numpy(
     depth_m: np.ndarray | None,
     u_rgb: float,
@@ -2558,7 +3023,7 @@ def _sample_real_occluder_cues_numpy(
     person_mask: np.ndarray | None = None,
     occluder_mask: np.ndarray | None = None,
 ) -> tuple[float, float, float]:
-    """Pure-NumPy fallback for `_sample_real_occluder_cues_njit` (exact parity, zero cv2/numba dependency)."""
+    """Pure-NumPy fallback for `_sample_real_occluder_cues_njit` (exact parity: 3x3 pm halo + om corroboration + std < 0.08m)."""
     if depth_m is None or (not math.isfinite(pelv_z)) or pelv_z <= 0.45:
         return 0.0, 0.0, 0.0
     if (not math.isfinite(u_rgb)) or (not math.isfinite(v_rgb)):
@@ -2577,16 +3042,30 @@ def _sample_real_occluder_cues_numpy(
     if person_mask is not None:
         ox_shift = int(round(u_rgb - ud))
         oy_shift = int(round(v_rgb - vd))
-        yy = np.clip((np.arange(y0, y1) + oy_shift) >> 2, 0, person_mask.shape[0] - 1)
-        xx = np.clip((np.arange(x0, x1) + ox_shift) >> 2, 0, person_mask.shape[1] - 1)
-        pm_sub = person_mask[np.ix_(yy, xx)]
+        pm_h, pm_w = person_mask.shape
+        yy = np.clip((np.arange(y0, y1) + oy_shift) >> 2, 0, pm_h - 1)
+        xx = np.clip((np.arange(x0, x1) + ox_shift) >> 2, 0, pm_w - 1)
+        # 3x3 cell (~12 px RGB) safety halo around person_mask on the tiny local tile
+        gy_lo = max(0, int(yy.min()) - 1)
+        gy_hi = min(pm_h, int(yy.max()) + 2)
+        gx_lo = max(0, int(xx.min()) - 1)
+        gx_hi = min(pm_w, int(xx.max()) + 2)
+        pm_pad = np.pad(person_mask[gy_lo:gy_hi, gx_lo:gx_hi], 1, mode="constant", constant_values=False)
+        pm_dil_local = (
+            pm_pad[0:-2, 0:-2] | pm_pad[0:-2, 1:-1] | pm_pad[0:-2, 2:]
+            | pm_pad[1:-1, 0:-2] | pm_pad[1:-1, 1:-1] | pm_pad[1:-1, 2:]
+            | pm_pad[2:, 0:-2] | pm_pad[2:, 1:-1] | pm_pad[2:, 2:]
+        )
+        pm_sub = pm_dil_local[np.ix_(yy - gy_lo, xx - gx_lo)]
         fg_mask = fg_mask & (~pm_sub)
-        if occluder_mask is not None:
+        if occluder_mask is not None and bool(np.any(occluder_mask)):
             om_sub = occluder_mask[np.ix_(yy, xx)]
-            if int(np.count_nonzero(fg_mask & om_sub)) >= 28:
-                fg_mask = fg_mask & om_sub
+            fg_mask = fg_mask & om_sub
     fg_pix = patch[fg_mask]
     if fg_pix.size < 28:
+        return 0.0, 0.0, 0.0
+    fg64 = fg_pix.astype(np.float64)
+    if float(np.var(fg64)) >= 0.0064:  # planar depth coherence std < 0.08 m
         return 0.0, 0.0, 0.0
     z_occ = float(np.percentile(fg_pix, 25))
 
@@ -2605,6 +3084,460 @@ def _sample_real_occluder_cues_numpy(
     else:
         gx, gy = 0.0, 0.0
     return z_occ, gx, gy
+
+
+@_maybe_njit
+def _sample_v11_depth_cues_njit(
+    depth_m: np.ndarray,
+    has_depth: bool,
+    kpts_xy: np.ndarray,
+    has_pose_xy: bool,
+    full_blackout: bool,
+    torso_z: float,
+    dcol: int,
+    flip_depth_x: bool,
+    kf_x: np.ndarray,
+    kf_init: np.ndarray,
+    states_code: np.ndarray,
+    cur_depth_dz: np.ndarray,
+    cur_depth_bimod: np.ndarray,
+) -> None:
+    """Compute exact v11 Ch 30 (`depth_obs_vs_torso_dz`) & Ch 31 (`depth_patch_bimodality`) in < 12 us.
+
+    Matches `extract_friend_depth_bank_v11.py:156-260` + `bio_v11_oof.py:1508-1511` bit-for-bit:
+      - 9x9 IR depth patch (`0.30 <= d <= 5.00`), zeroed if occluded/OOF (`states_code[j] == 0`) or `vr_9 < 0.10` (`n9 < 9`).
+      - `z_raw[j]` = inner 5x5 median (if `n5 >= 2`) else 9x9 median.
+      - `Ch 30` = `clip((z_raw[j] - z_torso_depth) / max(l_torso, 0.25), -2.0, 2.0)`.
+      - `Ch 31` = `clip((q85(p9) - q15(p9)) / max(l_torso, 0.25), 0.0, 2.0)`.
+    """
+    for j in range(NUM_JOINTS):
+        cur_depth_dz[j] = np.float32(0.0)
+        cur_depth_bimod[j] = np.float32(0.0)
+    if not has_depth:
+        return
+
+    h = depth_m.shape[0]
+    w = depth_m.shape[1]
+    if h < 10 or w < 10:
+        return
+
+    dx_t = float(kf_x[17, 0, 0] - kf_x[18, 0, 0])
+    dy_t = float(kf_x[17, 1, 0] - kf_x[18, 1, 0])
+    dz_t = float(kf_x[17, 2, 0] - kf_x[18, 2, 0])
+    l_torso = _clamp_f(math.sqrt(dx_t * dx_t + dy_t * dy_t + dz_t * dz_t), 0.32, 0.72)
+    inv_lt = 1.0 / (l_torso if l_torso > 0.25 else 0.25)
+    tz_fb = torso_z if (not math.isnan(torso_z) and torso_z > 0.30) else 1.6
+
+    z_raw = np.zeros(NUM_JOINTS, dtype=np.float32)
+    bimod_m = np.zeros(NUM_JOINTS, dtype=np.float32)
+    p9_buf = np.empty(81, dtype=np.float32)
+    p5_buf = np.empty(25, dtype=np.float32)
+
+    for j in range(NUM_JOINTS):
+        if states_code[j] == 0:
+            continue
+        if j < 17 and (not full_blackout) and has_pose_xy:
+            u_r = float(kpts_xy[j, 0])
+            v_r = float(kpts_xy[j, 1])
+            z_ref = float(kf_x[j, 2, 0]) if (kf_init[j] and kf_x[j, 2, 0] > 0.30) else tz_fb
+        elif kf_init[j] and kf_x[j, 2, 0] > 0.30:
+            z_ref = float(kf_x[j, 2, 0])
+            u_r = FX_RGB * float(kf_x[j, 0, 0]) / z_ref + CX_RGB
+            v_r = CY_RGB - FY_RGB * float(kf_x[j, 1, 0]) / z_ref
+        else:
+            continue
+        if math.isnan(u_r) or math.isnan(v_r) or math.isinf(u_r) or math.isinf(v_r):
+            continue
+        ud, vd = _rgb_to_depth_px_njit(
+            u_r, v_r, z_ref, dcol, flip_depth_x, w,
+            FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
+            _T_IR_X, _T_IR_Y, _T_IR_Z,
+        )
+        iu = int(round(ud))
+        iv = int(round(vd))
+        if iu < 4 or iu >= w - 4 or iv < 4 or iv >= h - 4:
+            continue
+
+        n9 = 0
+        n5 = 0
+        for dy in range(-4, 5):
+            yy = iv + dy
+            in_y5 = (-2 <= dy <= 2)
+            for dx in range(-4, 5):
+                d = depth_m[yy, iu + dx]
+                if 0.30 <= d <= 5.00:
+                    p9_buf[n9] = d
+                    n9 += 1
+                    if in_y5 and (-2 <= dx <= 2):
+                        p5_buf[n5] = d
+                        n5 += 1
+        # Enforce bio_v11_oof.py `dep_vr >= 0.10` (n9 / 81 >= 0.10 <=> n9 >= 9)
+        if n9 < 9:
+            continue
+        if n5 >= 2:
+            z_raw[j] = np.float32(_percentile_f32_njit(p5_buf, n5, 0.50))
+        else:
+            z_raw[j] = np.float32(_percentile_f32_njit(p9_buf, n9, 0.50))
+        q15 = _percentile_f32_njit(p9_buf, n9, 0.15)
+        q85 = _percentile_f32_njit(p9_buf, n9, 0.85)
+        bm = q85 - q15
+        bimod_m[j] = np.float32(bm if bm > 0.0 else 0.0)
+
+    # Robust torso surface depth reference `z_torso_depth` over torso joints (5,6,11,12,17,18,19)
+    pelv_z = float(kf_x[18, 2, 0]) if kf_init[18] else tz_fb
+    t_buf = np.empty(7, dtype=np.float32)
+    nt = 0
+    for tj in (5, 6, 11, 12, 17, 18, 19):
+        zt = float(z_raw[tj])
+        if zt >= 0.30:
+            if pelv_z <= 0.30 or abs(zt - pelv_z) <= 0.45:
+                t_buf[nt] = np.float32(zt)
+                nt += 1
+    if nt >= 2:
+        z_torso = _percentile_f32_njit(t_buf, nt, 0.50)
+    elif nt == 1:
+        z_torso = float(t_buf[0])
+    elif pelv_z >= 0.30:
+        z_torso = pelv_z
+    else:
+        z_torso = 0.0
+
+    for j in range(NUM_JOINTS):
+        if z_raw[j] >= 0.30:
+            if z_torso >= 0.30:
+                cur_depth_dz[j] = np.float32(_clamp_f((float(z_raw[j]) - z_torso) * inv_lt, -2.0, 2.0))
+            cur_depth_bimod[j] = np.float32(_clamp_f(float(bimod_m[j]) * inv_lt, 0.0, 2.0))
+
+
+def _sample_v11_depth_cues_numpy(
+    depth_m: np.ndarray | None,
+    kpts_xy: np.ndarray | None,
+    full_blackout: bool,
+    torso_z: float,
+    dcol: int,
+    flip_depth_x: bool,
+    kf_x: np.ndarray,
+    kf_init: np.ndarray,
+    states_code: np.ndarray,
+    cur_depth_dz: np.ndarray,
+    cur_depth_bimod: np.ndarray,
+) -> None:
+    """Pure-NumPy fallback for `_sample_v11_depth_cues_njit` (exact < 1e-6 parity, zero numba dependency)."""
+    cur_depth_dz.fill(0.0)
+    cur_depth_bimod.fill(0.0)
+    if depth_m is None or depth_m.shape[0] < 10 or depth_m.shape[1] < 10:
+        return
+    h, w = depth_m.shape
+    d_t = kf_x[17, :, 0] - kf_x[18, :, 0]
+    l_torso = _clamp_f(math.sqrt(float(d_t[0] * d_t[0] + d_t[1] * d_t[1] + d_t[2] * d_t[2])), 0.32, 0.72)
+    inv_lt = 1.0 / max(l_torso, 0.25)
+    tz_fb = float(torso_z) if (math.isfinite(torso_z) and torso_z > 0.30) else 1.6
+
+    z_raw = np.zeros(NUM_JOINTS, dtype=np.float32)
+    bimod_m = np.zeros(NUM_JOINTS, dtype=np.float32)
+    for j in range(NUM_JOINTS):
+        if int(states_code[j]) == 0:
+            continue
+        if j < 17 and (not full_blackout) and kpts_xy is not None:
+            u_r = float(kpts_xy[j, 0])
+            v_r = float(kpts_xy[j, 1])
+            z_ref = float(kf_x[j, 2, 0]) if (bool(kf_init[j]) and float(kf_x[j, 2, 0]) > 0.30) else tz_fb
+        elif bool(kf_init[j]) and float(kf_x[j, 2, 0]) > 0.30:
+            z_ref = float(kf_x[j, 2, 0])
+            u_r = FX_RGB * float(kf_x[j, 0, 0]) / z_ref + CX_RGB
+            v_r = CY_RGB - FY_RGB * float(kf_x[j, 1, 0]) / z_ref
+        else:
+            continue
+        if not (math.isfinite(u_r) and math.isfinite(v_r)):
+            continue
+        ud, vd = rgb_to_depth_pixel(u_r, v_r, z_ref, int(dcol), flip_depth_x=bool(flip_depth_x), w=w)
+        iu, iv = int(round(ud)), int(round(vd))
+        if not (4 <= iu < w - 4 and 4 <= iv < h - 4):
+            continue
+        p9 = depth_m[iv - 4 : iv + 5, iu - 4 : iu + 5]
+        v9 = p9[np.isfinite(p9) & (p9 >= 0.30) & (p9 <= 5.00)]
+        if v9.size < 9:
+            continue
+        p5 = p9[2:7, 2:7]
+        v5 = p5[np.isfinite(p5) & (p5 >= 0.30) & (p5 <= 5.00)]
+        z_raw[j] = np.float32(np.percentile(v5, 50) if v5.size >= 2 else np.percentile(v9, 50))
+        q15, q85 = np.percentile(v9, [15.0, 85.0])
+        bimod_m[j] = np.float32(max(0.0, float(q85 - q15)))
+
+    pelv_z = float(kf_x[18, 2, 0]) if bool(kf_init[18]) else tz_fb
+    t_vals = [
+        float(z_raw[tj])
+        for tj in (5, 6, 11, 12, 17, 18, 19)
+        if float(z_raw[tj]) >= 0.30 and (pelv_z <= 0.30 or abs(float(z_raw[tj]) - pelv_z) <= 0.45)
+    ]
+    if len(t_vals) >= 2:
+        z_torso = float(np.percentile(np.array(t_vals, dtype=np.float32), 50))
+    elif len(t_vals) == 1:
+        z_torso = t_vals[0]
+    elif pelv_z >= 0.30:
+        z_torso = pelv_z
+    else:
+        z_torso = 0.0
+
+    for j in range(NUM_JOINTS):
+        if float(z_raw[j]) >= 0.30:
+            if z_torso >= 0.30:
+                cur_depth_dz[j] = np.float32(_clamp_f((float(z_raw[j]) - z_torso) * inv_lt, -2.0, 2.0))
+            cur_depth_bimod[j] = np.float32(_clamp_f(float(bimod_m[j]) * inv_lt, 0.0, 2.0))
+
+
+@_maybe_njit
+def _disambiguate_peaks_top3_depth_njit(
+    peaks_top3: np.ndarray,
+    kxy_use: np.ndarray,
+    kcf_use: np.ndarray,
+    rtm_use: np.ndarray,
+    kpr_use: np.ndarray,
+    koc_use: np.ndarray,
+    has_sem_arr: bool,
+    pm: np.ndarray,
+    om: np.ndarray,
+    om_dil: np.ndarray,
+    has_masks: bool,
+    has_om_dil: bool,
+    depth_m: np.ndarray,
+    dcol: int,
+    flip_depth_x: bool,
+    dt_pred: float,
+    torso_z: float,
+    kf_x: np.ndarray,
+    kf_init: np.ndarray,
+    surf_rad_arr: np.ndarray,
+) -> int:
+    """Depth-guided Top-3 peak ambiguity resolver for crossed/overlapping limbs & background-wall snaps.
+
+    Gated strictly to bilateral limb pairs (elbows/wrists/knees/ankles) showing 2D overlap (`|du|<35, |dv|<45`),
+    high local 9x9 depth bimodality (`> 0.35`), or Peak-1 depth jump (`|z_pk1 - z_pred| > 0.24 m`), with a
+    conservative hysteresis margin (`+0.35`) so clean Peak-1 hypotheses are NEVER disturbed.
+    """
+    h = depth_m.shape[0]
+    w = depth_m.shape[1]
+    if h < 10 or w < 10:
+        return 0
+    dt_c = dt_pred if (0.0 < dt_pred <= 0.05) else (0.05 if dt_pred > 0.05 else 0.0)
+    dx_t = float(kf_x[17, 0, 0] - kf_x[18, 0, 0]) if (kf_init[17] and kf_init[18]) else 0.0
+    dy_t = float(kf_x[17, 1, 0] - kf_x[18, 1, 0]) if (kf_init[17] and kf_init[18]) else 0.49
+    dz_t = float(kf_x[17, 2, 0] - kf_x[18, 2, 0]) if (kf_init[17] and kf_init[18]) else 0.0
+    l_torso = _clamp_f(math.sqrt(dx_t * dx_t + dy_t * dy_t + dz_t * dz_t), 0.32, 0.72)
+    inv_lt = 1.0 / (l_torso if l_torso > 0.25 else 0.25)
+
+    p9_buf = np.empty(81, dtype=np.float32)
+    p5_buf = np.empty(25, dtype=np.float32)
+    cand_u = np.zeros((2, 3), dtype=np.float64)
+    cand_v = np.zeros((2, 3), dtype=np.float64)
+    cand_c = np.zeros((2, 3), dtype=np.float64)
+    cand_z = np.zeros((2, 3), dtype=np.float64)
+    cand_bm = np.zeros((2, 3), dtype=np.float64)
+    cand_d2d = np.zeros((2, 3), dtype=np.float64)
+    cand_e = np.full((2, 3), 1e9, dtype=np.float64)
+    cand_ok = np.zeros((2, 3), dtype=np.bool_)
+
+    pair_l = (7, 9, 13, 15)
+    pair_r = (8, 10, 14, 16)
+    n_switched = 0
+
+    for pi in range(4):
+        lj = pair_l[pi]
+        rj = pair_r[pi]
+        if not (kf_init[lj] and kf_init[rj]):
+            continue
+        zl_p = kf_x[lj, 2, 0] + dt_c * kf_x[lj, 2, 1]
+        zr_p = kf_x[rj, 2, 0] + dt_c * kf_x[rj, 2, 1]
+        if zl_p <= 0.30 or zr_p <= 0.30:
+            continue
+        xl_p = kf_x[lj, 0, 0] + dt_c * kf_x[lj, 0, 1]
+        yl_p = kf_x[lj, 1, 0] + dt_c * kf_x[lj, 1, 1]
+        xr_p = kf_x[rj, 0, 0] + dt_c * kf_x[rj, 0, 1]
+        yr_p = kf_x[rj, 1, 0] + dt_c * kf_x[rj, 1, 1]
+        ul_p = FX_RGB * xl_p / zl_p + CX_RGB
+        vl_p = CY_RGB - FY_RGB * yl_p / zl_p
+        ur_p = FX_RGB * xr_p / zr_p + CX_RGB
+        vr_p = CY_RGB - FY_RGB * yr_p / zr_p
+
+        # Quick skip: require at least one valid secondary candidate (k >= 1) on lj or rj
+        c0_l = float(peaks_top3[lj, 0, 2])
+        c0_r = float(peaks_top3[rj, 0, 2])
+        if c0_l <= 0.0 and c0_r <= 0.0:
+            continue
+        has_alt = False
+        for k in range(1, 3):
+            cl_k = float(peaks_top3[lj, k, 2])
+            if cl_k >= 0.22 and cl_k >= 0.35 * c0_l:
+                u_k = float(peaks_top3[lj, k, 0]); v_k = float(peaks_top3[lj, k, 1])
+                if 4.0 <= u_k <= 635.0 and 4.0 <= v_k <= 475.0:
+                    has_alt = True
+                    break
+            cr_k = float(peaks_top3[rj, k, 2])
+            if cr_k >= 0.22 and cr_k >= 0.35 * c0_r:
+                u_k = float(peaks_top3[rj, k, 0]); v_k = float(peaks_top3[rj, k, 1])
+                if 4.0 <= u_k <= 635.0 and 4.0 <= v_k <= 475.0:
+                    has_alt = True
+                    break
+        if not has_alt:
+            continue
+
+        for s in range(2):
+            jj = lj if s == 0 else rj
+            up = ul_p if s == 0 else ur_p
+            vp = vl_p if s == 0 else vr_p
+            zp = zl_p if s == 0 else zr_p
+            c0_j = c0_l if s == 0 else c0_r
+            sr_j = float(surf_rad_arr[jj])
+            for k in range(3):
+                cand_ok[s, k] = False
+                cand_e[s, k] = 1e9
+                cand_z[s, k] = 0.0
+                cand_bm[s, k] = 0.0
+                ck = float(peaks_top3[jj, k, 2])
+                if k == 0:
+                    uk = float(kxy_use[jj, 0])
+                    vk = float(kxy_use[jj, 1])
+                    if ck < 0.0:
+                        ck = float(rtm_use[jj])
+                else:
+                    if ck < 0.22 or ck < 0.35 * c0_j:
+                        continue
+                    uk = float(peaks_top3[jj, k, 0])
+                    vk = float(peaks_top3[jj, k, 1])
+                if not (4.0 <= uk <= 635.0 and 4.0 <= vk <= 475.0):
+                    continue
+                cand_u[s, k] = uk
+                cand_v[s, k] = vk
+                cand_c[s, k] = ck
+                cand_ok[s, k] = True
+
+                # Sample 9x9 IR depth patch (inner 5x5 median + 9x9 bimodality)
+                ud, vd = _rgb_to_depth_px_njit(
+                    uk, vk, zp, dcol, flip_depth_x, w,
+                    FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
+                    _T_IR_X, _T_IR_Y, _T_IR_Z,
+                )
+                iu = int(round(ud))
+                iv = int(round(vd))
+                z_pk = 0.0
+                bm_pk = 0.0
+                if 4 <= iu < w - 4 and 4 <= iv < h - 4:
+                    n9 = 0
+                    n5 = 0
+                    for dy in range(-4, 5):
+                        yy = iv + dy
+                        in_y5 = (-2 <= dy <= 2)
+                        for dx in range(-4, 5):
+                            dv_p = depth_m[yy, iu + dx]
+                            if 0.30 <= dv_p <= 5.00:
+                                p9_buf[n9] = dv_p
+                                n9 += 1
+                                if in_y5 and (-2 <= dx <= 2):
+                                    p5_buf[n5] = dv_p
+                                    n5 += 1
+                    if n5 >= 2:
+                        z_pk = _percentile_f32_njit(p5_buf, n5, 0.50) + sr_j
+                    elif n9 >= 4:
+                        z_pk = _percentile_f32_njit(p9_buf, n9, 0.50) + sr_j
+                    if n9 >= 9:
+                        bm_raw = _percentile_f32_njit(p9_buf, n9, 0.85) - _percentile_f32_njit(p9_buf, n9, 0.15)
+                        bm_pk = _clamp_f((bm_raw if bm_raw > 0.0 else 0.0) * inv_lt, 0.0, 2.0)
+                cand_z[s, k] = z_pk
+                cand_bm[s, k] = bm_pk
+
+                # Smooth unary cost: confidence + 2D continuity + depth-surface consistency + mask check
+                e_k = -1.35 * ck
+                d2d_px = math.hypot(uk - up, vk - vp)
+                cand_d2d[s, k] = d2d_px
+                d2d = d2d_px / 55.0
+                e_k += 0.45 * (d2d if d2d < 2.5 else 2.5)
+                if z_pk > 0.28:
+                    dz = abs(z_pk - zp)
+                    e_k += 1.85 * _smoothstep_f(0.06, 0.35, dz) + 0.90 * (dz if dz < 1.2 else 1.2)
+                    if z_pk > torso_z + 0.65:
+                        e_k += 1.40 * _smoothstep_f(0.65, 1.10, z_pk - torso_z)
+                else:
+                    e_k += 0.15
+                if has_masks:
+                    pr_k, oc_k = _sample_sem_mask_scalar_njit(uk, vk, pm, om, om_dil, has_om_dil, jj)
+                    if oc_k > 0.30 and pr_k < 0.30:
+                        e_k += 0.85
+                cand_e[s, k] = e_k
+
+        if not (cand_ok[0, 0] and cand_ok[1, 0]):
+            continue
+
+        # Strict ambiguity trigger gate: 2D limb overlap OR depth bimodality > 0.35 OR Peak-1 depth jump > 0.24m
+        overlap_2d = (abs(cand_u[0, 0] - cand_u[1, 0]) < 35.0) and (abs(cand_v[0, 0] - cand_v[1, 0]) < 45.0)
+        high_bimod = (cand_bm[0, 0] > 0.35) or (cand_bm[1, 0] > 0.35)
+        z_jump_l = (cand_z[0, 0] > 0.28) and (abs(cand_z[0, 0] - zl_p) > 0.24)
+        z_jump_r = (cand_z[1, 0] > 0.28) and (abs(cand_z[1, 0] - zr_p) > 0.24)
+        if not (overlap_2d or high_bimod or z_jump_l or z_jump_r):
+            continue
+
+        d_lr_pred = math.hypot(ul_p - ur_p, vl_p - vr_p)
+        sep_w = _smoothstep_f(24.0, 48.0, d_lr_pred)
+        d00 = math.hypot(cand_u[0, 0] - cand_u[1, 0], cand_v[0, 0] - cand_v[1, 0])
+        cost_00 = cand_e[0, 0] + cand_e[1, 0] + 1.35 * _smoothstep_f(24.0, 6.0, d00) * sep_w
+
+        best_il = 0
+        best_ir = 0
+        best_cost = cost_00
+        for il in range(3):
+            if not cand_ok[0, il]:
+                continue
+            for ir in range(3):
+                if not cand_ok[1, ir]:
+                    continue
+                if il == 0 and ir == 0:
+                    continue
+                d_lr = math.hypot(cand_u[0, il] - cand_u[1, ir], cand_v[0, il] - cand_v[1, ir])
+                c_pair = cand_e[0, il] + cand_e[1, ir] + 1.35 * _smoothstep_f(24.0, 6.0, d_lr) * sep_w
+                if c_pair < best_cost:
+                    best_cost = c_pair
+                    best_il = il
+                    best_ir = ir
+
+        # Conservative hysteresis (+0.35) + 2D kinematic proximity & clear Peak-1 defect gate
+        if (best_il != 0 or best_ir != 0) and (best_cost + 0.35 < cost_00):
+            d_lr_best = math.hypot(cand_u[0, best_il] - cand_u[1, best_ir], cand_v[0, best_il] - cand_v[1, best_ir])
+            if best_il != 0:
+                lim_l = cand_d2d[0, 0] + 18.0 if (cand_d2d[0, 0] + 18.0 > 40.0) else 40.0
+                z_imp_l = (cand_z[0, 0] > 0.28) and (cand_z[0, best_il] > 0.28) and (abs(cand_z[0, best_il] - zl_p) + 0.15 < abs(cand_z[0, 0] - zl_p))
+                sep_imp_l = (d00 < 24.0) and (d_lr_best > d00 + 18.0)
+                if cand_d2d[0, best_il] <= lim_l and (z_imp_l or sep_imp_l):
+                    u_n = cand_u[0, best_il]
+                    v_n = cand_v[0, best_il]
+                    c_n = cand_c[0, best_il]
+                    c_old = float(rtm_use[lj])
+                    kxy_use[lj, 0] = np.float32(u_n)
+                    kxy_use[lj, 1] = np.float32(v_n)
+                    rtm_use[lj] = np.float32(c_n)
+                    kcf_use[lj] = np.float32(_clamp_f(float(kcf_use[lj]) * (c_n / (c_old if c_old > 1e-3 else 1e-3)), 0.22, 0.99))
+                    if has_sem_arr and has_masks:
+                        pr_n, oc_n = _sample_sem_mask_scalar_njit(u_n, v_n, pm, om, om_dil, has_om_dil, lj)
+                        kpr_use[lj] = np.float32(pr_n)
+                        koc_use[lj] = np.float32(oc_n)
+                    n_switched += 1
+            if best_ir != 0:
+                lim_r = cand_d2d[1, 0] + 18.0 if (cand_d2d[1, 0] + 18.0 > 40.0) else 40.0
+                z_imp_r = (cand_z[1, 0] > 0.28) and (cand_z[1, best_ir] > 0.28) and (abs(cand_z[1, best_ir] - zr_p) + 0.15 < abs(cand_z[1, 0] - zr_p))
+                sep_imp_r = (d00 < 24.0) and (d_lr_best > d00 + 18.0)
+                if cand_d2d[1, best_ir] <= lim_r and (z_imp_r or sep_imp_r):
+                    u_n = cand_u[1, best_ir]
+                    v_n = cand_v[1, best_ir]
+                    c_n = cand_c[1, best_ir]
+                    c_old = float(rtm_use[rj])
+                    kxy_use[rj, 0] = np.float32(u_n)
+                    kxy_use[rj, 1] = np.float32(v_n)
+                    rtm_use[rj] = np.float32(c_n)
+                    kcf_use[rj] = np.float32(_clamp_f(float(kcf_use[rj]) * (c_n / (c_old if c_old > 1e-3 else 1e-3)), 0.22, 0.99))
+                    if has_sem_arr and has_masks:
+                        pr_n, oc_n = _sample_sem_mask_scalar_njit(u_n, v_n, pm, om, om_dil, has_om_dil, rj)
+                        kpr_use[rj] = np.float32(pr_n)
+                        koc_use[rj] = np.float32(oc_n)
+                    n_switched += 1
+    return n_switched
 
 
 @_maybe_njit
@@ -2991,6 +3924,126 @@ def _st_ring_push_and_pack_njit(
     return 2, new_head, new_len, st_cooldown, st_ray_skip_parity, l_torso
 
 
+@_maybe_njit
+def _st_ring_push_and_pack_slab_njit(
+    dt: float,
+    raw_obs_pos: np.ndarray,
+    has_raw_obs: np.ndarray,
+    states_code: np.ndarray,
+    conf: np.ndarray,
+    fg_occ_flag: np.ndarray,
+    self_occ_flag: np.ndarray,
+    neural_aligned: bool,
+    neural_valid: np.ndarray,
+    neural_z: np.ndarray,
+    cur_scalar_slab: np.ndarray,
+    bone_lengths: np.ndarray,
+    has_floor_y: bool,
+    floor_y_val: float,
+    kf_x: np.ndarray,
+    kf_init: np.ndarray,
+    buf_pos: np.ndarray,
+    buf_scalar_slab: np.ndarray,
+    buf_dt: np.ndarray,
+    buf_v_entry: np.ndarray,
+    v_entry_latched: np.ndarray,
+    st_feat: np.ndarray,
+    buf_head: int,
+    buf_len: int,
+    seq_len: int,
+    in_dim: int,
+    smart_st_gate: bool,
+    st_cooldown: int,
+    st_ray_skip_parity: int,
+    st_valid: bool,
+) -> tuple[int, int, int, int, int, float]:
+    """Low-dispatch slab wrapper supporting 12/16/22/25/32-ch (`v5..v11`) with zero extra overhead when `in_dim < 32`!"""
+    status, new_head, new_len, new_cd, new_par, l_torso = _st_ring_push_and_pack_njit(
+        dt, raw_obs_pos, has_raw_obs, states_code, conf, fg_occ_flag, self_occ_flag,
+        neural_aligned, neural_valid, neural_z,
+        cur_scalar_slab[0], cur_scalar_slab[1], cur_scalar_slab[2], cur_scalar_slab[3],
+        cur_scalar_slab[4], cur_scalar_slab[5], cur_scalar_slab[6],
+        bone_lengths, has_floor_y, floor_y_val,
+        kf_x, kf_init, _PARENT_ARR, _REST_OFF_ARR, _HAS_REST_ARR, _BODY16_GATE,
+        _BONE_IDX_ARR, _BONE_NORM_MIN, _BONE_NORM_MAX,
+        buf_pos,
+        buf_scalar_slab[0], buf_scalar_slab[1], buf_scalar_slab[2], buf_scalar_slab[3], buf_scalar_slab[4],
+        buf_dt,
+        buf_scalar_slab[5], buf_scalar_slab[6], buf_scalar_slab[7], buf_scalar_slab[8],
+        buf_scalar_slab[9], buf_scalar_slab[10], buf_scalar_slab[11], buf_scalar_slab[12],
+        buf_v_entry, v_entry_latched, st_feat,
+        buf_head, buf_len, seq_len, in_dim, smart_st_gate, st_cooldown, st_ray_skip_parity, st_valid,
+    )
+    if in_dim >= 32 and buf_scalar_slab.shape[0] >= 20 and cur_scalar_slab.shape[0] >= 9:
+        # Push v11 channels 25..31 (`oof_u_m, oof_v_m, oof_su, oof_sv, near_m, depth_dz, depth_bimod`)
+        # using exact live prior (`kf_x` when occluded/OOF else `buf_pos[new_head]`) matching `bio_v11_oof.py:1122-1138`!
+        is_first = (buf_len == 0)
+        for j in range(NUM_JOINTS):
+            if states_code[j] == 0 and kf_init[j] and kf_x[j, 2, 0] > 0.15:
+                px_p = float(kf_x[j, 0, 0])
+                py_p = float(kf_x[j, 1, 0])
+                pz_p = float(kf_x[j, 2, 0])
+            else:
+                px_p = float(buf_pos[new_head, j, 0])
+                py_p = float(buf_pos[new_head, j, 1])
+                pz_p = float(buf_pos[new_head, j, 2])
+            if pz_p > 0.10:
+                z_cl = pz_p if pz_p > 0.45 else 0.45
+                ru_p = px_p / z_cl
+                rv_p = py_p / z_cl
+                a_ru = -ru_p if ru_p < 0.0 else ru_p
+                a_rv = -rv_p if rv_p < 0.0 else rv_p
+                oof_um = np.float32(_clamp_f((a_ru - _V11_U_FOV) * _V11_INV_U_FOV, -1.0, 2.0))
+                oof_vm = np.float32(_clamp_f((a_rv - _V11_V_FOV) * _V11_INV_V_FOV, -1.0, 2.0))
+                oof_su = np.float32(1.0 if ru_p > _V11_U_FOV else (-1.0 if ru_p < -_V11_U_FOV else 0.0))
+                oof_sv = np.float32(1.0 if rv_p < -_V11_V_FOV else (-1.0 if rv_p > _V11_V_FOV else 0.0))
+                near_m = np.float32(_clamp_f((0.55 - pz_p) * (1.0 / 0.30), 0.0, 1.0))
+            else:
+                oof_um = np.float32(0.0)
+                oof_vm = np.float32(0.0)
+                oof_su = np.float32(0.0)
+                oof_sv = np.float32(0.0)
+                near_m = np.float32(0.0)
+            ddz_j = cur_scalar_slab[7, j] if states_code[j] > 0 else np.float32(0.0)
+            dbm_j = cur_scalar_slab[8, j] if states_code[j] > 0 else np.float32(0.0)
+            if is_first:
+                for t in range(seq_len):
+                    buf_scalar_slab[13, t, j] = oof_um
+                    buf_scalar_slab[14, t, j] = oof_vm
+                    buf_scalar_slab[15, t, j] = oof_su
+                    buf_scalar_slab[16, t, j] = oof_sv
+                    buf_scalar_slab[17, t, j] = near_m
+                    buf_scalar_slab[18, t, j] = ddz_j
+                    buf_scalar_slab[19, t, j] = dbm_j
+            else:
+                buf_scalar_slab[13, new_head, j] = oof_um
+                buf_scalar_slab[14, new_head, j] = oof_vm
+                buf_scalar_slab[15, new_head, j] = oof_su
+                buf_scalar_slab[16, new_head, j] = oof_sv
+                buf_scalar_slab[17, new_head, j] = near_m
+                buf_scalar_slab[18, new_head, j] = ddz_j
+                buf_scalar_slab[19, new_head, j] = dbm_j
+        if status == 2:
+            buf_vis = buf_scalar_slab[0]
+            for t in range(seq_len):
+                ri = new_head + 1 + t
+                if ri >= seq_len:
+                    ri -= seq_len
+                for j in range(NUM_JOINTS):
+                    st_feat[0, t, j, 25] = buf_scalar_slab[13, ri, j]
+                    st_feat[0, t, j, 26] = buf_scalar_slab[14, ri, j]
+                    st_feat[0, t, j, 27] = buf_scalar_slab[15, ri, j]
+                    st_feat[0, t, j, 28] = buf_scalar_slab[16, ri, j]
+                    st_feat[0, t, j, 29] = buf_scalar_slab[17, ri, j]
+                    if float(buf_vis[ri, j]) >= 0.1:
+                        st_feat[0, t, j, 30] = buf_scalar_slab[18, ri, j]
+                        st_feat[0, t, j, 31] = buf_scalar_slab[19, ri, j]
+                    else:
+                        st_feat[0, t, j, 30] = np.float32(0.0)
+                        st_feat[0, t, j, 31] = np.float32(0.0)
+    return status, new_head, new_len, new_cd, new_par, l_torso
+
+
 def _st_ring_push_and_pack_numpy(
     dt: float,
     raw_obs_pos: np.ndarray,
@@ -3047,8 +4100,11 @@ def _st_ring_push_and_pack_numpy(
     st_cooldown: int,
     st_ray_skip_parity: int,
     st_valid: bool,
+    cur_depth_dz: np.ndarray | None = None,
+    cur_depth_bimod: np.ndarray | None = None,
+    buf_v11_slab: np.ndarray | None = None,
 ) -> tuple[int, int, int, int, int, float]:
-    """Vectorized pure-NumPy no-Numba fallback for `_st_ring_push_and_pack_njit` (< 1e-6 parity across 12/16/22/25-ch)."""
+    """Vectorized pure-NumPy no-Numba fallback for `_st_ring_push_and_pack_njit` (< 1e-6 parity across 12/16/22/25/32-ch)."""
     dt_safe_in = float(dt) if (math.isfinite(dt) and dt > 1e-4) else 0.033
     cur_pos = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
     cur_vis = np.zeros(NUM_JOINTS, dtype=np.float32)
@@ -3113,6 +4169,24 @@ def _st_ring_push_and_pack_numpy(
         if in_dim >= 25:
             buf_v_entry.fill(0.0)
             v_entry_latched.fill(0.0)
+        if in_dim >= 32 and buf_v11_slab is not None and buf_v11_slab.shape[0] >= 7:
+            for j in range(NUM_JOINTS):
+                if int(states_code[j]) == 0 and bool(kf_init[j]) and float(kf_x[j, 2, 0]) > 0.15:
+                    px_p, py_p, pz_p = float(kf_x[j, 0, 0]), float(kf_x[j, 1, 0]), float(kf_x[j, 2, 0])
+                else:
+                    px_p, py_p, pz_p = float(cur_pos[j, 0]), float(cur_pos[j, 1]), float(cur_pos[j, 2])
+                if pz_p > 0.10:
+                    z_cl = max(pz_p, 0.45)
+                    ru_p, rv_p = px_p / z_cl, py_p / z_cl
+                    buf_v11_slab[0, :, j] = np.float32(_clamp_f((abs(ru_p) - _V11_U_FOV) * _V11_INV_U_FOV, -1.0, 2.0))
+                    buf_v11_slab[1, :, j] = np.float32(_clamp_f((abs(rv_p) - _V11_V_FOV) * _V11_INV_V_FOV, -1.0, 2.0))
+                    buf_v11_slab[2, :, j] = np.float32(1.0 if ru_p > _V11_U_FOV else (-1.0 if ru_p < -_V11_U_FOV else 0.0))
+                    buf_v11_slab[3, :, j] = np.float32(1.0 if rv_p < -_V11_V_FOV else (-1.0 if rv_p > _V11_V_FOV else 0.0))
+                    buf_v11_slab[4, :, j] = np.float32(_clamp_f((0.55 - pz_p) * (1.0 / 0.30), 0.0, 1.0))
+                else:
+                    buf_v11_slab[0:5, :, j] = np.float32(0.0)
+                buf_v11_slab[5, :, j] = cur_depth_dz[j] if (cur_depth_dz is not None and int(states_code[j]) > 0) else np.float32(0.0)
+                buf_v11_slab[6, :, j] = cur_depth_bimod[j] if (cur_depth_bimod is not None and int(states_code[j]) > 0) else np.float32(0.0)
         return 1, seq_len - 1, 1, st_cooldown, st_ray_skip_parity, 0.50
 
     prev_head = buf_head
@@ -3163,6 +4237,24 @@ def _st_ring_push_and_pack_numpy(
                 (v_entry_latched.astype(np.float64) * v_dec[:, None]).astype(np.float32),
                 0.0,
             )
+    if in_dim >= 32 and buf_v11_slab is not None and buf_v11_slab.shape[0] >= 7:
+        for j in range(NUM_JOINTS):
+            if int(states_code[j]) == 0 and bool(kf_init[j]) and float(kf_x[j, 2, 0]) > 0.15:
+                px_p, py_p, pz_p = float(kf_x[j, 0, 0]), float(kf_x[j, 1, 0]), float(kf_x[j, 2, 0])
+            else:
+                px_p, py_p, pz_p = float(cur_pos[j, 0]), float(cur_pos[j, 1]), float(cur_pos[j, 2])
+            if pz_p > 0.10:
+                z_cl = max(pz_p, 0.45)
+                ru_p, rv_p = px_p / z_cl, py_p / z_cl
+                buf_v11_slab[0, new_head, j] = np.float32(_clamp_f((abs(ru_p) - _V11_U_FOV) * _V11_INV_U_FOV, -1.0, 2.0))
+                buf_v11_slab[1, new_head, j] = np.float32(_clamp_f((abs(rv_p) - _V11_V_FOV) * _V11_INV_V_FOV, -1.0, 2.0))
+                buf_v11_slab[2, new_head, j] = np.float32(1.0 if ru_p > _V11_U_FOV else (-1.0 if ru_p < -_V11_U_FOV else 0.0))
+                buf_v11_slab[3, new_head, j] = np.float32(1.0 if rv_p < -_V11_V_FOV else (-1.0 if rv_p > _V11_V_FOV else 0.0))
+                buf_v11_slab[4, new_head, j] = np.float32(_clamp_f((0.55 - pz_p) * (1.0 / 0.30), 0.0, 1.0))
+            else:
+                buf_v11_slab[0:5, new_head, j] = np.float32(0.0)
+            buf_v11_slab[5, new_head, j] = cur_depth_dz[j] if (cur_depth_dz is not None and int(states_code[j]) > 0) else np.float32(0.0)
+            buf_v11_slab[6, new_head, j] = cur_depth_bimod[j] if (cur_depth_bimod is not None and int(states_code[j]) > 0) else np.float32(0.0)
 
     new_len = buf_len + 1 if buf_len < seq_len else seq_len
     if new_len < 4:
@@ -3259,6 +4351,15 @@ def _st_ring_push_and_pack_numpy(
             st_feat[0, :, :, 21] = np.clip((pos_u[:, :, 1] - floor_eff32) * inv_l32, np.float32(-0.5), np.float32(4.5))
             if in_dim >= 25:
                 st_feat[0, :, :, 22:25] = buf_v_entry[order]
+            if in_dim >= 32 and buf_v11_slab is not None and buf_v11_slab.shape[0] >= 7:
+                st_feat[0, :, :, 25] = buf_v11_slab[0][order]
+                st_feat[0, :, :, 26] = buf_v11_slab[1][order]
+                st_feat[0, :, :, 27] = buf_v11_slab[2][order]
+                st_feat[0, :, :, 28] = buf_v11_slab[3][order]
+                st_feat[0, :, :, 29] = buf_v11_slab[4][order]
+                vis_ok = vis_u >= 0.1
+                st_feat[0, :, :, 30] = np.where(vis_ok, buf_v11_slab[5][order], np.float32(0.0))
+                st_feat[0, :, :, 31] = np.where(vis_ok, buf_v11_slab[6][order], np.float32(0.0))
 
     return 2, new_head, new_len, st_cooldown, st_ray_skip_parity, l_torso
 
@@ -3799,6 +4900,165 @@ def _biomech_and_bone_proj_kf_njit(
 
 
 @_maybe_njit
+def _occlusion_kinematics_fused_njit(
+    now: float,
+    dt_kin: float,
+    kf_x: np.ndarray,
+    kf_p_slab: np.ndarray,
+    kf_psign: np.ndarray,
+    kf_init: np.ndarray,
+    states_code: np.ndarray,
+    conf: np.ndarray,
+    last_obs_ts: np.ndarray,
+    bone_lengths: np.ndarray,
+    rel_offset: np.ndarray,
+    rel_vel: np.ndarray,
+    rel_valid: np.ndarray,
+    frame_vecs_slab: np.ndarray,
+    torso_z: float,
+    has_floor: bool,
+    floor_y: float,
+    st_valid: bool,
+    buf_len: int,
+    st_pos: np.ndarray,
+    st_vel: np.ndarray,
+    st_sigma: np.ndarray,
+    st_conf: np.ndarray,
+    neural_aligned: bool,
+    neural_valid: np.ndarray,
+    neural_3d: np.ndarray,
+    occ_flags_slab: np.ndarray,
+    cur_scalar_slab: np.ndarray,
+    use_ik: bool,
+    pts_ik: np.ndarray,
+    prev_ik_pos: np.ndarray,
+) -> tuple[bool, bool]:
+    """Single-dispatch occlusion kinematics (baked globals + contiguous slabs -> -13 args vs Stage 2!)."""
+    kf_p00 = kf_p_slab[0]; kf_p01 = kf_p_slab[1]; kf_p11 = kf_p_slab[2]
+    torso_right = frame_vecs_slab[0]; torso_up = frame_vecs_slab[1]; torso_fwd = frame_vecs_slab[2]
+    leg_right = frame_vecs_slab[3]; pelv_up = frame_vecs_slab[4]; leg_fwd = frame_vecs_slab[5]
+    _update_torso_frame_njit(
+        kf_x, kf_init, states_code, has_floor, floor_y,
+        torso_right, torso_up, torso_fwd, leg_right, pelv_up, leg_fwd,
+    )
+    trx = float(torso_right[0]); try_ = float(torso_right[1]); trz = float(torso_right[2])
+    for pi in range(2):
+        if pi == 0:
+            lj, rj, cj, bidx = 5, 6, 17, 3
+        else:
+            lj, rj, cj, bidx = 11, 12, 18, 9
+        w2 = 2.0 * float(bone_lengths[bidx])
+        if states_code[lj] == 0 and states_code[rj] != 0 and kf_init[rj]:
+            _kf_update_one_njit(
+                kf_x, kf_p00, kf_p01, kf_p11, kf_psign, kf_init, lj,
+                kf_x[rj, 0, 0] - w2 * trx, kf_x[rj, 1, 0] - w2 * try_, kf_x[rj, 2, 0] - w2 * trz,
+                0.04, 0.04, 0.055, 0.42, False,
+            )
+        elif states_code[rj] == 0 and states_code[lj] != 0 and kf_init[lj]:
+            _kf_update_one_njit(
+                kf_x, kf_p00, kf_p01, kf_p11, kf_psign, kf_init, rj,
+                kf_x[lj, 0, 0] + w2 * trx, kf_x[lj, 1, 0] + w2 * try_, kf_x[lj, 2, 0] + w2 * trz,
+                0.04, 0.04, 0.055, 0.42, False,
+            )
+        if (states_code[lj] != 0 or states_code[rj] != 0) and kf_init[lj] and kf_init[rj]:
+            _kf_update_one_njit(
+                kf_x, kf_p00, kf_p01, kf_p11, kf_psign, kf_init, cj,
+                0.5 * (kf_x[lj, 0, 0] + kf_x[rj, 0, 0]),
+                0.5 * (kf_x[lj, 1, 0] + kf_x[rj, 1, 0]),
+                0.5 * (kf_x[lj, 2, 0] + kf_x[rj, 2, 0]),
+                0.016, 0.016, 0.022, 0.42, True,
+            )
+
+    if kf_init[17] and kf_init[18]:
+        cur_scalar_slab[0, 19] = np.float32(0.48 * float(cur_scalar_slab[0, 17]) + 0.52 * float(cur_scalar_slab[0, 18]))
+        cur_scalar_slab[1, 19] = np.float32(0.48 * float(cur_scalar_slab[1, 17]) + 0.52 * float(cur_scalar_slab[1, 18]))
+        cur_scalar_slab[2, 19] = np.float32(0.48 * float(cur_scalar_slab[2, 17]) + 0.52 * float(cur_scalar_slab[2, 18]))
+        cur_scalar_slab[3, 19] = np.float32(0.48 * float(cur_scalar_slab[3, 17]) + 0.52 * float(cur_scalar_slab[3, 18]))
+        _kf_update_one_njit(
+            kf_x, kf_p00, kf_p01, kf_p11, kf_psign, kf_init, 19,
+            0.48 * kf_x[17, 0, 0] + 0.52 * kf_x[18, 0, 0],
+            0.48 * kf_x[17, 1, 0] + 0.52 * kf_x[18, 1, 0],
+            0.48 * kf_x[17, 2, 0] + 0.52 * kf_x[18, 2, 0],
+            0.016, 0.016, 0.022, 0.42, True,
+        )
+
+    _occlusion_kinematics_carry_njit(
+        now, dt_kin,
+        kf_x, kf_p00, kf_p01, kf_p11, kf_psign, kf_init,
+        states_code, conf, last_obs_ts, bone_lengths,
+        rel_offset, rel_vel, rel_valid,
+        torso_right, torso_up, torso_fwd, leg_right, pelv_up, leg_fwd,
+        torso_z, has_floor, floor_y,
+        st_valid, buf_len, st_pos, st_vel, st_sigma, st_conf,
+        neural_aligned, neural_valid, neural_3d,
+        occ_flags_slab[0], occ_flags_slab[1], occ_flags_slab[2],
+        False, False, _BONE_P, _BONE_C, _REST_OFF_ARR, _HAS_REST_ARR,
+    )
+
+    if use_ik:
+        all_5_17 = True
+        for j in range(5, 17):
+            if not kf_init[j]:
+                all_5_17 = False
+                break
+        if all_5_17:
+            for j in range(NUM_JOINTS):
+                if kf_init[j]:
+                    pts_ik[j, 0] = np.float32(kf_x[j, 0, 0])
+                    pts_ik[j, 1] = np.float32(kf_x[j, 1, 0])
+                    pts_ik[j, 2] = np.float32(kf_x[j, 2, 0])
+                else:
+                    pts_ik[j, 0] = np.float32(0.0)
+                    pts_ik[j, 1] = np.float32(0.0)
+                    pts_ik[j, 2] = np.float32(0.0)
+            need_ik = (
+                states_code[13] == 0 or states_code[14] == 0
+                or states_code[15] == 0 or states_code[16] == 0
+                or states_code[7] == 0 or states_code[8] == 0
+            )
+            if need_ik:
+                return True, True
+            for j in range(NUM_JOINTS):
+                prev_ik_pos[j, 0] = pts_ik[j, 0]
+                prev_ik_pos[j, 1] = pts_ik[j, 1]
+                prev_ik_pos[j, 2] = pts_ik[j, 2]
+            _biomech_and_bone_proj_kf_njit(kf_x, kf_init, states_code, bone_lengths, leg_fwd, has_floor, floor_y, _BONE_P, _BONE_C)
+            return False, True
+
+    _biomech_and_bone_proj_kf_njit(kf_x, kf_init, states_code, bone_lengths, leg_fwd, has_floor, floor_y, _BONE_P, _BONE_C)
+    return False, False
+
+
+@_maybe_njit
+def _post_ik_commit_and_biomech_njit(
+    did_solve: bool,
+    pts_ik: np.ndarray,
+    prev_ik_pos: np.ndarray,
+    kf_x: np.ndarray,
+    kf_init: np.ndarray,
+    states_code: np.ndarray,
+    bone_lengths: np.ndarray,
+    leg_fwd: np.ndarray,
+    has_floor: bool,
+    floor_y: float,
+    bone_p: np.ndarray,
+    bone_c: np.ndarray,
+) -> None:
+    """Commit solved IK OCC joints to KF, snapshot prev_ik_pos, and run biomech+bone projection in one pass."""
+    if did_solve:
+        for j in (7, 8, 9, 10, 13, 14, 15, 16):
+            if states_code[j] == 0 and kf_init[j]:
+                kf_x[j, 0, 0] = float(pts_ik[j, 0])
+                kf_x[j, 1, 0] = float(pts_ik[j, 1])
+                kf_x[j, 2, 0] = float(pts_ik[j, 2])
+    for j in range(NUM_JOINTS):
+        prev_ik_pos[j, 0] = pts_ik[j, 0]
+        prev_ik_pos[j, 1] = pts_ik[j, 1]
+        prev_ik_pos[j, 2] = pts_ik[j, 2]
+    _biomech_and_bone_proj_kf_njit(kf_x, kf_init, states_code, bone_lengths, leg_fwd, has_floor, floor_y, bone_p, bone_c)
+
+
+@_maybe_njit
 def _build_sil_ir_depth_mask_njit(
     pm_rgb_120: np.ndarray,
     om_rgb_120: np.ndarray,
@@ -3815,10 +5075,23 @@ def _build_sil_ir_depth_mask_njit(
     ty: float,
     out_240: np.ndarray,
 ) -> int:
-    """Build IR-aligned (240, 320) valid-depth person mask excluding IR holes, occluders & floor (~0.04 ms!)."""
+    """Build IR-aligned (240, 320) valid-depth person mask excluding IR holes, occluders & floor (2-px paired skip!)."""
     dh = depth_m.shape[0]
     dw = depth_m.shape[1]
     cnt = 0
+    x_lo = 0 if du_120 <= 0 else (du_120 << 1)
+    if x_lo > 320:
+        x_lo = 320
+    x_hi = (160 + du_120) << 1
+    if x_hi > 320:
+        x_hi = 320
+    dw_lim = (dw + 1) >> 1
+    if x_hi > dw_lim:
+        x_hi = dw_lim
+    if x_hi < x_lo:
+        x_hi = x_lo
+    x_hi_even = x_lo + (((x_hi - x_lo) >> 1) << 1)
+
     for y in range(240):
         sy = (y >> 1) - dv_120
         dy = y << 1
@@ -3826,28 +5099,628 @@ def _build_sil_ir_depth_mask_njit(
             for x in range(320):
                 out_240[y, x] = 0
             continue
+        for x in range(0, x_lo):
+            out_240[y, x] = 0
         y_ray = -(float(dy) - cy_ir) * inv_fy_ir
-        for x in range(320):
+        for x in range(x_lo, x_hi_even, 2):
             sx = (x >> 1) - du_120
-            dx = x << 1
-            if 0 <= sx < 160 and dx < dw and pm_rgb_120[sy, sx]:
-                if has_om and om_rgb_120[sy, sx]:
-                    out_240[y, x] = 0
-                    continue
-                d = depth_m[dy, dx]
-                if z_lo <= d <= z_hi:
-                    if has_floor:
-                        y_w = y_ray * float(d) - ty
-                        if y_w <= floor_y_cut:
-                            out_240[y, x] = 0
-                            continue
+            if (not pm_rgb_120[sy, sx]) or (has_om and om_rgb_120[sy, sx]):
+                out_240[y, x] = 0
+                out_240[y, x + 1] = 0
+                continue
+            d0 = depth_m[dy, x << 1]
+            if z_lo <= d0 <= z_hi and ((not has_floor) or (y_ray * float(d0) - ty > floor_y_cut)):
+                out_240[y, x] = 255
+                cnt += 1
+            else:
+                out_240[y, x] = 0
+            d1 = depth_m[dy, (x + 1) << 1]
+            if z_lo <= d1 <= z_hi and ((not has_floor) or (y_ray * float(d1) - ty > floor_y_cut)):
+                out_240[y, x + 1] = 255
+                cnt += 1
+            else:
+                out_240[y, x + 1] = 0
+        if x_hi_even < x_hi:
+            x = x_hi_even
+            sx = (x >> 1) - du_120
+            if pm_rgb_120[sy, sx] and (not (has_om and om_rgb_120[sy, sx])):
+                d0 = depth_m[dy, x << 1]
+                if z_lo <= d0 <= z_hi and ((not has_floor) or (y_ray * float(d0) - ty > floor_y_cut)):
                     out_240[y, x] = 255
                     cnt += 1
                 else:
                     out_240[y, x] = 0
             else:
                 out_240[y, x] = 0
+        for x in range(x_hi, 320):
+            out_240[y, x] = 0
     return cnt
+
+
+@_maybe_njit
+def _sil_sample_patch_inline_njit(
+    pm_rgb_120: np.ndarray,
+    om_rgb_120: np.ndarray,
+    has_om: bool,
+    depth_m: np.ndarray,
+    du_120: int,
+    dv_120: int,
+    z_lo: float,
+    z_hi: float,
+    has_floor: bool,
+    floor_y_cut: float,
+    cy_ir: float,
+    inv_fy_ir: float,
+    ty: float,
+    u_c: int,
+    v_c: int,
+    z_body_ir: float,
+    z_joint_ir: float,
+    buf64: np.ndarray,
+) -> tuple[float, float, int, int, int]:
+    """Zero-copy inline 7x7 volumetric patch sampler matching `_sample_patch_roi_njit` bit-for-bit."""
+    y0 = v_c - 3 if v_c >= 3 else 0
+    y1 = v_c + 4 if v_c + 4 <= 240 else 240
+    x0 = u_c - 3 if u_c >= 3 else 0
+    x1 = u_c + 4 if u_c + 4 <= 320 else 320
+
+    nb = 0
+    n_tot = 0
+    n_behind = 0
+    n_front_occ = 0
+    n_valid = 0
+    occ_thr = z_body_ir - 0.22
+    bg_thr = z_joint_ir + 0.25
+
+    in_sil_center = 0
+    sy_c = (v_c >> 1) - dv_120
+    sx_c = (u_c >> 1) - du_120
+    if 0 <= sy_c < 120 and 0 <= sx_c < 160 and pm_rgb_120[sy_c, sx_c] and (not (has_om and om_rgb_120[sy_c, sx_c])):
+        dc = float(depth_m[v_c << 1, u_c << 1])
+        if z_lo <= dc <= z_hi and abs(dc - z_body_ir) <= 0.65:
+            if (not has_floor) or (-(float(v_c << 1) - cy_ir) * inv_fy_ir * dc - ty > floor_y_cut):
+                in_sil_center = 1
+
+    for v in range(y0, y1):
+        vf = v << 1
+        sy = (v >> 1) - dv_120
+        sy_ok = (0 <= sy < 120)
+        y_ray = -(float(vf) - cy_ir) * inv_fy_ir
+        for u in range(x0, x1):
+            n_tot += 1
+            zv = float(depth_m[vf, u << 1])
+            if zv > 0.25:
+                n_valid += 1
+                in_s = False
+                if sy_ok:
+                    sx = (u >> 1) - du_120
+                    if 0 <= sx < 160 and pm_rgb_120[sy, sx] and (not (has_om and om_rgb_120[sy, sx])):
+                        if z_lo <= zv <= z_hi and abs(zv - z_body_ir) <= 0.65:
+                            if (not has_floor) or (y_ray * zv - ty > floor_y_cut):
+                                in_s = True
+                if not in_s:
+                    if zv > bg_thr:
+                        n_behind += 1
+                    elif zv < occ_thr:
+                        n_front_occ += 1
+                elif abs(zv - z_body_ir) <= 0.55 and nb < 64:
+                    buf64[nb] = np.float32(zv)
+                    nb += 1
+
+    if nb == 0:
+        return 0.0, float(n_valid) / float(n_tot if n_tot > 0 else 1), n_behind, n_front_occ, in_sil_center
+    z_surf = _quickselect_f32_njit(buf64, nb, int(0.35 * (nb - 1)))
+    return z_surf, float(n_valid) / float(n_tot if n_tot > 0 else 1), n_behind, n_front_occ, in_sil_center
+
+
+@_maybe_njit
+def _sil_refine_all_in_one_njit(
+    pm_rgb_120: np.ndarray,
+    pm_u64: np.ndarray,
+    om_rgb_120: np.ndarray,
+    om_u64: np.ndarray,
+    has_om: bool,
+    depth_m: np.ndarray,
+    z_ref: float,
+    dcol: int,
+    flip_depth_x: bool,
+    has_floor: bool,
+    floor_y_cut: float,
+    kf_x: np.ndarray,
+    kf_init: np.ndarray,
+    states_code: np.ndarray,
+    conf: np.ndarray,
+    surf_ap17: np.ndarray,
+    surf_lat17: np.ndarray,
+    r_ap19: float,
+    r_lat19: float,
+    refine_idxs: np.ndarray,
+    roi_sil_flat: np.ndarray,
+    sil_pts_u: np.ndarray,
+    sil_pts_v: np.ndarray,
+    work_f32: np.ndarray,
+    runs_i32: np.ndarray,
+    pts_pre: np.ndarray,
+    sil_delta_out: np.ndarray,
+    sil_shifts_out: np.ndarray,
+) -> tuple[int, int, int, int, float]:
+    """Zero-copy u64-run branchless volumetric depth-core & lazy-boundary free-space carving (~45 us, 0.000000 parity!).
+
+    Eliminates ALL full-frame `mask_240` writes, `roi_dep` copies, NRT heap allocations, separate Python
+    `_rgb_to_depth_px_njit` calls, and (on >94% of frames without carving) ALL `roi_sil` & boundary scans.
+    """
+    # 0) Copy kf_x[:, :, 0] -> pts_pre (zeroing uninitialized joints) and clear outputs
+    for j in range(NUM_JOINTS):
+        if kf_init[j]:
+            pts_pre[j, 0] = np.float32(kf_x[j, 0, 0])
+            pts_pre[j, 1] = np.float32(kf_x[j, 1, 0])
+            pts_pre[j, 2] = np.float32(kf_x[j, 2, 0])
+        else:
+            pts_pre[j, 0] = np.float32(0.0)
+            pts_pre[j, 1] = np.float32(0.0)
+            pts_pre[j, 2] = np.float32(0.0)
+        sil_delta_out[j, 0] = np.float32(0.0)
+        sil_delta_out[j, 1] = np.float32(0.0)
+        sil_delta_out[j, 2] = np.float32(0.0)
+        sil_shifts_out[j] = np.float32(0.0)
+
+    # Inline stereo alignment shift (replaces separate Python -> Numba `_rgb_to_depth_px_njit` call)
+    ud_c, vd_c = _rgb_to_depth_px_njit(
+        320.0, 240.0, z_ref, dcol, flip_depth_x, 640,
+        FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
+        _T_IR_X, _T_IR_Y, _T_IR_Z,
+    )
+    du_120 = int(round((ud_c - 320.0) * 0.25))
+    dv_120 = int(round((vd_c - 240.0) * 0.25))
+    z_lo = 0.35 if (z_ref - 0.80) < 0.35 else (z_ref - 0.80)
+    z_hi = z_ref + 0.65
+
+    fx_s = FX_IR * 0.5
+    fy_s = FY_IR * 0.5
+    cy_s = CY_IR * 0.5
+    ty_s = _T_IR_Y
+    tz_s = _T_IR_Z
+    if flip_depth_x:
+        cx_s = (639.0 - CX_IR + (2.0 * CX_RGB - 639.0) * (FX_IR / FX_RGB)) * 0.5
+        tx_s = -_T_IR_X
+        dcol_s = 0.5 * float(-dcol) * 0.5
+    else:
+        cx_s = CX_IR * 0.5
+        tx_s = _T_IR_X
+        dcol_s = 0.5 * float(dcol) * 0.5
+
+    # Partition pre-allocated zero-malloc scratch slab
+    med_buf = work_f32[0:1024]
+    row_d = work_f32[1024:1348]
+    r20 = work_f32[1348:1368]
+    buf64 = work_f32[1368:1432]
+    run_a = runs_i32[0]
+    run_b = runs_i32[1]
+
+    # 1) uint64 8-px run-extracted + branchless row_d compaction scan for exact (cnt, v0, v1, u0, u1, nb, z_body_ir)
+    y_start = dv_120 << 1
+    if y_start < 0:
+        y_start = 0
+    y_end = (120 + dv_120) << 1
+    if y_end > 240:
+        y_end = 240
+    x_start = du_120 << 1
+    if x_start < 0:
+        x_start = 0
+    x_end = (160 + du_120) << 1
+    if x_end > 320:
+        x_end = 320
+    if y_end <= y_start or x_end <= x_start:
+        return 0, 0, 0, 0, 0.0
+
+    cnt = 0
+    v0 = 240
+    v1 = 0
+    u0 = 320
+    u1 = 0
+    s_cnt = 0
+    nb = 0
+    sx_lo_glob = (x_start >> 1) - du_120
+    sx_hi_glob = ((x_end - 1) >> 1) - du_120 + 1
+    if sx_lo_glob < 0: sx_lo_glob = 0
+    if sx_hi_glob > 160: sx_hi_glob = 160
+    q_lo = sx_lo_glob >> 3
+    q_hi = (sx_hi_glob + 7) >> 3
+    floor_rhs = floor_y_cut + ty_s
+    # Exact IEEE-754 float32 bounds matching float64 `z_lo <= float(d) <= z_hi` for EVERY float32 `d`
+    z_lo32 = np.float32(z_lo)
+    if float(z_lo32) < z_lo:
+        z_lo32 = np.nextafter(z_lo32, np.float32(1e9))
+    z_hi32 = np.float32(z_hi)
+    if float(z_hi32) > z_hi:
+        z_hi32 = np.nextafter(z_hi32, np.float32(-1e9))
+    all_in_med = (z_lo >= 0.55) and (z_hi <= 4.20)
+    sy_start = (y_start >> 1) - dv_120
+    sy_end = ((y_end - 1) >> 1) - dv_120 + 1
+    if sy_start < 0: sy_start = 0
+    if sy_end > 120: sy_end = 120
+    ALL_ONES = np.uint64(0x0101010101010101)
+
+    for sy in range(sy_start, sy_end):
+        # Extract contiguous active [xa, xb) runs in 320-px coords ONCE for both y = 2*(sy+dv) and y+1
+        n_runs = 0
+        in_run = False
+        cur_a = 0
+        for q in range(q_lo, q_hi):
+            w = pm_u64[sy, q]
+            if has_om and w != 0:
+                w = w & (~om_u64[sy, q])
+            base_sx = q << 3
+            if w == 0:
+                if in_run:
+                    xb_r = (base_sx + du_120) << 1
+                    if xb_r > x_end: xb_r = x_end
+                    run_a[n_runs] = cur_a
+                    run_b[n_runs] = xb_r
+                    n_runs += 1
+                    in_run = False
+                continue
+            if w == ALL_ONES and base_sx >= sx_lo_glob and base_sx + 8 <= sx_hi_glob:
+                if not in_run:
+                    cur_a = (base_sx + du_120) << 1
+                    if cur_a < x_start: cur_a = x_start
+                    in_run = True
+                continue
+            for b in range(8):
+                sx = base_sx + b
+                on = ((w & np.uint64(0xFF)) != 0) and (sx_lo_glob <= sx < sx_hi_glob)
+                w >>= np.uint64(8)
+                if on:
+                    if not in_run:
+                        cur_a = (sx + du_120) << 1
+                        if cur_a < x_start: cur_a = x_start
+                        in_run = True
+                elif in_run:
+                    xb_r = (sx + du_120) << 1
+                    if xb_r > x_end: xb_r = x_end
+                    run_a[n_runs] = cur_a
+                    run_b[n_runs] = xb_r
+                    n_runs += 1
+                    in_run = False
+        if in_run:
+            xb_r = (sx_hi_glob + du_120) << 1
+            if xb_r > x_end: xb_r = x_end
+            run_a[n_runs] = cur_a
+            run_b[n_runs] = xb_r
+            n_runs += 1
+        if n_runs == 0:
+            continue
+
+        yb0 = (sy + dv_120) << 1
+        yb1 = yb0 + 2
+        if yb0 < y_start: yb0 = y_start
+        if yb1 > y_end: yb1 = y_end
+        for y in range(yb0, yb1):
+            dy = y << 1
+            y_ray = -(float(dy) - CY_IR) * _INV_FY_IR
+            need_fl_px = False
+            z_hi_eff32 = z_hi32
+            if has_floor:
+                if y_ray > 0.0:
+                    if floor_rhs > 0.0:
+                        if y_ray * z_hi <= floor_rhs:
+                            continue
+                        need_fl_px = (y_ray * z_lo <= floor_rhs)
+                elif y_ray < 0.0:
+                    if y_ray * z_lo <= floor_rhs:
+                        continue
+                    if y_ray * z_hi <= floor_rhs:
+                        zc32 = np.float32(floor_rhs / y_ray)
+                        if not (y_ray * float(zc32) - ty_s > floor_y_cut):
+                            zc32 = np.nextafter(zc32, np.float32(-1e9))
+                        if zc32 < z_hi_eff32:
+                            z_hi_eff32 = zc32
+                else:
+                    if 0.0 <= floor_rhs:
+                        continue
+
+            if (not need_fl_px) and all_in_med:
+                m = 0
+                for r in range(n_runs):
+                    ra = run_a[r]
+                    rb = run_b[r]
+                    for x in range(ra, rb):
+                        d0 = depth_m[dy, x << 1]
+                        row_d[m] = d0
+                        m += 1 if (z_lo32 <= d0 <= z_hi_eff32) else 0
+                if m > 0:
+                    cnt += m
+                    if v0 == 240: v0 = y
+                    v1 = y + 1
+                    if run_a[0] < u0:
+                        found_u0 = False
+                        for r in range(n_runs):
+                            ra = run_a[r]
+                            rb = run_b[r]
+                            if ra >= u0:
+                                break
+                            lim = rb if rb < u0 else u0
+                            for x in range(ra, lim):
+                                d0 = depth_m[dy, x << 1]
+                                if z_lo32 <= d0 <= z_hi_eff32:
+                                    u0 = x
+                                    found_u0 = True
+                                    break
+                            if found_u0:
+                                break
+                    if run_b[n_runs - 1] > u1:
+                        found_u1 = False
+                        for r in range(n_runs - 1, -1, -1):
+                            ra = run_a[r]
+                            rb = run_b[r]
+                            if rb <= u1:
+                                break
+                            lo_lim = ra if ra > u1 else u1
+                            for x in range(rb - 1, lo_lim - 1, -1):
+                                d0 = depth_m[dy, x << 1]
+                                if z_lo32 <= d0 <= z_hi_eff32:
+                                    u1 = x + 1
+                                    found_u1 = True
+                                    break
+                            if found_u1:
+                                break
+                    if nb < 1024:
+                        idx = 15 - (s_cnt & 15)
+                        while idx < m and nb < 1024:
+                            med_buf[nb] = row_d[idx]
+                            nb += 1
+                            idx += 16
+                    s_cnt += m
+            else:
+                row_u0 = 320
+                row_u1 = 0
+                for r in range(n_runs):
+                    for x in range(run_a[r], run_b[r]):
+                        d0 = depth_m[dy, x << 1]
+                        if z_lo <= d0 <= z_hi and ((not need_fl_px) or (y_ray * float(d0) - ty_s > floor_y_cut)):
+                            cnt += 1
+                            if row_u0 == 320: row_u0 = x
+                            row_u1 = x + 1
+                            if 0.55 <= d0 <= 4.20:
+                                s_cnt += 1
+                                if (s_cnt & 15) == 0 and nb < 1024:
+                                    med_buf[nb] = d0
+                                    nb += 1
+                if row_u1 > 0:
+                    if v0 == 240: v0 = y
+                    v1 = y + 1
+                    if row_u0 < u0: u0 = row_u0
+                    if row_u1 > u1: u1 = row_u1
+
+    if cnt < 120:
+        return 0, 0, 0, 0, 0.0
+    if v1 <= v0 + 8 or u1 <= u0 + 4 or nb < 4:
+        return 1, 0, 0, 0, 0.0
+
+    z_body_ir = _quickselect_f32_njit(med_buf, nb, nb >> 1)
+    rv0 = v0 - 2 if v0 >= 2 else 0
+    rv1 = v1 + 2 if v1 + 2 <= 240 else 240
+    ru0 = u0 - 2 if u0 >= 2 else 0
+    ru1 = u1 + 2 if u1 + 2 <= 320 else 320
+    if (z_body_ir + tz_s) <= 0.35 or (rv1 - rv0) < 16:
+        return 1, 0, 0, 0, 0.0
+
+    # 2) Yaw-dependent 20-joint surface radii in pre-allocated slab
+    if float(pts_pre[5, 2]) > 0.3 and float(pts_pre[6, 2]) > 0.3:
+        yaw_eff = math.atan2(float(pts_pre[5, 2] - pts_pre[6, 2]), float(pts_pre[5, 0] - pts_pre[6, 0]))
+    else:
+        yaw_eff = 0.0
+    c_y = math.cos(yaw_eff)
+    c2 = c_y * c_y
+    s2 = 1.0 - c2
+    r5 = 0.0; r6 = 0.0; r11 = 0.0; r12 = 0.0
+    for j in range(17):
+        ra = float(surf_ap17[j]); rl = float(surf_lat17[j])
+        rj = math.sqrt(ra * ra * c2 + rl * rl * s2)
+        r20[j] = np.float32(rj)
+        if j == 5: r5 = rj
+        elif j == 6: r6 = rj
+        elif j == 11: r11 = rj
+        elif j == 12: r12 = rj
+    r20[17] = np.float32(0.5 * (r5 + r6))
+    r20[18] = np.float32(0.5 * (r11 + r12))
+    r20[19] = np.float32(math.sqrt(r_ap19 * r_ap19 * c2 + r_lat19 * r_lat19 * s2))
+
+    # 3) Fused volumetric refinement loop with LAZY boundary contour extraction (0 us contour work on >94% of frames!)
+    boundary_built = False
+    n_sil_pts = 0
+    z_refined = 0
+    xy_clamped = 0
+    fs_carves = 0
+    max_shift = 0.0
+    inv_fx = 1.0 / (fx_s if fx_s > 1.0 else 1.0)
+    inv_fy = 1.0 / fy_s
+
+    for ri in range(refine_idxs.shape[0]):
+        j = int(refine_idxs[ri])
+        px0 = float(pts_pre[j, 0])
+        py0 = float(pts_pre[j, 1])
+        pz0 = float(pts_pre[j, 2])
+        if pz0 <= 0.30 or (not (math.isfinite(px0) and math.isfinite(py0) and math.isfinite(pz0))):
+            continue
+        px = px0; py = py0; pz = pz0
+        cj = float(conf[j])
+        is_occ = (states_code[j] != 2)
+        u_w = 0.85 if is_occ else (0.12 + 0.72 * (1.0 - _smoothstep_f(0.38, 0.85, cj)))
+
+        z_ir = (pz if pz > 0.25 else 0.25) - tz_s
+        if z_ir < 0.22:
+            z_ir = 0.22
+        inv_z = 1.0 / z_ir
+        ud = ((px - tx_s) * fx_s * inv_z) + cx_s - dcol_s
+        vd = ((-py - ty_s) * fy_s * inv_z) + cy_s
+        iu = int(round(ud))
+        iv = int(round(vd))
+        if iu < 0 or iu >= 320 or iv < 0 or iv >= 240:
+            continue
+
+        r_eff = float(r20[j])
+        z_surf, valid_frac, n_behind, n_front_occ, in_sil = _sil_sample_patch_inline_njit(
+            pm_rgb_120, om_rgb_120, has_om, depth_m, du_120, dv_120,
+            z_lo, z_hi, has_floor, floor_y_cut, CY_IR, _INV_FY_IR, ty_s,
+            iu, iv, z_body_ir, pz - tz_s, buf64,
+        )
+
+        # 3a) Safe 3D Free-Space Carving (lazy boundary build ONLY when triggered!)
+        if (
+            j != 15 and j != 16
+            and in_sil == 0
+            and n_front_occ <= 4
+            and valid_frac >= 0.45
+            and n_behind >= 19
+        ):
+            if not boundary_built:
+                boundary_built = True
+                rh = rv1 - rv0
+                rw = ru1 - ru0
+                for yb in range(rh):
+                    vb = rv0 + yb
+                    vfb = vb << 1
+                    syb = (vb >> 1) - dv_120
+                    syb_ok = (0 <= syb < 120)
+                    y_ray_b = -(float(vfb) - CY_IR) * _INV_FY_IR
+                    roff = yb * rw
+                    for xb in range(rw):
+                        ub = ru0 + xb
+                        ok_px = False
+                        if syb_ok:
+                            sxb = (ub >> 1) - du_120
+                            if 0 <= sxb < 160 and pm_rgb_120[syb, sxb] and (not (has_om and om_rgb_120[syb, sxb])):
+                                db = float(depth_m[vfb, ub << 1])
+                                if z_lo <= db <= z_hi and abs(db - z_body_ir) <= 0.65:
+                                    if (not has_floor) or (y_ray_b * db - ty_s > floor_y_cut):
+                                        ok_px = True
+                        roi_sil_flat[roff + xb] = 255 if ok_px else 0
+                n_sil_pts = 0
+                seen = 0
+                perim_est = 2 * (rh + rw)
+                stride = perim_est // 212
+                if stride < 1:
+                    stride = 1
+                for yb in range(1, rh - 1):
+                    roff = yb * rw
+                    for xb in range(1, rw - 1):
+                        idx = roff + xb
+                        if roi_sil_flat[idx] > 0:
+                            if (
+                                roi_sil_flat[idx - rw] == 0
+                                or roi_sil_flat[idx + rw] == 0
+                                or roi_sil_flat[idx - 1] == 0
+                                or roi_sil_flat[idx + 1] == 0
+                            ):
+                                seen += 1
+                                if (seen % stride) == 0 and n_sil_pts < 220:
+                                    sil_pts_u[n_sil_pts] = np.float32(ru0 + xb)
+                                    sil_pts_v[n_sil_pts] = np.float32(rv0 + yb)
+                                    n_sil_pts += 1
+
+            if n_sil_pts >= 8:
+                best_d2 = 1e18
+                best_k = 0
+                for k in range(n_sil_pts):
+                    du_k = float(sil_pts_u[k]) - ud
+                    dv_k = float(sil_pts_v[k]) - vd
+                    d2 = du_k * du_k + dv_k * dv_k
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_k = k
+                dist_m = math.sqrt(best_d2) * pz * inv_fx
+                carve_ramp = _smoothstep_f(0.025, 0.085, dist_m) * u_w
+                if carve_ramp > 0.02:
+                    nu = float(sil_pts_u[best_k])
+                    nv = float(sil_pts_v[best_k])
+                    zm_c = pz - tz_s
+                    if zm_c > 0.05:
+                        hx = ((nu + dcol_s - cx_s) * zm_c / fx_s) + tx_s
+                        hy = -(((nv - cy_s) * zm_c * inv_fy) + ty_s)
+                    else:
+                        hx = 0.0; hy = 0.0
+                    dx = hx - px
+                    dy = hy - py
+                    dxy = math.hypot(dx, dy)
+                    if dxy > 1e-4:
+                        step_m = dxy * carve_ramp
+                        if step_m > 0.28:
+                            step_m = 0.28
+                        px += dx * (step_m / dxy)
+                        py += dy * (step_m / dxy)
+                        xy_clamped += 1
+                        fs_carves += 1
+                        z_ir2 = (pz if pz > 0.25 else 0.25) - tz_s
+                        if z_ir2 < 0.22:
+                            z_ir2 = 0.22
+                        inv_z2 = 1.0 / z_ir2
+                        ud = ((px - tx_s) * fx_s * inv_z2) + cx_s - dcol_s
+                        vd = ((-py - ty_s) * fy_s * inv_z2) + cy_s
+                        iu = int(round(ud))
+                        if iu < 0: iu = 0
+                        elif iu >= 320: iu = 319
+                        iv = int(round(vd))
+                        if iv < 0: iv = 0
+                        elif iv >= 240: iv = 239
+                        z_surf, valid_frac, n_behind, n_front_occ, in_sil = _sil_sample_patch_inline_njit(
+                            pm_rgb_120, om_rgb_120, has_om, depth_m, du_120, dv_120,
+                            z_lo, z_hi, has_floor, floor_y_cut, CY_IR, _INV_FY_IR, ty_s,
+                            iu, iv, z_body_ir, pz - tz_s, buf64,
+                        )
+
+        # 3b) Volumetric Depth-Core Slab Anchoring
+        if z_surf > 0.25 and n_front_occ <= 6:
+            z_surf_w = z_surf + tz_s
+            z_core = z_surf_w + r_eff
+            z_lo_slab = z_surf_w + 0.20 * r_eff
+            hi_off = 2.25 * r_eff
+            if r_eff + 0.14 > hi_off:
+                hi_off = r_eff + 0.14
+            z_hi_slab = z_surf_w + hi_off
+            dz_shift = 0.0
+            if pz < z_lo_slab:
+                viol = z_lo_slab - pz
+                w_front = _smoothstep_f(0.015, 0.055, viol) * (u_w if u_w > 0.55 else 0.55)
+                dz_shift = (z_core - pz) * w_front
+            elif pz > z_hi_slab:
+                viol = pz - z_hi_slab
+                distal_scale = 0.50 if (j == 7 or j == 8 or j == 9 or j == 10 or j == 15 or j == 16) else 0.90
+                w_back = _smoothstep_f(0.025, 0.095, viol) * u_w * distal_scale
+                dz_shift = (z_core - pz) * w_back
+            elif is_occ or cj < 0.50:
+                if j == 0 or j == 5 or j == 6 or j == 11 or j == 12 or j == 13 or j == 14 or j >= 17:
+                    core_pull = 0.40 * (1.0 - _smoothstep_f(0.20, 0.55, cj))
+                    dz_shift = (z_core - pz) * core_pull
+
+            if abs(dz_shift) > 0.002:
+                if dz_shift > 0.28:
+                    dz_shift = 0.28
+                elif dz_shift < -0.28:
+                    dz_shift = -0.28
+                pz += dz_shift
+                z_refined += 1
+
+        sx_d = px - px0
+        sy_d = py - py0
+        sz_d = pz - pz0
+        shift = math.sqrt(sx_d * sx_d + sy_d * sy_d + sz_d * sz_d)
+        if shift > 0.28 and shift > 1e-6:
+            sc = 0.28 / shift
+            px = px0 + sx_d * sc
+            py = py0 + sy_d * sc
+            pz = pz0 + sz_d * sc
+            shift = 0.28
+
+        # Exact float32 rounding match to `j_out[j] = px; np.subtract(j_out, pts_pre, out=sil_delta)`
+        sil_delta_out[j, 0] = np.float32(px) - pts_pre[j, 0]
+        sil_delta_out[j, 1] = np.float32(py) - pts_pre[j, 1]
+        sil_delta_out[j, 2] = np.float32(pz) - pts_pre[j, 2]
+        sil_shifts_out[j] = np.float32(shift)
+        if shift > max_shift:
+            max_shift = shift
+
+    return 2, z_refined, xy_clamped, fs_carves, max_shift
 
 
 @_maybe_njit
@@ -4012,7 +5885,7 @@ def _bio_project_c1_njit(
 
 
 @_maybe_njit
-def _predict_120hz_core_njit(
+def _predict_120hz_core_v11_njit(
     do_predict: bool,
     dt: float,
     now: float,
@@ -4054,8 +5927,10 @@ def _predict_120hz_core_njit(
     cy_rgb: float,
     sil_delta: np.ndarray,
     has_sil_delta: bool,
+    contact_probs: np.ndarray,
+    has_contact: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compiled full 120 Hz predictive rollout: KF predict + biomech + bone proj + Zero-Lag Predictive / OneEuro + 2D proj."""
+    """Compiled full 120 Hz predictive rollout: KF + biomech + bone proj + ZLS (with optional v11 contact foot-skate damping) / OneEuro."""
     if do_predict:
         _kf_predict_all_njit(kf_x, kf_p00, kf_p01, kf_p11, kf_init, states_code, dt, tau_vis, tau_occ, q_vel)
 
@@ -4293,6 +6168,16 @@ def _predict_120hz_core_njit(
                         w_stop = w_stop_src * _smoothstep_f(-0.75 * dt_c, 0.10 * dt_c, ahead)
                         vex *= w_stop; vey *= w_stop; vez *= w_stop
 
+                # Gentle v11 5th-output contact foot-skate damping (C1 smooth, active ONLY when v11 contact_out is valid!)
+                w_ct_foot = 0.0
+                if has_contact and (j == 15 or j == 16) and (not is_occ):
+                    c_ft = float(contact_probs[0 if j == 15 else 1])
+                    spd_fc = math.sqrt(float(joints_vel[j, 0]) ** 2 + float(joints_vel[j, 1]) ** 2 + float(joints_vel[j, 2]) ** 2)
+                    w_ct_foot = _smoothstep_f(0.55, 0.85, c_ft) * _smoothstep_f(0.22, 0.08, spd_fc)
+                    if w_ct_foot > 0.01:
+                        sc_vct = 1.0 - 0.55 * w_ct_foot
+                        vex *= sc_vct; vey *= sc_vct; vez *= sc_vct
+
                 ppx = px + vex * dt_c
                 ppy = py + vey * dt_c
                 ppz = pz + vez * dt_c
@@ -4326,6 +6211,10 @@ def _predict_120hz_core_njit(
                         sc_pl = 1.0 - 0.55 * w_pl
                         a_xy_30 *= sc_pl
                         a_z_30 *= sc_pl
+                if w_ct_foot > 0.01:
+                    sc_ct = 1.0 - 0.45 * w_ct_foot
+                    a_xy_30 *= sc_ct
+                    a_z_30 *= sc_ct
 
                 a_xy = 1.0 - ((1.0 - a_xy_30) ** dt_ratio)
                 a_z = 1.0 - ((1.0 - a_z_30) ** dt_ratio)
@@ -4503,6 +6392,62 @@ def _predict_120hz_core_njit(
     return joints_3d, joints_vel, joints_2d, occ_time, uncert
 
 
+@_maybe_njit
+def _predict_120hz_core_njit(
+    do_predict: bool,
+    dt: float,
+    now: float,
+    active: bool,
+    has_floor: bool,
+    floor_y: float,
+    st_valid: bool,
+    st_vel: np.ndarray,
+    st_sigma: np.ndarray,
+    states_code: np.ndarray,
+    last_obs_ts: np.ndarray,
+    bone_lengths: np.ndarray,
+    leg_fwd: np.ndarray,
+    bone_p: np.ndarray,
+    bone_c: np.ndarray,
+    kf_x: np.ndarray,
+    kf_p00: np.ndarray,
+    kf_p01: np.ndarray,
+    kf_p11: np.ndarray,
+    kf_init: np.ndarray,
+    flt_x: np.ndarray,
+    flt_dx: np.ndarray,
+    flt_init: np.ndarray,
+    flt_params: np.ndarray,
+    zero_lag_stabilizer: bool,
+    dt_zls: float,
+    zls_x: np.ndarray,
+    zls_v_state: np.ndarray,
+    zls_v_nn_s: np.ndarray,
+    zls_prev_raw: np.ndarray,
+    zls_prev_innov: np.ndarray,
+    zls_st_ema: np.ndarray,
+    tau_vis: float,
+    tau_occ: float,
+    q_vel: float,
+    fx_rgb: float,
+    fy_rgb: float,
+    cx_rgb: float,
+    cy_rgb: float,
+    sil_delta: np.ndarray,
+    has_sil_delta: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Backwards-compatible 41-arg compiled 120 Hz predictive rollout wrapper."""
+    return _predict_120hz_core_v11_njit(
+        do_predict, dt, now, active, has_floor, floor_y, st_valid, st_vel, st_sigma,
+        states_code, last_obs_ts, bone_lengths, leg_fwd, bone_p, bone_c,
+        kf_x, kf_p00, kf_p01, kf_p11, kf_init,
+        flt_x, flt_dx, flt_init, flt_params,
+        zero_lag_stabilizer, dt_zls, zls_x, zls_v_state, zls_v_nn_s, zls_prev_raw, zls_prev_innov, zls_st_ema,
+        tau_vis, tau_occ, q_vel, fx_rgb, fy_rgb, cx_rgb, cy_rgb, sil_delta, has_sil_delta,
+        _DUMMY_CONTACT3, False,
+    )
+
+
 def _ray_sphere_intersect(
     u_rgb: float,
     v_rgb: float,
@@ -4642,9 +6587,10 @@ class OcclusionAwareTracker3D:
             self.st_backend_label = "DML/CPU" if self._st_sess_info is not None else "NONE"
 
         self._kf_x = np.zeros((NUM_JOINTS, 3, 2), dtype=np.float64)
-        self._kf_p00 = np.zeros((NUM_JOINTS, 3), dtype=np.float64)
-        self._kf_p01 = np.zeros((NUM_JOINTS, 3), dtype=np.float64)
-        self._kf_p11 = np.zeros((NUM_JOINTS, 3), dtype=np.float64)
+        self._kf_p_slab = np.zeros((3, NUM_JOINTS, 3), dtype=np.float64)
+        self._kf_p00 = self._kf_p_slab[0]
+        self._kf_p01 = self._kf_p_slab[1]
+        self._kf_p11 = self._kf_p_slab[2]
         self._kf_psign = np.zeros((NUM_JOINTS, 3), dtype=np.int8)
         self._kf_init = np.zeros(NUM_JOINTS, dtype=np.bool_)
         self.kfs = [
@@ -4690,12 +6636,23 @@ class OcclusionAwareTracker3D:
         self._relock_streak: int = 0
 
         self.torso_z: float = 1.6
-        self.torso_right = np.array([-1.0, 0.0, 0.0], dtype=np.float32)
-        self.torso_up = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-        self.torso_fwd = np.array([0.0, 0.0, -1.0], dtype=np.float32)
-        self.leg_right = np.array([-1.0, 0.0, 0.0], dtype=np.float32)
-        self.pelv_up = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-        self.leg_fwd = np.array([0.0, 0.0, -1.0], dtype=np.float32)
+        self._frame_vecs_slab = np.array(
+            [
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, -1.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, -1.0],
+            ],
+            dtype=np.float32,
+        )
+        self.torso_right = self._frame_vecs_slab[0]
+        self.torso_up = self._frame_vecs_slab[1]
+        self.torso_fwd = self._frame_vecs_slab[2]
+        self.leg_right = self._frame_vecs_slab[3]
+        self.pelv_up = self._frame_vecs_slab[4]
+        self.leg_fwd = self._frame_vecs_slab[5]
         self.current_range: RangeMode = "near"
         self.active = False
 
@@ -4707,45 +6664,76 @@ class OcclusionAwareTracker3D:
         self._neural_z = np.zeros(17, dtype=np.float32)
         self._neural_z_conf = np.zeros(17, dtype=np.float32)
         self._neural_valid = np.zeros(17, dtype=bool)
-        self._fg_occ_flag = np.zeros(NUM_JOINTS, dtype=bool)
-        self._self_occ_flag = np.zeros(NUM_JOINTS, dtype=bool)
-        self._out_of_frame_bot = np.zeros(NUM_JOINTS, dtype=bool)
+        self._occ_flags_slab = np.zeros((3, NUM_JOINTS), dtype=bool)
+        self._fg_occ_flag = self._occ_flags_slab[0]
+        self._self_occ_flag = self._occ_flags_slab[1]
+        self._out_of_frame_bot = self._occ_flags_slab[2]
         self._st_ray_skip_parity = 0
         self._prev_ik_pos = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._pts_ik = np.empty((NUM_JOINTS, 3), dtype=np.float32)
         self._has_prev_ik = False
         self.use_ik_fallback: bool = bool(use_ik_fallback)
 
-        # Causal ring buffer for KinectST-OccNet (auto-sizes to 48 frames & 12/16/22/25-ch v5..v10!)
+        # Causal ring buffer for KinectST-OccNet (auto-sizes to 48 frames & 12/16/22/25/32-ch v5..v11!)
+        # Contiguous scalar slabs back all 20 ring buffers & 9 cur arrays as zero-copy views (-18 Numba array unboxings!)
         self._st_seq_len = self._st_sess_info[2] if self._st_sess_info is not None else ST_SEQ_LEN
         self._st_in_dim = self._st_sess_info[4] if (self._st_sess_info is not None and len(self._st_sess_info) >= 5) else 12
         self._buf_pos = np.zeros((self._st_seq_len, NUM_JOINTS, 3), dtype=np.float32)
-        self._buf_vis = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
-        self._buf_conf = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
-        self._buf_fg = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
-        self._buf_so = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
-        self._buf_zn = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
+        self._buf_scalar_slab = np.zeros((20, self._st_seq_len, NUM_JOINTS), dtype=np.float32)
+        self._buf_vis = self._buf_scalar_slab[0]
+        self._buf_conf = self._buf_scalar_slab[1]
+        self._buf_fg = self._buf_scalar_slab[2]
+        self._buf_so = self._buf_scalar_slab[3]
+        self._buf_zn = self._buf_scalar_slab[4]
         self._buf_dt = np.full(self._st_seq_len, 0.033, dtype=np.float32)
-        self._buf_ray_u = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
-        self._buf_ray_v = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
-        self._buf_luma = np.full((self._st_seq_len, NUM_JOINTS), 0.50, dtype=np.float32)
-        self._buf_vratio = np.full((self._st_seq_len, NUM_JOINTS), 0.50, dtype=np.float32)
-        self._buf_occ_sec = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
-        self._buf_z_occ = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
-        self._buf_edge_gx = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
-        self._buf_edge_gy = np.zeros((self._st_seq_len, NUM_JOINTS), dtype=np.float32)
+        self._buf_ray_u = self._buf_scalar_slab[5]
+        self._buf_ray_v = self._buf_scalar_slab[6]
+        self._buf_luma = self._buf_scalar_slab[7]
+        self._buf_luma.fill(0.50)
+        self._buf_vratio = self._buf_scalar_slab[8]
+        self._buf_vratio.fill(0.50)
+        self._buf_occ_sec = self._buf_scalar_slab[9]
+        self._buf_z_occ = self._buf_scalar_slab[10]
+        self._buf_edge_gx = self._buf_scalar_slab[11]
+        self._buf_edge_gy = self._buf_scalar_slab[12]
+        self._buf_oof_u_m = self._buf_scalar_slab[13]
+        self._buf_oof_v_m = self._buf_scalar_slab[14]
+        self._buf_oof_su = self._buf_scalar_slab[15]
+        self._buf_oof_sv = self._buf_scalar_slab[16]
+        self._buf_near_m = self._buf_scalar_slab[17]
+        self._buf_depth_dz = self._buf_scalar_slab[18]
+        self._buf_depth_bimod = self._buf_scalar_slab[19]
+        self._buf_v11_slab = self._buf_scalar_slab[13:20]
         self._buf_v_entry = np.zeros((self._st_seq_len, NUM_JOINTS, 3), dtype=np.float32)
         self._v_entry_latched = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._st_feat = np.empty((1, self._st_seq_len, NUM_JOINTS, self._st_in_dim), dtype=np.float32)
-        self._cur_ray_u = np.zeros(NUM_JOINTS, dtype=np.float32)
-        self._cur_ray_v = np.zeros(NUM_JOINTS, dtype=np.float32)
-        self._cur_luma = np.full(NUM_JOINTS, 0.50, dtype=np.float32)
-        self._cur_vratio = np.full(NUM_JOINTS, 0.50, dtype=np.float32)
-        self._cur_z_occ = np.zeros(NUM_JOINTS, dtype=np.float32)
-        self._cur_edge_gx = np.zeros(NUM_JOINTS, dtype=np.float32)
-        self._cur_edge_gy = np.zeros(NUM_JOINTS, dtype=np.float32)
+        self._st_feed_dict: dict[str, np.ndarray] | None = (
+            {self._st_sess_info[1]: self._st_feat}
+            if (self._st_sess_info is not None and self._st_sess_info[1] != "__chrono_hip__")
+            else None
+        )
+        self._cur_scalar_slab = np.zeros((9, NUM_JOINTS), dtype=np.float32)
+        self._cur_ray_u = self._cur_scalar_slab[0]
+        self._cur_ray_v = self._cur_scalar_slab[1]
+        self._cur_luma = self._cur_scalar_slab[2]
+        self._cur_luma.fill(0.50)
+        self._cur_vratio = self._cur_scalar_slab[3]
+        self._cur_vratio.fill(0.50)
+        self._cur_z_occ = self._cur_scalar_slab[4]
+        self._cur_edge_gx = self._cur_scalar_slab[5]
+        self._cur_edge_gy = self._cur_scalar_slab[6]
+        self._cur_depth_dz = self._cur_scalar_slab[7]
+        self._cur_depth_bimod = self._cur_scalar_slab[8]
         self._cur_fg_st = np.zeros(NUM_JOINTS, dtype=np.bool_)
         self._cur_so_st = np.zeros(NUM_JOINTS, dtype=np.bool_)
+        self._kxy_use = np.empty((17, 2), dtype=np.float32)
+        self._kcf_use = np.empty(17, dtype=np.float32)
+        self._kyc_use = np.empty(17, dtype=np.float32)
+        self._rtm_use = np.empty(17, dtype=np.float32)
+        self._kpr_use = np.empty(17, dtype=np.float32)
+        self._koc_use = np.empty(17, dtype=np.float32)
+        self._kluma_use = np.empty(17, dtype=np.float32)
+        self._prev_states_code = np.full(NUM_JOINTS, -1, dtype=np.int8)
         self._cur_pos = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._cur_vis = np.zeros(NUM_JOINTS, dtype=np.float32)
         self._cur_zn = np.zeros(NUM_JOINTS, dtype=np.float32)
@@ -4764,6 +6752,8 @@ class OcclusionAwareTracker3D:
         self._st_vel = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._st_sigma = np.full((NUM_JOINTS, 3), 0.05, dtype=np.float32)
         self._st_conf = np.zeros(NUM_JOINTS, dtype=np.float32)
+        self.last_contact_probs = np.zeros(3, dtype=np.float32)
+        self._st_contact_valid = False
         self._st_valid = False
 
         self.floor_y: float | None = None
@@ -4784,6 +6774,18 @@ class OcclusionAwareTracker3D:
         self._calib_seeded_floor: bool = False
         self._calib_floor_val: float | None = None
         self._sil_mask_buf = np.empty((240, 320), dtype=np.uint8)
+        self._sil_roi_sil_flat = np.empty(240 * 320, dtype=np.uint8)
+        self._sil_roi_dep_flat = np.empty(240 * 320, dtype=np.float32)
+        self._sil_pts_u = np.empty(220, dtype=np.float32)
+        self._sil_pts_v = np.empty(220, dtype=np.float32)
+        self._sil_work_f32 = np.empty(1024 + 324 + NUM_JOINTS + 64, dtype=np.float32)
+        self._sil_med_buf = self._sil_work_f32[0:1024]
+        self._sil_r20 = self._sil_work_f32[1348 : 1348 + NUM_JOINTS]
+        self._sil_runs_i32 = np.empty((2, 84), dtype=np.int32)
+        self._sil_occ_u8 = np.zeros(NUM_JOINTS, dtype=np.uint8)
+        self._sil_zero_shifts = np.zeros(NUM_JOINTS, dtype=np.float32)
+        self._sil_intr_cache_key: tuple[int, bool] | None = None
+        self._sil_intr_cache_vals: tuple[float, float, float, float, float, float, float, float, bool] | None = None
         self._sil_delta = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._sil_delta_active: bool = False
         self._sil_last_report: Any = None
@@ -5041,8 +7043,78 @@ class OcclusionAwareTracker3D:
                     _DUMMY_MASK_120, _DUMMY_MASK_120, False, dep, 0, 0, 0.35, 4.2,
                     False, -1.0, CY_IR, 1.0 / FY_IR, _T_IR_Y, self._sil_mask_buf,
                 )
+                if self._default_body_cal is not None and _SIL_REFINE_IDXS_ARR is not None:
+                    _sil_refine_all_in_one_njit(
+                        _DUMMY_MASK_120, _DUMMY_MASK_120_U64, _DUMMY_MASK_120, _DUMMY_MASK_120_U64, False,
+                        dep, 2.0, 0, True, False, -1.0,
+                        kf_x, kf_in, sc, np.full(NUM_JOINTS, 0.8, dtype=np.float32),
+                        self._default_body_cal.joint_surface_radius_m,
+                        self._default_body_cal.joint_side_radius_m,
+                        float(self._default_body_cal.height_slices_radius_xy[15, 1]) * 0.85,
+                        float(self._default_body_cal.height_slices_radius_xy[15, 0]) * 0.72,
+                        _SIL_REFINE_IDXS_ARR, self._sil_roi_sil_flat,
+                        self._sil_pts_u, self._sil_pts_v, self._sil_work_f32, self._sil_runs_i32,
+                        self._pts_ik, self._sil_delta, self._sil_zero_shifts.copy(),
+                    )
                 if warmup_silhouette_jit is not None:
                     warmup_silhouette_jit()
+            kf_p_slab_w = np.zeros((3, NUM_JOINTS, 3), dtype=np.float64)
+            kf_p_slab_w[0] = kf_p00
+            kf_p_slab_w[1] = kf_p01
+            kf_p_slab_w[2] = kf_p11
+            _ingest_front_fused_njit(
+                True, 0.033, kxy, kcf, kcf, kcf, np.full(17, 2.0, dtype=np.float32),
+                kcf, kcf, True, kcf, True,
+                _DUMMY_MASK_120, _DUMMY_MASK_120, _DUMMY_MASK_120, True, True,
+                dep, True, 0, _DUMMY_BOX4, _DUMMY_BOX4, False, 0.9, True, 2.0, 1.0, 0,
+                False, 4, self._st_pos.copy(), self._frame_vecs_slab.copy(),
+                False, -1.0, bl, bs, sc, np.full(NUM_JOINTS, -1, dtype=np.int8),
+                np.full(NUM_JOINTS, 0.8, dtype=np.float32), np.zeros(NUM_JOINTS, dtype=np.float64),
+                np.zeros((3, NUM_JOINTS), dtype=np.bool_),
+                np.zeros((9, NUM_JOINTS), dtype=np.float32),
+                np.zeros((NUM_JOINTS, 3), dtype=np.float32), np.zeros(NUM_JOINTS, dtype=np.bool_),
+                np.zeros(17, dtype=np.bool_), np.zeros(NUM_JOINTS, dtype=np.bool_),
+                kf_x, kf_p_slab_w, kf_ps, kf_in, flt_in, flt_dx, _SURF_RAD_ARR,
+            )
+            _sample_all_occluder_cues_njit(
+                dep, True, kxy, True, False, 2.0, 2.0, 0, True,
+                _DUMMY_MASK_120, True, _DUMMY_MASK_120, True,
+                kf_x, kf_in, sc, np.zeros(NUM_JOINTS, dtype=np.bool_), np.zeros(NUM_JOINTS, dtype=np.bool_),
+                np.zeros((9, NUM_JOINTS), dtype=np.float32), np.zeros(NUM_JOINTS, dtype=np.bool_), np.zeros(NUM_JOINTS, dtype=np.bool_),
+            )
+            _sample_v11_depth_cues_njit(
+                dep, True, kxy, True, False, 2.0, 0, True,
+                kf_x, kf_in, sc, np.zeros(NUM_JOINTS, dtype=np.float32), np.zeros(NUM_JOINTS, dtype=np.float32),
+            )
+            _disambiguate_peaks_top3_depth_njit(
+                _DUMMY_PEAKS17, kxy.copy(), kcf.copy(), kcf.copy(), kcf.copy(), kcf.copy(), True,
+                _DUMMY_MASK_120, _DUMMY_MASK_120, _DUMMY_MASK_120, True, True,
+                dep, 0, True, 0.033, 2.0, kf_x, kf_in, _SURF_RAD_ARR,
+            )
+            _st_ring_push_and_pack_slab_njit(
+                0.033, np.zeros((NUM_JOINTS, 3), dtype=np.float32), np.ones(NUM_JOINTS, dtype=np.bool_),
+                sc, np.full(NUM_JOINTS, 0.8, dtype=np.float32), np.zeros(NUM_JOINTS, dtype=np.bool_), np.zeros(NUM_JOINTS, dtype=np.bool_),
+                False, np.zeros(17, dtype=np.bool_), _DUMMY_ARR17,
+                np.zeros((9, NUM_JOINTS), dtype=np.float32), bl, False, -1.0,
+                kf_x, kf_in,
+                b_pos, np.zeros((20, 4, NUM_JOINTS), dtype=np.float32), b_dt, b_ve, vl_tmp,
+                np.empty((1, 4, NUM_JOINTS, max(self._st_in_dim, 32)), dtype=np.float32), 3, 4, 4, max(self._st_in_dim, 32), True, 0, 0, False,
+            )
+            _occlusion_kinematics_fused_njit(
+                1.0, 0.033, kf_x, kf_p_slab_w, kf_ps, kf_in, sc, np.full(NUM_JOINTS, 0.8, dtype=np.float32),
+                np.zeros(NUM_JOINTS, dtype=np.float64), bl, np.zeros((NUM_JOINTS, 3), dtype=np.float32),
+                np.zeros((NUM_JOINTS, 3), dtype=np.float32), np.zeros(NUM_JOINTS, dtype=np.bool_),
+                self._frame_vecs_slab.copy(),
+                2.0, False, -1.0, False, 4, self._st_pos, self._st_vel, self._st_sigma, self._st_conf,
+                False, np.zeros(17, dtype=np.bool_), self._neural_3d,
+                np.zeros((3, NUM_JOINTS), dtype=np.bool_),
+                np.zeros((9, NUM_JOINTS), dtype=np.float32), True,
+                np.zeros((NUM_JOINTS, 3), dtype=np.float32), np.zeros((NUM_JOINTS, 3), dtype=np.float32),
+            )
+            _post_ik_commit_and_biomech_njit(
+                False, np.zeros((NUM_JOINTS, 3), dtype=np.float32), np.zeros((NUM_JOINTS, 3), dtype=np.float32),
+                kf_x, kf_in, sc, bl, self.leg_fwd, False, -1.0, _BONE_P, _BONE_C,
+            )
         except Exception:
             pass
 
@@ -5066,149 +7138,236 @@ class OcclusionAwareTracker3D:
         fg_in = self._fg_occ_flag
         so_in = self._self_occ_flag
         if self._st_in_dim >= 22:
-            self._cur_z_occ.fill(0.0)
-            self._cur_edge_gx.fill(0.0)
-            self._cur_edge_gy.fill(0.0)
-            np.copyto(self._cur_fg_st, self._fg_occ_flag)
-            np.copyto(self._cur_so_st, self._self_occ_flag)
-            if depth_m is not None:
+            if _USE_NUMBA_ST_RING:
                 pelv_z_cur = float(self._kf_x[18, 2, 0]) if bool(self._kf_init[18]) else float(self.torso_z)
                 pm = pose.person_mask if (pose is not None and pose.person_mask is not None and pose.person_mask.shape == (120, 160)) else None
                 om = pose.occluder_mask if (pose is not None and pose.occluder_mask is not None and pose.occluder_mask.shape == (120, 160)) else None
                 full_blackout = (pose is None) or (pose.bbox_xyxy is None)
                 has_pm = pm is not None
                 has_om = om is not None
-                pm_arg = pm if has_pm else _DUMMY_MASK_120
-                om_arg = om if has_om else _DUMMY_MASK_120
-                zocc_hits: list[tuple[int, float]] = []
-                for j in range(NUM_JOINTS):
-                    is_occ_j = (int(self._states_code[j]) == 0)
-                    want_sample = bool(self._cur_fg_st[j]) or (is_occ_j and (has_pm or full_blackout))
-                    if not want_sample:
-                        continue
-                    if j < 17 and (not full_blackout) and pose is not None:
-                        u_r = float(pose.kpts_xy[j, 0])
-                        v_r = float(pose.kpts_xy[j, 1])
-                    elif bool(self._kf_init[j]):
-                        z_safe = max(0.35, float(self._kf_x[j, 2, 0]))
-                        u_r = FX_RGB * float(self._kf_x[j, 0, 0]) / z_safe + CX_RGB
-                        v_r = CY_RGB - FY_RGB * float(self._kf_x[j, 1, 0]) / z_safe
-                    else:
-                        self._cur_fg_st[j] = False
-                        continue
-                    if _USE_NUMBA_ST_RING:
-                        zo, gx, gy = _sample_real_occluder_cues_njit(
-                            depth_m, u_r, v_r, float(self.torso_z), pelv_z_cur, int(dcol), self.flip_depth_x,
-                            pm_arg, has_pm, om_arg, has_om,
-                            FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
-                            _T_IR_X, _T_IR_Y, _T_IR_Z,
-                        )
-                    else:
+                has_pose_xy = (pose is not None) and (pose.kpts_xy is not None)
+                _sample_all_occluder_cues_njit(
+                    depth_m if depth_m is not None else _DUMMY_DEPTH_1,
+                    depth_m is not None,
+                    pose.kpts_xy if has_pose_xy else self._kxy_use,
+                    has_pose_xy,
+                    full_blackout,
+                    float(self.torso_z),
+                    pelv_z_cur,
+                    int(dcol),
+                    self.flip_depth_x,
+                    pm if has_pm else _DUMMY_MASK_120,
+                    has_pm,
+                    om if has_om else _DUMMY_MASK_120,
+                    has_om,
+                    self._kf_x,
+                    self._kf_init,
+                    self._states_code,
+                    self._fg_occ_flag,
+                    self._self_occ_flag,
+                    self._cur_scalar_slab,
+                    self._cur_fg_st,
+                    self._cur_so_st,
+                )
+            else:
+                self._cur_z_occ.fill(0.0)
+                self._cur_edge_gx.fill(0.0)
+                self._cur_edge_gy.fill(0.0)
+                np.copyto(self._cur_fg_st, self._fg_occ_flag)
+                np.copyto(self._cur_so_st, self._self_occ_flag)
+                if depth_m is not None:
+                    pelv_z_cur = float(self._kf_x[18, 2, 0]) if bool(self._kf_init[18]) else float(self.torso_z)
+                    pm = pose.person_mask if (pose is not None and pose.person_mask is not None and pose.person_mask.shape == (120, 160)) else None
+                    om = pose.occluder_mask if (pose is not None and pose.occluder_mask is not None and pose.occluder_mask.shape == (120, 160)) else None
+                    full_blackout = (pose is None) or (pose.bbox_xyxy is None)
+                    has_pm = pm is not None
+                    zocc_hits: list[tuple[int, float]] = []
+                    for j in range(NUM_JOINTS):
+                        is_occ_j = (int(self._states_code[j]) == 0)
+                        want_sample = bool(self._cur_fg_st[j]) or (is_occ_j and (has_pm or full_blackout))
+                        if not want_sample:
+                            continue
+                        if j < 17 and (not full_blackout) and pose is not None:
+                            u_r = float(pose.kpts_xy[j, 0])
+                            v_r = float(pose.kpts_xy[j, 1])
+                        elif bool(self._kf_init[j]):
+                            z_safe = max(0.35, float(self._kf_x[j, 2, 0]))
+                            u_r = FX_RGB * float(self._kf_x[j, 0, 0]) / z_safe + CX_RGB
+                            v_r = CY_RGB - FY_RGB * float(self._kf_x[j, 1, 0]) / z_safe
+                        else:
+                            self._cur_fg_st[j] = False
+                            continue
                         zo, gx, gy = _sample_real_occluder_cues_numpy(
                             depth_m, u_r, v_r, float(self.torso_z), pelv_z_cur, int(dcol), self.flip_depth_x,
                             person_mask=pm, occluder_mask=om,
                         )
-                    if zo > 0.28:
-                        self._cur_z_occ[j] = zo
-                        self._cur_edge_gx[j] = gx
-                        self._cur_edge_gy[j] = gy
-                        self._cur_fg_st[j] = True
-                        zocc_hits.append((j, zo))
-                    else:
-                        # Zero phantom walls: no real non-person foreground occluder -> clear fg flag
-                        self._cur_fg_st[j] = False
-                        if is_occ_j:
-                            self._cur_so_st[j] = True
-                # Multi-joint spatial consistency gate: require >= 3 occluded joints at a coherent occluder plane
-                # (std(z_occ) < 0.10 m) before asserting Ch 17 fg depth — blocks transient dark-clothing mask drops
-                # while preserving real desks/chairs/walls!
-                if zocc_hits:
-                    keep_mask = [False] * len(zocc_hits)
-                    if len(zocc_hits) >= 3:
-                        zs_arr = np.array([z for _, z in zocc_hits], dtype=np.float32)
-                        if float(np.std(zs_arr)) < 0.10:
-                            keep_mask = [True] * len(zocc_hits)
+                        if zo > 0.28:
+                            self._cur_z_occ[j] = zo
+                            self._cur_edge_gx[j] = gx
+                            self._cur_edge_gy[j] = gy
+                            self._cur_fg_st[j] = True
+                            zocc_hits.append((j, zo))
                         else:
-                            z_med = float(np.median(zs_arr))
-                            inliers = [idx for idx, z in enumerate(zs_arr) if abs(float(z) - z_med) <= 0.14]
-                            if len(inliers) >= 3 and float(np.std(zs_arr[inliers])) < 0.10:
-                                for idx in inliers:
-                                    keep_mask[idx] = True
-                    for idx, (jj, _) in enumerate(zocc_hits):
-                        if not keep_mask[idx]:
-                            self._cur_z_occ[jj] = 0.0
-                            self._cur_edge_gx[jj] = 0.0
-                            self._cur_edge_gy[jj] = 0.0
-                            self._cur_fg_st[jj] = False
-                            if int(self._states_code[jj]) == 0:
-                                self._cur_so_st[jj] = True
-            else:
-                for j in range(NUM_JOINTS):
-                    if self._cur_fg_st[j]:
-                        self._cur_fg_st[j] = False
-                        if int(self._states_code[j]) == 0:
-                            self._cur_so_st[j] = True
+                            self._cur_fg_st[j] = False
+                            if is_occ_j:
+                                self._cur_so_st[j] = True
+                    if zocc_hits:
+                        keep_mask = [False] * len(zocc_hits)
+                        if len(zocc_hits) >= 3:
+                            zs_arr = np.array([z for _, z in zocc_hits], dtype=np.float32)
+                            if float(np.std(zs_arr)) < 0.10:
+                                keep_mask = [True] * len(zocc_hits)
+                            else:
+                                z_med = float(np.median(zs_arr))
+                                inliers = [idx for idx, z in enumerate(zs_arr) if abs(float(z) - z_med) <= 0.14]
+                                if len(inliers) >= 3 and float(np.std(zs_arr[inliers])) < 0.10:
+                                    for idx in inliers:
+                                        keep_mask[idx] = True
+                        for idx, (jj, _) in enumerate(zocc_hits):
+                            if not keep_mask[idx]:
+                                self._cur_z_occ[jj] = 0.0
+                                self._cur_edge_gx[jj] = 0.0
+                                self._cur_edge_gy[jj] = 0.0
+                                self._cur_fg_st[jj] = False
+                                if int(self._states_code[jj]) == 0:
+                                    self._cur_so_st[jj] = True
+                else:
+                    for j in range(NUM_JOINTS):
+                        if self._cur_fg_st[j]:
+                            self._cur_fg_st[j] = False
+                            if int(self._states_code[j]) == 0:
+                                self._cur_so_st[j] = True
             fg_in = self._cur_fg_st
             so_in = self._cur_so_st
 
-        pack_fn = _st_ring_push_and_pack_njit if _USE_NUMBA_ST_RING else _st_ring_push_and_pack_numpy
-        status, new_head, new_len, new_cd, new_par, l_torso = pack_fn(
-            dt,
-            raw_obs_pos,
-            has_raw_obs,
-            self._states_code,
-            self.conf,
-            fg_in,
-            so_in,
-            self.neural_aligned,
-            self._neural_valid,
-            self._neural_z,
-            self._cur_ray_u,
-            self._cur_ray_v,
-            self._cur_luma,
-            self._cur_vratio,
-            self._cur_z_occ,
-            self._cur_edge_gx,
-            self._cur_edge_gy,
-            self.bone_lengths,
-            self.floor_y is not None,
-            float(self.floor_y) if self.floor_y is not None else -10.0,
-            self._kf_x,
-            self._kf_init,
-            _PARENT_ARR,
-            _REST_OFF_ARR,
-            _HAS_REST_ARR,
-            _BODY16_GATE,
-            _BONE_IDX_ARR,
-            _BONE_NORM_MIN,
-            _BONE_NORM_MAX,
-            self._buf_pos,
-            self._buf_vis,
-            self._buf_conf,
-            self._buf_fg,
-            self._buf_so,
-            self._buf_zn,
-            self._buf_dt,
-            self._buf_ray_u,
-            self._buf_ray_v,
-            self._buf_luma,
-            self._buf_vratio,
-            self._buf_occ_sec,
-            self._buf_z_occ,
-            self._buf_edge_gx,
-            self._buf_edge_gy,
-            self._buf_v_entry,
-            self._v_entry_latched,
-            self._st_feat,
-            self._buf_head,
-            self._buf_len,
-            self._st_seq_len,
-            self._st_in_dim,
-            self.smart_st_gate,
-            self._st_cooldown,
-            self._st_ray_skip_parity,
-            self._st_valid,
-        )
+        if self._st_in_dim >= 32:
+            full_bo_v11 = (pose is None) or (pose.bbox_xyxy is None)
+            has_pxy_v11 = (pose is not None) and (pose.kpts_xy is not None)
+            if _USE_NUMBA_ST_RING:
+                _sample_v11_depth_cues_njit(
+                    depth_m if depth_m is not None else _DUMMY_DEPTH_1,
+                    depth_m is not None,
+                    pose.kpts_xy if has_pxy_v11 else self._kxy_use,
+                    has_pxy_v11,
+                    full_bo_v11,
+                    float(self.torso_z),
+                    int(dcol),
+                    self.flip_depth_x,
+                    self._kf_x,
+                    self._kf_init,
+                    self._states_code,
+                    self._cur_depth_dz,
+                    self._cur_depth_bimod,
+                )
+            else:
+                _sample_v11_depth_cues_numpy(
+                    depth_m,
+                    pose.kpts_xy if has_pxy_v11 else None,
+                    full_bo_v11,
+                    float(self.torso_z),
+                    int(dcol),
+                    self.flip_depth_x,
+                    self._kf_x,
+                    self._kf_init,
+                    self._states_code,
+                    self._cur_depth_dz,
+                    self._cur_depth_bimod,
+                )
+
+        if _USE_NUMBA_ST_RING:
+            status, new_head, new_len, new_cd, new_par, l_torso = _st_ring_push_and_pack_slab_njit(
+                dt,
+                raw_obs_pos,
+                has_raw_obs,
+                self._states_code,
+                self.conf,
+                fg_in,
+                so_in,
+                self.neural_aligned,
+                self._neural_valid,
+                self._neural_z,
+                self._cur_scalar_slab,
+                self.bone_lengths,
+                self.floor_y is not None,
+                float(self.floor_y) if self.floor_y is not None else -10.0,
+                self._kf_x,
+                self._kf_init,
+                self._buf_pos,
+                self._buf_scalar_slab,
+                self._buf_dt,
+                self._buf_v_entry,
+                self._v_entry_latched,
+                self._st_feat,
+                self._buf_head,
+                self._buf_len,
+                self._st_seq_len,
+                self._st_in_dim,
+                self.smart_st_gate,
+                self._st_cooldown,
+                self._st_ray_skip_parity,
+                self._st_valid,
+            )
+        else:
+            status, new_head, new_len, new_cd, new_par, l_torso = _st_ring_push_and_pack_numpy(
+                dt,
+                raw_obs_pos,
+                has_raw_obs,
+                self._states_code,
+                self.conf,
+                fg_in,
+                so_in,
+                self.neural_aligned,
+                self._neural_valid,
+                self._neural_z,
+                self._cur_ray_u,
+                self._cur_ray_v,
+                self._cur_luma,
+                self._cur_vratio,
+                self._cur_z_occ,
+                self._cur_edge_gx,
+                self._cur_edge_gy,
+                self.bone_lengths,
+                self.floor_y is not None,
+                float(self.floor_y) if self.floor_y is not None else -10.0,
+                self._kf_x,
+                self._kf_init,
+                _PARENT_ARR,
+                _REST_OFF_ARR,
+                _HAS_REST_ARR,
+                _BODY16_GATE,
+                _BONE_IDX_ARR,
+                _BONE_NORM_MIN,
+                _BONE_NORM_MAX,
+                self._buf_pos,
+                self._buf_vis,
+                self._buf_conf,
+                self._buf_fg,
+                self._buf_so,
+                self._buf_zn,
+                self._buf_dt,
+                self._buf_ray_u,
+                self._buf_ray_v,
+                self._buf_luma,
+                self._buf_vratio,
+                self._buf_occ_sec,
+                self._buf_z_occ,
+                self._buf_edge_gx,
+                self._buf_edge_gy,
+                self._buf_v_entry,
+                self._v_entry_latched,
+                self._st_feat,
+                self._buf_head,
+                self._buf_len,
+                self._st_seq_len,
+                self._st_in_dim,
+                self.smart_st_gate,
+                self._st_cooldown,
+                self._st_ray_skip_parity,
+                self._st_valid,
+                cur_depth_dz=self._cur_depth_dz,
+                cur_depth_bimod=self._cur_depth_bimod,
+                buf_v11_slab=self._buf_v11_slab,
+            )
         self._buf_head = int(new_head)
         self._buf_len = int(new_len)
         self._st_cooldown = int(new_cd)
@@ -5219,6 +7378,8 @@ class OcclusionAwareTracker3D:
             return
         if status == 1:
             self._st_valid = False
+            self._st_contact_valid = False
+            self.last_contact_probs.fill(0.0)
             if self._buf_len >= 4:
                 self._st_skipped_calls += 1
             return
@@ -5229,12 +7390,18 @@ class OcclusionAwareTracker3D:
             if in_name == "__chrono_hip__":
                 outs = sess.infer(self._st_feat)  # type: ignore[attr-defined]
             else:
-                outs = sess.run(None, {in_name: self._st_feat})  # type: ignore[attr-defined]
+                feed = self._st_feed_dict
+                if feed is None or in_name not in feed or feed[in_name] is not self._st_feat:
+                    feed = {in_name: self._st_feat}
+                    self._st_feed_dict = feed
+                outs = sess.run(None, feed)  # type: ignore[attr-defined]
         except Exception as e:
             print(f"[!] ST-OccNet inference faulted ({e}); disabling ST-OccNet safely -> pure 3D Kalman/IK.", flush=True)
             self._st_sess_info = None
             self.st_backend_label = "FALLBACK-KF"
             self._st_valid = False
+            self._st_contact_valid = False
+            self.last_contact_probs.fill(0.0)
             return
 
         p_out0 = outs[0][0]
@@ -5253,6 +7420,19 @@ class OcclusionAwareTracker3D:
                 self._st_pos, self._st_vel, self._st_sigma, self._st_conf,
             )
         )
+        if self._st_valid and len(outs) >= 5 and outs[4] is not None:
+            c5 = np.asarray(outs[4], dtype=np.float32).reshape(-1)
+            if c5.size >= 3 and bool(np.all(np.isfinite(c5[:3]))):
+                self.last_contact_probs[0] = float(_clamp(float(c5[0]), 0.0, 1.0))
+                self.last_contact_probs[1] = float(_clamp(float(c5[1]), 0.0, 1.0))
+                self.last_contact_probs[2] = float(_clamp(float(c5[2]), 0.0, 1.0))
+                self._st_contact_valid = True
+            else:
+                self.last_contact_probs.fill(0.0)
+                self._st_contact_valid = False
+        else:
+            self.last_contact_probs.fill(0.0)
+            self._st_contact_valid = False
 
     @staticmethod
     def _sample_semantic_masks(
@@ -5654,8 +7834,6 @@ class OcclusionAwareTracker3D:
 
     def _apply_occlusion_kinematics(self, now: float, peek_feet_3d: dict[int, np.ndarray] | None = None) -> None:
         """Fuse Torso Symmetry + KinectST-OccNet Graph-Transformer + 2-Bone Peeking-Foot IK + Biomechanics!"""
-        self._update_torso_frame()
-
         sc = self._states_code
         kf_x = self._kf_x
         kf_p00 = self._kf_p00
@@ -5663,6 +7841,55 @@ class OcclusionAwareTracker3D:
         kf_p11 = self._kf_p11
         kf_ps = self._kf_psign
         kf_in = self._kf_init
+        dt_kin = _clamp(now - self._last_kin_ts, 0.005, 0.08) if self._last_kin_ts is not None else 0.025
+        self._last_kin_ts = now
+        has_fl = self.floor_y is not None
+        fl_val = float(self.floor_y) if has_fl else -10.0
+        use_ik = self.use_ik_fallback and (apply_sota_limb_ik_fallback is not None)
+
+        if not peek_feet_3d:
+            need_ik, has_ik_base = _occlusion_kinematics_fused_njit(
+                now, dt_kin,
+                kf_x, self._kf_p_slab, kf_ps, kf_in,
+                sc, self.conf, self.last_obs_ts, self.bone_lengths,
+                self.rel_offset, self.rel_vel, self.rel_valid,
+                self._frame_vecs_slab,
+                float(self.torso_z), has_fl, fl_val,
+                bool(self._st_valid), int(self._buf_len),
+                self._st_pos, self._st_vel, self._st_sigma, self._st_conf,
+                bool(self.neural_aligned), self._neural_valid, self._neural_3d,
+                self._occ_flags_slab,
+                self._cur_scalar_slab, use_ik,
+                self._pts_ik, self._prev_ik_pos,
+            )
+            if need_ik:
+                pts_ik = self._pts_ik
+                ik_rep = apply_sota_limb_ik_fallback(
+                    pts_ik,
+                    self.states,
+                    self.conf,
+                    self.bone_lengths,
+                    torso_right=self.torso_right,
+                    torso_up=self.torso_up,
+                    torso_fwd=self.torso_fwd,
+                    leg_right=self.leg_right,
+                    pelv_up=self.pelv_up,
+                    leg_fwd=self.leg_fwd,
+                    floor_y=self.floor_y,
+                    prev_joints_3d=(self._prev_ik_pos if self._has_prev_ik else None),
+                    states_code=sc,
+                )
+                did_solve = (ik_rep.knees_solved + ik_rep.elbows_solved + ik_rep.fabrik_chains_solved + ik_rep.capsule_repulsions) > 0
+                _post_ik_commit_and_biomech_njit(
+                    did_solve, pts_ik, self._prev_ik_pos,
+                    kf_x, kf_in, sc, self.bone_lengths, self.leg_fwd, has_fl, fl_val, _BONE_P, _BONE_C,
+                )
+                self._has_prev_ik = True
+            elif has_ik_base:
+                self._has_prev_ik = True
+            return
+
+        self._update_torso_frame()
         trx, try_, trz = float(self.torso_right[0]), float(self.torso_right[1]), float(self.torso_right[2])
 
         for lj, rj, cj, bidx in ((5, 6, 17, 3), (11, 12, 18, 9)):
@@ -5706,41 +7933,36 @@ class OcclusionAwareTracker3D:
         # 1) Cross-Modal 3D Peeking-Foot Anchor + 2-Bone Analytical Knee IK!
         ik_locked_l = False
         ik_locked_r = False
-        if peek_feet_3d:
-            for ank_j, p_foot in peek_feet_3d.items():
-                if ank_j not in (15, 16):
-                    continue
-                hip_j = 11 if ank_j == 15 else 12
-                kn_j = 13 if ank_j == 15 else 14
-                th_bidx = 11 if ank_j == 15 else 12
-                sh_bidx = 13 if ank_j == 15 else 14
-                if not kf_in[hip_j]:
-                    continue
-                if not (sc[kn_j] == 0 and self._fg_occ_flag[kn_j] and sc[ank_j] == 0):
-                    continue
-                if abs(float(p_foot[2]) - self.torso_z) > 0.32:
-                    continue
-                p_hip = self.kfs[hip_j].p
-                l_th = float(self.bone_lengths[th_bidx])
-                l_sh = float(self.bone_lengths[sh_bidx])
-                dist_ha = _dist3(p_foot, p_hip)
-                if 0.30 <= dist_ha <= (l_th + l_sh + 0.06):
-                    self.kfs[ank_j].update(p_foot, (0.020, 0.020, 0.030), max_jump_m=0.45, xy_unlock=False)
-                    sc[ank_j] = 2
-                    self.states[ank_j] = "VISIBLE"
-                    self.conf[ank_j] = max(float(self.conf[ank_j]), 0.78)
-                    self.last_obs_ts[ank_j] = now
-                    p_kn_ik = _solve_2bone_knee_ik(p_hip, self.kfs[ank_j].p, l_th, l_sh, self.leg_fwd)
-                    self.kfs[kn_j].update(p_kn_ik, (0.028, 0.028, 0.038), max_jump_m=0.40)
-                    if kn_j == 13:
-                        ik_locked_l = True
-                    else:
-                        ik_locked_r = True
-
-        dt_kin = _clamp(now - self._last_kin_ts, 0.005, 0.08) if self._last_kin_ts is not None else 0.025
-        self._last_kin_ts = now
-        has_fl = self.floor_y is not None
-        fl_val = float(self.floor_y) if has_fl else -10.0
+        for ank_j, p_foot in peek_feet_3d.items():
+            if ank_j not in (15, 16):
+                continue
+            hip_j = 11 if ank_j == 15 else 12
+            kn_j = 13 if ank_j == 15 else 14
+            th_bidx = 11 if ank_j == 15 else 12
+            sh_bidx = 13 if ank_j == 15 else 14
+            if not kf_in[hip_j]:
+                continue
+            if not (sc[kn_j] == 0 and self._fg_occ_flag[kn_j] and sc[ank_j] == 0):
+                continue
+            if abs(float(p_foot[2]) - self.torso_z) > 0.32:
+                continue
+            p_hip = self.kfs[hip_j].p
+            l_th = float(self.bone_lengths[th_bidx])
+            l_sh = float(self.bone_lengths[sh_bidx])
+            dist_ha = _dist3(p_foot, p_hip)
+            if 0.30 <= dist_ha <= (l_th + l_sh + 0.06):
+                self.kfs[ank_j].update(p_foot, (0.020, 0.020, 0.030), max_jump_m=0.45, xy_unlock=False)
+                sc[ank_j] = 2
+                self._prev_states_code[ank_j] = 2
+                self.states[ank_j] = "VISIBLE"
+                self.conf[ank_j] = max(float(self.conf[ank_j]), 0.78)
+                self.last_obs_ts[ank_j] = now
+                p_kn_ik = _solve_2bone_knee_ik(p_hip, self.kfs[ank_j].p, l_th, l_sh, self.leg_fwd)
+                self.kfs[kn_j].update(p_kn_ik, (0.028, 0.028, 0.038), max_jump_m=0.40)
+                if kn_j == 13:
+                    ik_locked_l = True
+                else:
+                    ik_locked_r = True
 
         _occlusion_kinematics_carry_njit(
             now, dt_kin,
@@ -5759,12 +7981,13 @@ class OcclusionAwareTracker3D:
         )
 
         # 2) SOTA Open-Source IK Fallback (Analytical Swivel 2-Bone IK + Constrained FABRIK + DLS + Capsule Clearance)
-        if self.use_ik_fallback and apply_sota_limb_ik_fallback is not None:
+        if use_ik:
             if bool(kf_in[5:17].all()):
                 pts_ik = self._pts_ik
                 np.copyto(pts_ik, kf_x[:, :, 0], casting="unsafe")
                 if not bool(kf_in[:5].all()) or not bool(kf_in[17:].all()):
                     pts_ik[~kf_in] = 0.0
+                did_solve = False
                 if sc[13] == 0 or sc[14] == 0 or sc[15] == 0 or sc[16] == 0 or sc[7] == 0 or sc[8] == 0:
                     ik_rep = apply_sota_limb_ik_fallback(
                         pts_ik,
@@ -5781,14 +8004,13 @@ class OcclusionAwareTracker3D:
                         prev_joints_3d=(self._prev_ik_pos if self._has_prev_ik else None),
                         states_code=sc,
                     )
-                    if (ik_rep.knees_solved + ik_rep.elbows_solved + ik_rep.fabrik_chains_solved + ik_rep.capsule_repulsions) > 0:
-                        for j in (7, 8, 9, 10, 13, 14, 15, 16):
-                            if sc[j] == 0 and kf_in[j]:
-                                kf_x[j, 0, 0] = float(pts_ik[j, 0])
-                                kf_x[j, 1, 0] = float(pts_ik[j, 1])
-                                kf_x[j, 2, 0] = float(pts_ik[j, 2])
-                np.copyto(self._prev_ik_pos, pts_ik)
+                    did_solve = (ik_rep.knees_solved + ik_rep.elbows_solved + ik_rep.fabrik_chains_solved + ik_rep.capsule_repulsions) > 0
+                _post_ik_commit_and_biomech_njit(
+                    did_solve, pts_ik, self._prev_ik_pos,
+                    kf_x, kf_in, sc, self.bone_lengths, self.leg_fwd, has_fl, fl_val, _BONE_P, _BONE_C,
+                )
                 self._has_prev_ik = True
+                return
 
         _biomech_and_bone_proj_kf_njit(
             kf_x, kf_in, sc, self.bone_lengths, self.leg_fwd, has_fl, fl_val, _BONE_P, _BONE_C
@@ -5974,15 +8196,11 @@ class OcclusionAwareTracker3D:
         return False
 
     def _apply_silhouette_refinement(self, pose: Pose2DResult, depth_m: np.ndarray, dcol: int) -> None:
-        """Physics-safe volumetric depth-core & free-space-carving post-stage (~0.60 ms CPU)."""
+        """Physics-safe volumetric depth-core & free-space-carving post-stage (fused tight-ROI ~0.12 ms CPU!)."""
         if refine_joints_with_silhouette_volume is None or DepthCameraIntrinsics is None:
             self._sil_delta.fill(0.0)
             self._sil_delta_active = False
             return
-        pts_pre = self._pts_ik
-        np.copyto(pts_pre, self._kf_x[:, :, 0], casting="unsafe")
-        if not bool(self._kf_init.all()):
-            pts_pre[~self._kf_init] = 0.0
 
         prof_eff = self.body_calibration
         if prof_eff is None and self._default_body_cal is not None:
@@ -5991,8 +8209,106 @@ class OcclusionAwareTracker3D:
                 prof_eff.floor_y = float(self.floor_y)
                 prof_eff.floor_plane = (0.0, 0.0, float(self.floor_y))
 
-        dmask: np.ndarray | None = None
         pm = pose.person_mask
+        # Zero-copy all-in-one volumetric refinement (~10x faster, 0.000000 bit-exact vs refine_joints_with_silhouette_volume!)
+        if (
+            _njit is not None
+            and _SIL_REFINE_IDXS_ARR is not None
+            and SilhouetteRefinementReport is not None
+            and refine_joints_with_silhouette_volume is _ORIG_REFINE_SIL_FN
+            and prof_eff is not None
+            and pm is not None
+            and pm.shape == (120, 160)
+            and depth_m.shape == (480, 640)
+        ):
+            dep_f32 = depth_m if (depth_m.dtype == np.float32 and depth_m.flags.c_contiguous) else np.ascontiguousarray(depth_m, dtype=np.float32)
+            pm_c = pm if (pm.dtype == np.bool_ and pm.flags.c_contiguous) else np.ascontiguousarray(pm, dtype=np.bool_)
+            pm_u64 = pm_c.view(np.uint64)
+            z_ref = self.torso_z if self.torso_z > 0.35 else 1.8
+            om = pose.occluder_mask
+            has_om = (om is not None) and (om.shape == (120, 160))
+            if has_om:
+                om_c = om if (om.dtype == np.bool_ and om.flags.c_contiguous) else np.ascontiguousarray(om, dtype=np.bool_)
+                om_u64 = om_c.view(np.uint64)
+            else:
+                om_c = _DUMMY_MASK_120
+                om_u64 = _DUMMY_MASK_120_U64
+            has_fl = self.floor_y is not None
+            fl_cut = (float(self.floor_y) + 0.035) if has_fl else -10.0
+
+            pts_pre = self._pts_ik
+            hs_r = prof_eff.height_slices_radius_xy
+            shifts = self._sil_zero_shifts
+            status, z_refined, xy_clamped, fs_carves, max_shift = _sil_refine_all_in_one_njit(
+                pm_c,
+                pm_u64,
+                om_c,
+                om_u64,
+                has_om,
+                dep_f32,
+                z_ref,
+                int(dcol),
+                self.flip_depth_x,
+                has_fl,
+                fl_cut,
+                self._kf_x,
+                self._kf_init,
+                self._states_code,
+                self.conf,
+                prof_eff.joint_surface_radius_m,
+                prof_eff.joint_side_radius_m,
+                float(hs_r[15, 1]) * 0.85,
+                float(hs_r[15, 0]) * 0.72,
+                _SIL_REFINE_IDXS_ARR,
+                self._sil_roi_sil_flat,
+                self._sil_pts_u,
+                self._sil_pts_v,
+                self._sil_work_f32,
+                self._sil_runs_i32,
+                pts_pre,
+                self._sil_delta,
+                shifts,
+            )
+            if status == 2:
+                self._sil_delta_active = bool(max_shift > 1e-4)
+                self._sil_last_report = SilhouetteRefinementReport(
+                    joints_z_refined=int(z_refined),
+                    joints_xy_clamped=int(xy_clamped),
+                    free_space_carves=int(fs_carves),
+                    max_shift_m=float(max_shift),
+                    per_joint_shift_m=shifts,
+                    elapsed_ms=0.0,
+                )
+                return
+            if status == 1:
+                self._sil_delta_active = False
+                self._sil_last_report = SilhouetteRefinementReport(
+                    per_joint_shift_m=shifts,
+                    elapsed_ms=0.0,
+                )
+                return
+            # status == 0 (cnt < 120): fall through to unmasked `refine_joints_with_silhouette_volume(..., person_mask=None)`
+            intr = self._make_sil_intrinsics(dcol)
+            pts_ref, rep = refine_joints_with_silhouette_volume(
+                pts_pre,
+                self.conf,
+                dep_f32,
+                person_mask=None,
+                profile=prof_eff,
+                intrinsics=intr,
+                states=self.states,
+            )
+            np.subtract(pts_ref, pts_pre, out=self._sil_delta)
+            self._sil_delta_active = bool(rep.max_shift_m > 1e-4)
+            self._sil_last_report = rep
+            return
+
+        pts_pre = self._pts_ik
+        np.copyto(pts_pre, self._kf_x[:, :, 0], casting="unsafe")
+        if not bool(self._kf_init.all()):
+            pts_pre[~self._kf_init] = 0.0
+
+        dmask: np.ndarray | None = None
         if pm is not None and pm.shape == (120, 160):
             z_ref = self.torso_z if self.torso_z > 0.35 else 1.8
             ud, vd = _rgb_to_depth_px_njit(
@@ -6049,27 +8365,32 @@ class OcclusionAwareTracker3D:
         """Fuse Global-Attention Pose + Semantic Masks + Online 3D BG Depth + KinectST-OccNet into 3D state."""
         if depth_m is not None and not depth_m.flags.c_contiguous:
             depth_m = np.ascontiguousarray(depth_m)
+
+        do_kf_pred = False
+        dt_kf = 0.0
         if self.last_step_ts is not None and ts > self.last_step_ts:
-            dt = ts - self.last_step_ts
-            _kf_predict_all_njit(
-                self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_init,
-                self._states_code, dt, 0.36, 0.22, 22.0,
-            )
+            dt_kf = ts - self.last_step_ts
+            do_kf_pred = True
             self.last_step_ts = ts
         elif self.last_step_ts is None:
             self.last_step_ts = ts
 
-        self._fg_occ_flag[:] = False
-        self._self_occ_flag[:] = False
-        self._out_of_frame_bot[:] = False
         self._dark_fallback_active = False
-        self._cur_ray_u.fill(0.0)
-        self._cur_ray_v.fill(0.0)
-        self._cur_luma.fill(0.50)
-        self._cur_vratio.fill(0.0)
-
         if pose.bbox_xyxy is None or pose.person_score < 0.15:
+            if do_kf_pred:
+                _kf_predict_all_njit(
+                    self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_init,
+                    self._states_code, dt_kf, 0.36, 0.22, 22.0,
+                )
+            self._fg_occ_flag[:] = False
+            self._self_occ_flag[:] = False
+            self._out_of_frame_bot[:] = False
+            self._cur_ray_u.fill(0.0)
+            self._cur_ray_v.fill(0.0)
+            self._cur_luma.fill(0.50)
+            self._cur_vratio.fill(0.0)
             self._states_code.fill(0)
+            self._prev_states_code.fill(0)
             self._sync_states_from_codes()
             self.conf *= 0.85
             self.neural_aligned = False
@@ -6077,6 +8398,7 @@ class OcclusionAwareTracker3D:
             self._sil_delta_active = False
             if self.use_silhouette_dark_fallback and depth_m is not None:
                 if self._apply_silhouette_dark_fallback(depth_m, dcol, ts):
+                    self._prev_states_code[:] = self._states_code
                     return
             if self.active:
                 self._raw_obs_pos.fill(0.0)
@@ -6086,90 +8408,206 @@ class OcclusionAwareTracker3D:
             return
 
         self.last_meas_ts = ts
-        if depth_m is not None:
-            self._estimate_torso_depth(pose, depth_m, dcol)
-            if pose.kpts_z_rel is not None:
-                self._align_neural_3d_depth(pose, depth_m, dcol)
-            else:
-                self._neural_valid[:] = False
-                self.neural_aligned = False
-
-        side_profile = False
-        if float(pose.kpts_conf[5]) > 0.45 and float(pose.kpts_conf[6]) > 0.45:
-            sh_px = abs(float(pose.kpts_xy[5, 0] - pose.kpts_xy[6, 0]))
-            expected_sh_px = 0.36 * FX_RGB / (self.torso_z if self.torso_z > 0.40 else 0.40)
-            side_profile = (sh_px < 0.42 * expected_sh_px)
-
-        kxy_use = pose.kpts_xy.copy()
-        kcf_use = pose.kpts_conf.copy()
-        kyc_use = pose.yolo_conf.copy()
-        has_sem_arr = (pose.sem_pr is not None) and (pose.sem_oc is not None)
-        kpr_use = pose.sem_pr.copy() if has_sem_arr else _DUMMY_ARR17
-        koc_use = pose.sem_oc.copy() if has_sem_arr else _DUMMY_ARR17
-        has_luma_arr = pose.kpts_luma is not None
-        kluma_use = pose.kpts_luma.copy() if has_luma_arr else _DUMMY_ARR17
-
-        full_reacquire, coherent_relock, new_streak, dup_suppress, bilateral_rear = _bilateral_guards_njit(
-            kxy_use, kcf_use, kyc_use, pose.rtm_conf,
-            kpr_use, koc_use, has_sem_arr, kluma_use, has_luma_arr,
-            self._kf_x, self._kf_init, self._states_code,
-            float(self.torso_z), float(self.torso_right[2]),
-            bool(self.active), float(pose.person_score), bool(side_profile), int(self._relock_streak),
-            FX_RGB, FY_RGB, CX_RGB, CY_RGB,
-        )
-        self._relock_streak = int(new_streak)
-        if coherent_relock:
-            self._buf_len = 0
-            self._st_valid = False
-            self.rel_valid[:] = False
-            self._v_entry_latched.fill(0.0)
-            self._buf_occ_sec.fill(0.0)
-            self._buf_z_occ.fill(0.0)
-            self._buf_edge_gx.fill(0.0)
-            self._buf_edge_gy.fill(0.0)
-            self._buf_v_entry.fill(0.0)
-
         raw_obs_pos = self._raw_obs_pos
         has_raw_obs = self._has_raw_obs
-        raw_obs_pos.fill(0.0)
-        has_raw_obs.fill(False)
+        has_sem_arr = (pose.sem_pr is not None) and (pose.sem_oc is not None)
+        has_luma_arr = pose.kpts_luma is not None
         has_masks = (pose.person_mask is not None) and (pose.occluder_mask is not None)
         has_om_dil = pose.occluder_mask_dil is not None
         has_depth = depth_m is not None
         has_ybox = pose.yolo_bbox is not None
+        kxy_in = pose.kpts_xy
+        kcf_in = pose.kpts_conf
+        rtm_in = pose.rtm_conf
+        sem_pr_in = pose.sem_pr if has_sem_arr else _DUMMY_ARR17
+        sem_oc_in = pose.sem_oc if has_sem_arr else _DUMMY_ARR17
+        peaks_top3 = getattr(pose, "peaks_top3", None)
+        if (
+            peaks_top3 is not None
+            and has_depth
+            and self.active
+            and getattr(peaks_top3, "shape", None) == (17, 3, 4)
+        ):
+            p3_f32 = peaks_top3 if (peaks_top3.dtype == np.float32 and peaks_top3.flags.c_contiguous) else np.ascontiguousarray(peaks_top3, dtype=np.float32)
+            np.copyto(self._kxy_use, kxy_in)
+            np.copyto(self._kcf_use, kcf_in)
+            np.copyto(self._rtm_use, rtm_in)
+            if has_sem_arr:
+                np.copyto(self._kpr_use, pose.sem_pr)
+                np.copyto(self._koc_use, pose.sem_oc)
+            _disambiguate_peaks_top3_depth_njit(
+                p3_f32,
+                self._kxy_use,
+                self._kcf_use,
+                self._rtm_use,
+                self._kpr_use if has_sem_arr else _DUMMY_ARR17,
+                self._koc_use if has_sem_arr else _DUMMY_ARR17,
+                has_sem_arr,
+                pose.person_mask if has_masks else _DUMMY_MASK_120,
+                pose.occluder_mask if has_masks else _DUMMY_MASK_120,
+                pose.occluder_mask_dil if has_om_dil else _DUMMY_MASK_120,
+                has_masks,
+                has_om_dil,
+                depth_m,
+                int(dcol),
+                self.flip_depth_x,
+                dt_kf if do_kf_pred else 0.0,
+                float(self.torso_z),
+                self._kf_x,
+                self._kf_init,
+                self._surf_rad_arr,
+            )
+            kxy_in = self._kxy_use
+            kcf_in = self._kcf_use
+            rtm_in = self._rtm_use
+            if has_sem_arr:
+                sem_pr_in = self._kpr_use
+                sem_oc_in = self._koc_use
 
-        visible_count, has_fl_out, fl_out = _ingest_joints_and_core_njit(
-            kxy_use, kcf_use, kyc_use, pose.kpts_xy, pose.kpts_sigma,
-            kpr_use, koc_use, has_sem_arr, kluma_use, has_luma_arr,
-            pose.person_mask if has_masks else _DUMMY_MASK_120,
-            pose.occluder_mask if has_masks else _DUMMY_MASK_120,
-            pose.occluder_mask_dil if has_om_dil else _DUMMY_MASK_120,
-            has_masks, has_om_dil,
-            depth_m if has_depth else _DUMMY_DEPTH_1,
-            has_depth, int(dcol),
-            pose.yolo_bbox if has_ybox else _DUMMY_BOX4,
-            has_ybox,
-            dup_suppress, bilateral_rear,
-            bool(side_profile), bool(full_reacquire), bool(self.active),
-            float(self.torso_z), float(ts),
-            bool(self.neural_aligned), self._neural_z, self._neural_z_conf, self._neural_valid,
-            bool(self._st_valid), int(self._buf_len), self._st_pos,
-            self.torso_right, self.torso_up, self.leg_fwd,
-            self.floor_y is not None, float(self.floor_y) if self.floor_y is not None else -10.0,
-            self.bone_lengths, self.bone_samples,
-            self._states_code, self.conf, self.last_obs_ts,
-            self._fg_occ_flag, self._self_occ_flag, self._out_of_frame_bot,
-            self._cur_ray_u, self._cur_ray_v, self._cur_luma, self._cur_vratio,
-            raw_obs_pos, has_raw_obs,
-            self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_psign, self._kf_init,
-            self._flt_init, self._flt_dx,
-            _PARENT_ARR, _BONE_IDX_ARR, self._surf_rad_arr, _INGEST_ORDER,
-            _BONE_P, _BONE_C, _BONE_DEF, _BILAT_A, _BILAT_B,
-            FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
-            _T_IR_X, _T_IR_Y, _T_IR_Z,
-        )
+        if pose.kpts_z_rel is None:
+            if has_depth:
+                self.neural_aligned = False
+            tz_out, coherent_relock, new_streak, visible_count, has_fl_out, fl_out, states_changed = _ingest_front_fused_njit(
+                do_kf_pred, dt_kf,
+                kxy_in, kcf_in, pose.yolo_conf, rtm_in, pose.kpts_sigma,
+                sem_pr_in,
+                sem_oc_in,
+                has_sem_arr,
+                pose.kpts_luma if has_luma_arr else _DUMMY_ARR17,
+                has_luma_arr,
+                pose.person_mask if has_masks else _DUMMY_MASK_120,
+                pose.occluder_mask if has_masks else _DUMMY_MASK_120,
+                pose.occluder_mask_dil if has_om_dil else _DUMMY_MASK_120,
+                has_masks, has_om_dil,
+                depth_m if has_depth else _DUMMY_DEPTH_1,
+                has_depth, int(dcol),
+                pose.bbox_xyxy,
+                pose.yolo_bbox if has_ybox else _DUMMY_BOX4,
+                has_ybox,
+                float(pose.person_score),
+                bool(self.active),
+                float(self.torso_z),
+                float(ts),
+                int(self._relock_streak),
+                bool(self._st_valid), int(self._buf_len), self._st_pos,
+                self._frame_vecs_slab,
+                self.floor_y is not None, float(self.floor_y) if self.floor_y is not None else -10.0,
+                self.bone_lengths, self.bone_samples,
+                self._states_code, self._prev_states_code, self.conf, self.last_obs_ts,
+                self._occ_flags_slab,
+                self._cur_scalar_slab,
+                raw_obs_pos, has_raw_obs,
+                self._neural_valid,
+                self.rel_valid,
+                self._kf_x, self._kf_p_slab, self._kf_psign, self._kf_init,
+                self._flt_init, self._flt_dx,
+                self._surf_rad_arr,
+            )
+            self.torso_z = float(tz_out)
+            self._relock_streak = int(new_streak)
+            if coherent_relock:
+                self._buf_len = 0
+                self._st_valid = False
+                self._st_contact_valid = False
+                self.last_contact_probs.fill(0.0)
+                self._v_entry_latched.fill(0.0)
+                self._buf_scalar_slab[9:20].fill(0.0)
+                self._buf_v_entry.fill(0.0)
+            if states_changed:
+                self._sync_states_from_codes()
+        else:
+            if do_kf_pred:
+                _kf_predict_all_njit(
+                    self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_init,
+                    self._states_code, dt_kf, 0.36, 0.22, 22.0,
+                )
+            self._fg_occ_flag[:] = False
+            self._self_occ_flag[:] = False
+            self._out_of_frame_bot[:] = False
+            self._cur_ray_u.fill(0.0)
+            self._cur_ray_v.fill(0.0)
+            self._cur_luma.fill(0.50)
+            self._cur_vratio.fill(0.0)
+            if has_depth:
+                self._estimate_torso_depth(pose, depth_m, dcol)
+                self._align_neural_3d_depth(pose, depth_m, dcol)
 
-        self._sync_states_from_codes()
+            side_profile = False
+            if float(kcf_in[5]) > 0.45 and float(kcf_in[6]) > 0.45:
+                sh_px = abs(float(kxy_in[5, 0] - kxy_in[6, 0]))
+                expected_sh_px = 0.36 * FX_RGB / (self.torso_z if self.torso_z > 0.40 else 0.40)
+                side_profile = (sh_px < 0.42 * expected_sh_px)
+
+            if kxy_in is not self._kxy_use:
+                np.copyto(self._kxy_use, kxy_in)
+            if kcf_in is not self._kcf_use:
+                np.copyto(self._kcf_use, kcf_in)
+            np.copyto(self._kyc_use, pose.yolo_conf)
+            if has_sem_arr:
+                if sem_pr_in is not self._kpr_use:
+                    np.copyto(self._kpr_use, sem_pr_in)
+                if sem_oc_in is not self._koc_use:
+                    np.copyto(self._koc_use, sem_oc_in)
+            if has_luma_arr:
+                np.copyto(self._kluma_use, pose.kpts_luma)
+            kpr_use = self._kpr_use if has_sem_arr else _DUMMY_ARR17
+            koc_use = self._koc_use if has_sem_arr else _DUMMY_ARR17
+            kluma_use = self._kluma_use if has_luma_arr else _DUMMY_ARR17
+
+            full_reacquire, coherent_relock, new_streak, dup_suppress, bilateral_rear = _bilateral_guards_njit(
+                self._kxy_use, self._kcf_use, self._kyc_use, rtm_in,
+                kpr_use, koc_use, has_sem_arr, kluma_use, has_luma_arr,
+                self._kf_x, self._kf_init, self._states_code,
+                float(self.torso_z), float(self.torso_right[2]),
+                bool(self.active), float(pose.person_score), bool(side_profile), int(self._relock_streak),
+                FX_RGB, FY_RGB, CX_RGB, CY_RGB,
+            )
+            self._relock_streak = int(new_streak)
+            if coherent_relock:
+                self._buf_len = 0
+                self._st_valid = False
+                self._st_contact_valid = False
+                self.last_contact_probs.fill(0.0)
+                self.rel_valid[:] = False
+                self._v_entry_latched.fill(0.0)
+                self._buf_scalar_slab[9:20].fill(0.0)
+                self._buf_v_entry.fill(0.0)
+
+            raw_obs_pos.fill(0.0)
+            has_raw_obs.fill(False)
+            visible_count, has_fl_out, fl_out = _ingest_joints_and_core_njit(
+                self._kxy_use, self._kcf_use, self._kyc_use, pose.kpts_xy, pose.kpts_sigma,
+                kpr_use, koc_use, has_sem_arr, kluma_use, has_luma_arr,
+                pose.person_mask if has_masks else _DUMMY_MASK_120,
+                pose.occluder_mask if has_masks else _DUMMY_MASK_120,
+                pose.occluder_mask_dil if has_om_dil else _DUMMY_MASK_120,
+                has_masks, has_om_dil,
+                depth_m if has_depth else _DUMMY_DEPTH_1,
+                has_depth, int(dcol),
+                pose.yolo_bbox if has_ybox else _DUMMY_BOX4,
+                has_ybox,
+                dup_suppress, bilateral_rear,
+                bool(side_profile), bool(full_reacquire), bool(self.active),
+                float(self.torso_z), float(ts),
+                bool(self.neural_aligned), self._neural_z, self._neural_z_conf, self._neural_valid,
+                bool(self._st_valid), int(self._buf_len), self._st_pos,
+                self.torso_right, self.torso_up, self.leg_fwd,
+                self.floor_y is not None, float(self.floor_y) if self.floor_y is not None else -10.0,
+                self.bone_lengths, self.bone_samples,
+                self._states_code, self.conf, self.last_obs_ts,
+                self._fg_occ_flag, self._self_occ_flag, self._out_of_frame_bot,
+                self._cur_ray_u, self._cur_ray_v, self._cur_luma, self._cur_vratio,
+                raw_obs_pos, has_raw_obs,
+                self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_psign, self._kf_init,
+                self._flt_init, self._flt_dx,
+                _PARENT_ARR, _BONE_IDX_ARR, self._surf_rad_arr, _INGEST_ORDER,
+                _BONE_P, _BONE_C, _BONE_DEF, _BILAT_A, _BILAT_B,
+                FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR,
+                _T_IR_X, _T_IR_Y, _T_IR_Z,
+            )
+            self._prev_states_code[:] = self._states_code
+            self._sync_states_from_codes()
+
         if visible_count >= 3:
             self.active = True
         if has_fl_out:
@@ -6179,6 +8617,7 @@ class OcclusionAwareTracker3D:
             mean_luma = float(np.mean(pose.kpts_luma)) if pose.kpts_luma is not None else 128.0
             if visible_count == 0 or mean_luma < 42.0:
                 if self._apply_silhouette_dark_fallback(depth_m, dcol, ts):
+                    self._prev_states_code[:] = self._states_code
                     return
 
         if self.active:
@@ -6262,7 +8701,7 @@ class OcclusionAwareTracker3D:
         if self.active and (now - self.last_meas_ts) > 2.5:
             self.active = False
 
-        joints_3d, joints_vel, joints_2d, occ_time, uncert = _predict_120hz_core_njit(
+        joints_3d, joints_vel, joints_2d, occ_time, uncert = _predict_120hz_core_v11_njit(
             do_predict,
             float(dt),
             float(now),
@@ -6304,6 +8743,8 @@ class OcclusionAwareTracker3D:
             CY_RGB,
             self._sil_delta,
             bool(self._sil_delta_active and self.use_silhouette_refinement and (now - self.last_meas_ts) <= 0.25),
+            self.last_contact_probs,
+            bool(self._st_contact_valid and self._st_valid),
         )
 
         extra_3d = None

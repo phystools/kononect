@@ -18,6 +18,7 @@ Applies the core GPU architecture from https://github.com/phystools/Chrono direc
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import glob
 import hashlib
@@ -298,8 +299,8 @@ extern "C" __global__ __launch_bounds__(256) void k_gemm_64x64x32_f16(
     const unsigned int tx = threadIdx.x;
     const unsigned int ty = threadIdx.y;
     const unsigned int tid = ty * 16u + tx;
-    const unsigned int row0 = blockIdx.y * 64u;
-    const unsigned int col0 = blockIdx.x * 64u;
+    const unsigned int row0 = blockIdx.x * 64u;
+    const unsigned int col0 = blockIdx.y * 64u;
 
     float acc[4][4] = {{0}};
     __shared__ f16x2 sA[16][68];
@@ -423,8 +424,8 @@ extern "C" __global__ __launch_bounds__(128) void k_gemm_32x64x32_f16(
     const unsigned int tx = threadIdx.x; // 0..15 -> 4 cols = 64
     const unsigned int ty = threadIdx.y; // 0..7  -> 4 rows = 32
     const unsigned int tid = ty * 16u + tx;
-    const unsigned int row0 = blockIdx.y * 32u;
-    const unsigned int col0 = blockIdx.x * 64u;
+    const unsigned int row0 = blockIdx.x * 32u;
+    const unsigned int col0 = blockIdx.y * 64u;
     const unsigned int K2 = K >> 1u;
     const f16x2* A2 = reinterpret_cast<const f16x2*>(A);
     const f16x2* B2 = reinterpret_cast<const f16x2*>(B);
@@ -553,8 +554,8 @@ extern "C" __global__ __launch_bounds__(64) void k_gemm_32x32x32_f16(
     const unsigned int tx = threadIdx.x;
     const unsigned int ty = threadIdx.y;
     const unsigned int tid = ty * 8u + tx;
-    const unsigned int row0 = blockIdx.y * 32u;
-    const unsigned int col0 = blockIdx.x * 32u;
+    const unsigned int row0 = blockIdx.x * 32u;
+    const unsigned int col0 = blockIdx.y * 32u;
     const unsigned int K2 = K >> 1u;
     const f16x2* A2 = reinterpret_cast<const f16x2*>(A);
     const f16x2* B2 = reinterpret_cast<const f16x2*>(B);
@@ -675,8 +676,144 @@ extern "C" __global__ __launch_bounds__(64) void k_gemm_32x32x32_f16(
 }
 
 // ----------------------------------------------------------------------------
-// 3a. Chrono 128x64x32 FP16 GEMM (ported from phystools/Chrono ppo_kernels.gpu!)
-//     2x sB reuse vs 64x64 -> 1.16x-1.21x faster on B>=2 QKV/FC1/dec1 & all dec2, 0.00000 bit-exact!
+// 3a. Chrono 96x64x32 FP16 GEMM (exact divisor of M=192/384/768/1536, 0% wasted rows!)
+//     Column-major L2-persistent block order -> 1.14x-1.40x faster on 12-CU iGPU B=1 QKV/FC1/Dec1, 0.00000 bit-exact!
+// ----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(192) void k_gemm_96x64x32_f16(
+    const unsigned short* __restrict__ A,
+    const unsigned short* __restrict__ B,
+    const float* __restrict__ bias,
+    const unsigned short* __restrict__ resid,
+    unsigned short* __restrict__ Y,
+    unsigned int M, unsigned int N, unsigned int K, int epi)
+{
+    const unsigned int tx = threadIdx.x; // 0..15 -> 4 cols = 64
+    const unsigned int ty = threadIdx.y; // 0..11 -> 8 rows = 96
+    const unsigned int tid = ty * 16u + tx;
+    const unsigned int row0 = blockIdx.x * 96u;
+    const unsigned int col0 = blockIdx.y * 64u;
+    const unsigned int K2 = K >> 1u;
+    const f16x2* A2 = reinterpret_cast<const f16x2*>(A);
+    const f16x2* B2 = reinterpret_cast<const f16x2*>(B);
+    const f16x2 z2 = f16x2_zero();
+
+    float acc[8][4] = {{0}};
+    __shared__ f16x2 sA[16][100];
+    __shared__ f16x2 sB[16][68];
+
+    const unsigned int l_row = tid >> 2u;       // 0..47
+    const unsigned int l_k4  = (tid & 3u) * 4u; // 0, 4, 8, 12
+
+    for (unsigned int k0 = 0u; k0 < K2; k0 += 16u) {
+        const unsigned int gk = k0 + l_k4;
+        #pragma unroll
+        for (unsigned int p = 0u; p < 2u; ++p) {
+            const unsigned int lm = l_row + p * 48u;
+            const unsigned int gm = row0 + lm;
+            f16x2_4 va = {z2, z2, z2, z2};
+            if (gm < M) {
+                if (gk + 3u < K2) {
+                    va = *reinterpret_cast<const f16x2_4*>(&A2[(size_t)gm * K2 + gk]);
+                } else {
+                    if (gk + 0u < K2) va.v0 = A2[(size_t)gm * K2 + gk + 0u];
+                    if (gk + 1u < K2) va.v1 = A2[(size_t)gm * K2 + gk + 1u];
+                    if (gk + 2u < K2) va.v2 = A2[(size_t)gm * K2 + gk + 2u];
+                }
+            }
+            sA[l_k4 + 0u][lm] = va.v0; sA[l_k4 + 1u][lm] = va.v1;
+            sA[l_k4 + 2u][lm] = va.v2; sA[l_k4 + 3u][lm] = va.v3;
+        }
+        #pragma unroll
+        for (unsigned int p = 0u; p < 2u; ++p) {
+            const unsigned int ln = l_row + p * 48u;
+            if (ln < 64u) {
+                const unsigned int gn = col0 + ln;
+                f16x2_4 vb = {z2, z2, z2, z2};
+                if (gn < N) {
+                    if (gk + 3u < K2) {
+                        vb = *reinterpret_cast<const f16x2_4*>(&B2[(size_t)gn * K2 + gk]);
+                    } else {
+                        if (gk + 0u < K2) vb.v0 = B2[(size_t)gn * K2 + gk + 0u];
+                        if (gk + 1u < K2) vb.v1 = B2[(size_t)gn * K2 + gk + 1u];
+                        if (gk + 2u < K2) vb.v2 = B2[(size_t)gn * K2 + gk + 2u];
+                    }
+                }
+                sB[l_k4 + 0u][ln] = vb.v0; sB[l_k4 + 1u][ln] = vb.v1;
+                sB[l_k4 + 2u][ln] = vb.v2; sB[l_k4 + 3u][ln] = vb.v3;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (unsigned int kk = 0u; kk < 16u; ++kk) {
+            const f16x2_4 a0 = *reinterpret_cast<const f16x2_4*>(&sA[kk][ty * 8u]);
+            const f16x2_4 a1 = *reinterpret_cast<const f16x2_4*>(&sA[kk][ty * 8u + 4u]);
+            const f16x2_4 b0 = *reinterpret_cast<const f16x2_4*>(&sB[kk][tx * 4u]);
+            const f16x2 av[8] = {a0.v0, a0.v1, a0.v2, a0.v3, a1.v0, a1.v1, a1.v2, a1.v3};
+            const f16x2 bv[4] = {b0.v0, b0.v1, b0.v2, b0.v3};
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    acc[i][j] = fdot2_f16(av[i], bv[j], acc[i][j]);
+        }
+        LDS_BARRIER();
+    }
+
+    float bvec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (bias != nullptr && epi != 4) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            unsigned int gn = col0 + tx * 4u + (unsigned int)j;
+            if (gn < N) bvec[j] = bias[gn];
+        }
+    }
+    const unsigned short* Rh = resid;
+    unsigned short* Yh = Y;
+    const bool vec2_ok = ((N & 1u) == 0u) && (col0 + tx * 4u + 3u < N);
+    f16x2* Y2 = reinterpret_cast<f16x2*>(Y);
+    const unsigned int N2 = N >> 1u;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        unsigned int gm = row0 + ty * 8u + (unsigned int)i;
+        if (gm < M) {
+            const size_t b4_base = (epi == 4 && bias != nullptr) ? ((size_t)(gm % 192u) * N + col0 + tx * 4u) : 0u;
+            if (vec2_ok) {
+                const size_t base = (size_t)gm * N + col0 + tx * 4u;
+                float v[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const size_t idx = base + (size_t)j;
+                    float x = acc[i][j] + ((epi == 4 && bias != nullptr) ? bias[b4_base + (size_t)j] : bvec[j]);
+                    if (epi == 1) x = exact_gelu(x);
+                    else if (epi == 2 && Rh != nullptr) x += f16_to_f32(Rh[idx]);
+                    else if (epi == 3) x = fmaxf(x, 0.0f);
+                    v[j] = x;
+                }
+                const size_t b2 = (size_t)gm * N2 + ((col0 + tx * 4u) >> 1u);
+                Y2[b2 + 0u] = make_f16x2(v[0], v[1]);
+                Y2[b2 + 1u] = make_f16x2(v[2], v[3]);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    unsigned int gn = col0 + tx * 4u + (unsigned int)j;
+                    if (gn < N) {
+                        const size_t idx = (size_t)gm * N + gn;
+                        float v = acc[i][j] + ((epi == 4 && bias != nullptr) ? bias[b4_base + (size_t)j] : bvec[j]);
+                        if (epi == 1) v = exact_gelu(v);
+                        else if (epi == 2 && Rh != nullptr) v += f16_to_f32(Rh[idx]);
+                        else if (epi == 3) v = fmaxf(v, 0.0f);
+                        Yh[idx] = f32_to_f16(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3b. Chrono 128x64x32 FP16 GEMM (ported from phystools/Chrono ppo_kernels.gpu!)
+//     2x sB reuse + column-major L2-persistent block order -> 1.16x-1.60x faster on B>=2 & dec2, 0.00000 bit-exact!
 // ----------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256) void k_gemm_128x64x32_f16(
     const unsigned short* __restrict__ A,
@@ -689,8 +826,8 @@ extern "C" __global__ __launch_bounds__(256) void k_gemm_128x64x32_f16(
     const unsigned int tx = threadIdx.x;
     const unsigned int ty = threadIdx.y;
     const unsigned int tid = ty * 16u + tx;
-    const unsigned int row0 = blockIdx.y * 128u;
-    const unsigned int col0 = blockIdx.x * 64u;
+    const unsigned int row0 = blockIdx.x * 128u;
+    const unsigned int col0 = blockIdx.y * 64u;
     const unsigned int K2 = K >> 1u;
     const f16x2* A2 = reinterpret_cast<const f16x2*>(A);
     const f16x2* B2 = reinterpret_cast<const f16x2*>(B);
@@ -817,8 +954,8 @@ extern "C" __global__ __launch_bounds__(128) void k_gemm_32x64x32_splitk_f16(
     const unsigned int tx = threadIdx.x; // 0..15
     const unsigned int ty = threadIdx.y; // 0..7
     const unsigned int tid = ty * 16u + tx;
-    const unsigned int row0 = blockIdx.y * 32u;
-    const unsigned int col0 = blockIdx.x * 64u;
+    const unsigned int row0 = blockIdx.x * 32u;
+    const unsigned int col0 = blockIdx.y * 64u;
     const unsigned int sk = blockIdx.z;
     const unsigned int K2 = K >> 1u;
     const unsigned int chunk2 = ((K2 / split_k) + 15u) & ~15u;
@@ -1099,6 +1236,7 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
     __syncthreads();
 
     // Q @ K^T: direct L1 K load for dh2==16 (Small), coalesced LDS sK staging for dh2==32 (Base)
+    // Bounded unroll + in-place sc expf lowers RDNA2 VGPRs 166 -> 111 (0B spills, 1.07x-1.46x faster, 0.0e+00 bit-exact!)
     float sc[8][3];
     if (dh2 == 16u) {
         #pragma unroll
@@ -1107,7 +1245,7 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
             const f16x2* k_ptr = qkv2 + (size_t)ki * stride2 + D2 + h_off2;
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-            #pragma unroll
+            #pragma unroll 8
             for (unsigned int j = 0u; j < 16u; ++j) {
                 const f16x2 kv = k_ptr[j];
                 a0 = fdot2_f16(sQ[0][j], kv, a0); a1 = fdot2_f16(sQ[1][j], kv, a1);
@@ -1124,7 +1262,7 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
         #pragma unroll
         for (int r = 0; r < 3; ++r) {
             const unsigned int kbase = (unsigned int)(r * 64);
-            #pragma unroll
+            #pragma unroll 8
             for (unsigned int s = 0u; s < 32u; ++s) {
                 const unsigned int kl = s * 2u + kg;
                 smem.sK[kl][d2] = qkv2[(size_t)(kbase + kl) * stride2 + D2 + h_off2 + d2];
@@ -1133,6 +1271,7 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
 
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            #pragma unroll 4
             for (unsigned int j = 0u; j < dh2; ++j) {
                 const f16x2 kv = smem.sK[tid][j];
                 a0 = fdot2_f16(sQ[0][j], kv, a0); a1 = fdot2_f16(sQ[1][j], kv, a1);
@@ -1146,7 +1285,7 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
         }
     }
 
-    // Batched exact FP32 Softmax across all 8 queries: ONLY 3 __syncthreads() total!
+    // Batched exact FP32 Softmax in-place on sc[8][3]: ONLY 3 __syncthreads() total (eliminates 24 VGPR e0/e1/e2!)
     #pragma unroll
     for (int q = 0; q < 8; ++q) {
         float lm = wave32_max(fmaxf(sc[q][0], fmaxf(sc[q][1], sc[q][2])));
@@ -1154,14 +1293,16 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
     }
     __syncthreads();
 
-    float e0[8], e1[8], e2[8];
     #pragma unroll
     for (int q = 0; q < 8; ++q) {
         float gm = fmaxf(sMax[q][0], sMax[q][1]);
-        e0[q] = expf(sc[q][0] - gm);
-        e1[q] = expf(sc[q][1] - gm);
-        e2[q] = expf(sc[q][2] - gm);
-        float ls = wave32_sum(e0[q] + e1[q] + e2[q]);
+        float p0 = expf(sc[q][0] - gm);
+        float p1 = expf(sc[q][1] - gm);
+        float p2 = expf(sc[q][2] - gm);
+        sc[q][0] = p0;
+        sc[q][1] = p1;
+        sc[q][2] = p2;
+        float ls = wave32_sum(p0 + p1 + p2);
         if (lane == 0u) sSum[q][wid] = ls;
     }
     __syncthreads();
@@ -1169,9 +1310,9 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
     #pragma unroll
     for (int q = 0; q < 8; ++q) {
         float inv = 1.0f / (sSum[q][0] + sSum[q][1] + 1e-12f);
-        smem.sP[q][tid]        = e0[q] * inv;
-        smem.sP[q][tid + 64u]  = e1[q] * inv;
-        smem.sP[q][tid + 128u] = e2[q] * inv;
+        smem.sP[q][tid]        = sc[q][0] * inv;
+        smem.sP[q][tid + 64u]  = sc[q][1] * inv;
+        smem.sP[q][tid + 128u] = sc[q][2] * inv;
     }
     __syncthreads();
 
@@ -1318,7 +1459,7 @@ extern "C" __global__ __launch_bounds__(64) void k_conv1x1_256_to_17_chw_f32(
         }
         __syncthreads();
 
-        #pragma unroll
+        #pragma unroll 8
         for (unsigned int kk = 0u; kk < 16u; ++kk) {
             const f16x2 xv = sX[kk][lane];
             if (wid == 0u) {
@@ -1462,7 +1603,7 @@ extern "C" __global__ __launch_bounds__(64) void k_conv3x3_768_to_17_chw_f32(
                 }
                 __syncthreads();
 
-                #pragma unroll
+                #pragma unroll 8
                 for (unsigned int kk = 0u; kk < 16u; ++kk) {
                     const f16x2 xv = sX[kk][lane];
                     if (wid == 0u) {
@@ -2619,12 +2760,784 @@ extern "C" __global__ __launch_bounds__(32) void k_st_v10_bio_swivel_ik_f32(
         o[9] = 1.0f / (1.0f + expf(-jr[11]));
     }
 }
+
+// ============================================================================
+// 13. NATIVE SINGLE-GRAPH KERNELS FOR 48-FRAME KinectST-OccNet v11 (32-ch OOF + Capsule + Contact!)
+// ============================================================================
+__device__ __forceinline__ v10_v3 v11_capsule_push_torso(
+    v10_v3 p, v10_v3 p_pelv, v10_v3 ab, float inv_ab2, float r_torso)
+{
+    const v10_v3 ap = v3_sub(p, p_pelv);
+    const float t = fminf(fmaxf(v3_dot(ap, ab) * inv_ab2, 0.10f), 0.92f);
+    const v10_v3 c = v3_add(p_pelv, v3_scl(ab, t));
+    const v10_v3 d = v3_sub(p, c);
+    const float r = sqrtf(v3_dot(d, d) + 1e-4f);
+    const float push = v10_softplus((r_torso - r) * 40.0f) * (1.0f / 40.0f);
+    return v3_add(p, v3_scl(d, push / r));
+}
+
+// Kernel v11-1: Single-launch fused Head MLPs (root_mlp + 4x limb_mlps + 3-bit contact_head + 20x W_j12)!
+// Grid: (26, 1, 1), Block: (128, 1, 1):
+//   block 0      -> root_mlp: concat(h[18], h[19], h[17], mean(h)) -> 512->128+GELU->23
+//   blocks 1..4  -> limb_mlps[0..3]: concat(h[r], h[m], h[e]) -> 384->64+GELU->4
+//   block 5      -> contact_head: concat(h[15], h[16], h[18], mean(h)) -> 512->3 + sigmoid
+//   blocks 6..25 -> per-joint W_j12[12, 128] @ h[j] + b_j12 -> [20, 12]
+extern "C" __global__ __launch_bounds__(128) void k_st_v11_head_mlps_f32(
+    const float* __restrict__ H,           // [20, 128]
+    const float* __restrict__ W_r0,        // [128, 512]
+    const float* __restrict__ b_r0,        // [128]
+    const float* __restrict__ W_r2,        // [23, 128]
+    const float* __restrict__ b_r2,        // [23]
+    const float* __restrict__ W_l0,        // [4, 64, 384]
+    const float* __restrict__ b_l0,        // [4, 64]
+    const float* __restrict__ W_l2,        // [4, 4, 64]
+    const float* __restrict__ b_l2,        // [4, 4]
+    const float* __restrict__ W_cnt,       // [3, 512]
+    const float* __restrict__ b_cnt,       // [3]
+    const float* __restrict__ W_j12,       // [12, 128]
+    const float* __restrict__ b_j12,       // [12]
+    float* __restrict__ out_cp,            // [23]
+    float* __restrict__ out_lp,            // [4, 4]
+    float* __restrict__ out_contact,       // [3]
+    float* __restrict__ out_j12)           // [20, 12]
+{
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;           // 0..127
+    const int wid = tid >> 5;              // 0..3
+    const int lane = tid & 31;             // 0..31
+    __shared__ float sIn[512];
+    __shared__ float sHid[128];
+
+    if (bid == 0) {
+        sIn[0   + tid] = H[18 * 128 + tid];
+        sIn[128 + tid] = H[19 * 128 + tid];
+        sIn[256 + tid] = H[17 * 128 + tid];
+        float m = 0.0f;
+        for (int j = 0; j < 20; ++j) m += H[j * 128 + tid];
+        sIn[384 + tid] = m * 0.05f;
+        __syncthreads();
+
+        // Coalesced Wave32 GEMV: hold sIn[512] across 32 lanes (4 float4/lane) -> 100% contiguous W_r0 bursts!
+        const float4* in4 = reinterpret_cast<const float4*>(sIn);
+        const float4 iv0 = in4[0 * 32 + lane];
+        const float4 iv1 = in4[1 * 32 + lane];
+        const float4 iv2 = in4[2 * 32 + lane];
+        const float4 iv3 = in4[3 * 32 + lane];
+        for (int r = 0; r < 32; ++r) {
+            const int oc = wid + r * 4;
+            const float4* w4 = reinterpret_cast<const float4*>(W_r0 + (size_t)oc * 512);
+            const float4 w0 = w4[0 * 32 + lane];
+            const float4 w1 = w4[1 * 32 + lane];
+            const float4 w2 = w4[2 * 32 + lane];
+            const float4 w3 = w4[3 * 32 + lane];
+            float acc = __fmaf_rn(iv0.x, w0.x, __fmaf_rn(iv0.y, w0.y, __fmaf_rn(iv0.z, w0.z, iv0.w * w0.w)));
+            acc = __fmaf_rn(iv1.x, w1.x, __fmaf_rn(iv1.y, w1.y, __fmaf_rn(iv1.z, w1.z, __fmaf_rn(iv1.w, w1.w, acc))));
+            acc = __fmaf_rn(iv2.x, w2.x, __fmaf_rn(iv2.y, w2.y, __fmaf_rn(iv2.z, w2.z, __fmaf_rn(iv2.w, w2.w, acc))));
+            acc = __fmaf_rn(iv3.x, w3.x, __fmaf_rn(iv3.y, w3.y, __fmaf_rn(iv3.z, w3.z, __fmaf_rn(iv3.w, w3.w, acc))));
+            acc = wave32_sum(acc);
+            if (lane == 0) sHid[oc] = exact_gelu(acc + b_r0[oc]);
+        }
+        __syncthreads();
+
+        const float4 hv = reinterpret_cast<const float4*>(sHid)[lane];
+        for (int r = 0; r < 6; ++r) {
+            const int oc = wid + r * 4;
+            if (oc < 23) {
+                const float4 wv = reinterpret_cast<const float4*>(W_r2 + (size_t)oc * 128)[lane];
+                float o = __fmaf_rn(hv.x, wv.x, __fmaf_rn(hv.y, wv.y, __fmaf_rn(hv.z, wv.z, hv.w * wv.w)));
+                o = wave32_sum(o);
+                if (lane == 0) out_cp[oc] = o + b_r2[oc];
+            }
+        }
+    } else if (bid <= 4) {
+        const int l = bid - 1;
+        const int j0 = (l == 0) ? 5 : (l == 1 ? 6 : (l == 2 ? 11 : 12));
+        const int j1 = (l == 0) ? 7 : (l == 1 ? 8 : (l == 2 ? 13 : 14));
+        const int j2 = (l == 0) ? 9 : (l == 1 ? 10 : (l == 2 ? 15 : 16));
+        sIn[0   + tid] = H[j0 * 128 + tid];
+        sIn[128 + tid] = H[j1 * 128 + tid];
+        sIn[256 + tid] = H[j2 * 128 + tid];
+        __syncthreads();
+
+        // Coalesced Wave32 GEMV: all 4 warps active, 3 float4/lane = exact 384 inputs -> 100% contiguous W_l0 bursts!
+        const float4* in4 = reinterpret_cast<const float4*>(sIn);
+        const float4 iv0 = in4[0 * 32 + lane];
+        const float4 iv1 = in4[1 * 32 + lane];
+        const float4 iv2 = in4[2 * 32 + lane];
+        for (int r = 0; r < 16; ++r) {
+            const int oc = wid + r * 4;
+            const float4* w4 = reinterpret_cast<const float4*>(W_l0 + ((size_t)l * 64 + oc) * 384);
+            const float4 w0 = w4[0 * 32 + lane];
+            const float4 w1 = w4[1 * 32 + lane];
+            const float4 w2 = w4[2 * 32 + lane];
+            float acc = __fmaf_rn(iv0.x, w0.x, __fmaf_rn(iv0.y, w0.y, __fmaf_rn(iv0.z, w0.z, iv0.w * w0.w)));
+            acc = __fmaf_rn(iv1.x, w1.x, __fmaf_rn(iv1.y, w1.y, __fmaf_rn(iv1.z, w1.z, __fmaf_rn(iv1.w, w1.w, acc))));
+            acc = __fmaf_rn(iv2.x, w2.x, __fmaf_rn(iv2.y, w2.y, __fmaf_rn(iv2.z, w2.z, __fmaf_rn(iv2.w, w2.w, acc))));
+            acc = wave32_sum(acc);
+            if (lane == 0) sHid[oc] = exact_gelu(acc + b_l0[l * 64 + oc]);
+        }
+        __syncthreads();
+
+        const float2 hv = reinterpret_cast<const float2*>(sHid)[lane];
+        const float2 wv = reinterpret_cast<const float2*>(W_l2 + ((size_t)l * 4 + wid) * 64)[lane];
+        const float o = wave32_sum(__fmaf_rn(hv.x, wv.x, hv.y * wv.y));
+        if (lane == 0) out_lp[l * 4 + wid] = o + b_l2[l * 4 + wid];
+    } else if (bid == 5) {
+        sIn[0   + tid] = H[15 * 128 + tid];
+        sIn[128 + tid] = H[16 * 128 + tid];
+        sIn[256 + tid] = H[18 * 128 + tid];
+        float m = 0.0f;
+        for (int j = 0; j < 20; ++j) m += H[j * 128 + tid];
+        sIn[384 + tid] = m * 0.05f;
+        __syncthreads();
+
+        const float4 iv = reinterpret_cast<const float4*>(sIn)[tid];
+        #pragma unroll
+        for (int oc = 0; oc < 3; ++oc) {
+            const float4 wv = reinterpret_cast<const float4*>(W_cnt + (size_t)oc * 512)[tid];
+            float p = __fmaf_rn(iv.x, wv.x, __fmaf_rn(iv.y, wv.y, __fmaf_rn(iv.z, wv.z, iv.w * wv.w)));
+            p = wave32_sum(p);
+            if (lane == 0) sHid[oc * 4 + wid] = p;
+        }
+        __syncthreads();
+        if (tid < 3) {
+            const float s = sHid[tid * 4 + 0] + sHid[tid * 4 + 1] + sHid[tid * 4 + 2] + sHid[tid * 4 + 3] + b_cnt[tid];
+            out_contact[tid] = 1.0f / (1.0f + expf(-s));
+        }
+    } else {
+        const int j = bid - 6; // 0..19
+        sHid[tid] = H[j * 128 + tid];
+        __syncthreads();
+        const float4 hv = reinterpret_cast<const float4*>(sHid)[lane];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const int oc = wid * 3 + r; // 0..11
+            const float4 wv = reinterpret_cast<const float4*>(W_j12 + (size_t)oc * 128)[lane];
+            float acc = __fmaf_rn(hv.x, wv.x, __fmaf_rn(hv.y, wv.y, __fmaf_rn(hv.z, wv.z, hv.w * wv.w)));
+            acc = wave32_sum(acc);
+            if (lane == 0) out_j12[j * 12 + oc] = acc + b_j12[oc];
+        }
+    }
+}
+
+// Kernel v11-2: Exact FP32 BioHybrid-OOF v11 Geometric FK + Pelvis-Reach Guard + Torso Camera Recovery +
+//               Projected-Ray C1 OOF Frustum Barrier + Torso Ribcage Capsule (Wrists 0.24 / Elbows 0.22) +
+//               Analytical 2-Bone Swivel-IK + Stance Foot-Skate Velocity Damping -> out_packed[203]!
+// Matches `bio_v11_oof.py` verbatim in 1 Wave32 (`Grid=(1,1,1), Block=(32,1,1)`), 0 B spills across 14 AMD targets!
+// Flat const table `C[182]`:
+//   [0..161]  exact v10 const table (`bone_min..rest_r4`)
+//   [162..181] pelv_reach_lim[20]
+extern "C" __global__ __launch_bounds__(32) void k_st_v11_bio_swivel_ik_f32(
+    const float* __restrict__ feat,     // [48, 20, in_dim] (in_dim == 32)
+    const float* __restrict__ cp,       // [23]
+    const float* __restrict__ lp,       // [4, 4]
+    const float* __restrict__ j12,      // [20, 12]
+    const float* __restrict__ contact,  // [3] = [c_lfoot, c_rfoot, c_seat]
+    const float* __restrict__ C,        // [182]
+    const int*   __restrict__ par_idx,  // [20]
+    float* __restrict__ out_packed,     // [203] = [20, 10] + [3] contact
+    int in_dim)
+{
+    const int lane = threadIdx.x; // 0..31
+
+    __shared__ v10_v3 sPin[20];
+    __shared__ v10_v3 sPvis[20];
+    __shared__ v10_v3 sSlot[20];
+    __shared__ float  sBl[20];
+    __shared__ float  sVbase[20];
+    __shared__ float  sVelig[20];
+    __shared__ float  sGvis[20];
+    __shared__ v10_v3 sProot[4];
+    __shared__ v10_v3 sPtgt[4];
+    __shared__ v10_v3 sAxR[4];
+    __shared__ v10_v3 sAxU[4];
+    __shared__ v10_v3 sAxF[4];
+    __shared__ v10_v3 sFrame[6];   // 0:t_r, 1:t_u, 2:t_f, 3:leg_r, 4:leg_u, 5:leg_f
+    __shared__ float  sCA[18];
+    __shared__ float  sSA[18];
+    __shared__ float  sCam[4];     // 0:cam_x0, 1:cam_y0, 2:cam_z0, 3:cam_valid
+    __shared__ v10_v3 sTorsoAB;
+    __shared__ float  sInvAB2;
+    __shared__ float  sFloorY;
+
+    // 1) Per-joint input prep + vis_base
+    if (lane < 20) {
+        const float* fl = feat + (47 * 20 + lane) * in_dim;
+        sPin[lane] = v3_mk(fl[0], fl[1], fl[2]);
+        sBl[lane] = fminf(fmaxf(fl[20], C[lane]), C[20 + lane]);
+        const float vis_now = fl[6];
+        const float fg_now = fl[8];
+        const float so_now = fl[9];
+        sVbase[lane] = v10_clamp01((vis_now - 0.75f) * 4.0f) * v10_clamp01(1.0f - fg_now) * v10_clamp01(1.0f - so_now);
+    }
+    LDS_BARRIER();
+
+    // 2) C1 Kinematic Plausibility Gate (bone-length + frame-jump + v11 pelvis-reach) & visible branch
+    if (lane < 20) {
+        const float* fl = feat + (47 * 20 + lane) * in_dim;
+        const float* fp = feat + (46 * 20 + lane) * in_dim;
+        const int par = par_idx[lane];
+        const v10_v3 dp = v3_sub(sPin[lane], sPin[par]);
+        const float b_obs = sqrtf(v3_dot(dp, dp) + 1e-6f);
+        const float bl_j = sBl[lane];
+        const float b_hi_lo = 1.45f * bl_j + 0.16f;
+        const float b_lo_hi = fmaxf(0.45f * bl_j - 0.12f, 0.0f);
+        const float s_hi = 1.0f - v10_smoothstep((b_obs - b_hi_lo) * (1.0f / 0.25f));
+        const float s_lo = v10_smoothstep((b_obs - (b_lo_hi - 0.12f)) * (1.0f / 0.12f));
+        const float nr_m = C[40 + lane];
+        const float s_bone = 1.0f - nr_m * sVbase[par] * (1.0f - s_hi * s_lo);
+
+        const v10_v3 ds = v3_sub(sPin[lane], v3_mk(fp[0], fp[1], fp[2]));
+        const float step_d = sqrtf(v3_dot(ds, ds) + 1e-6f);
+        const float dt_scale = fminf(fmaxf(fl[11], 1.0f), 3.0f);
+        const float step_lim = 0.55f + 0.25f * (dt_scale - 1.0f);
+        const float v_prev_clean = v10_clamp01((fp[6] - 0.75f) * 4.0f);
+        const float s_jump = 1.0f - v_prev_clean * v10_smoothstep((step_d - step_lim) * (1.0f / 0.25f));
+
+        // v11 NEW: Pelvis-Reach `vis_elig` Sanity Guard
+        const v10_v3 dr_p = v3_sub(sPin[lane], sPin[18]);
+        const float r_pelv = sqrtf(v3_dot(dr_p, dr_p) + 1e-6f);
+        const float s_reach = 1.0f - nr_m * v10_smoothstep((r_pelv - C[162 + lane]) * (1.0f / 0.35f));
+
+        const float ve = sVbase[lane] * s_bone * s_jump * s_reach;
+        sVelig[lane] = ve;
+        const float g_clean = 1.0f / (1.0f + expf(-j12[lane * 12 + 3]));
+        sGvis[lane] = ve * g_clean;
+        sPvis[lane] = v3_add(sPin[lane], v3_mk(j12[lane * 12 + 0], j12[lane * 12 + 1], j12[lane * 12 + 2]));
+    }
+    LDS_BARRIER();
+
+    // 2b) Parallel Wave32 Closed-Form Rigid-Torso Camera Recovery (`torso_cam_mask = {5, 6, 11, 12, 17}`)
+    float num_t = 0.0f, den_t = 0.0f;
+    if (lane == 5 || lane == 6 || lane == 11 || lane == 12 || lane == 17) {
+        const float* fl = feat + (47 * 20 + lane) * in_dim;
+        const float* f18 = feat + (47 * 20 + 18) * in_dim;
+        const float ru18 = f18[12], rv18 = f18[13];
+        const float ru = fl[12], rv = fl[13];
+        const v10_v3 dp = v3_sub(sPin[lane], sPin[18]);
+        const float au = ru - ru18;
+        const float av = rv - rv18;
+        const float bu = dp.x - ru * dp.z;
+        const float bv = dp.y - rv * dp.z;
+        const float wa = sVelig[lane];
+        num_t = wa * (au * bu + av * bv);
+        den_t = wa * (au * au + av * av);
+    }
+    const float num_z = wave32_sum(num_t);
+    const float den_z = wave32_sum(den_t);
+    if (lane == 0) {
+        const float* f18 = feat + (47 * 20 + 18) * in_dim;
+        const float z_18 = fminf(fmaxf(num_z / (den_z + 1e-4f), 1.0f), 10.0f);
+        sCam[0] = f18[12] * z_18 - sPin[18].x;
+        sCam[1] = f18[13] * z_18 - sPin[18].y;
+        sCam[2] = z_18 - sPin[18].z;
+        sCam[3] = ((sVelig[18] > 0.5f) ? 1.0f : 0.0f) * ((den_z > 0.04f) ? 1.0f : 0.0f);
+    }
+    // 2c) Parallel Core FK trig evaluation across lanes 0..17 (saves 36 VGPRs & speeds up Core FK!)
+    if (lane < 18) {
+        const float a = C[78 + lane] + C[60 + lane] * tanhf(cp[5 + lane] + C[96 + lane]);
+        sCA[lane] = cosf(a);
+        sSA[lane] = sinf(a);
+    }
+    LDS_BARRIER();
+
+    // 3) Lane 0: Pelvis-Z wall barrier + floor_y_est + Gravity-Bounded Upright Core FK + Leg Frame + Torso Capsule Axis
+    if (lane == 0) {
+        const float* f11 = feat + (47 * 20 + 11) * in_dim;
+        const float* f12 = feat + (47 * 20 + 12) * in_dim;
+        const float* f17 = feat + (47 * 20 + 17) * in_dim;
+        const float* f18 = feat + (47 * 20 + 18) * in_dim;
+        const float floor_y_raw = ((sPin[11].y - f11[21]) + (sPin[12].y - f12[21]) + (sPin[18].y - f18[21])) * (1.0f / 3.0f);
+        const float z_occ_p = f18[17];
+        const float z_occ_n = f17[17];
+        const float occ_dur_p = f18[16];
+        const float w_wall = f18[8] * f17[8]
+            * ((z_occ_p < -0.08f) ? 1.0f : 0.0f)
+            * ((z_occ_n < -0.05f) ? 1.0f : 0.0f)
+            * ((occ_dur_p > 0.02f) ? 1.0f : 0.0f);
+        const float z_floor = z_occ_p + 0.12f;
+
+        const v10_v3 p_pelv_raw = v3_add(v3_scl(sPin[18], sVelig[18]), v3_mk(cp[0], cp[1], cp[2]));
+        const float pz_safe = p_pelv_raw.z + w_wall * (v10_softplus((z_floor - p_pelv_raw.z) * 12.0f) * (1.0f / 12.0f));
+        const v10_v3 p_pelv = v3_mk(p_pelv_raw.x, p_pelv_raw.y, pz_safe);
+        sFloorY = fminf(floor_y_raw, p_pelv_raw.y - 0.25f);
+
+        const float dx = cp[3];
+        const float dz = cp[4] - 1.0f;
+        const float inv_fn = rsqrtf(dx * dx + dz * dz + 1e-6f);
+        const float fx = dx * inv_fn;
+        const float fz = dz * inv_fn;
+        const v10_v3 f0 = v3_mk(fx, 0.0f, fz);
+        const v10_v3 r0 = v3_mk(fz, 0.0f, -fx);
+        const v10_v3 u0 = v3_mk(0.0f, 1.0f, 0.0f);
+
+        const v10_v3 u1 = v3_add(v3_scl(u0, sCA[0]), v3_scl(f0, sSA[0]));
+        const v10_v3 f1 = v3_add(v3_scl(u0, -sSA[0]), v3_scl(f0, sCA[0]));
+        const v10_v3 e_u = v3_add(v3_scl(u1, sCA[1]), v3_scl(r0, sSA[1]));
+        const v10_v3 e_r = v3_add(v3_scl(u1, -sSA[1]), v3_scl(r0, sCA[1]));
+        const v10_v3 e_f = f1;
+
+        const v10_v3 u_sp1 = v3_norm3(v3_add(v3_add(v3_scl(e_u, sCA[2] * sCA[3]), v3_scl(e_f, sSA[2])), v3_scl(e_r, sSA[3])));
+        const v10_v3 p_19 = v3_add(p_pelv, v3_scl(u_sp1, sBl[19]));
+
+        const v10_v3 r1 = v3_add(v3_scl(e_r, sCA[4]), v3_scl(e_f, sSA[4]));
+        const v10_v3 f1_t = v3_add(v3_scl(e_r, -sSA[4]), v3_scl(e_f, sCA[4]));
+        const v10_v3 u2 = v3_add(v3_scl(e_u, sCA[5]), v3_scl(f1_t, sSA[5]));
+        const v10_v3 t_u = v3_add(v3_scl(u2, sCA[6]), v3_scl(r1, sSA[6]));
+        const v10_v3 t_r = v3_add(v3_scl(u2, -sSA[6]), v3_scl(r1, sCA[6]));
+        const v10_v3 t_f = v3_norm3(v3_cross(t_r, t_u));
+        const v10_v3 p_17 = v3_add(p_19, v3_scl(t_u, sBl[17]));
+
+        const v10_v3 hr1 = v3_add(v3_scl(t_r, sCA[7]), v3_scl(t_f, sSA[7]));
+        const v10_v3 hf1 = v3_add(v3_scl(t_r, -sSA[7]), v3_scl(t_f, sCA[7]));
+        const v10_v3 hu2 = v3_add(v3_scl(t_u, sCA[8]), v3_scl(hf1, sSA[8]));
+        const v10_v3 h_u = v3_add(v3_scl(hu2, sCA[9]), v3_scl(hr1, sSA[9]));
+        const v10_v3 h_r = v3_add(v3_scl(hu2, -sSA[9]), v3_scl(hr1, sCA[9]));
+        const v10_v3 h_f = v3_norm3(v3_cross(h_r, h_u));
+
+        const v10_v3 d0 = v3_norm3(v3_add(v3_scl(h_u, 0.953f), v3_scl(h_f, 0.303f)));
+        const v10_v3 d1 = v3_norm3(v3_add(v3_scl(h_r, -0.832f), v3_scl(h_u, 0.555f)));
+        const v10_v3 d2 = v3_norm3(v3_add(v3_scl(h_r, 0.832f), v3_scl(h_u, 0.555f)));
+        const v10_v3 d3 = v3_norm3(v3_add(v3_scl(h_r, -0.832f), v3_scl(h_f, -0.555f)));
+        const v10_v3 d4 = v3_norm3(v3_add(v3_scl(h_r, 0.832f), v3_scl(h_f, -0.555f)));
+
+        const v10_v3 p_0 = v3_add(p_17, v3_scl(d0, sBl[0]));
+        const v10_v3 p_1 = v3_add(p_0, v3_scl(d1, sBl[1]));
+        const v10_v3 p_2 = v3_add(p_0, v3_scl(d2, sBl[2]));
+        const v10_v3 p_3 = v3_add(p_1, v3_scl(d3, sBl[3]));
+        const v10_v3 p_4 = v3_add(p_2, v3_scl(d4, sBl[4]));
+
+        const v10_v3 lr0 = v3_norm3(v3_add(v3_add(v3_scl(t_r, -(sCA[10] * sCA[11])), v3_scl(t_u, sSA[10])), v3_scl(t_f, sSA[11])));
+        const v10_v3 lr1 = v3_norm3(v3_add(v3_add(v3_scl(t_r,  (sCA[12] * sCA[13])), v3_scl(t_u, sSA[12])), v3_scl(t_f, sSA[13])));
+        const v10_v3 lr2 = v3_norm3(v3_add(v3_add(v3_scl(e_r, -(sCA[14] * sCA[15])), v3_scl(e_u, sSA[14])), v3_scl(e_f, sSA[15])));
+        const v10_v3 lr3 = v3_norm3(v3_add(v3_add(v3_scl(e_r,  (sCA[16] * sCA[17])), v3_scl(e_u, sSA[16])), v3_scl(e_f, sSA[17])));
+
+        sSlot[0] = p_0; sSlot[1] = p_1; sSlot[2] = p_2; sSlot[3] = p_3; sSlot[4] = p_4;
+        sSlot[5] = v3_add(p_17, v3_scl(lr0, sBl[5]));
+        sSlot[6] = v3_add(p_17, v3_scl(lr1, sBl[6]));
+        sSlot[11] = v3_add(p_pelv, v3_scl(lr2, sBl[11]));
+        sSlot[12] = v3_add(p_pelv, v3_scl(lr3, sBl[12]));
+        sSlot[17] = p_17; sSlot[18] = p_pelv; sSlot[19] = p_19;
+
+        const v10_v3 ab_torso = v3_sub(p_17, p_pelv);
+        sTorsoAB = ab_torso;
+        sInvAB2 = 1.0f / fmaxf(v3_dot(ab_torso, ab_torso), 1e-4f);
+
+        float wg = v10_clamp01((e_u.y - 0.25f) * (1.0f / 0.35f));
+        wg = wg * wg * (3.0f - 2.0f * wg);
+        const v10_v3 leg_u = v3_norm3(v3_add(v3_scl(u0, wg), v3_scl(e_u, 1.0f - wg)));
+        const v10_v3 leg_r = v3_norm3(v3_sub(e_r, v3_scl(leg_u, v3_dot(e_r, leg_u))));
+        const v10_v3 leg_f = v3_norm3(v3_cross(leg_r, leg_u));
+
+        sFrame[0] = t_r;   sFrame[1] = t_u;   sFrame[2] = t_f;
+        sFrame[3] = leg_r; sFrame[4] = leg_u; sFrame[5] = leg_f;
+    }
+    LDS_BARRIER();
+
+    // 4) Lanes 0..3: 4-Limb Anchor + Rest + Workspace Bounding + OOF Barrier + Wrist Capsule(0.24) + Ankle Floor
+    if (lane < 4) {
+        const int rj = (lane == 0) ? 5 : (lane == 1 ? 6 : (lane == 2 ? 11 : 12));
+        const int mj = (lane == 0) ? 7 : (lane == 1 ? 8 : (lane == 2 ? 13 : 14));
+        const int ej = (lane == 0) ? 9 : (lane == 1 ? 10 : (lane == 2 ? 15 : 16));
+        const float gvr = sGvis[rj];
+        const v10_v3 p_root = v3_add(v3_scl(sPvis[rj], gvr), v3_scl(sSlot[rj], 1.0f - gvr));
+        sProot[lane] = p_root;
+
+        const v10_v3 ax_r = (lane == 0) ? v3_scl(sFrame[0], -1.0f) : (lane == 1 ? sFrame[0] : (lane == 2 ? v3_scl(sFrame[3], -1.0f) : sFrame[3]));
+        const v10_v3 ax_u = (lane < 2) ? sFrame[1] : sFrame[4];
+        const v10_v3 ax_f = (lane < 2) ? sFrame[2] : sFrame[5];
+        sAxR[lane] = ax_r; sAxU[lane] = ax_u; sAxF[lane] = ax_f;
+
+        const float r_max = sBl[mj] + sBl[ej];
+        const v10_v3 rest = v3_add(v3_sub(p_root, v3_scl(ax_u, r_max * C[154 + lane])), v3_scl(ax_r, C[158 + lane]));
+        const float gve = sGvis[ej];
+        const v10_v3 p_raw = v3_add(
+            v3_add(v3_scl(sPvis[ej], gve), v3_scl(rest, 1.0f - gve)),
+            v3_mk(lp[lane * 4 + 0], lp[lane * 4 + 1], lp[lane * 4 + 2]));
+        const v10_v3 d4 = v3_sub(p_raw, p_root);
+        const float xl = v10_smooth_clamp(v3_dot(d4, ax_r), C[126 + lane] * r_max, C[130 + lane] * r_max);
+        const float yu = v10_smooth_clamp(v3_dot(d4, ax_u), C[134 + lane] * r_max, C[138 + lane] * r_max);
+        const float zf = v10_smooth_clamp(v3_dot(d4, ax_f), C[142 + lane] * r_max, C[146 + lane] * r_max);
+        const v10_v3 dc = v3_add(v3_add(v3_scl(ax_r, xl), v3_scl(ax_u, yu)), v3_scl(ax_f, zf));
+        const float rn = sqrtf(v3_dot(dc, dc) + 1e-6f);
+        const float rm = C[150 + lane] * r_max;
+        const float rc = rm - v10_softplus((rm - rn) * 18.0f) * (1.0f / 18.0f);
+        v10_v3 p_tgt = v3_add(p_root, v3_scl(dc, rc / rn));
+
+        // 4b) v11 NEW: Projected-Ray C1 Inverse-Visibility OOF Frustum Barrier BEFORE Capsule/Floor/Swivel-IK
+        const float* fe = feat + (47 * 20 + ej) * in_dim;
+        const float is_occ_e = (fe[6] < 0.1f) ? 1.0f : 0.0f;
+        const float u_s = fe[27];
+        const float v_s = fe[28];
+        const float w_oof_u = is_occ_e * ((fe[25] > 0.0f) ? 1.0f : 0.0f) * fabsf(u_s) * sCam[3];
+        const float w_oof_v = is_occ_e * ((fe[26] > 0.0f) ? 1.0f : 0.0f) * fabsf(v_s) * sCam[3];
+        const float z_e = fmaxf(sCam[2] + p_tgt.z, 0.75f);
+        const float u_proj = (sCam[0] + p_tgt.x) / z_e;
+        const float v_proj = (sCam[1] + p_tgt.y) / z_e;
+        p_tgt.x = p_tgt.x + w_oof_u * u_s * z_e * (v10_softplus(((320.0f / 525.0f) - u_s * u_proj) * 24.0f) * (1.0f / 24.0f));
+        p_tgt.y = p_tgt.y - w_oof_v * v_s * z_e * (v10_softplus(((240.0f / 525.0f) + v_s * v_proj) * 24.0f) * (1.0f / 24.0f));
+
+        // 4c) v11 NEW: Torso Ribcage Capsule Clearance on Wrists (R=0.24) + Floor Clearance on Ankles
+        if (lane < 2) {
+            p_tgt = v11_capsule_push_torso(p_tgt, sSlot[18], sTorsoAB, sInvAB2, 0.24f);
+        } else {
+            p_tgt.y = p_tgt.y + v10_softplus((sFloorY - p_tgt.y) * 40.0f) * (1.0f / 40.0f);
+        }
+        sPtgt[lane] = p_tgt;
+    }
+    LDS_BARRIER();
+
+    // 5) Lane 0: C1 Bilateral Ankle Separation BEFORE Swivel-IK
+    if (lane == 0) {
+        const v10_v3 dan = v3_sub(sPtgt[3], sPtgt[2]);
+        const float d_an = sqrtf(v3_dot(dan, dan) + 1e-6f);
+        const float push_an = v10_softplus((0.14f - d_an) * 40.0f) * (0.5f / 40.0f);
+        const v10_v3 leg_r = sFrame[3];
+        sPtgt[2] = v3_sub(sPtgt[2], v3_scl(leg_r, push_an));
+        sPtgt[3] = v3_add(sPtgt[3], v3_scl(leg_r, push_an));
+    }
+    LDS_BARRIER();
+
+    // 6) Lanes 0..3: Analytical 2-Bone Law-of-Cosines Swivel-IK + v11 Elbow Torso Capsule (R=0.22)
+    if (lane < 4) {
+        const int mj = (lane == 0) ? 7 : (lane == 1 ? 8 : (lane == 2 ? 13 : 14));
+        const int ej = (lane == 0) ? 9 : (lane == 1 ? 10 : (lane == 2 ? 15 : 16));
+        const float l1 = sBl[mj];
+        const float l2 = sBl[ej];
+        const v10_v3 p_root = sProot[lane];
+        const v10_v3 p_tgt = sPtgt[lane];
+        const v10_v3 v = v3_sub(p_tgt, p_root);
+        const float d = sqrtf(v3_dot(v, v) + 1e-8f);
+
+        const float d_min_lim = sqrtf(fmaxf(l1 * l1 + l2 * l2 + 2.0f * l1 * l2 * C[118 + lane], 1e-6f));
+        const float d_max_lim = sqrtf(fmaxf(l1 * l1 + l2 * l2 + 2.0f * l1 * l2 * C[114 + lane], 1e-6f));
+        const float d_abs_min = fabsf(l1 - l2) + 0.008f;
+        const float d_abs_max = (l1 + l2) * 0.9996f;
+        const float d_lo = fmaxf(d_min_lim, d_abs_min);
+        const float d_hi = fmaxf(d_lo + 1e-4f, fminf(d_max_lim, d_abs_max));
+        const float d_eff = fminf(fmaxf(d, d_lo), d_hi);
+
+        const v10_v3 down_b = v3_mk(0.0f, -1.0f, 0.0f);
+        const v10_v3 x_vec = v3_mk(1.0f, 0.0f, 0.0f);
+        const float w_d = v10_smoothstep((d - 1e-4f) * (1.0f / 0.015f));
+        const float inv_dc = 1.0f / fmaxf(d, 1e-4f);
+        const v10_v3 u = v3_norm3(v3_add(v3_scl(v, w_d * inv_dc), v3_scl(down_b, 1.0f - w_d)));
+        const v10_v3 p_end = v3_add(p_root, v3_scl(u, d_eff));
+
+        v10_v3 pole_ref;
+        if (lane == 0) {
+            pole_ref = v3_norm3(v3_add(v3_add(v3_scl(sFrame[2], -0.55f), v3_scl(sFrame[1], -0.55f)), v3_scl(sFrame[0], -0.62f)));
+        } else if (lane == 1) {
+            pole_ref = v3_norm3(v3_add(v3_add(v3_scl(sFrame[2], -0.55f), v3_scl(sFrame[1], -0.55f)), v3_scl(sFrame[0],  0.62f)));
+        } else {
+            pole_ref = sFrame[5];
+        }
+        const v10_v3 fb_orth = sAxR[lane];
+        const v10_v3 p_orth = v3_sub(pole_ref, v3_scl(u, v3_dot(pole_ref, u)));
+        const float p_n2 = v3_dot(p_orth, p_orth);
+        const v10_v3 fb = v3_sub(fb_orth, v3_scl(u, v3_dot(fb_orth, u)));
+        const float fb_n2 = v3_dot(fb, fb);
+        const v10_v3 fb_alt1 = v3_cross(u, down_b);
+        const float fa1_n2 = v3_dot(fb_alt1, fb_alt1);
+        const v10_v3 fb_alt2 = v3_cross(u, x_vec);
+        const float w_fa = v10_smoothstep((fa1_n2 - 1e-4f) * (1.0f / 0.02f));
+        const v10_v3 fb_alt = v3_norm3(v3_add(fb_alt1, v3_scl(v3_norm3(fb_alt2), (1.0f - w_fa) * 0.25f)));
+        const float w_fb0 = v10_smoothstep((fb_n2 - 1e-4f) * (1.0f / 0.02f));
+        const v10_v3 fb_u = v3_norm3(v3_add(fb, v3_scl(fb_alt, (1.0f - w_fb0) * 0.25f)));
+        const float w_po = v10_smoothstep((p_n2 - 1e-4f) * (1.0f / (0.04f - 1e-4f)));
+        const v10_v3 p_orth_safe = v3_add(p_orth, v3_scl(fb_u, (1.0f - w_po) * 0.25f));
+
+        const v10_v3 b0 = v3_norm3(p_orth_safe);
+        const v10_v3 b1 = v3_norm3(v3_cross(u, b0));
+        const float phi = C[122 + lane] * tanhf(lp[lane * 4 + 3]);
+        const v10_v3 b_phi = v3_add(v3_scl(b0, cosf(phi)), v3_scl(b1, sinf(phi)));
+
+        const float a = (l1 * l1 + d_eff * d_eff - l2 * l2) / (2.0f * d_eff);
+        const float h = sqrtf(fmaxf(l1 * l1 - a * a, 1e-5f));
+        v10_v3 p_mid = v3_add(v3_add(p_root, v3_scl(u, a)), v3_scl(b_phi, h));
+        if (lane < 2) {
+            p_mid = v11_capsule_push_torso(p_mid, sSlot[18], sTorsoAB, sInvAB2, 0.22f);
+        }
+        sSlot[mj] = p_mid;
+        sSlot[ej] = p_end;
+    }
+    LDS_BARRIER();
+
+    // 7) Lane 0: C1 Bilateral Knee Separation
+    if (lane == 0) {
+        const v10_v3 dkn = v3_sub(sSlot[14], sSlot[13]);
+        const float d_kn = sqrtf(v3_dot(dkn, dkn) + 1e-6f);
+        const float push_kn = v10_softplus((0.13f - d_kn) * 40.0f) * (0.5f / 40.0f);
+        const v10_v3 leg_r = sFrame[3];
+        sSlot[13] = v3_sub(sSlot[13], v3_scl(leg_r, push_kn));
+        sSlot[14] = v3_add(sSlot[14], v3_scl(leg_r, push_kn));
+    }
+    LDS_BARRIER();
+
+    // 8) Lanes 0..19: Hybrid Visible-Skip Fusion + Floor Guard + Foot-Skate Vel Damping + Sigma/Conf -> out_packed[203]
+    if (lane < 20) {
+        const float gv = sGvis[lane];
+        v10_v3 pos = v3_add(v3_scl(sPvis[lane], gv), v3_scl(sSlot[lane], 1.0f - gv));
+        if (lane >= 13 && lane <= 16) {
+            pos.y = pos.y + v10_softplus((sFloorY - pos.y) * 40.0f) * (1.0f / 40.0f);
+        }
+        const float* fl = feat + (47 * 20 + lane) * in_dim;
+        const float* jr = j12 + lane * 12;
+        const float v_carry = (1.0f / (1.0f + expf(-jr[7]))) * (1.0f - sVelig[lane]);
+        float damp = 1.0f;
+        if (lane == 15) damp = 1.0f - 0.75f * contact[0];
+        else if (lane == 16) damp = 1.0f - 0.75f * contact[1];
+        float* o = out_packed + lane * 10;
+        o[0] = pos.x;
+        o[1] = pos.y;
+        o[2] = pos.z;
+        o[3] = __fmaf_rn(v_carry, fl[22], jr[4]) * damp;
+        o[4] = __fmaf_rn(v_carry, fl[23], jr[5]) * damp;
+        o[5] = __fmaf_rn(v_carry, fl[24], jr[6]) * damp;
+        o[6] = v10_softplus(jr[8])  + 0.015f;
+        o[7] = v10_softplus(jr[9])  + 0.015f;
+        o[8] = v10_softplus(jr[10]) + 0.015f;
+        o[9] = 1.0f / (1.0f + expf(-jr[11]));
+    }
+    if (lane < 3) {
+        out_packed[200 + lane] = contact[lane];
+    }
+}
 """
 
 
 # ============================================================================
 # 2. DYNAMIC AMD HIP & NVIDIA CUDA RUNTIME WRAPPERS + PERSISTENT BINARY CACHE
 # ============================================================================
+# ============================================================================
+# 2a. ChronoEngine v0.1.0 Runtime Primitives (100% Standalone Fallback Safe)
+# ============================================================================
+class _ScopedWinHighResTimer:
+    """Sanctioned Windows `winmm.dll` `timeBeginPeriod(1)` / `timeEndPeriod(1)` RAII guard.
+
+    Mirrors `ChronoEngine`'s `chrono_win_queue.hpp` `ScopedWinHighResTimer` so `sync_mode="yield"`
+    wakeups never quantize to Windows' default 15.625 ms (64 Hz) scheduler timer tick.
+    """
+
+    def __init__(self, period_ms: int = 1) -> None:
+        self._period_ms = max(1, int(period_ms))
+        self._lock = threading.Lock()
+        self._refcount = 0
+        self._winmm: Any = None
+        self._begin: Any = None
+        self._end: Any = None
+        self._active = False
+        atexit.register(self.release_all)
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def acquire(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        with self._lock:
+            if self._active:
+                self._refcount += 1
+                return True
+            try:
+                if self._winmm is None:
+                    winmm = ctypes.WinDLL("winmm.dll")
+                    winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
+                    winmm.timeBeginPeriod.restype = ctypes.c_uint
+                    winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
+                    winmm.timeEndPeriod.restype = ctypes.c_uint
+                    self._winmm = winmm
+                    self._begin = winmm.timeBeginPeriod
+                    self._end = winmm.timeEndPeriod
+                if int(self._begin(self._period_ms)) == 0:
+                    self._active = True
+                    self._refcount = 1
+                    return True
+            except Exception:
+                pass
+            return False
+
+    def release(self) -> None:
+        if sys.platform != "win32":
+            return
+        with self._lock:
+            if not self._active:
+                return
+            self._refcount = max(0, self._refcount - 1)
+            if self._refcount == 0:
+                try:
+                    if self._end is not None:
+                        self._end(self._period_ms)
+                except Exception:
+                    pass
+                self._active = False
+
+    def release_all(self) -> None:
+        if sys.platform != "win32":
+            return
+        with self._lock:
+            if self._active:
+                try:
+                    if self._end is not None:
+                        self._end(self._period_ms)
+                except Exception:
+                    pass
+                self._active = False
+                self._refcount = 0
+
+
+_WIN_HIRES_TIMER = _ScopedWinHighResTimer(period_ms=1)
+
+
+def _check_wddm_rocm_safety(device_id: int) -> dict[str, Any]:
+    """Check Windows DirectML + ROCm-HIP collision safety via `gpu_autotune` (100% standalone fallback)."""
+    dev_i = int(device_id)
+    try:
+        from gpu_autotune import check_wddm_directml_safety
+
+        return dict(check_wddm_directml_safety(device_id=dev_i))
+    except Exception:
+        pass
+    if sys.platform != "win32":
+        return {"platform": sys.platform, "device_id": dev_i, "directml_loaded": False, "safe_for_rocm_dgpu": True, "recommendation": "Safe"}
+    dml_loaded = False
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetModuleHandleA.argtypes = [ctypes.c_char_p]
+        k32.GetModuleHandleA.restype = ctypes.c_void_p
+        dml_loaded = bool(
+            k32.GetModuleHandleA(b"DirectML.dll")
+            or k32.GetModuleHandleA(b"onnxruntime_providers_dml.dll")
+        )
+    except Exception:
+        dml_loaded = False
+    safe = not (dml_loaded and dev_i == 0)
+    return {
+        "platform": "win32",
+        "device_id": dev_i,
+        "directml_loaded": dml_loaded,
+        "safe_for_rocm_dgpu": safe,
+        "recommendation": (
+            "DirectML is loaded in this process; avoid initializing ROCm HIP on device_id=0 simultaneously."
+            if not safe
+            else "Safe to run ROCm HIP."
+        ),
+    }
+
+
+def _audit_hsaco_optional(path: Path) -> dict[str, Any] | None:
+    """Optional zero-GPU static HSACO register/spill audit via `gpu_autotune.audit_hsaco_file`."""
+    try:
+        from gpu_autotune import audit_hsaco_file
+
+        return dict(audit_hsaco_file(path))
+    except Exception:
+        return None
+
+
+def _lookup_gemm_tile_override(arch_name: str, m: int, n: int, k: int) -> tuple[int, int] | None:
+    """Read optional persisted `(bm, bn)` GEMM tile override from `~/.cache/chrono/gemm_autotune.json`."""
+    try:
+        from gpu_autotune import load_gemm_autotune_cache
+
+        cache = load_gemm_autotune_cache()
+        entry = cache.get(f"{arch_name.lower()}|{int(m)}x{int(n)}x{int(k)}")
+        if isinstance(entry, dict) and "bm" in entry and "bn" in entry:
+            pair = (int(entry["bm"]), int(entry["bn"]))
+            if pair in ((32, 32), (32, 64), (64, 64), (96, 64), (128, 64)):
+                return pair
+    except Exception:
+        pass
+    return None
+
+
+def save_vitpose_gemm_autotune(
+    arch_name: str,
+    m: int,
+    n: int,
+    k: int,
+    bm: int,
+    bn: int,
+    bk: int = 32,
+    tflops_measured: float = 0.0,
+    path: Path | None = None,
+) -> Path | None:
+    """Persist a measured ViTPose GEMM tile into `~/.cache/chrono/gemm_autotune.json` (no-op if unavailable)."""
+    try:
+        from gpu_autotune import GemmTileConfig, save_gemm_autotune_cache
+
+        a = arch_name.lower()
+        isa_path = (
+            "v_dot2c_f32_f16"
+            if a.startswith("gfx103")
+            else ("wmma_f16" if a.startswith(("gfx11", "gfx12")) else ("mfma_f16" if a.startswith("gfx9") else "mma_sync_tc"))
+        )
+        cfg = GemmTileConfig(
+            bm=int(bm),
+            bn=int(bn),
+            bk=int(bk),
+            lds_pad=4,
+            vec_width=4,
+            isa_path=isa_path,
+            tflops_measured=float(tflops_measured),
+        )
+        return save_gemm_autotune_cache(arch_name, int(m), int(n), int(k), cfg, path=path)
+    except Exception:
+        return None
+
+
+def audit_compiled_hsaco(device_id: int = 0) -> dict[str, Any] | None:
+    """Return static register/spill audit of the active `_HipRuntime(device_id)` HSACO (0% GPU compute)."""
+    rt = _HipRuntime._instances.get(int(device_id))
+    if rt is None:
+        return None
+    if rt.last_hsaco_audit is None and rt.last_hsaco_path is not None and rt.last_hsaco_path.exists():
+        rt.last_hsaco_audit = _audit_hsaco_optional(rt.last_hsaco_path)
+    return rt.last_hsaco_audit
+
+
+def get_chrono_dropin_shim(lib_path: str | Path | None = None) -> Any | None:
+    """Optional `ChronoEngine v0.1.1+` `ChronoDropInShim` runtime bridge (cuGraph*, flush_stream, PTX->RDNA2).
+
+    Returns a live `ChronoDropInShim` instance when `phystools-chrono-engine` and its native
+    `chrono_dropin_shim` library are available, or `None` cleanly when absent (zero hard dep).
+    """
+    try:
+        from chrono_engine import ChronoDropInShim
+
+        return ChronoDropInShim(lib_path=lib_path)
+    except Exception:
+        return None
+
+
+def inspect_hsaco_elf_via_shim(path: str | Path) -> dict[str, Any] | None:
+    """Inspect a compiled ELF64 `.hsaco` via `ChronoDropInShim.parse_hsaco_elf` (0% GPU touch)."""
+    shim = get_chrono_dropin_shim()
+    if shim is None or not hasattr(shim, "parse_hsaco_elf"):
+        return None
+    try:
+        info = shim.parse_hsaco_elf(Path(path).read_bytes())
+        return info.to_dict() if hasattr(info, "to_dict") else dict(info.__dict__)
+    except Exception:
+        return None
+
+
+def translate_ptx_to_rdna2_hsaco(
+    ptx_source: str,
+    *,
+    arch: str = "gfx1032",
+    block_size: int = 256,
+) -> bytes | None:
+    """Optional zero-SDK NVIDIA PTX -> AMD RDNA2 binary `.hsaco` compiler via `ChronoEngine v0.1.1+`."""
+    try:
+        from chrono_engine.isa.ptx_to_rdna2 import translate_ptx_to_rdna2_hsaco as _ce_ptx2rdna2
+
+        return bytes(_ce_ptx2rdna2(ptx_source, arch=arch, block_size=int(block_size)))
+    except Exception:
+        return None
+
+
 class _HipRuntime:
     """Zero-dependency dynamic `amdhip64_6` + cached `hiprtc` compiler (dGPU + Ryzen APU iGPU safe!)."""
 
@@ -2635,6 +3548,18 @@ class _HipRuntime:
         self.device_id = int(device_id)
         self.lock = threading.Lock()
         self.faulted = False
+        self._timer_acquired = False
+        self.last_hsaco_path: Path | None = None
+        self.last_hsaco_audit: dict[str, Any] | None = None
+        self.wddm_safety = _check_wddm_rocm_safety(self.device_id)
+        if not self.wddm_safety.get("safe_for_rocm_dgpu", True) and os.environ.get("CHRONO_ALLOW_MIXED_DML") != "1":
+            msg = (
+                f"[Chrono WDDM Guard] WARNING: {self.wddm_safety.get('recommendation', '')} "
+                f"(device_id={self.device_id})"
+            )
+            if os.environ.get("CHRONO_STRICT_WDDM_GUARD") == "1":
+                raise RuntimeError(msg)
+            sys.stderr.write(msg + "\n")
         self.hip = None
         for c in _discover_amdhip_candidates():
             try:
@@ -2717,8 +3642,11 @@ class _HipRuntime:
                 self.is_igpu = True
 
         # On Windows integrated APUs, default to WDDM-safe 'yield' with 40 ms SwitchToThread window
+        # and ChronoEngine-style 1 ms winmm high-resolution timer guard so sleeps never quantize to 15.625 ms!
         self.sync_mode = "yield" if (self.is_igpu and sys.platform == "win32") else "fast"
         self._yield_spin_limit_s = 0.040 if self.is_igpu else 0.025
+        if self.sync_mode == "yield":
+            self._timer_acquired = _WIN_HIRES_TIMER.acquire()
 
         # Use hipStreamNonBlocking (1) + hipEventDisableTiming (2) so Windows WDDM never busy-spins or deadlocks!
         self.stream = ctypes.c_void_p()
@@ -2747,7 +3675,13 @@ class _HipRuntime:
             raise RuntimeError(f"HIP {op} failed (rc={rc}); latching fault to protect GPU driver")
 
     def set_sync_mode(self, mode: str) -> None:
-        self.sync_mode = "yield" if mode == "yield" else "fast"
+        new_mode = "yield" if mode == "yield" else "fast"
+        if new_mode == "yield" and not self._timer_acquired:
+            self._timer_acquired = _WIN_HIRES_TIMER.acquire()
+        elif new_mode == "fast" and self._timer_acquired:
+            _WIN_HIRES_TIMER.release()
+            self._timer_acquired = False
+        self.sync_mode = new_mode
 
     def sync_nonstall(self, stream: ctypes.c_void_p | None = None, timeout_s: float = 0.50) -> None:
         """GPU stream sync: direct hipStreamSynchronize in 'fast' mode or SwitchToThread watchdog in 'yield' mode."""
@@ -2812,9 +3746,11 @@ class _HipRuntime:
         flag_str = " ".join(f.decode("ascii") for f in flags)
         h_hex = hashlib.sha256((self.arch + "|" + flag_str + "|" + _CHRONO_HIP_SRC).encode("utf-8")).hexdigest()[:12]
         cache_path = HSACO_CACHE_DIR / f"kinect_chrono_{self.arch}_{h_hex}.hsaco"
+        compiled_fresh = False
         if cache_path.exists():
             raw = cache_path.read_bytes()
         else:
+            compiled_fresh = True
             rtc = None
             for c in _discover_hiprtc_candidates():
                 if Path(c).exists() or not os.path.isabs(c):
@@ -2852,6 +3788,17 @@ class _HipRuntime:
             rtc.hiprtcDestroyProgram(ctypes.byref(prog))
             raw = bytes(cbuf)
             cache_path.write_bytes(raw)
+
+        self.last_hsaco_path = cache_path
+        if compiled_fresh:
+            rep = _audit_hsaco_optional(cache_path)
+            self.last_hsaco_audit = rep
+            if rep is not None and not rep.get("spill_free", True):
+                spilling = [k["name"] for k in rep.get("kernels", []) if not k.get("spill_free", True)]
+                sys.stderr.write(
+                    f"[Chrono HSACO Audit] WARNING: {cache_path.name} has {rep['spill_count']} spilling "
+                    f"kernel(s) ({rep['total_spill_bytes']}B): {spilling}\n"
+                )
 
         buf = ctypes.create_string_buffer(raw, len(raw))
         assert self.hip.hipModuleLoadData(ctypes.byref(self.mod), buf) == 0, "hipModuleLoadData failed"
@@ -2944,6 +3891,7 @@ class _CudaRuntime:
         self.device_id = int(device_id)
         self.lock = threading.Lock()
         self.faulted = False
+        self._timer_acquired = False
         self.sync_mode = "fast"
         self.cu = None
         cands = ["nvcuda.dll"] if sys.platform == "win32" else ["libcuda.so.1", "libcuda.so"]
@@ -3056,7 +4004,13 @@ class _CudaRuntime:
             raise RuntimeError(f"CUDA {op} failed (rc={rc}); latching fault")
 
     def set_sync_mode(self, mode: str) -> None:
-        self.sync_mode = "yield" if mode == "yield" else "fast"
+        new_mode = "yield" if mode == "yield" else "fast"
+        if new_mode == "yield" and not self._timer_acquired:
+            self._timer_acquired = _WIN_HIRES_TIMER.acquire()
+        elif new_mode == "fast" and self._timer_acquired:
+            _WIN_HIRES_TIMER.release()
+            self._timer_acquired = False
+        self.sync_mode = new_mode
 
     def sync_nonstall(self, stream: ctypes.c_void_p | None = None, timeout_s: float = 0.50) -> None:
         if self.faulted:
@@ -3517,6 +4471,7 @@ class ChronoViTPoseHIP:
         M_tok = B * 192
         fn_crop = rt.fn("k_affine_crop_im2col_f16")
         fn_g128 = rt.fn("k_gemm_128x64x32_f16")
+        fn_g96 = rt.fn("k_gemm_96x64x32_f16")
         fn_g64 = rt.fn("k_gemm_64x64x32_f16")
         fn_g32x64 = rt.fn("k_gemm_32x64x32_f16")
         fn_g32 = rt.fn("k_gemm_32x32x32_f16")
@@ -3527,6 +4482,7 @@ class ChronoViTPoseHIP:
         fn_sdpa = rt.fn("k_flash_sdpa_192_f16")
         fn_peaks = rt.fn("k_heatmap_top3_peaks_f32")
         use_ln_w32 = (D <= 768) and ((D & 63) == 0)
+        is_low_cu_igpu = bool(rt.is_igpu or rt.cu_count < 24)
 
         null_p = ctypes.c_void_p(0)
         refs: list[Any] = [null_p]
@@ -3544,23 +4500,53 @@ class ChronoViTPoseHIP:
                 launch(fn_ln, M_tok, 1, 1, 128, 1, 1, c_args)
 
         def gemm(dA, dB, dBias, dRes, dY, M, N, K, epi):
-            # Wave-tail-free tile selection across B=1..8 (uniform Split-K=4 on FC2 K>=1024 keeps 0.0000 px batch parity!):
+            c_args = [dA, dB, dBias, dRes, dY, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(K), ctypes.c_int(epi)]
+            # Optional persistent GEMM autotune override (~/.cache/chrono/gemm_autotune.json)
+            cached_tile = _lookup_gemm_tile_override(rt.arch, M, N, K)
+            if cached_tile == (128, 64):
+                launch(fn_g128, (M + 127) // 128, (N + 63) // 64, 1, 16, 16, 1, c_args)
+                return
+            if cached_tile == (96, 64):
+                launch(fn_g96, (M + 95) // 96, (N + 63) // 64, 1, 16, 12, 1, c_args)
+                return
+            if cached_tile == (64, 64):
+                launch(fn_g64, (M + 63) // 64, (N + 63) // 64, 1, 16, 16, 1, c_args)
+                return
+            if cached_tile == (32, 64):
+                launch(fn_g32x64, (M + 31) // 32, (N + 63) // 64, 1, 16, 8, 1, c_args)
+                return
+            if cached_tile == (32, 32):
+                launch(fn_g32, (M + 31) // 32, (N + 31) // 32, 1, 8, 8, 1, c_args)
+                return
+
+            # Low-CU LPDDR5 iGPU-Turbo dispatch (680M/780M/890M): direct column-major 64x64/96x64/128x64 tiles
+            # eliminate Split-K partial-buffer LPDDR5 traffic & slash B weight re-reads by 2x-4x (0.000000 px batch parity!).
+            if is_low_cu_igpu:
+                if M >= 384 and N >= 384:
+                    launch(fn_g128, (M + 127) // 128, (N + 63) // 64, 1, 16, 16, 1, c_args)
+                elif M <= 192 and (N <= 512 or (N <= 768 and K < 1024)):
+                    launch(fn_g64, (M + 63) // 64, (N + 63) // 64, 1, 16, 16, 1, c_args)
+                elif M <= 192 and N >= 768:
+                    launch(fn_g96, (M + 95) // 96, (N + 63) // 64, 1, 16, 12, 1, c_args)
+                else:
+                    launch(fn_g64, (M + 63) // 64, (N + 63) // 64, 1, 16, 16, 1, c_args)
+                return
+
+            # Discrete GPU wave-tail-free tile selection (uniform Split-K=4 on FC2 K>=1024 keeps 0.0000 px batch parity!):
+            # All tiles use L2-persistent column-major grid=(grid_M, grid_N, 1/sk) for peak Infinity Cache / L2 hit rate!
             if K >= 1024 and N == D and epi in (0, 1, 2, 3) and ((M * N) & 1) == 0:
                 sk = 4
-                launch(fn_sk, (N + 63) // 64, (M + 31) // 32, sk, 16, 8, 1, [dA, dB, self.d_splitk, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(K), ctypes.c_uint(sk)])
+                launch(fn_sk, (M + 31) // 32, (N + 63) // 64, sk, 16, 8, 1, [dA, dB, self.d_splitk, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(K), ctypes.c_uint(sk)])
                 launch(fn_sk_red, ((M * N // 2) + 255) // 256, 1, 1, 256, 1, 1, [self.d_splitk, dBias, dRes, dY, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(sk), ctypes.c_int(epi)])
                 return
-            c_args = [dA, dB, dBias, dRes, dY, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(K), ctypes.c_int(epi)]
             if M <= 192 and N <= 512:
-                launch(fn_g32, (N + 31) // 32, (M + 31) // 32, 1, 8, 8, 1, c_args)
+                launch(fn_g32, (M + 31) // 32, (N + 31) // 32, 1, 8, 8, 1, c_args)
             elif M <= 192:
-                launch(fn_g32x64, (N + 63) // 64, (M + 31) // 32, 1, 16, 8, 1, c_args)
-            elif M >= 384 and N >= 512 and (rt.cu_count >= 24 or M >= 768):
-                # Chrono 128x64x32 tile: 2x sB reuse -> 1.16x-1.21x faster on dGPU B>=2 QKV/FC1/dec1 & all dec2, 0.00000 bit-exact!
-                # Gate on cu_count>=24 for M=384 so 12-CU Ryzen iGPUs avoid wave-tail stalls on B=2!
-                launch(fn_g128, (N + 63) // 64, (M + 127) // 128, 1, 16, 16, 1, c_args)
+                launch(fn_g32x64, (M + 31) // 32, (N + 63) // 64, 1, 16, 8, 1, c_args)
+            elif M >= 384 and N >= 512:
+                launch(fn_g128, (M + 127) // 128, (N + 63) // 64, 1, 16, 16, 1, c_args)
             else:
-                launch(fn_g64, (N + 63) // 64, (M + 63) // 64, 1, 16, 16, 1, c_args)
+                launch(fn_g64, (M + 63) // 64, (N + 63) // 64, 1, 16, 16, 1, c_args)
 
         def record_body():
             # 0) Graph-captured H2D of fixed-size M_inv pinned buffer (eliminates separate WDDM DMA packet!)
@@ -4463,6 +5449,438 @@ class ChronoSTOccNetV10HIP:
 
 class ChronoSTOccNetV10CUDA(ChronoSTOccNetV10HIP):
     """Single-launch Chrono-CUDA Graph 48-frame KinectST-OccNet v10.x BioHybrid Swivel-IK for NVIDIA `sm_75..sm_120+`."""
+
+    def __init__(self, onnx_path: Path, device_id: int = 0) -> None:
+        super().__init__(onnx_path=onnx_path, device_id=device_id, backend="cuda")
+
+
+# ============================================================================
+# 6. CHRONO NATIVE 48-FRAME KinectST-OccNet v11 BIOHYBRID-OOF ENGINE (32-ch, 5 Outputs!)
+# ============================================================================
+class ChronoSTOccNetV11HIP:
+    """Single-launch HIP/CUDA Graph for 48-frame KinectST-OccNet v11 BioHybrid-OOF (`32-ch` -> 5 outputs, `<0.75 ms` dGPU / `<0.95 ms` 680M!)."""
+
+    def __init__(self, onnx_path: Path, device_id: int = 0, backend: str = "rocm") -> None:
+        import onnx
+        from onnx import numpy_helper
+
+        self.rt = _get_chrono_runtime(device_id, backend=backend)
+        self.rt.activate()
+        self.hip = getattr(self.rt, "hip", None)
+        self.stream = self.rt.stream
+        self.num_outputs: int = 5
+        self._dev_ptrs: list[ctypes.c_void_p] = []
+        self._pin_ptrs: list[ctypes.c_void_p] = []
+        self._graph_refs: list[Any] = []
+        self._gexec = ctypes.c_void_p()
+
+        m = onnx.load(str(onnx_path))
+        raw_inits = {t.name: numpy_helper.to_array(t) for t in m.graph.initializer}
+        for n in m.graph.node:
+            if n.op_type == "Constant" and n.output:
+                for attr in n.attribute:
+                    if attr.name == "value":
+                        raw_inits[n.output[0]] = numpy_helper.to_array(attr.t)
+        changed = True
+        while changed:
+            changed = False
+            for n in m.graph.node:
+                if n.op_type == "Identity" and n.input and n.output:
+                    src, dst = n.input[0], n.output[0]
+                    if src in raw_inits and dst not in raw_inits:
+                        raw_inits[dst] = raw_inits[src]
+                        changed = True
+        inits = {k: v.astype(np.float32) for k, v in raw_inits.items()}
+
+        def get_node_init(node_substr: str) -> np.ndarray:
+            for n in m.graph.node:
+                if node_substr in n.name:
+                    for inp in n.input:
+                        if inp in inits:
+                            return inits[inp]
+            raise KeyError(f"ST-OccNet v11 initializer not found for '{node_substr}'")
+
+        def up(arr: np.ndarray, dtype: Any = np.float32) -> ctypes.c_void_p:
+            p = self.rt.upload(np.ascontiguousarray(arr, dtype=dtype))
+            self._dev_ptrs.append(p)
+            return p
+
+        def alloc(nbytes: int) -> ctypes.c_void_p:
+            p = self.rt.malloc_dev(nbytes)
+            self._dev_ptrs.append(p)
+            return p
+
+        # 1) Input projection + positional embeddings (auto-detects 32-ch!)
+        w_in0_np = get_node_init("in_proj/in_proj.0/MatMul").T  # (96, in_dim=32)
+        self.in_dim = int(w_in0_np.shape[1])
+        self.w_in0 = up(w_in0_np)
+        self.b_in0 = up(inits["in_proj.0.bias"])
+        self.ln_in_w = up(inits["in_proj.1.weight"])
+        self.ln_in_b = up(inits["in_proj.1.bias"])
+        self.w_in3 = up(get_node_init("in_proj/in_proj.3/MatMul").T)
+        self.b_in3 = up(inits["in_proj.3.bias"])
+        self.j_emb = up(inits["joint_emb"].reshape(20, 96))
+        self.t_emb = up(inits["time_emb"].reshape(48, 96))
+
+        # 2) TemporalCompressBlock (T=48 -> 6, D=96)
+        self.tc_nq_w = up(inits["temp_compress.norm_q.weight"])
+        self.tc_nq_b = up(inits["temp_compress.norm_q.bias"])
+        self.tc_w_q = up(get_node_init("temp_compress/q_proj/MatMul").T)
+        self.tc_b_q = up(inits["temp_compress.q_proj.bias"])
+        self.tc_nkv_w = up(inits["temp_compress.norm_kv.weight"])
+        self.tc_nkv_b = up(inits["temp_compress.norm_kv.bias"])
+        self.tc_w_kv = up(get_node_init("temp_compress/kv_proj/MatMul").T)
+        self.tc_b_kv = up(inits["temp_compress.kv_proj.bias"])
+        self.tc_bias = up(get_node_init("temp_compress/Add").reshape(4, 6, 48))
+        self.tc_w_out = up(get_node_init("temp_compress/out_proj/MatMul").T)
+        self.tc_b_out = up(inits["temp_compress.out_proj.bias"])
+        self.tc_nf_w = up(inits["temp_compress.norm_f.weight"])
+        self.tc_nf_b = up(inits["temp_compress.norm_f.bias"])
+        self.tc_w_f0 = up(get_node_init("temp_compress/ffn/ffn.0/MatMul").T)
+        self.tc_b_f0 = up(inits["temp_compress.ffn.0.bias"])
+        self.tc_w_f2 = up(get_node_init("temp_compress/ffn/ffn.2/MatMul").T)
+        self.tc_b_f2 = up(inits["temp_compress.ffn.2.bias"])
+
+        # 3) FastCausalMomentum (dw1, dw4, ln, pw, CPU constant-folded w_mom[48, 96], out_ln)
+        self.fm_dw1_w = up(inits["fast_momentum.dw1.weight"].reshape(96, 3))
+        self.fm_dw1_b = up(inits["fast_momentum.dw1.bias"].reshape(96))
+        self.fm_dw4_w = up(inits["fast_momentum.dw4.weight"].reshape(96, 3))
+        self.fm_dw4_b = up(inits["fast_momentum.dw4.bias"].reshape(96))
+        self.fm_ln_w = up(inits["fast_momentum.ln.weight"].reshape(96))
+        self.fm_ln_b = up(inits["fast_momentum.ln.bias"].reshape(96))
+        self.fm_w_pw = up(get_node_init("fast_momentum/pw/MatMul").T)
+        self.fm_b_pw = up(inits["fast_momentum.pw.bias"].reshape(96))
+        log_decay = get_node_init("fast_momentum/Softplus").astype(np.float64).reshape(1, 96)
+        lam = np.where(log_decay > 20.0, log_decay, np.log1p(np.exp(log_decay)))
+        age_grid = np.arange(47, -1, -1, dtype=np.float64).reshape(48, 1)
+        logits = -lam * age_grid
+        logits -= logits.max(axis=0, keepdims=True)
+        ex = np.exp(logits)
+        w_mom = (ex / ex.sum(axis=0, keepdims=True)).astype(np.float32)  # (48, 96)
+        self.fm_w_mom = up(w_mom)
+        self.fm_out_ln_w = up(inits["fast_momentum.out_ln.weight"].reshape(96))
+        self.fm_out_ln_b = up(inits["fast_momentum.out_ln.bias"].reshape(96))
+
+        def load_spatial(pref: str, dot: str) -> dict[str, ctypes.c_void_p]:
+            return {
+                "n1_w": up(inits[dot + "norm1.weight"]), "n1_b": up(inits[dot + "norm1.bias"]),
+                "w_qkv": up(get_node_init(pref + "/qkv/MatMul").T), "b_qkv": up(inits[dot + "qkv.bias"]),
+                "gbias": up(get_node_init(pref + "/Add").reshape(4, 20, 20)),
+                "w_proj": up(get_node_init(pref + "/proj/MatMul").T), "b_proj": up(inits[dot + "proj.bias"]),
+                "n2_w": up(inits[dot + "norm2.weight"]), "n2_b": up(inits[dot + "norm2.bias"]),
+                "w_f0": up(get_node_init(pref + "/ffn/ffn.0/MatMul").T), "b_f0": up(inits[dot + "ffn.0.bias"]),
+                "w_f2": up(get_node_init(pref + "/ffn/ffn.2/MatMul").T), "b_f2": up(inits[dot + "ffn.2.bias"]),
+            }
+
+        self.mid_sp = load_spatial("mid_spatial", "mid_spatial.")
+        self.w_fuse = up(get_node_init("fuse_t8/fuse_t8.0/MatMul").T)  # (128, 768)
+        self.b_fuse = up(inits["fuse_t8.0.bias"])
+        self.ln_fuse_w = up(inits["fuse_t8.1.weight"])
+        self.ln_fuse_b = up(inits["fuse_t8.1.bias"])
+
+        self.sp_blocks = [load_spatial(f"spatial_blocks.{i}", f"spatial_blocks.{i}.") for i in range(4)]
+        self.out_ln_w = up(inits["out_norm.weight"])
+        self.out_ln_b = up(inits["out_norm.bias"])
+
+        # 4) Head MLPs (root_mlp + 4x limb_mlps + v11 3-bit contact_head) + Packed 6 Per-Joint Heads -> W_j12[12, 128]
+        def _gemm_out_in(w_key: str, out_dim: int, in_dim: int) -> np.ndarray:
+            w = inits[w_key]
+            if w.shape == (out_dim, in_dim):
+                return w
+            if w.shape == (in_dim, out_dim):
+                return w.T
+            raise ValueError(f"Unexpected shape {w.shape} for {w_key}, expected ({out_dim}, {in_dim})")
+
+        self.w_r0 = up(_gemm_out_in("root_mlp.0.weight", 128, 512))
+        self.b_r0 = up(inits["root_mlp.0.bias"].reshape(128))
+        self.w_r2 = up(_gemm_out_in("root_mlp.2.weight", 23, 128))
+        self.b_r2 = up(inits["root_mlp.2.bias"].reshape(23))
+
+        w_l0 = np.stack([_gemm_out_in(f"limb_mlps.{l}.0.weight", 64, 384) for l in range(4)], axis=0)
+        b_l0 = np.stack([inits[f"limb_mlps.{l}.0.bias"].reshape(64) for l in range(4)], axis=0)
+        w_l2 = np.stack([_gemm_out_in(f"limb_mlps.{l}.2.weight", 4, 64) for l in range(4)], axis=0)
+        b_l2 = np.stack([inits[f"limb_mlps.{l}.2.bias"].reshape(4) for l in range(4)], axis=0)
+        self.w_l0 = up(w_l0)
+        self.b_l0 = up(b_l0)
+        self.w_l2 = up(w_l2)
+        self.b_l2 = up(b_l2)
+
+        if "contact_head.weight" in inits:
+            w_cnt = _gemm_out_in("contact_head.weight", 3, 512)
+        else:
+            w_raw = get_node_init("contact_head")
+            w_cnt = w_raw if w_raw.shape == (3, 512) else w_raw.T
+        self.w_cnt = up(w_cnt)
+        self.b_cnt = up(inits["contact_head.bias"].reshape(3))
+
+        w_j12 = np.concatenate([
+            get_node_init("vis_denoise_head/MatMul").T,
+            get_node_init("clean_gate_head/MatMul").T,
+            get_node_init("vel_head/MatMul").T,
+            get_node_init("vel_carry_gate/MatMul").T,
+            get_node_init("sigma_head/MatMul").T,
+            get_node_init("conf_head/MatMul").T,
+        ], axis=0)  # (12, 128)
+        b_j12 = np.concatenate([
+            inits["vis_denoise_head.bias"].reshape(3),
+            inits["clean_gate_head.bias"].reshape(1),
+            inits["vel_head.bias"].reshape(3),
+            inits["vel_carry_gate.bias"].reshape(1),
+            inits["sigma_head.bias"].reshape(3),
+            inits["conf_head.bias"].reshape(1),
+        ], axis=0)  # (12,)
+        self.w_j12 = up(w_j12)
+        self.b_j12 = up(b_j12)
+
+        # 5) Biomechanical FK + Swivel-IK + v11 Pelvis-Reach constant table (182 floats)
+        def _c(name: str, default: list[float], n: int) -> np.ndarray:
+            arr = inits[name].reshape(-1) if name in inits else np.asarray(default, dtype=np.float32)
+            assert arr.size == n, f"Const '{name}' size {arr.size} != {n}"
+            return arr.astype(np.float32)
+
+        fk_deg_scale = [75.0, 45.0, 40.0, 30.0, 55.0, 42.5, 30.0, 75.0, 55.0, 40.0, 30.0, 25.0, 30.0, 25.0, 15.0, 15.0, 15.0, 15.0]
+        fk_deg_bias = [10.0, 0.0, 5.0, 0.0, 0.0, 7.5, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        pelv_reach_def = [
+            2.20, 2.20, 2.20, 2.20, 2.20,
+            2.00, 2.00, 2.60, 2.60, 3.20, 3.20,
+            2.00, 2.00, 2.60, 2.60, 3.20, 3.20,
+            2.20, 1.60, 1.60,
+        ]
+        consts = np.concatenate([
+            _c("bone_min", [0.1745, 0.0459, 0.0459, 0.0735, 0.0735, 0.1745, 0.1745, 0.2755, 0.2755, 0.2388, 0.2388, 0.1010, 0.1010, 0.3857, 0.3857, 0.3765, 0.3765, 0.2296, 0.4500, 0.2204], 20),
+            _c("bone_max", [0.7173, 0.1888, 0.1888, 0.3020, 0.3020, 0.7173, 0.7173, 1.1327, 1.1327, 0.9816, 0.9816, 0.4153, 0.4153, 1.5500, 1.5500, 1.5480, 1.5480, 0.9439, 1.5500, 0.9061], 20),
+            _c("non_root_mask", [1.0] * 18 + [0.0, 1.0], 20),
+            _c("fk_ang_scale", [math.radians(x) for x in fk_deg_scale], 18),
+            _c("fk_ang_bias", [math.radians(x) for x in fk_deg_bias], 18),
+            _c("fk_in_shift", [-0.1341] + [0.0] * 17, 18),
+            _c("cos_min_flex4", [math.cos(math.radians(2.0)), math.cos(math.radians(2.0)), math.cos(math.radians(1.5)), math.cos(math.radians(1.5))], 4),
+            _c("cos_max_flex4", [math.cos(math.radians(152.0)), math.cos(math.radians(152.0)), math.cos(math.radians(150.0)), math.cos(math.radians(150.0))], 4),
+            _c("swivel_max4", [math.radians(65.0), math.radians(65.0), math.radians(45.0), math.radians(45.0)], 4),
+            _c("ws_x_lo4", [-0.78, -0.78, -0.62, -0.62], 4),
+            _c("ws_x_hi4", [0.98, 0.98, 0.62, 0.62], 4),
+            _c("ws_y_lo4", [-0.98, -0.98, -1.02, -1.02], 4),
+            _c("ws_y_hi4", [0.98, 0.98, 0.55, 0.55], 4),
+            _c("ws_z_lo4", [-0.42, -0.42, -0.68, -0.68], 4),
+            _c("ws_z_hi4", [0.98, 0.98, 0.98, 0.98], 4),
+            _c("ws_r_cap4", [0.98, 0.98, 0.99, 0.99], 4),
+            _c("rest_u4", [0.85, 0.85, 0.94, 0.94], 4),
+            _c("rest_r4", [0.12, 0.12, 0.0, 0.0], 4),
+            _c("pelv_reach_lim", pelv_reach_def, 20),
+        ], axis=0)  # (182,)
+        assert consts.size == 182
+        self.d_consts = up(consts, np.float32)
+
+        par_def = [17, 0, 0, 1, 2, 17, 17, 5, 6, 7, 8, 18, 18, 11, 12, 13, 14, 19, 18, 18]
+        par_arr = raw_inits["bone_parent_idx"].reshape(20).astype(np.int32) if "bone_parent_idx" in raw_inits else np.asarray(par_def, dtype=np.int32)
+        self.d_par_idx = up(par_arr, np.int32)
+
+        # 6) Persistent VRAM Buffers & Pinned Host I/O (single 812 B D2H carries all 5 outputs!)
+        self.p_in_h, self.h_in = self.rt.malloc_pinned((1, 48, 20, self.in_dim), np.float32)
+        self.p_out_h, self.h_out_flat = self.rt.malloc_pinned((203,), np.float32)
+        self.h_out = self.h_out_flat[:200].reshape(20, 10)
+        self.h_contact = self.h_out_flat[200:203].reshape(1, 3)
+        self._pin_ptrs.extend([self.p_in_h, self.p_out_h])
+
+        self.d_in = alloc(48 * 20 * self.in_dim * 4)
+        self.d_a = alloc(48 * 20 * 96 * 4)
+        self.d_b = alloc(48 * 20 * 96 * 4)
+        self.d_jt = alloc(20 * 48 * 96 * 4)
+        self.d_fm_ln = alloc(20 * 48 * 96 * 4)
+        self.d_xt_m = alloc(20 * 48 * 96 * 4)
+        self.d_q6 = alloc(20 * 6 * 96 * 4)
+        self.d_q6_ln = alloc(20 * 6 * 96 * 4)
+        self.d_q6_p = alloc(20 * 6 * 96 * 4)
+        self.d_kv_ln = alloc(20 * 48 * 96 * 4)
+        self.d_kv = alloc(20 * 48 * 192 * 4)
+        self.d_tatt = alloc(20 * 6 * 96 * 4)
+        self.d_q6_2 = alloc(20 * 6 * 96 * 4)
+        self.d_tffn = alloc(20 * 6 * 192 * 4)
+        self.d_sp6 = alloc(6 * 20 * 96 * 4)
+        self.d_sp6_2 = alloc(6 * 20 * 96 * 4)
+        self.d_sp6_ln = alloc(6 * 20 * 96 * 4)
+        self.d_sp6_qkv = alloc(6 * 20 * 288 * 4)
+        self.d_sp6_att = alloc(6 * 20 * 96 * 4)
+        self.d_sp6_ffn = alloc(6 * 20 * 192 * 4)
+        self.d_cat8 = alloc(20 * 768 * 4)
+        self.d_h = alloc(20 * 128 * 4)
+        self.d_h2 = alloc(20 * 128 * 4)
+        self.d_hln = alloc(20 * 128 * 4)
+        self.d_hqkv = alloc(20 * 384 * 4)
+        self.d_hatt = alloc(20 * 128 * 4)
+        self.d_hffn = alloc(20 * 256 * 4)
+        self.d_cp = alloc(23 * 4)
+        self.d_lp = alloc(16 * 4)
+        self.d_contact = alloc(16)
+        self.d_j12 = alloc(20 * 12 * 4)
+        self.d_out = alloc(203 * 4)
+
+        self._capture_graph()
+
+    def _capture_graph(self) -> None:
+        rt, st = self.rt, self.stream
+        rt.activate()
+        fn_lin = rt.fn("k_st_gemm_32x32_f32")
+        fn_lin_sm = rt.fn("k_st_gemm_smallM_w32_f32")
+        fn_ln = rt.fn("k_st_layernorm_f32")
+        fn_ln_w32 = rt.fn("k_st_layernorm_w32_f32")
+        fn_emb = rt.fn("k_st_add_emb_transpose_f32")
+        fn_sl6 = rt.fn("k_st_slice_last6_f32")
+        fn_ta = rt.fn("k_st_temp_attn_f32")
+        fn_p1 = rt.fn("k_st_perm_20x6_to_6x20_f32")
+        fn_sa = rt.fn("k_st_spatial_attn_f32")
+        fn_dw14 = rt.fn("k_st_v10_dw14_f32")
+        fn_mom = rt.fn("k_st_v10_mom_prewall_pack_f32")
+        fn_mlps = rt.fn("k_st_v11_head_mlps_f32")
+        fn_ik = rt.fn("k_st_v11_bio_swivel_ik_f32")
+        null_p = ctypes.c_void_p(0)
+        self._graph_refs.append(null_p)
+
+        def launch(fn, gx, gy, gz, bx, by, bz, c_args):
+            arr = (ctypes.c_void_p * len(c_args))(*[ctypes.addressof(a) for a in c_args])
+            self._graph_refs.append((c_args, arr))
+            rt.launch_kernel(fn, gx, gy, gz, bx, by, bz, st, arr)
+
+        def lin(dX, dW, dB, dR, dY, M, N, K, epi=0):
+            c_args = [dX, dW, dB, dR, dY, ctypes.c_int(M), ctypes.c_int(N), ctypes.c_int(K), ctypes.c_int(epi)]
+            if M <= 32 and (K & 3) == 0:
+                launch(fn_lin_sm, (N + 7) // 8, M, 1, 32, 1, 1, c_args)
+            else:
+                launch(fn_lin, (N + 31) // 32, (M + 31) // 32, 1, 8, 8, 1, c_args)
+
+        def ln(dX, gw, gb, dY, M, D, gelu=0):
+            c_args = [dX, gw, gb, dY, ctypes.c_int(D), ctypes.c_int(gelu)]
+            if M <= 256 and D in (96, 128):
+                launch(fn_ln_w32, M, 1, 1, 32, 1, 1, c_args)
+            else:
+                launch(fn_ln, M, 1, 1, 128, 1, 1, c_args)
+
+        def record_body():
+            # Graph-captured H2D upload (single Graph launch covers H2D + 58 compute nodes + 812 B D2H!)
+            rt.memcpy_h2d_async(self.d_in, self.p_in_h, 48 * 20 * self.in_dim * 4, st, "graph_v11_in")
+            # 1) in_proj + emb + perm[48,20,96]->[20,48,96]
+            lin(self.d_in, self.w_in0, self.b_in0, null_p, self.d_a, 960, 96, self.in_dim, 0)
+            ln(self.d_a, self.ln_in_w, self.ln_in_b, self.d_b, 960, 96, 1)
+            lin(self.d_b, self.w_in3, self.b_in3, null_p, self.d_a, 960, 96, 96, 0)
+            launch(fn_emb, 48, 20, 1, 96, 1, 1, [self.d_a, self.j_emb, self.t_emb, self.d_jt])
+
+            # 2) TemporalCompressBlock (48 -> 6, D=96)
+            launch(fn_sl6, 6, 20, 1, 96, 1, 1, [self.d_jt, self.d_q6])
+            ln(self.d_q6, self.tc_nq_w, self.tc_nq_b, self.d_q6_ln, 120, 96, 0)
+            lin(self.d_q6_ln, self.tc_w_q, self.tc_b_q, null_p, self.d_q6_p, 120, 96, 96, 0)
+            ln(self.d_jt, self.tc_nkv_w, self.tc_nkv_b, self.d_kv_ln, 960, 96, 0)
+            lin(self.d_kv_ln, self.tc_w_kv, self.tc_b_kv, null_p, self.d_kv, 960, 192, 96, 0)
+            launch(fn_ta, 4, 120, 1, 64, 1, 1, [self.d_q6_p, self.d_kv, self.tc_bias, self.d_tatt])
+            lin(self.d_tatt, self.tc_w_out, self.tc_b_out, self.d_q6, self.d_q6_2, 120, 96, 96, 2)
+            ln(self.d_q6_2, self.tc_nf_w, self.tc_nf_b, self.d_q6_ln, 120, 96, 0)
+            lin(self.d_q6_ln, self.tc_w_f0, self.tc_b_f0, null_p, self.d_tffn, 120, 192, 96, 1)
+            lin(self.d_tffn, self.tc_w_f2, self.tc_b_f2, self.d_q6_2, self.d_q6, 120, 96, 192, 2)
+
+            # 3) Mid SpatialGraphBlock (B=6, J=20, D=96)
+            launch(fn_p1, 6, 20, 1, 96, 1, 1, [self.d_q6, self.d_sp6])
+            sp = self.mid_sp
+            ln(self.d_sp6, sp["n1_w"], sp["n1_b"], self.d_sp6_ln, 120, 96, 0)
+            lin(self.d_sp6_ln, sp["w_qkv"], sp["b_qkv"], null_p, self.d_sp6_qkv, 120, 288, 96, 0)
+            launch(fn_sa, 4, 120, 1, 32, 1, 1, [self.d_sp6_qkv, sp["gbias"], self.d_sp6_att, ctypes.c_int(96), ctypes.c_int(24), ctypes.c_float(1.0 / math.sqrt(24.0))])
+            lin(self.d_sp6_att, sp["w_proj"], sp["b_proj"], self.d_sp6, self.d_sp6_2, 120, 96, 96, 2)
+            ln(self.d_sp6_2, sp["n2_w"], sp["n2_b"], self.d_sp6_ln, 120, 96, 0)
+            lin(self.d_sp6_ln, sp["w_f0"], sp["b_f0"], null_p, self.d_sp6_ffn, 120, 192, 96, 1)
+            lin(self.d_sp6_ffn, sp["w_f2"], sp["b_f2"], self.d_sp6_2, self.d_sp6, 120, 96, 192, 2)
+
+            # 4) FastCausalMomentum + Pre-Wall Visibility Readout + Pack -> d_cat8[20, 768]
+            launch(fn_dw14, 20, 1, 1, 96, 1, 1, [
+                self.d_jt, self.fm_dw1_w, self.fm_dw1_b, self.fm_dw4_w, self.fm_dw4_b,
+                self.fm_ln_w, self.fm_ln_b, self.d_fm_ln,
+            ])
+            lin(self.d_fm_ln, self.fm_w_pw, self.fm_b_pw, self.d_jt, self.d_xt_m, 960, 96, 96, 4)
+            launch(fn_mom, 20, 1, 1, 96, 1, 1, [
+                self.d_xt_m, self.d_sp6, self.d_in, self.fm_w_mom,
+                self.fm_out_ln_w, self.fm_out_ln_b, self.d_cat8, ctypes.c_int(self.in_dim),
+            ])
+
+            # 5) fuse_t8: [20, 768] -> Linear(768->128) + LN+GELU
+            lin(self.d_cat8, self.w_fuse, self.b_fuse, null_p, self.d_h2, 20, 128, 768, 0)
+            ln(self.d_h2, self.ln_fuse_w, self.ln_fuse_b, self.d_h, 20, 128, 1)
+
+            # 6) 4x SpatialGraphBlock (B=1, J=20, D=128, dh=32)
+            for blk in self.sp_blocks:
+                ln(self.d_h, blk["n1_w"], blk["n1_b"], self.d_hln, 20, 128, 0)
+                lin(self.d_hln, blk["w_qkv"], blk["b_qkv"], null_p, self.d_hqkv, 20, 384, 128, 0)
+                launch(fn_sa, 4, 20, 1, 32, 1, 1, [self.d_hqkv, blk["gbias"], self.d_hatt, ctypes.c_int(128), ctypes.c_int(32), ctypes.c_float(1.0 / math.sqrt(32.0))])
+                lin(self.d_hatt, blk["w_proj"], blk["b_proj"], self.d_h, self.d_h2, 20, 128, 128, 2)
+                ln(self.d_h2, blk["n2_w"], blk["n2_b"], self.d_hln, 20, 128, 0)
+                lin(self.d_hln, blk["w_f0"], blk["b_f0"], null_p, self.d_hffn, 20, 256, 128, 1)
+                lin(self.d_hffn, blk["w_f2"], blk["b_f2"], self.d_h2, self.d_h, 20, 128, 256, 2)
+
+            # 7) out_norm + Fused v11 Head MLPs (incl. contact_head) + BioHybrid-OOF Swivel-IK -> [203] + D2H!
+            ln(self.d_h, self.out_ln_w, self.out_ln_b, self.d_hln, 20, 128, 0)
+            launch(fn_mlps, 26, 1, 1, 128, 1, 1, [
+                self.d_hln, self.w_r0, self.b_r0, self.w_r2, self.b_r2,
+                self.w_l0, self.b_l0, self.w_l2, self.b_l2,
+                self.w_cnt, self.b_cnt, self.w_j12, self.b_j12,
+                self.d_cp, self.d_lp, self.d_contact, self.d_j12,
+            ])
+            launch(fn_ik, 1, 1, 1, 32, 1, 1, [
+                self.d_in, self.d_cp, self.d_lp, self.d_j12, self.d_contact,
+                self.d_consts, self.d_par_idx, self.d_out, ctypes.c_int(self.in_dim),
+            ])
+            rt.memcpy_d2h_async(self.p_out_h, self.d_out, 203 * 4, st, "graph_v11_out")
+
+        record_body()
+        rt.sync_nonstall(st, timeout_s=2.0)
+        self._graph_refs.clear()
+        self._graph_refs.append(null_p)
+
+        rt.begin_capture(st)
+        record_body()
+        self._gexec = rt.end_capture_and_instantiate(st)
+
+        rt.graph_launch(self._gexec, st, "st_v11_warmup")
+        rt.sync_nonstall(st, timeout_s=2.0)
+
+    def infer(self, feat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Run 48-frame KinectST-OccNet v11 in 1 Graph launch -> (pos[1,20,3], vel[1,20,3], sigma[1,20,3], conf[1,20], contact[1,3])."""
+        with self.rt.lock:
+            if self.rt.faulted or getattr(self, "_closed", False):
+                raise RuntimeError("ChronoSTOccNetV11HIP unavailable (runtime faulted or closed)")
+            self.rt.activate()
+            np.copyto(self.h_in, feat)
+            st = self.stream
+            self.rt.graph_launch(self._gexec, st, "st_occnet_v11")
+            self.rt.sync_nonstall(st, timeout_s=0.50)
+            o = self.h_out
+            return o[None, :, 0:3], o[None, :, 3:6], o[None, :, 6:9], o[None, :, 9], self.h_contact
+
+    def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            with self.rt.lock:
+                self.rt.activate()
+                if not self.rt.faulted:
+                    try:
+                        self.rt.sync_nonstall(self.stream, timeout_s=0.50)
+                    except Exception:
+                        pass
+                if getattr(self, "_gexec", None) and self._gexec.value:
+                    self.rt.graph_exec_destroy(self._gexec)
+                    self._gexec = ctypes.c_void_p()
+                for p in getattr(self, "_dev_ptrs", ()):
+                    self.rt.free_dev(p)
+                self._dev_ptrs.clear()
+                for p in getattr(self, "_pin_ptrs", ()):
+                    self.rt.free_pinned(p)
+                self._pin_ptrs.clear()
+                self._graph_refs.clear()
+        except Exception:
+            pass
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class ChronoSTOccNetV11CUDA(ChronoSTOccNetV11HIP):
+    """Single-launch Chrono-CUDA Graph 48-frame KinectST-OccNet v11 BioHybrid-OOF for NVIDIA `sm_75..sm_120+`."""
 
     def __init__(self, onnx_path: Path, device_id: int = 0) -> None:
         super().__init__(onnx_path=onnx_path, device_id=device_id, backend="cuda")

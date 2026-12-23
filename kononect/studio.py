@@ -3543,6 +3543,7 @@ def launch_fluent_studio(
                     self._range_combo.blockSignals(True)
                     self._range_combo.setCurrentText(cap.range_mode)
                     self._range_combo.blockSignals(False)
+                    self._sync_zmin_for_range(cap.range_mode)
                 else:
                     self._status_lbl.setText(f"LIVE: {node.cam_id}")
                     self._status_lbl.setToolTip("")
@@ -3588,14 +3589,33 @@ def launch_fluent_studio(
             self._update_timer_pacing()
             self._request_redraw()
 
+        def _sync_zmin_for_range(self, mode_s: str) -> None:
+            """Ensure Studio's depth display z_min does not clip close-range ultra_near (0.28 m) / near (0.36 m) pixels."""
+            target_zmin = 0.28 if mode_s == "ultra_near" else (0.36 if mode_s == "near" else None)
+            if target_zmin is not None and float(self._zmin_spin.value()) > target_zmin:
+                self._zmin_spin.blockSignals(True)
+                self._zmin_spin.setValue(target_zmin)
+                self._zmin_spin.blockSignals(False)
+
         def _apply_live_range(self, mode_s: str) -> None:
             for n in self._nodes:
                 if isinstance(n, KinectNode):
-                    if n.stock_mode:
+                    near_ok = bool(getattr(n.camera, "near_mode_supported", not n.stock_mode))
+                    if not near_ok and mode_s != "normal":
+                        self._range_combo.blockSignals(True)
                         self._range_combo.setCurrentText("normal")
-                        InfoBar.info("Stock Firmware", "Optical Near Mode requires Kononect modded firmware.", duration=3500, position=InfoBarPosition.TOP, parent=self)
+                        self._range_combo.blockSignals(False)
+                        InfoBar.info(
+                            "Debug Unlock Required",
+                            "Optical Near / Ultra Near Mode requires Kononect DEBUG_PARAMS unlock on your Kinect.",
+                            duration=3500,
+                            position=InfoBarPosition.TOP,
+                            parent=self,
+                        )
                         return
                     n.set_range_mode(mode_s)  # type: ignore[arg-type]
+                    self._sync_zmin_for_range(mode_s)
+                    self._request_redraw()
 
         def _apply_live_laser(self, checked: bool) -> None:
             for n in self._nodes:
