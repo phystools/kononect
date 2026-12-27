@@ -1,10 +1,11 @@
 """Kononect One-Click Model Downloader (with resume + SHA-256 verification).
 
 Downloads the verified FP16 ONNX tracking models directly from official
-`phystools/kononect` GitHub Releases (`v4.0.0` for `Kononect-v16.2` RGB-D 26-joint
-depth-primary tracker, `Kononect-Foot6DoF-ROI v3`, `PromptDA-Nano` depth completer,
-`ST-OccNet v12` Feet-26/Ultra-34, and opt-in `Kononect-v17 GV-Point3D`; `v3.5.0`
-for `kinect_st_occnet_v8.onnx`; `v3.7.0` for `v10.3`; `v3.8.0` for `v11`;
+`phystools/kononect` GitHub Releases (`v4.1.0` for `Kononect-v20.3` OmniBody v3
+RGB-D 26-joint height/floor-aware tracker; `v4.0.0` for `Kononect-v16.2` RGB-D
+26-joint depth-primary tracker, `Kononect-Foot6DoF-ROI v3`, `PromptDA-Nano` depth
+completer, `ST-OccNet v12` Feet-26/Ultra-34, and opt-in `Kononect-v17 GV-Point3D`;
+`v3.5.0` for `kinect_st_occnet_v8.onnx`; `v3.7.0` for `v10.3`; `v3.8.0` for `v11`;
 `v1.0.0` for ViTPose++ & YOLO11-Seg) into `models/`.
 """
 
@@ -20,6 +21,7 @@ V350_RELEASE_BASE = "https://github.com/phystools/kononect/releases/download/v3.
 V370_RELEASE_BASE = "https://github.com/phystools/kononect/releases/download/v3.7.0"
 V380_RELEASE_BASE = "https://github.com/phystools/kononect/releases/download/v3.8.0"
 V400_RELEASE_BASE = "https://github.com/phystools/kononect/releases/download/v4.0.0"
+V410_RELEASE_BASE = "https://github.com/phystools/kononect/releases/download/v4.1.0"
 
 FILE_URL_OVERRIDES: dict[str, str] = {
     "kinect_st_occnet_v8.onnx": f"{V350_RELEASE_BASE}/kinect_st_occnet_v8.onnx",
@@ -31,6 +33,7 @@ FILE_URL_OVERRIDES: dict[str, str] = {
     "kononect_v16_cliff144_rgbd26_temp.onnx": f"{V400_RELEASE_BASE}/kononect_v16_cliff144_rgbd26_temp.onnx",
     "kononect_foot6dof_roi_v3_rgbd.onnx": f"{V400_RELEASE_BASE}/kononect_foot6dof_roi_v3_rgbd.onnx",
     "kononect_v17_gv_point3d_rgbd26_temp.onnx": f"{V400_RELEASE_BASE}/kononect_v17_gv_point3d_rgbd26_temp.onnx",
+    "kononect_v20_omnibody_v3_rgbd26.onnx": f"{V410_RELEASE_BASE}/kononect_v20_omnibody_v3_rgbd26.onnx",
 }
 
 EXPECTED_SHA256: dict[str, str] = {
@@ -42,6 +45,7 @@ EXPECTED_SHA256: dict[str, str] = {
     "kononect_v16_cliff144_rgbd26_temp.onnx": "faee4817cba5a76f0a26ea60bbcbc3b49569342e94ee24fd4098f93f87eed074",
     "kononect_foot6dof_roi_v3_rgbd.onnx": "7eacd0dfa0beb5e21cbacaff17590912c0cc218f321e27c2b1a1cb1069044422",
     "kononect_v17_gv_point3d_rgbd26_temp.onnx": "ad47c828e8596a1d8b1ec7cf36abe7746d803b001624ef82394e83fc473a748e",
+    "kononect_v20_omnibody_v3_rgbd26.onnx": "ea9053b435c1e08857ab09582554f87cba6027bae0820a8edf1892a8f2700b3f",
 }
 
 EXPECTED_BYTES: dict[str, int] = {
@@ -53,12 +57,14 @@ EXPECTED_BYTES: dict[str, int] = {
     "kononect_v16_cliff144_rgbd26_temp.onnx": 25031370,
     "kononect_foot6dof_roi_v3_rgbd.onnx": 7820515,
     "kononect_v17_gv_point3d_rgbd26_temp.onnx": 28893085,
+    "kononect_v20_omnibody_v3_rgbd26.onnx": 32409343,
 }
 
 OPTIONAL_MODELS: dict[str, str] = {
     "st_occnet_v10": "kinect_st_occnet_v10.onnx",
     "st_occnet_v11": "kinect_st_occnet_v11.onnx",
     "v17": "kononect_v17_gv_point3d_rgbd26_temp.onnx",
+    "v20": "kononect_v20_omnibody_v3_rgbd26.onnx",
 }
 
 MODEL_SETS: dict[str, list[str]] = {
@@ -66,6 +72,7 @@ MODEL_SETS: dict[str, list[str]] = {
         "kinect_st_occnet_v8.onnx",
         "kinect_st_occnet_v12_feet26.onnx",
         "kinect_promptda_nano.onnx",
+        "kononect_v20_omnibody_v3_rgbd26.onnx",
         "kononect_v16_cliff144_rgbd26_temp.onnx",
         "kononect_foot6dof_roi_v3_rgbd.onnx",
         "vitpose_plus_small_fp16.onnx",
@@ -76,6 +83,7 @@ MODEL_SETS: dict[str, list[str]] = {
         "kinect_st_occnet_v12_feet26.onnx",
         "kinect_st_occnet_v12_ultra34.onnx",
         "kinect_promptda_nano.onnx",
+        "kononect_v20_omnibody_v3_rgbd26.onnx",
         "kononect_v16_cliff144_rgbd26_temp.onnx",
         "kononect_foot6dof_roi_v3_rgbd.onnx",
         "vitpose_plus_base_dml_fp16.onnx",
@@ -85,8 +93,12 @@ MODEL_SETS: dict[str, list[str]] = {
         "kinect_st_occnet_v12_feet26.onnx",
         "kinect_st_occnet_v12_ultra34.onnx",
         "kinect_promptda_nano.onnx",
+        "kononect_v20_omnibody_v3_rgbd26.onnx",
         "kononect_v16_cliff144_rgbd26_temp.onnx",
         "kononect_foot6dof_roi_v3_rgbd.onnx",
+    ],
+    "v20": [
+        "kononect_v20_omnibody_v3_rgbd26.onnx",
     ],
     "v17": [
         "kononect_v17_gv_point3d_rgbd26_temp.onnx",
@@ -104,6 +116,7 @@ MODEL_SETS: dict[str, list[str]] = {
         "kinect_st_occnet_v12_feet26.onnx",
         "kinect_st_occnet_v12_ultra34.onnx",
         "kinect_promptda_nano.onnx",
+        "kononect_v20_omnibody_v3_rgbd26.onnx",
         "kononect_v16_cliff144_rgbd26_temp.onnx",
         "kononect_foot6dof_roi_v3_rgbd.onnx",
         "kononect_v17_gv_point3d_rgbd26_temp.onnx",
@@ -160,9 +173,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Download Kononect FP16 ONNX tracking models")
     ap.add_argument(
         "--preset",
-        choices=("balanced", "mocap", "all", "v4_core", "v17", "st_occnet_v10", "st_occnet_v11"),
+        choices=("balanced", "mocap", "all", "v4_core", "v20", "v17", "st_occnet_v10", "st_occnet_v11"),
         default="balanced",
-        help="Model set preset (default: balanced including v4.0 depth-primary + Foot6DoF + PromptDA-Nano; use v17 for opt-in GV-Point3D)",
+        help="Model set preset (default: balanced including v4.1 Kononect-v20.3 OmniBody v3 + Foot6DoF-v3 + PromptDA-Nano)",
     )
     ap.add_argument(
         "--v17",

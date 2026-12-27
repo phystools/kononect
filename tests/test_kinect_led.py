@@ -155,21 +155,23 @@ def test_no_12v_power_double_blink_red_pattern(native_yellow: bool) -> None:
 
 
 @pytest.mark.parametrize("native_yellow", [True, False])
-def test_modded_api_connected_yellow_green_heartbeat_pattern(native_yellow: bool) -> None:
+def test_modded_api_connected_solid_yellow_active_pattern(native_yellow: bool) -> None:
     tr = _MockTransport(native_yellow=native_yellow, backend="mock_1414" if native_yellow else "mock_1473")
     ctrl = KinectLedController(transport=tr)
     assert ctrl.start_mode(LedMode.MODDED_API_CONNECTED, restore_on_stop=LedMode.SOLID_GREEN)
-    time.sleep(0.80)  # Covers 260ms Yellow / 140ms Green / 260ms Yellow / Off
+    time.sleep(0.30)  # Active/connected -> steady SOLID YELLOW (no red-only error blinks!)
     ctrl.stop(close_transport=True)
 
     assert tr.closed
     if native_yellow:
-        assert tr.sent[:4] == [LED_1414_YELLOW, LED_1414_GREEN, LED_1414_YELLOW, LED_1414_OFF]
+        assert tr.sent[0] == LED_1414_YELLOW
+        assert LED_1414_RED not in tr.sent
+        assert LED_1414_OFF not in tr.sent
         assert tr.sent[-1] == LED_1414_GREEN
     else:
         assert tr.sent.count(LED_1473_SOLID_GREEN) >= 10
         assert tr.sent.count(LED_1473_SOLID_RED) >= 10
-        assert LED_1473_OFF in tr.sent
+        assert LED_1473_OFF not in tr.sent
         assert tr.sent[-1] == LED_1473_SOLID_GREEN
 
 
@@ -214,15 +216,15 @@ def test_watchdog_modded_auto_stall_and_instant_recovery() -> None:
     idx_before_recovery = len(tr.sent)
     assert LED_1414_RED in tr.sent
 
-    # Resume heartbeats with api_connected=True -> must immediately recover to MODDED_API_CONNECTED
+    # Resume heartbeats with api_connected=True -> must immediately recover to MODDED_API_CONNECTED (solid Yellow!)
     for seq in range(2, 12):
         ctrl.feed_heartbeat(api_connected=True, frame_seq=seq)
-        time.sleep(0.05)
+        time.sleep(0.03)
     assert not ctrl.is_stalled
     assert ctrl.current_mode == LedMode.MODDED_API_CONNECTED
     recovered_slice = tr.sent[idx_before_recovery:]
     assert LED_1414_YELLOW in recovered_slice
-    assert LED_1414_GREEN in recovered_slice
+    assert LED_1414_RED not in recovered_slice
 
     # Disconnect API while frames continue -> reverts to BLINK_YELLOW
     ctrl.feed_heartbeat(api_connected=False, frame_seq=13)

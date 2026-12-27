@@ -805,7 +805,7 @@ class BodyTracker:
             skip_detect=use_skip_det,
         )
         self.last_pose = pose
-        self.tracker.ingest_measurement(pose, dep_in, dcol, ts)
+        self.tracker.ingest_measurement(pose, dep_in, dcol, ts, rgb_bgr=rgb_in)
         return self.tracker.predict_at_120hz(ts)
 
     def _process_rgbd_async_vitpose(
@@ -848,7 +848,7 @@ class BodyTracker:
                 used_detector=False, infer_ms=dt_ms, backbone=pe.backbone,
             )
             self.last_pose = pose
-            tr.ingest_measurement(pose, dep_in, dcol, ts)
+            tr.ingest_measurement(pose, dep_in, dcol, ts, rgb_bgr=rgb_in)
             return tr.predict_at_120hz(ts)
 
         crop_box, eff_pm, peek_feet = pe._update_bg_and_detect_peeking_limbs(
@@ -981,13 +981,13 @@ class BodyTracker:
             orig_sil = tr.use_silhouette_refinement
             tr.use_silhouette_refinement = False
             try:
-                tr.ingest_measurement(pose, dep_in, dcol, ts)
+                tr.ingest_measurement(pose, dep_in, dcol, ts, rgb_bgr=rgb_in)
             finally:
                 tr.use_silhouette_refinement = orig_sil
             if orig_sil and tr.active and (not tr._dark_fallback_active) and (pose.bbox_xyxy is not None and pose.person_score >= 0.15):
                 self._finish_silhouette_stage(pose, dep_in, dcol, sil_pre)
         else:
-            tr.ingest_measurement(pose, dep_in, dcol, ts)
+            tr.ingest_measurement(pose, dep_in, dcol, ts, rgb_bgr=rgb_in)
         return tr.predict_at_120hz(ts)
 
     def step(self, packet: FramePacket, camera: Any = None) -> Skeleton3DFrame:

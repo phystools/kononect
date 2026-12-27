@@ -5,17 +5,17 @@ Anti-Zombie Keepalive Watchdog signaling — plus live 3-axis accelerometer and 
 (`read_accel_and_tilt()`) without disrupting Windows 11 Memory Integrity (HVCI) or camera streaming
 on `VID_045E&PID_02AE`.
 
-Semantic LED status modes:
-  - `LedMode.SOLID_GREEN` (`green`): Stock / healthy idle state.
-  - `LedMode.BLINK_YELLOW` (`blink-yellow`): Kononect modified `bulk_3072_v3` firmware active (no API).
-  - `LedMode.MODDED_API_CONNECTED` (`modded-api-connected`): Yellow + rhythmic Green heartbeat
-    (`260ms Yellow / 140ms Green / 260ms Yellow / 450ms Off`) proving BOTH modded firmware AND
-    active API / Amethyst SHM connection.
-  - `LedMode.NO_12V_POWER` (`no-12v-power`): Fast double-blink Red
+Semantic LED status modes (Red is strictly reserved for errors):
+  - `LedMode.SOLID_GREEN` (`green`): Stock (unmodified firmware) healthy state.
+  - `LedMode.BLINK_YELLOW` (`blink-yellow`): Idle / not connected (modded firmware ready, no active API/tracking consumer).
+  - `LedMode.SOLID_YELLOW` (`yellow`) / `LedMode.MODDED_API_CONNECTED` (`modded-api-connected`):
+    Active tracking / connected to Amethyst SHM or SDK API (steady solid Yellow — native hardware
+    Yellow on Model 1414, continuous ~360 Hz optical R+G yellow on Model 1473 / K4W).
+  - `LedMode.NO_12V_POWER` (`no-12v-power`, ERROR ONLY): Fast double-blink Red
     (`140ms Red / 140ms Off / 140ms Red / 650ms Off`) when 5V Motor/Audio MCU (`02B0`/`02BB`/`02AD`)
     is present on USB but the 12V camera (`02AE`) is absent.
-  - `LedMode.FAULT_STALLED` (`fault-stalled`): Rapid flashing Red (`150ms Red / 150ms Off`)
-    signaling camera stall, keepalive watchdog timeout, or zombie state.
+  - `LedMode.FAULT_STALLED` (`fault-stalled`, ERROR ONLY): Rapid flashing Red (`150ms Red / 150ms Off`)
+    signaling camera stall, keepalive watchdog timeout, or zombie/crash fault.
 
 Hardware protocol notes (verified on real Kinect 1414 and 1473 hardware):
   - **Front LED wiring:** Physically connected to the NUI Motor/Audio MCU, NOT the PS1080 camera
@@ -911,25 +911,19 @@ class KinectLedController:
                 continue
 
             if mode == LedMode.MODDED_API_CONNECTED:
-                # Yellow + rhythmic Green heartbeat: 260ms Yellow / 140ms Green / 260ms Yellow / 450ms Off
-                last_static_mode = None
-                if not self._drive_yellow_phase(0.26, mode):
-                    self._wait_step(0.25, mode)
-                    continue
-                if self._stop_evt.is_set() or self._resolve_effective_mode() != mode:
-                    continue
-                if not self._transport.send_raw_led(self._green_code()):
-                    self._wait_step(0.25, mode)
-                    continue
-                if not self._wait_step(0.14, mode):
-                    continue
-                if not self._drive_yellow_phase(0.26, mode):
-                    self._wait_step(0.25, mode)
-                    continue
-                if self._stop_evt.is_set() or self._resolve_effective_mode() != mode:
-                    continue
-                self._transport.send_raw_led(self._off_code())
-                self._wait_step(0.45, mode)
+                # Active / connected modded Kinect -> steady SOLID YELLOW (Red is strictly reserved for errors!)
+                if self._transport.supports_native_yellow:
+                    if last_static_mode != mode:
+                        if self._transport.send_raw_led(LED_1414_YELLOW):
+                            last_static_mode = mode
+                        else:
+                            self._wait_step(0.25, mode)
+                            continue
+                    self._wait_step(0.10, mode)
+                else:
+                    last_static_mode = None
+                    if not self._run_pwm_yellow_window(0.25, expected_mode=mode):
+                        self._wait_step(0.25, mode)
                 continue
 
             if mode == LedMode.FAULT_STALLED:

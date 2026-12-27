@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "phystools-kononect"
-version = "4.0.3"
+version = "4.1.0"
 description = "Kononect — 129 Hz Modded Kinect 1414/1473 RGB-D, Multikonnect Multi-Camera (PS3 Eye + Multi-Kinect), & Multi-Vendor GPU 3D Mocap SDK"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
@@ -70,6 +70,9 @@ kononect-grab = "firmware.grab_kinect_firmware:main"
 
 [tool.setuptools.packages.find]
 include = ["kononect*", "firmware*"]
+
+[tool.setuptools.package-data]
+kononect = ["native/*.dll", "native/*.so", "native/*.dylib"]
 
 [tool.setuptools]
 py-modules = [

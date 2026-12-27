@@ -21,6 +21,11 @@ from __future__ import annotations
 import math
 import numpy as np
 
+try:
+    from numba import njit as _njit
+except Exception:
+    _njit = None  # type: ignore[assignment]
+
 from kononect.depth_pose_extractor import _LIMB_RAD_26, smoothstep01
 
 # Parent-child skeletal pairs `(parent, child, bone_lengths_19_idx)` for direct neighbor consensus
@@ -33,6 +38,224 @@ NEIGHBOR_BONES_19: tuple[tuple[int, int, int], ...] = (
 )
 
 _PARENT_MAP: dict[int, tuple[int, int]] = {ch: (pa, bi) for pa, ch, bi in NEIGHBOR_BONES_19}
+_PARENT_ARR_26 = np.full((26,), -1, dtype=np.int32)
+for _pa_i, _ch_i, _ in NEIGHBOR_BONES_19:
+    if 0 <= _ch_i < 26:
+        _PARENT_ARR_26[_ch_i] = _pa_i
+
+
+if _njit is not None:
+    @_njit(cache=True, fastmath=True)
+    def _isort_f32(arr: np.ndarray, n: int) -> None:
+        for i in range(1, n):
+            key = arr[i]
+            j = i - 1
+            while j >= 0 and arr[j] > key:
+                arr[j + 1] = arr[j]
+                j -= 1
+            arr[j + 1] = key
+
+    @_njit(cache=True, fastmath=True)
+    def _sample_cross_bone_depth_njit(
+        u_240: float,
+        v_240: float,
+        depth_u6_m: np.ndarray,
+        fg_u6: np.ndarray,
+        has_parent: bool,
+        u_parent: float,
+        v_parent: float,
+        has_z_ref: bool,
+        z_ref: float,
+        radius_px: int,
+        rad_offset_m: float,
+    ) -> tuple[float, int]:
+        H = depth_u6_m.shape[0]
+        W = depth_u6_m.shape[1]
+        iu = int(math.floor(u_240 + 0.5))
+        iv = int(math.floor(v_240 + 0.5))
+        if iu < 2 or iu >= W - 2 or iv < 2 or iv >= H - 2:
+            return -1.0, 0
+
+        r = radius_px if radius_px > 2 else 2
+        if r > 12:
+            r = 12
+        # Fixed stack buffers (max 1 + 4*12 + 4 = 53 samples; zero heap/Python-list overhead!)
+        fg_buf = np.empty(64, dtype=np.float32)
+        all_buf = np.empty(64, dtype=np.float32)
+        n_fg = 0
+        n_all = 0
+
+        # Center pixel
+        zv = float(depth_u6_m[iv, iu])
+        if 0.38 <= zv <= 4.90 and ((not has_z_ref) or abs(zv - z_ref) <= 0.72):
+            all_buf[n_all] = zv; n_all += 1
+            if float(fg_u6[iv, iu]) >= 0.42:
+                fg_buf[n_fg] = zv; n_fg += 1
+
+        # Cross stencil
+        for d in range(1, r + 1):
+            x = iu - d
+            if x >= 0:
+                zv = float(depth_u6_m[iv, x])
+                if 0.38 <= zv <= 4.90 and ((not has_z_ref) or abs(zv - z_ref) <= 0.72):
+                    all_buf[n_all] = zv; n_all += 1
+                    if float(fg_u6[iv, x]) >= 0.42:
+                        fg_buf[n_fg] = zv; n_fg += 1
+            x = iu + d
+            if x < W:
+                zv = float(depth_u6_m[iv, x])
+                if 0.38 <= zv <= 4.90 and ((not has_z_ref) or abs(zv - z_ref) <= 0.72):
+                    all_buf[n_all] = zv; n_all += 1
+                    if float(fg_u6[iv, x]) >= 0.42:
+                        fg_buf[n_fg] = zv; n_fg += 1
+            y = iv - d
+            if y >= 0:
+                zv = float(depth_u6_m[y, iu])
+                if 0.38 <= zv <= 4.90 and ((not has_z_ref) or abs(zv - z_ref) <= 0.72):
+                    all_buf[n_all] = zv; n_all += 1
+                    if float(fg_u6[y, iu]) >= 0.42:
+                        fg_buf[n_fg] = zv; n_fg += 1
+            y = iv + d
+            if y < H:
+                zv = float(depth_u6_m[y, iu])
+                if 0.38 <= zv <= 4.90 and ((not has_z_ref) or abs(zv - z_ref) <= 0.72):
+                    all_buf[n_all] = zv; n_all += 1
+                    if float(fg_u6[y, iu]) >= 0.42:
+                        fg_buf[n_fg] = zv; n_fg += 1
+
+        # Bone-axis ray toward parent joint
+        if has_parent:
+            du = u_parent - u_240
+            dv = v_parent - v_240
+            dn = math.sqrt(du * du + dv * dv)
+            if dn > 2.0:
+                ux = du / dn
+                uy = dv / dn
+                for si in range(4):
+                    s = 1.5 + 1.5 * float(si)
+                    su = int(math.floor(u_240 + s * ux + 0.5))
+                    sv = int(math.floor(v_240 + s * uy + 0.5))
+                    if 0 <= su < W and 0 <= sv < H and n_all < 64:
+                        zv = float(depth_u6_m[sv, su])
+                        if 0.38 <= zv <= 4.90 and ((not has_z_ref) or abs(zv - z_ref) <= 0.72):
+                            all_buf[n_all] = zv; n_all += 1
+                            if float(fg_u6[sv, su]) >= 0.42 and n_fg < 64:
+                                fg_buf[n_fg] = zv; n_fg += 1
+
+        if n_fg >= 3:
+            use_buf = fg_buf
+            n_use = n_fg
+        else:
+            use_buf = all_buf
+            n_use = n_all
+        if n_use < 2:
+            return -1.0, 0
+
+        _isort_f32(use_buf, n_use)
+        # Exact linear-interpolated 30th percentile matching np.percentile(arr, 30)
+        pos_q = 0.30 * float(n_use - 1)
+        idx_lo = int(math.floor(pos_q))
+        frac = pos_q - float(idx_lo)
+        idx_hi = idx_lo + 1 if idx_lo + 1 < n_use else idx_lo
+        z_q = float(use_buf[idx_lo]) * (1.0 - frac) + float(use_buf[idx_hi]) * frac
+
+        # Double-cut +/- 14 cm inlier window on sorted array (already sorted -> median is O(1)!)
+        i0 = 0
+        while i0 < n_use and float(use_buf[i0]) < z_q - 0.14:
+            i0 += 1
+        i1 = n_use - 1
+        while i1 >= i0 and float(use_buf[i1]) > z_q + 0.14:
+            i1 -= 1
+        n_in = i1 - i0 + 1
+        if n_in < 2:
+            i0 = 0
+            i1 = n_use - 1
+            n_in = n_use
+        mid = i0 + (n_in // 2)
+        if (n_in & 1) == 1:
+            z_med = float(use_buf[mid])
+        else:
+            z_med = 0.5 * (float(use_buf[mid - 1]) + float(use_buf[mid]))
+        return z_med + rad_offset_m, n_in
+
+    @_njit(cache=True, fastmath=True)
+    def _lift_rgb_proposals_njit(
+        pts_rgb: np.ndarray,
+        conf_rgb: np.ndarray,
+        depth_u6_m: np.ndarray,
+        fg_u6: np.ndarray,
+        parent_arr: np.ndarray,
+        limb_rad: np.ndarray,
+        z_pelv_ref: float,
+        fx_640: float,
+        fy_640: float,
+        cx_640: float,
+        cy_640: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        H = depth_u6_m.shape[0]
+        W = depth_u6_m.shape[1]
+        sx = float(W) / 640.0
+        sy = float(H) / 480.0
+        inv_sx = 1.0 / sx
+        inv_sy = 1.0 / sy
+        fx = fx_640 * sx
+        fy = fy_640 * sy
+        cx = cx_640 * sx
+        cy = cy_640 * sy
+        inv_fx = 1.0 / fx
+        inv_fy = 1.0 / fy
+        J = 26 if pts_rgb.shape[0] >= 26 else pts_rgb.shape[0]
+        lifted = np.empty((J, 3), dtype=np.float32)
+        valid = np.zeros((J,), dtype=np.float32)
+        uv = np.zeros((J, 2), dtype=np.float32)
+        for j in range(J):
+            lifted[j, 0] = pts_rgb[j, 0]
+            lifted[j, 1] = pts_rgb[j, 1]
+            lifted[j, 2] = pts_rgb[j, 2]
+            zj = float(pts_rgb[j, 2])
+            if 0.35 <= zj <= 5.0:
+                uv[j, 0] = float(pts_rgb[j, 0]) * fx / zj + cx
+                uv[j, 1] = -float(pts_rgb[j, 1]) * fy / zj + cy
+
+        for j in range(J):
+            cj = float(conf_rgb[j])
+            if cj < 0.42 or float(pts_rgb[j, 2]) < 0.35:
+                continue
+            u = float(uv[j, 0])
+            v = float(uv[j, 1])
+            u6 = u * inv_sx
+            v6 = v * inv_sy
+            m1 = u6 if u6 < (640.0 - u6) else (640.0 - u6)
+            m2 = v6 if v6 < (480.0 - v6) else (480.0 - v6)
+            margin_640 = m1 if m1 < m2 else m2
+            if margin_640 < 12.0:
+                continue
+            pa = int(parent_arr[j])
+            has_pa = (pa >= 0) and (pa < J) and (float(conf_rgb[pa]) >= 0.35)
+            up = float(uv[pa, 0]) if has_pa else 0.0
+            vp = float(uv[pa, 1]) if has_pa else 0.0
+            r_px = 4 if (j == 9 or j == 10 or j == 15 or j == 16 or j >= 20) else 6
+            has_zref = not (j == 13 or j == 14 or j == 15 or j == 16)
+            z_new, n_in = _sample_cross_bone_depth_njit(
+                u, v, depth_u6_m, fg_u6,
+                has_pa, up, vp, has_zref, z_pelv_ref,
+                r_px, float(limb_rad[j]),
+            )
+            if z_new > 0.0 and n_in >= 2:
+                lifted[j, 0] = np.float32((u - cx) * z_new * inv_fx)
+                lifted[j, 1] = np.float32(-(v - cy) * z_new * inv_fy)
+                lifted[j, 2] = np.float32(z_new)
+                tm = (margin_640 - 12.0) / 18.0
+                tm = 0.0 if tm < 0.0 else (1.0 if tm > 1.0 else tm)
+                s_m = tm * tm * (3.0 - 2.0 * tm)
+                tc = (cj - 0.40) / 0.25
+                tc = 0.0 if tc < 0.0 else (1.0 if tc > 1.0 else tc)
+                s_c = tc * tc * (3.0 - 2.0 * tc)
+                valid[j] = np.float32(s_m * s_c)
+        return lifted, valid
+else:
+    _sample_cross_bone_depth_njit = None  # type: ignore[assignment]
+    _lift_rgb_proposals_njit = None  # type: ignore[assignment]
 
 
 def sample_cross_bone_depth(
@@ -48,6 +271,17 @@ def sample_cross_bone_depth(
     rad_offset_m: float = 0.040,
 ) -> tuple[float | None, int]:
     """SimpleDepthPose cross-shaped + bone-axis metric depth sampler (avoids square-box floor/wall bleed!)."""
+    if _sample_cross_bone_depth_njit is not None:
+        z_out, n_in = _sample_cross_bone_depth_njit(
+            float(u_240), float(v_240), depth_u6_m, fg_u6,
+            (u_parent is not None and v_parent is not None),
+            float(u_parent) if u_parent is not None else 0.0,
+            float(v_parent) if v_parent is not None else 0.0,
+            (z_ref is not None),
+            float(z_ref) if z_ref is not None else 0.0,
+            int(radius_px), float(rad_offset_m),
+        )
+        return (z_out, int(n_in)) if z_out > 0.0 else (None, 0)
     H, W = int(depth_u6_m.shape[0]), int(depth_u6_m.shape[1])
     iu, iv = int(round(u_240)), int(round(v_240))
     if iu < 2 or iu >= W - 2 or iv < 2 or iv >= H - 2:
@@ -60,7 +294,6 @@ def sample_cross_bone_depth(
         if iu + d < W:  coords.append((iv, iu + d))
         if iv - d >= 0: coords.append((iv - d, iu))
         if iv + d < H:  coords.append((iv + d, iu))
-    # Also sample along bone-axis ray toward parent joint (staying cleanly inside the limb silhouette!)
     if u_parent is not None and v_parent is not None:
         du, dv = float(u_parent) - float(u_240), float(v_parent) - float(v_240)
         dn = math.hypot(du, dv)
@@ -87,7 +320,6 @@ def sample_cross_bone_depth(
     if len(pts_use) < 2:
         return None, 0
     arr = np.asarray(pts_use, dtype=np.float32)
-    # Double-cut outlier filter (SimpleDepthPose §3.2): keep samples within +/-14cm of foreground lower-quartile
     z_q = float(np.percentile(arr, 30))
     inliers = arr[np.abs(arr - z_q) <= 0.14]
     if len(inliers) < 2:
@@ -108,6 +340,20 @@ def lift_rgb_proposals_simple_depth_pose(
     cy_640: float = 236.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Re-lift visible, non-border 2D RGB keypoints onto U6 depth using SimpleDepthPose cross+bone sampling."""
+    if _lift_rgb_proposals_njit is not None:
+        return _lift_rgb_proposals_njit(
+            np.asarray(pts_rgb, dtype=np.float32),
+            np.asarray(conf_rgb, dtype=np.float32),
+            depth_u6_m,
+            fg_u6,
+            _PARENT_ARR_26,
+            _LIMB_RAD_26,
+            float(z_pelv_ref),
+            float(fx_640),
+            float(fy_640),
+            float(cx_640),
+            float(cy_640),
+        )
     H, W = int(depth_u6_m.shape[0]), int(depth_u6_m.shape[1])
     sx, sy = float(W) / 640.0, float(H) / 480.0
     fx, fy, cx, cy = fx_640 * sx, fy_640 * sy, cx_640 * sx, cy_640 * sy
@@ -115,7 +361,6 @@ def lift_rgb_proposals_simple_depth_pose(
     lifted = np.asarray(pts_rgb[:J], dtype=np.float32).copy()
     valid = np.zeros((J,), dtype=np.float32)
 
-    # Precompute 2D image coordinates of RGB proposals
     uv = np.zeros((J, 2), dtype=np.float32)
     for j in range(J):
         zj = float(pts_rgb[j, 2])
@@ -128,7 +373,6 @@ def lift_rgb_proposals_simple_depth_pose(
         if cj < 0.42 or float(pts_rgb[j, 2]) < 0.35:
             continue
         u, v = float(uv[j, 0]), float(uv[j, 1])
-        # SimpleDepthPose pre-rejection: reject border-clamped occluded joints before depth lifting!
         margin_640 = min(u / sx, 640.0 - u / sx, v / sy, 480.0 - v / sy)
         if margin_640 < 12.0:
             continue

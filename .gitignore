@@ -45,3 +45,4 @@ exported_models/
 *.exe
 *.kdepz
 *.avi
+rust_core/target/

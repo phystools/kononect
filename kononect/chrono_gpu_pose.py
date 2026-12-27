@@ -1,0 +1,1704 @@
+"""100% GPU-Resident Zero-Copy ChronoLogic + ChronoBLAS + ChronoMLOps Pose Runtime.
+
+Runs BOTH `Foot6DoF-ROI-v3` (26 Convs + 6 Gemms + GPU ROI packing) AND `Kononect-v20.3 OmniBody-V3.1`
+(56 Convs + 125 MatMuls/Gemms + 35 LayerNorms + GPU GV14/256-pt packing + VRAM-resident GRU +
+AntipodalMatrixMHRFK) natively on AMD ROCm (`amdhip64_6` via `ChronoDropInShim` + `ChronoBLAS` +
+`ChronoMLOps`) and NVIDIA CUDA (`nvcuda`) inside single-launch GPU Graphs (`cuGraphLaunch`), sharing
+ONE contiguous VRAM arena (`ZeroCopyPoseArena`) with ZERO intermediate CPU-GPU transfers!
+
+Eliminates:
+  1. The `63.2 ms` CPU ExecutionProvider fallback on AMD RX 6800S when `Chrono-ROCm` ViTPose is active
+     (HIP+DML cross-API conflict avoided completely — everything stays on the same HIP device & stream!).
+  2. DirectML's `2 ms` WDDM P-state drop cliff (`5.5 ms` back-to-back -> `14.4 ms` with CPU gaps).
+  3. Host `cv2.warpAffine` + `rgbd_14ch` (2.06 MB) + `foot_roi` (360 KB) + `mem_26` CPU-GPU copies!
+"""
+from __future__ import annotations
+
+import atexit
+import ctypes
+from ctypes import c_float, c_int, c_uint, c_uint64, c_void_p
+import hashlib
+import math
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import numpy as np
+
+from kinect_chrono_gpu import (
+    HSACO_CACHE_DIR,
+    _discover_hiprtc_candidates,
+    _discover_nvrtc_candidates,
+)
+
+try:
+    from chronologic_engine import ChronoArenaSlice, ChronoBLAS, ChronoDropInShim, ChronoMLOps
+except Exception:
+    try:
+        from chrono_engine import ChronoArenaSlice, ChronoBLAS, ChronoDropInShim, ChronoMLOps
+    except Exception:
+        ChronoArenaSlice = None  # type: ignore[assignment]
+        ChronoBLAS = None  # type: ignore[assignment]
+        ChronoDropInShim = None  # type: ignore[assignment]
+        ChronoMLOps = None  # type: ignore[assignment]
+
+
+# ============================================================================
+# 1. SINGLE-SOURCE PORTABLE HIP (RDNA/CDNA/APU) + CUDA AUXILIARY KERNEL SUITE
+# ============================================================================
+_CHRONO_POSE_KERNELS_SRC = r"""
+#if defined(__CUDACC_RTC__) || defined(__CUDACC__)
+#define CPOSE_CUDA 1
+__device__ __forceinline__ unsigned short f32_to_f16_u16(float f) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+__device__ __forceinline__ float f16_u16_to_f32(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+#else
+#define CPOSE_CUDA 0
+__device__ __forceinline__ unsigned short f32_to_f16_u16(float f) {
+    union { unsigned short u; _Float16 h; } c;
+    c.h = static_cast<_Float16>(f);
+    return c.u;
+}
+__device__ __forceinline__ float f16_u16_to_f32(unsigned short bits) {
+    union { unsigned short u; _Float16 h; } c;
+    c.u = bits;
+    return static_cast<float>(c.h);
+}
+#endif
+
+__device__ __forceinline__ float c_clampf(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+__device__ __forceinline__ float bilinear_sample_2d(
+    const float* __restrict__ img, int H, int W, float sx, float sy)
+{
+    if (sx < 0.0f || sy < 0.0f || sx > (float)(W - 1) || sy > (float)(H - 1)) {
+        // Match cv2.warpAffine BORDER_CONSTANT=0.0 outside [0, W-1] x [0, H-1]
+        int ix0 = (int)floorf(sx);
+        int iy0 = (int)floorf(sy);
+        if (ix0 < -1 || iy0 < -1 || ix0 >= W || iy0 >= H) return 0.0f;
+        float fx = sx - (float)ix0;
+        float fy = sy - (float)iy0;
+        float v00 = (ix0 >= 0 && iy0 >= 0 && ix0 < W && iy0 < H) ? img[iy0 * W + ix0] : 0.0f;
+        float v01 = (ix0 + 1 >= 0 && iy0 >= 0 && ix0 + 1 < W && iy0 < H) ? img[iy0 * W + (ix0 + 1)] : 0.0f;
+        float v10 = (ix0 >= 0 && iy0 + 1 >= 0 && ix0 < W && iy0 + 1 < H) ? img[(iy0 + 1) * W + ix0] : 0.0f;
+        float v11 = (ix0 + 1 >= 0 && iy0 + 1 >= 0 && ix0 + 1 < W && iy0 + 1 < H) ? img[(iy0 + 1) * W + (ix0 + 1)] : 0.0f;
+        return (1.0f - fy) * ((1.0f - fx) * v00 + fx * v01) + fy * ((1.0f - fx) * v10 + fx * v11);
+    }
+    int x0 = (int)floorf(sx);
+    int y0 = (int)floorf(sy);
+    int x1 = x0 + 1 < W ? x0 + 1 : W - 1;
+    int y1 = y0 + 1 < H ? y0 + 1 : H - 1;
+    float fx = sx - (float)x0;
+    float fy = sy - (float)y0;
+    float v00 = img[y0 * W + x0];
+    float v01 = img[y0 * W + x1];
+    float v10 = img[y1 * W + x0];
+    float v11 = img[y1 * W + x1];
+    return (1.0f - fy) * ((1.0f - fx) * v00 + fx * v01) + fy * ((1.0f - fx) * v10 + fx * v11);
+}
+
+__device__ __forceinline__ float nearest_sample_2d(
+    const float* __restrict__ img, int H, int W, float sx, float sy)
+{
+    int ix = (int)floorf(sx + 0.5f);
+    int iy = (int)floorf(sy + 0.5f);
+    if (ix < 0 || iy < 0 || ix >= W || iy >= H) return 0.0f;
+    return img[iy * W + ix];
+}
+
+__device__ __forceinline__ void bilinear_sample_bgr(
+    const unsigned char* __restrict__ bgr, int H, int W, float sx, float sy,
+    float& out_r, float& out_g, float& out_b)
+{
+    int x0 = (int)floorf(sx);
+    int y0 = (int)floorf(sy);
+    if (x0 < -1 || y0 < -1 || x0 >= W || y0 >= H) {
+        out_r = 0.0f; out_g = 0.0f; out_b = 0.0f;
+        return;
+    }
+    float fx = sx - (float)x0;
+    float fy = sy - (float)y0;
+    float w00 = (1.0f - fx) * (1.0f - fy);
+    float w01 = fx * (1.0f - fy);
+    float w10 = (1.0f - fx) * fy;
+    float w11 = fx * fy;
+    float br = 0.0f, bg = 0.0f, bb = 0.0f;
+    #define ACC_BGR(IX, IY, WW) do { \
+        if ((IX) >= 0 && (IY) >= 0 && (IX) < W && (IY) < H) { \
+            int off = ((IY) * W + (IX)) * 3; \
+            bb += (WW) * (float)bgr[off + 0]; \
+            bg += (WW) * (float)bgr[off + 1]; \
+            br += (WW) * (float)bgr[off + 2]; \
+        } \
+    } while (0)
+    ACC_BGR(x0, y0, w00);
+    ACC_BGR(x0 + 1, y0, w01);
+    ACC_BGR(x0, y0 + 1, w10);
+    ACC_BGR(x0 + 1, y0 + 1, w11);
+    #undef ACC_BGR
+    out_r = br; out_g = bg; out_b = bb;
+}
+
+// ----------------------------------------------------------------------------
+// 1. NCHW <-> NHWC helpers (also used for exact unit-test parity against ORT)
+// ----------------------------------------------------------------------------
+extern "C" __global__ void k_nchw_to_nhwc_f32(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int B, int C, int H, int W)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int tot = B * H * W * C;
+    if (idx >= tot) return;
+    int c = idx % C;
+    int t = idx / C;
+    int x = t % W;
+    t /= W;
+    int y = t % H;
+    int b = t / H;
+    dst[idx] = src[((b * C + c) * H + y) * W + x];
+}
+
+// ----------------------------------------------------------------------------
+// 2. Zero-Copy GPU 64x64 Foot-ROI 11ch NHWC Packer (BOTH feet in parallel!)
+//    Grid: (2, 64, 1), Block: (64, 1, 1) -> 0 CPU copies, exact normals + RGB!
+//    params_lr[slot * 12 + k]:
+//      0:u0, 1:v0, 2:du, 3:dv, 4:fx_c, 5:fy_c,
+//      6:ank_x, 7:ank_y, 8:ank_z, 9:active(>0.5), 10:has_rv(>0.5), 11:has_rgb(>0.5)
+// ----------------------------------------------------------------------------
+extern "C" __global__ void k_pack_foot_roi_nhwc(
+    const float* __restrict__ dm,
+    const float* __restrict__ fg,
+    const float* __restrict__ rv,
+    const unsigned char* __restrict__ rgb_bgr,
+    const float* __restrict__ params_lr,
+    float* __restrict__ out_nhwc,
+    int* __restrict__ out_cnt,
+    float fx_240, float fy_240, float cx_240, float cy_240,
+    int in_ch)
+{
+    int slot = blockIdx.x; // 0 or 1
+    int y = blockIdx.y;    // 0..63
+    int x = threadIdx.x;   // 0..63
+    const float* p = params_lr + slot * 12;
+    float* dst = out_nhwc + ((slot * 64 + y) * 64 + x) * in_ch;
+
+    if (p[9] < 0.5f) {
+        for (int c = 0; c < in_ch; ++c) dst[c] = (c == 3) ? -1.0f : 0.0f;
+        return;
+    }
+
+    float u0 = p[0], v0 = p[1], du = p[2], dv = p[3];
+    float fx_c = p[4], fy_c = p[5];
+    float ank_x = p[6], ank_y = p[7], ank_z = p[8];
+    bool has_rv = p[10] > 0.5f;
+    bool has_rgb = p[11] > 0.5f;
+
+    float u = u0 + (float)x * du;
+    float v = v0 + (float)y * dv;
+    float d = bilinear_sample_2d(dm, 240, 320, u, v);
+    float fgv = bilinear_sample_2d(fg, 240, 320, u, v);
+
+    if (d > 0.35f && fgv > 0.30f) {
+        atomicAdd(&out_cnt[slot], 1);
+    }
+
+    if (d > 0.35f) {
+        float dr = c_clampf((d - ank_z) * (1.0f / 0.35f), -1.5f, 1.5f);
+        float dzdx = 0.0f;
+        if (x > 0 && x < 63) {
+            float zl = fmaxf(0.35f, bilinear_sample_2d(dm, 240, 320, u - du, v));
+            float zr = fmaxf(0.35f, bilinear_sample_2d(dm, 240, 320, u + du, v));
+            dzdx = c_clampf(0.5f * (zr - zl), -0.06f, 0.06f);
+        }
+        float dzdy = 0.0f;
+        if (y > 0 && y < 63) {
+            float zu = fmaxf(0.35f, bilinear_sample_2d(dm, 240, 320, u, v - dv));
+            float zd = fmaxf(0.35f, bilinear_sample_2d(dm, 240, 320, u, v + dv));
+            dzdy = c_clampf(0.5f * (zd - zu), -0.06f, 0.06f);
+        }
+        float inv_d = 1.0f / d;
+        float nx = dzdx * (fx_c * inv_d);
+        float ny = -dzdy * (fy_c * inv_d);
+        float inv_n = rsqrtf(nx * nx + ny * ny + 1.00000001f);
+        float rx = (u - cx_240) / fx_240;
+        float ry = -(v - cy_240) / fy_240;
+        dst[0] = dr;
+        dst[1] = nx * inv_n;
+        dst[2] = ny * inv_n;
+        dst[3] = -inv_n;
+        dst[4] = c_clampf(fgv, 0.0f, 1.0f);
+        dst[5] = c_clampf((rx * d - ank_x) * (1.0f / 0.32f), -1.5f, 1.5f);
+        dst[6] = c_clampf((ry * d - ank_y) * (1.0f / 0.32f), -1.5f, 1.5f);
+        dst[7] = has_rv ? nearest_sample_2d(rv, 240, 320, u, v) : ((d > 0.38f && d < 5.5f) ? 1.0f : 0.0f);
+    } else {
+        dst[0] = 0.0f; dst[1] = 0.0f; dst[2] = 0.0f; dst[3] = -1.0f;
+        dst[4] = 0.0f; dst[5] = 0.0f; dst[6] = 0.0f; dst[7] = 0.0f;
+    }
+
+    if (in_ch >= 11) {
+        if (has_rgb) {
+            float rr, gg, bb;
+            bilinear_sample_bgr(rgb_bgr, 240, 320, u, v, rr, gg, bb);
+            const float sc = 2.0f / 255.0f;
+            dst[8] = rr * sc - 1.0f;
+            dst[9] = gg * sc - 1.0f;
+            dst[10] = bb * sc - 1.0f;
+        } else {
+            dst[8] = 0.0f; dst[9] = 0.0f; dst[10] = 0.0f;
+        }
+    }
+}
+
+extern "C" __global__ void k_zero_i32_2(int* __restrict__ buf) {
+    int i = threadIdx.x;
+    if (i < 2) buf[i] = 0;
+}
+
+// ----------------------------------------------------------------------------
+// 3. Zero-Division 2D-Grid NHWC 3x3 Im2Col (FP32 & FP16) + 1x1 Stride-2 Subsample
+//    Grid: (W_out, H_out, B), Block: (256, 1, 1) -> ZERO integer mod/div per element!
+//    Converts X[B, H_in, W_in, C] -> Col[B*H_out*W_out, 9*C] (pad=1, stride=1|2)
+// ----------------------------------------------------------------------------
+extern "C" __global__ void k_im2col_nhwc_3x3_f32(
+    const float* __restrict__ x, float* __restrict__ col,
+    int B, int H_in, int W_in, int C, int H_out, int W_out, int stride)
+{
+    int ox = blockIdx.x;
+    int oy = blockIdx.y;
+    int b  = blockIdx.z;
+    int m = (b * H_out + oy) * W_out + ox;
+    int K = 9 * C;
+    float* dst_row = col + (size_t)m * (size_t)K;
+    const float* xb = x + (size_t)b * (size_t)H_in * (size_t)W_in * (size_t)C;
+    int iy0 = oy * stride - 1;
+    int ix0 = ox * stride - 1;
+
+    if ((C & 3) == 0) {
+        int C4 = C >> 2;
+        int K4 = 9 * C4;
+        float4* dst4 = reinterpret_cast<float4*>(dst_row);
+        const float4* xb4 = reinterpret_cast<const float4*>(xb);
+        const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k4 = threadIdx.x; k4 < K4; k4 += blockDim.x) {
+            int tap = k4 / C4;
+            int c4 = k4 - tap * C4;
+            int ky = (tap >= 6) ? 2 : ((tap >= 3) ? 1 : 0);
+            int kx = tap - ky * 3;
+            int iy = iy0 + ky;
+            int ix = ix0 + kx;
+            dst4[k4] = (iy >= 0 && iy < H_in && ix >= 0 && ix < W_in)
+                ? xb4[((size_t)iy * (size_t)W_in + (size_t)ix) * (size_t)C4 + (size_t)c4]
+                : z4;
+        }
+    } else {
+        for (int k = threadIdx.x; k < K; k += blockDim.x) {
+            int tap = k / C;
+            int c = k - tap * C;
+            int ky = (tap >= 6) ? 2 : ((tap >= 3) ? 1 : 0);
+            int kx = tap - ky * 3;
+            int iy = iy0 + ky;
+            int ix = ix0 + kx;
+            dst_row[k] = (iy >= 0 && iy < H_in && ix >= 0 && ix < W_in)
+                ? xb[((size_t)iy * (size_t)W_in + (size_t)ix) * (size_t)C + (size_t)c]
+                : 0.0f;
+        }
+    }
+}
+
+extern "C" __global__ void k_im2col_nhwc_3x3_f16(
+    const float* __restrict__ x, unsigned short* __restrict__ col,
+    int B, int H_in, int W_in, int C, int H_out, int W_out, int stride)
+{
+    int ox = blockIdx.x;
+    int oy = blockIdx.y;
+    int b  = blockIdx.z;
+    int m = (b * H_out + oy) * W_out + ox;
+    int K = 9 * C;
+    unsigned short* dst_row = col + (size_t)m * (size_t)K;
+    const float* xb = x + (size_t)b * (size_t)H_in * (size_t)W_in * (size_t)C;
+    int iy0 = oy * stride - 1;
+    int ix0 = ox * stride - 1;
+
+    if ((C & 3) == 0) {
+        int C4 = C >> 2;
+        int K4 = 9 * C4;
+        uint2* dst4 = reinterpret_cast<uint2*>(dst_row);
+        const float4* xb4 = reinterpret_cast<const float4*>(xb);
+        const uint2 z2 = make_uint2(0u, 0u);
+        for (int k4 = threadIdx.x; k4 < K4; k4 += blockDim.x) {
+            int tap = k4 / C4;
+            int c4 = k4 - tap * C4;
+            int ky = (tap >= 6) ? 2 : ((tap >= 3) ? 1 : 0);
+            int kx = tap - ky * 3;
+            int iy = iy0 + ky;
+            int ix = ix0 + kx;
+            if (iy >= 0 && iy < H_in && ix >= 0 && ix < W_in) {
+                float4 v = xb4[((size_t)iy * (size_t)W_in + (size_t)ix) * (size_t)C4 + (size_t)c4];
+                unsigned int lo = (unsigned int)f32_to_f16_u16(v.x) | ((unsigned int)f32_to_f16_u16(v.y) << 16);
+                unsigned int hi = (unsigned int)f32_to_f16_u16(v.z) | ((unsigned int)f32_to_f16_u16(v.w) << 16);
+                dst4[k4] = make_uint2(lo, hi);
+            } else {
+                dst4[k4] = z2;
+            }
+        }
+    } else {
+        for (int k = threadIdx.x; k < K; k += blockDim.x) {
+            int tap = k / C;
+            int c = k - tap * C;
+            int ky = (tap >= 6) ? 2 : ((tap >= 3) ? 1 : 0);
+            int kx = tap - ky * 3;
+            int iy = iy0 + ky;
+            int ix = ix0 + kx;
+            float v = (iy >= 0 && iy < H_in && ix >= 0 && ix < W_in)
+                ? xb[((size_t)iy * (size_t)W_in + (size_t)ix) * (size_t)C + (size_t)c]
+                : 0.0f;
+            dst_row[k] = f32_to_f16_u16(v);
+        }
+    }
+}
+
+extern "C" __global__ void k_f32_to_f16_vec(
+    const float* __restrict__ src, unsigned short* __restrict__ dst, int N)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) dst[i] = f32_to_f16_u16(src[i]);
+}
+
+extern "C" __global__ void k_subsample2x_nhwc_f32(
+    const float* __restrict__ x, float* __restrict__ out,
+    int B, int H_in, int W_in, int C, int H_out, int W_out)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int tot = B * H_out * W_out * C;
+    if (idx >= tot) return;
+    int c = idx % C;
+    int m = idx / C;
+    int ox = m % W_out;
+    int t = m / W_out;
+    int oy = t % H_out;
+    int b = t / H_out;
+    out[idx] = x[((b * H_in + oy * 2) * W_in + ox * 2) * C + c];
+}
+
+// ----------------------------------------------------------------------------
+// 4. Fused Bilinear 2x Upsample (align_corners=False) + Residual Add (NHWC)
+// ----------------------------------------------------------------------------
+extern "C" __global__ void k_upsample2x_bilinear_add_nhwc(
+    const float* __restrict__ low,
+    const float* __restrict__ skip,
+    float* __restrict__ out,
+    int B, int H_lo, int W_lo, int C)
+{
+    int H_hi = H_lo * 2;
+    int W_hi = W_lo * 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int tot = B * H_hi * W_hi * C;
+    if (idx >= tot) return;
+    int c = idx % C;
+    int m = idx / C;
+    int ox = m % W_hi;
+    int t = m / W_hi;
+    int oy = t % H_hi;
+    int b = t / H_hi;
+
+    float sy = c_clampf(((float)oy + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(H_lo - 1));
+    float sx = c_clampf(((float)ox + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(W_lo - 1));
+    int y0 = (int)floorf(sy);
+    int x0 = (int)floorf(sx);
+    int y1 = (y0 + 1 < H_lo) ? (y0 + 1) : (H_lo - 1);
+    int x1 = (x0 + 1 < W_lo) ? (x0 + 1) : (W_lo - 1);
+    float fy = sy - (float)y0;
+    float fx = sx - (float)x0;
+    const float* lb = low + b * H_lo * W_lo * C;
+    float v00 = lb[(y0 * W_lo + x0) * C + c];
+    float v01 = lb[(y0 * W_lo + x1) * C + c];
+    float v10 = lb[(y1 * W_lo + x0) * C + c];
+    float v11 = lb[(y1 * W_lo + x1) * C + c];
+    float up = (1.0f - fy) * ((1.0f - fx) * v00 + fx * v01) + fy * ((1.0f - fx) * v10 + fx * v11);
+    out[idx] = skip[idx] + up;
+}
+
+// ----------------------------------------------------------------------------
+// 5. FiLM Modulation (NHWC): p4_m = p4 * (1 + 0.35*tanh(g_sc)) + 0.35*g_sh
+// ----------------------------------------------------------------------------
+extern "C" __global__ void k_film_mod_nhwc(
+    const float* __restrict__ p4,
+    const float* __restrict__ film,
+    float* __restrict__ out,
+    int B, int HW, int C)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int tot = B * HW * C;
+    if (idx >= tot) return;
+    int c = idx % C;
+    int b = idx / (HW * C);
+    float g_sc = film[b * 2 * C + c];
+    float g_sh = film[b * 2 * C + C + c];
+    out[idx] = p4[idx] * (1.0f + 0.35f * tanhf(g_sc)) + 0.35f * g_sh;
+}
+
+// ----------------------------------------------------------------------------
+// 6. Foot6DoF A2J Spatial Softmax + AvgPool4x4 XYZ + Global Feature Concat
+//    Grid: (B, 1, 1), Block: (256, 1, 1) -> 1 block per foot!
+// ----------------------------------------------------------------------------
+extern "C" __global__ void k_foot_a2j_and_pool(
+    const float* __restrict__ roi_nhwc,   // [B, 64, 64, in_ch]
+    const float* __restrict__ kpt_attn,   // [B, 256, 4]
+    const float* __restrict__ kpt_off,    // [B, 256, 12]
+    const float* __restrict__ f16_nhwc,   // [B, 16, 160]
+    const float* __restrict__ p4m_nhwc,   // [B, 256, 80]
+    const float* __restrict__ m_emb,      // [B, 80]
+    float* __restrict__ kpts_a2j,         // [B, 4, 3]
+    float* __restrict__ feat_g,           // [B, 320]
+    int in_ch)
+{
+    int b = blockIdx.x;
+    int tid = threadIdx.x; // 0..255 -> 16x16 spatial cell!
+    int oy = tid >> 4;
+    int ox = tid & 15;
+
+    // 1) avg_pool2d(4x4) of [roi_ch5*0.32, roi_ch6*0.32, roi_ch0*0.35]
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+    const float* rb = roi_nhwc + b * 64 * 64 * in_ch;
+    for (int dy = 0; dy < 4; ++dy) {
+        int ry = oy * 4 + dy;
+        for (int dx = 0; dx < 4; ++dx) {
+            int rx = ox * 4 + dx;
+            const float* pix = rb + (ry * 64 + rx) * in_ch;
+            sx += pix[5];
+            sy += pix[6];
+            sz += pix[0];
+        }
+    }
+    __shared__ float s_xyz[256][3];
+    s_xyz[tid][0] = sx * (0.32f / 16.0f);
+    s_xyz[tid][1] = sy * (0.32f / 16.0f);
+    s_xyz[tid][2] = sz * (0.35f / 16.0f);
+
+    // 2) Spatial softmax + A2J base+offset for each of 4 keypoints
+    __shared__ float s_buf[256];
+    __shared__ float s_sum[256];
+    __shared__ float s_ax[256];
+    __shared__ float s_ay[256];
+    __shared__ float s_az[256];
+
+    const float* ab = kpt_attn + b * 256 * 4;
+    const float* ob = kpt_off + b * 256 * 12;
+
+    for (int k = 0; k < 4; ++k) {
+        float lg = ab[tid * 4 + k];
+        s_buf[tid] = lg;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) s_buf[tid] = fmaxf(s_buf[tid], s_buf[tid + s]);
+            __syncthreads();
+        }
+        float mx = s_buf[0];
+        float ew = expf(lg - mx);
+        s_sum[tid] = ew;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) s_sum[tid] += s_sum[tid + s];
+            __syncthreads();
+        }
+        float w = ew / fmaxf(s_sum[0], 1e-12f);
+        s_ax[tid] = w * (s_xyz[tid][0] + ob[tid * 12 + k * 3 + 0]);
+        s_ay[tid] = w * (s_xyz[tid][1] + ob[tid * 12 + k * 3 + 1]);
+        s_az[tid] = w * (s_xyz[tid][2] + ob[tid * 12 + k * 3 + 2]);
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                s_ax[tid] += s_ax[tid + s];
+                s_ay[tid] += s_ay[tid + s];
+                s_az[tid] += s_az[tid + s];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            kpts_a2j[(b * 4 + k) * 3 + 0] = s_ax[0];
+            kpts_a2j[(b * 4 + k) * 3 + 1] = s_ay[0];
+            kpts_a2j[(b * 4 + k) * 3 + 2] = s_az[0];
+        }
+        __syncthreads();
+    }
+
+    // 3) Global mean pool f16[16, 160], p4_m[256, 80], plus m_emb[80] -> feat_g[320]
+    float* fg_out = feat_g + b * 320;
+    if (tid < 160) {
+        const float* fb = f16_nhwc + b * 16 * 160;
+        float acc = 0.0f;
+        for (int i = 0; i < 16; ++i) acc += fb[i * 160 + tid];
+        fg_out[tid] = acc * (1.0f / 16.0f);
+    } else if (tid < 240) {
+        int c = tid - 160;
+        const float* pb = p4m_nhwc + b * 256 * 80;
+        float acc = 0.0f;
+        for (int i = 0; i < 256; ++i) acc += pb[i * 80 + c];
+        fg_out[160 + c] = acc * (1.0f / 256.0f);
+    } else {
+        int c = tid - 240; // 0..15 -> copy 5 items each to fill 80
+        const float* mb = m_emb + b * 80;
+        for (int r = 0; r < 5; ++r) {
+            int idx_m = c + r * 16;
+            if (idx_m < 80) fg_out[240 + idx_m] = mb[idx_m];
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Foot6DoF Head Post-Processing + Gram-Schmidt Orthonormalization
+//    Grid: (1,1,1), Block: (2,1,1) -> packs [2, 20] floats:
+//      0..2: ank_delta, 3..5: f_fwd_u, 6..8: f_up_u, 9..17: kpts_rel(3x3), 18: conf, 19: valid
+// ----------------------------------------------------------------------------
+extern "C" __global__ void k_foot_head_post(
+    const float* __restrict__ ho,         // [2, 19]
+    const float* __restrict__ kpts_a2j,   // [2, 4, 3]
+    const float* __restrict__ meta_12,    // [2, 12]
+    const int* __restrict__ valid_cnt,    // [2] (optional, may be null)
+    float* __restrict__ out_20)           // [2, 20]
+{
+    int b = threadIdx.x;
+    if (b >= 2) return;
+    const float* h = ho + b * 19;
+    const float* kp = kpts_a2j + b * 12;
+    const float* m = meta_12 + b * 12;
+    float* o = out_20 + b * 20;
+
+    float ad[3];
+    for (int i = 0; i < 3; ++i) {
+        ad[i] = 0.16f * tanhf((kp[i] + 0.12f * h[i]) * (1.0f / 0.16f));
+        o[i] = ad[i];
+    }
+    float kr[9];
+    for (int k = 0; k < 3; ++k) {
+        for (int i = 0; i < 3; ++i) {
+            float v = (kp[(k + 1) * 3 + i] - ad[i]) + 0.12f * tanhf(h[9 + k * 3 + i]);
+            kr[k * 3 + i] = v;
+            o[9 + k * 3 + i] = v;
+        }
+    }
+    // v_geo_f = normalize(kpts_rel[0] - kpts_rel[2])
+    float gx = kr[0] - kr[6], gy = kr[1] - kr[7], gz = kr[2] - kr[8];
+    float gn = rsqrtf(fmaxf(gx * gx + gy * gy + gz * gz, 1e-6f));
+    float fx = h[3] + 0.55f * gx * gn;
+    float fy = h[4] + 0.55f * gy * gn;
+    float fz = h[5] + 0.55f * gz * gn;
+    float fn = rsqrtf(fmaxf(fx * fx + fy * fy + fz * fz, 1e-6f));
+    fx *= fn; fy *= fn; fz *= fn;
+    o[3] = fx; o[4] = fy; o[5] = fz;
+
+    float ux = h[6] + 0.35f * m[0];
+    float uy = h[7] + 0.35f * m[1];
+    float uz = h[8] + 0.35f * m[2];
+    float dot = ux * fx + uy * fy + uz * fz;
+    ux -= dot * fx; uy -= dot * fy; uz -= dot * fz;
+    float un = rsqrtf(fmaxf(ux * ux + uy * uy + uz * uz, 1e-6f));
+    o[6] = ux * un; o[7] = uy * un; o[8] = uz * un;
+
+    o[18] = 1.0f / (1.0f + expf(-h[18]));
+    o[19] = (valid_cnt == nullptr || valid_cnt[b] >= 18) ? 1.0f : 0.0f;
+}
+
+// ----------------------------------------------------------------------------
+// 9. 100% GPU-Resident Zero-Copy 240x320 Depth Frontend (0.25 ms vs 40-166 ms!)
+//    Eliminates CPU Numba + secondary iGPU DML blocking on the 129 Hz live loop
+//    while writing directly into ChronoGpuPoseContext.{d_dm, d_fg, d_rv}!
+// ----------------------------------------------------------------------------
+extern "C" __global__ void k_depth_prefilter_240(
+    const float* __restrict__ d_raw,
+    float* __restrict__ d_clean,
+    float* __restrict__ d_rv)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int H = 240, W = 320, HW = H * W;
+    if (idx >= HW) return;
+    int y = idx / W;
+    int x = idx - y * W;
+    float c = d_raw[idx];
+    if (c < 0.35f || c > 6.0f) {
+        d_clean[idx] = 0.0f;
+        d_rv[idx] = 0.0f;
+        return;
+    }
+    if (y == 0 || y == H - 1 || x == 0 || x == W - 1) {
+        d_clean[idx] = c;
+        d_rv[idx] = 1.0f;
+        return;
+    }
+    int n_val = 0, n_agr = 0;
+    float nbs[4] = { d_raw[idx - 1], d_raw[idx + 1], d_raw[idx - W], d_raw[idx + W] };
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float nv = nbs[k];
+        if (nv >= 0.35f && nv <= 6.0f) {
+            ++n_val;
+            float df = c - nv;
+            if (df * df <= 0.0121f) ++n_agr;
+        }
+    }
+    if (n_val >= 2 && n_agr == 0) {
+        d_clean[idx] = 0.0f;
+        d_rv[idx] = 0.0f;
+    } else {
+        d_clean[idx] = c;
+        d_rv[idx] = 1.0f;
+    }
+}
+
+extern "C" __global__ void k_depth_holefill_step_240(
+    const float* __restrict__ src,
+    const float* __restrict__ rv,
+    float* __restrict__ dst,
+    int rad)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int H = 240, W = 320, HW = H * W;
+    if (idx >= HW) return;
+    float cur = src[idx];
+    // Raw-anchored metric lock: NEVER alter valid measured Kinect depth (0.000 mm distortion!)
+    if (cur >= 0.35f || rv[idx] >= 0.9f) {
+        dst[idx] = cur;
+        return;
+    }
+    int y = idx / W;
+    int x = idx - y * W;
+    const int dx[8] = { -1, 1, 0, 0, -1, 1, -1, 1 };
+    const int dy[8] = {  0, 0,-1, 1, -1,-1,  1, 1 };
+    float dmax = 0.0f, dmin = 99.0f;
+    float wsum = 0.0f, dsum = 0.0f;
+    int cnt = 0;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        int nx = x + dx[k] * rad;
+        int ny = y + dy[k] * rad;
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+            float v = src[ny * W + nx];
+            if (v >= 0.35f && v <= 6.0f) {
+                float w = (k < 4) ? 1.0f : 0.7071f;
+                wsum += w;
+                dsum += w * v;
+                if (v > dmax) dmax = v;
+                if (v < dmin) dmin = v;
+                ++cnt;
+            }
+        }
+    }
+    if (cnt == 0) {
+        dst[idx] = 0.0f;
+        return;
+    }
+    // Stereo IR shadow prior: if hole bridges a large depth jump (>0.35m), take background-side depth
+    // so foreground silhouettes never web into background wall holes!
+    if ((dmax - dmin) > 0.35f) {
+        float w_bg = 0.0f, d_bg = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int nx = x + dx[k] * rad;
+            int ny = y + dy[k] * rad;
+            if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                float v = src[ny * W + nx];
+                if (v >= dmax - 0.25f && v <= 6.0f) {
+                    float w = (k < 4) ? 1.0f : 0.7071f;
+                    w_bg += w;
+                    d_bg += w * v;
+                }
+            }
+        }
+        dst[idx] = (w_bg > 1e-6f) ? (d_bg / w_bg) : dmax;
+    } else {
+        dst[idx] = dsum / wsum;
+    }
+}
+
+extern "C" __global__ void k_bg_fg_fuse_240(
+    const float* __restrict__ dm,
+    const float* __restrict__ fg_prior,
+    float* __restrict__ d_bg,
+    float* __restrict__ d_fg,
+    const int* __restrict__ flags) // [0]=has_prior, [1]=bg_init
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int HW = 240 * 320;
+    if (idx >= HW) return;
+    float z = dm[idx];
+    if (z < 0.35f || z > 6.0f) {
+        d_fg[idx] = 0.0f;
+        return;
+    }
+    int has_prior = flags[0];
+    int bg_init = flags[1];
+    float fp = has_prior ? c_clampf(fg_prior[idx], 0.0f, 1.0f) : 0.0f;
+    float bg = d_bg[idx];
+
+    float fg_bg = 0.0f;
+    if (bg_init && bg > 0.45f) {
+        float delta = bg - z;
+        float t = c_clampf((delta - 0.055f) * (1.0f / 0.115f), 0.0f, 1.0f);
+        fg_bg = t * t * (3.0f - 2.0f * t);
+    }
+
+    float fg = fp;
+    if (has_prior) {
+        // Fuse async YOLO11-Seg / PromptDA-Nano neural FG prior with causal background depth delta
+        // (recovers floor-sprawled limbs & 0-lux silhouette without bleeding walls into FG!)
+        if (fg_bg > 0.25f && z < 4.6f) {
+            fg = fmaxf(fp, 0.85f * fg_bg);
+        }
+    } else {
+        // Pure depth-only / 0-lux fallback when no neural prior exists yet
+        if (bg_init && bg > 0.45f) {
+            fg = fg_bg;
+        } else {
+            // Frame 0 bootstrap before room background is learned: mid-range human zone [0.65..3.2m]
+            float t_lo = c_clampf((z - 0.50f) * 4.0f, 0.0f, 1.0f);
+            float t_hi = c_clampf((3.35f - z) * 1.5f, 0.0f, 1.0f);
+            fg = t_lo * t_hi * 0.65f;
+        }
+    }
+    d_fg[idx] = fg;
+
+    // Protected static-room background EMA (NEVER absorbs stationary or floor-sprawled humans!)
+    if (fg < 0.22f && z > 0.40f && z < 6.0f) {
+        if (!bg_init || bg <= 0.40f) {
+            d_bg[idx] = z;
+        } else if (z > bg + 0.035f) {
+            d_bg[idx] = z;
+        } else if (fabsf(z - bg) <= 0.035f) {
+            d_bg[idx] = 0.03f * z + 0.97f * bg;
+        }
+    } else if (!bg_init) {
+        d_bg[idx] = 0.0f;
+    }
+}
+"""
+
+
+def _compile_pose_kernels(backend: str, arch_name: str) -> bytes:
+    """JIT-compile `_CHRONO_POSE_KERNELS_SRC` via hiprtc / nvrtc with content-addressed disk caching."""
+    arch_clean = arch_name.split(":")[0].strip() or ("gfx1032" if backend == "rocm" else "sm_86")
+    key = hashlib.sha256(f"{backend}|{arch_clean}|{_CHRONO_POSE_KERNELS_SRC}".encode("utf-8")).hexdigest()[:20]
+    ext = "hsaco" if backend == "rocm" else "ptx"
+    HSACO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_p = HSACO_CACHE_DIR / f"chrono_pose_aux_{arch_clean}_{key}.{ext}"
+    if cache_p.is_file() and cache_p.stat().st_size > 128:
+        return cache_p.read_bytes()
+
+    src_b = _CHRONO_POSE_KERNELS_SRC.encode("utf-8")
+    if backend == "rocm":
+        rtc = None
+        for cand in _discover_hiprtc_candidates():
+            try:
+                rtc = ctypes.CDLL(cand)
+                break
+            except Exception:
+                continue
+        if rtc is None:
+            raise RuntimeError("hiprtc not found for ChronoGpuPose kernel JIT")
+        rtc.hiprtcCreateProgram.argtypes = [
+            ctypes.POINTER(c_void_p), ctypes.c_char_p, ctypes.c_char_p,
+            c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
+        ]
+        rtc.hiprtcCompileProgram.argtypes = [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p)]
+        rtc.hiprtcGetProgramLogSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        rtc.hiprtcGetProgramLog.argtypes = [c_void_p, ctypes.c_char_p]
+        rtc.hiprtcGetCodeSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        rtc.hiprtcGetCode.argtypes = [c_void_p, ctypes.c_char_p]
+        rtc.hiprtcDestroyProgram.argtypes = [ctypes.POINTER(c_void_p)]
+
+        prog = c_void_p(0)
+        rc = rtc.hiprtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_pose_aux.hip", 0, None, None)
+        if rc != 0:
+            raise RuntimeError(f"hiprtcCreateProgram failed: {rc}")
+        opts = [f"--offload-arch={arch_clean}".encode("utf-8"), b"-O3", b"-ffast-math"]
+        arr_o = (ctypes.c_char_p * len(opts))(*opts)
+        rc = rtc.hiprtcCompileProgram(prog, len(opts), arr_o)
+        if rc != 0:
+            lsz = ctypes.c_size_t(0)
+            rtc.hiprtcGetProgramLogSize(prog, ctypes.byref(lsz))
+            lbuf = ctypes.create_string_buffer(max(1, int(lsz.value)))
+            rtc.hiprtcGetProgramLog(prog, lbuf)
+            rtc.hiprtcDestroyProgram(ctypes.byref(prog))
+            raise RuntimeError(f"hiprtc compile failed ({rc}):\n{lbuf.value.decode('utf-8', 'replace')}")
+        csz = ctypes.c_size_t(0)
+        rtc.hiprtcGetCodeSize(prog, ctypes.byref(csz))
+        cbuf = ctypes.create_string_buffer(int(csz.value))
+        rtc.hiprtcGetCode(prog, cbuf)
+        rtc.hiprtcDestroyProgram(ctypes.byref(prog))
+        code = cbuf.raw
+    else:
+        rtc = None
+        for cand in _discover_nvrtc_candidates():
+            try:
+                rtc = ctypes.CDLL(cand)
+                break
+            except Exception:
+                continue
+        if rtc is None:
+            raise RuntimeError("nvrtc not found for ChronoGpuPose kernel JIT")
+        rtc.nvrtcCreateProgram.argtypes = [
+            ctypes.POINTER(c_void_p), ctypes.c_char_p, ctypes.c_char_p,
+            c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
+        ]
+        rtc.nvrtcCompileProgram.argtypes = [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p)]
+        rtc.nvrtcGetProgramLogSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        rtc.nvrtcGetProgramLog.argtypes = [c_void_p, ctypes.c_char_p]
+        rtc.nvrtcGetPTXSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        rtc.nvrtcGetPTX.argtypes = [c_void_p, ctypes.c_char_p]
+        rtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(c_void_p)]
+
+        prog = c_void_p(0)
+        rc = rtc.nvrtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_pose_aux.cu", 0, None, None)
+        if rc != 0:
+            raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
+        opts = [f"--gpu-architecture={arch_clean.replace('sm_', 'compute_')}".encode("utf-8"), b"--use_fast_math"]
+        arr_o = (ctypes.c_char_p * len(opts))(*opts)
+        rc = rtc.nvrtcCompileProgram(prog, len(opts), arr_o)
+        if rc != 0:
+            lsz = ctypes.c_size_t(0)
+            rtc.nvrtcGetProgramLogSize(prog, ctypes.byref(lsz))
+            lbuf = ctypes.create_string_buffer(max(1, int(lsz.value)))
+            rtc.nvrtcGetProgramLog(prog, lbuf)
+            rtc.nvrtcDestroyProgram(ctypes.byref(prog))
+            raise RuntimeError(f"nvrtc compile failed ({rc}):\n{lbuf.value.decode('utf-8', 'replace')}")
+        psz = ctypes.c_size_t(0)
+        rtc.nvrtcGetPTXSize(prog, ctypes.byref(psz))
+        pbuf = ctypes.create_string_buffer(int(psz.value))
+        rtc.nvrtcGetPTX(prog, pbuf)
+        rtc.nvrtcDestroyProgram(ctypes.byref(prog))
+        code = pbuf.raw
+
+    try:
+        cache_p.write_bytes(code)
+    except Exception:
+        pass
+    return code
+
+
+class ZeroCopyGpuArena:
+    """Simple 256-byte-aligned bump allocator over a single `cuMemAlloc` VRAM slab."""
+
+    def __init__(self, shim: Any, capacity_bytes: int) -> None:
+        self.shim = shim
+        self.capacity = int(capacity_bytes)
+        self.base_ptr = int(shim.cu_mem_alloc(self.capacity))
+        self.offset = 0
+
+    def alloc(self, shape: tuple[int, ...], dtype: Any = np.float32) -> Any:
+        dt = np.dtype(dtype)
+        nbytes = int(np.prod(shape)) * dt.itemsize
+        off = (self.offset + 255) & ~255
+        if off + nbytes > self.capacity:
+            raise MemoryError(f"ZeroCopyGpuArena overflow: need {off + nbytes} > {self.capacity}")
+        self.offset = off + nbytes
+        return ChronoArenaSlice(ptr=self.base_ptr + off, shape=tuple(shape), dtype=dt, nbytes=nbytes)
+
+    def upload_array(self, arr: np.ndarray, dtype: Any = np.float32, stream: int = 0) -> Any:
+        c = np.ascontiguousarray(arr, dtype=dtype)
+        sl = self.alloc(c.shape, c.dtype)
+        self.shim.cu_memcpy_htod(sl.ptr, int(c.ctypes.data), int(c.nbytes))
+        return sl
+
+    def free(self) -> None:
+        if self.base_ptr:
+            try:
+                self.shim.cu_mem_free(self.base_ptr)
+            except Exception:
+                pass
+            self.base_ptr = 0
+
+
+class PinnedHostBuffer:
+    """Zero-copy page-locked pinned host memory exposed directly as a NumPy view."""
+
+    def __init__(self, shim: Any, shape: tuple[int, ...], dtype: Any = np.float32) -> None:
+        self.shim = shim
+        dt = np.dtype(dtype)
+        self.nbytes = int(np.prod(shape)) * dt.itemsize
+        self.ptr = int(shim.cu_mem_alloc_host(max(64, self.nbytes)))
+        buf = (ctypes.c_ubyte * self.nbytes).from_address(self.ptr)
+        self.arr = np.frombuffer(buf, dtype=dt).reshape(shape)
+
+    def free(self) -> None:
+        if self.ptr:
+            try:
+                self.shim.cu_mem_free_host(self.ptr)
+            except Exception:
+                pass
+            self.ptr = 0
+
+
+def compute_frame_sig(dm: np.ndarray, fg: np.ndarray, rgb_bgr: np.ndarray | None = None) -> tuple[int, int, int, int]:
+    """Ultra-fast (< 2 us) resolution-invariant signature so GPU DepthFrontend, v20.3 & Foot6DoF share ONE VRAM upload."""
+    d_sum = int(round(float(dm[::40, ::40].sum()) * 1000.0))
+    f_sum = int(round(float(fg[::40, ::40].sum()) * 1000.0))
+    if rgb_bgr is not None and rgb_bgr.size > 0:
+        rs = 120 if rgb_bgr.shape[0] == 480 else 60
+        cs = 120 if rgb_bgr.shape[1] == 640 else 60
+        r_sum = int(rgb_bgr[::rs, ::cs, 1].sum())
+    else:
+        r_sum = -1
+    return (d_sum, f_sum, r_sum, int(dm.shape[0] * 1000 + dm.shape[1]))
+
+
+def chrono_gpu_pose_available(device_id: int = 0) -> bool:
+    """Return True when ChronoLogic GPU pose runtime can safely run on `device_id` without HIP+DML collision."""
+    if os.environ.get("KONONECT_DISABLE_CHRONO_POSE", "0").strip() in ("1", "true", "yes"):
+        return False
+    if ChronoDropInShim is None or ChronoBLAS is None or ChronoMLOps is None:
+        return False
+    try:
+        from gpu_autotune import get_active_dml_devices
+        if int(device_id) in get_active_dml_devices():
+            return False
+    except Exception:
+        pass
+    return True
+
+
+class ChronoGpuPoseContext:
+    """Singleton shared GPU context (`ChronoDropInShim` + `ChronoBLAS` + `ChronoMLOps` + shared frame VRAM).
+
+    Both `ChronoOmniBodyV3Engine` (`v20.3`) and `ChronoFoot6DoFEngine` (`Foot6DoF-ROI-v3`) share ONE
+    HIP/CUDA stream and ONE resident `(dm, fg, rv, rgb)` VRAM frame slot so uploading the sensor frame
+    ONCE feeds BOTH neural models with ZERO intermediate CPU-GPU copy latency!
+    """
+
+    _instances: dict[int, "ChronoGpuPoseContext"] = {}
+    _lock = threading.Lock()
+
+    @classmethod
+    def get(cls, device_id: int = 0) -> "ChronoGpuPoseContext":
+        with cls._lock:
+            ctx = cls._instances.get(int(device_id))
+            if ctx is None:
+                ctx = cls(device_id=int(device_id))
+                cls._instances[int(device_id)] = ctx
+            return ctx
+
+    def __init__(self, device_id: int = 0) -> None:
+        if ChronoDropInShim is None or ChronoBLAS is None or ChronoMLOps is None:
+            raise RuntimeError("ChronoLogic Engine (chrono_engine) is not installed")
+        self.device_id = int(device_id)
+        self.lock = threading.RLock()
+        self.shim = ChronoDropInShim()
+        self.shim.cu_init(0)
+        self._cu_ctx = int(self.shim.cu_ctx_create(0, self.device_id))
+        self.info = self.shim.backend_info()
+        self.backend = self.info.backend
+        self.arch_name = self.info.arch_name
+        self.device_name = self.info.device_name
+        self.stream = int(self.shim.cu_stream_create(0))
+
+        # Bind ChronoBLAS & ChronoMLOps to the EXACT SAME HIP/CUDA stream!
+        self.blas = ChronoBLAS(device_id=self.device_id, arena_bytes=1024 * 1024)
+        self.blas.set_stream(self.stream)
+        self.blas.reserve_scratch(16 * 1024 * 1024)
+
+        self.mlops = ChronoMLOps(device_id=self.device_id)
+        self.mlops.set_stream(self.stream)
+
+        # Compile & load shared single-source auxiliary kernel module
+        code = _compile_pose_kernels(self.backend, self.arch_name)
+        self.mod = int(self.shim.cu_module_load_data(code))
+        self.fns: dict[str, int] = {}
+        for name in (
+            "k_nchw_to_nhwc_f32",
+            "k_pack_foot_roi_nhwc",
+            "k_zero_i32_2",
+            "k_im2col_nhwc_3x3_f32",
+            "k_im2col_nhwc_3x3_f16",
+            "k_f32_to_f16_vec",
+            "k_subsample2x_nhwc_f32",
+            "k_upsample2x_bilinear_add_nhwc",
+            "k_film_mod_nhwc",
+            "k_foot_a2j_and_pool",
+            "k_foot_head_post",
+            "k_depth_prefilter_240",
+            "k_depth_holefill_step_240",
+            "k_bg_fg_fuse_240",
+        ):
+            self.fns[name] = int(self.shim.cu_module_get_function(self.mod, name))
+
+        # Shared 240x320 VRAM frame slab + GPU Depth Frontend buffers (4 MB arena):
+        # Frame upload layout: dm (307200 B) | fg (307200 B) | rv (307200 B) | rgb (230400 B) = 1,152,000 B
+        # Depth frontend layout: d_raw (307200 B) | d_tmp (307200 B) | d_fg_prior (307200 B) | d_bg (307200 B) | d_df_flags (16 B)
+        self.frame_arena = ZeroCopyGpuArena(self.shim, 4 * 1024 * 1024)
+        self._frame_slab_bytes = 307200 * 3 + 230400
+        self.d_frame_slab = self.frame_arena.alloc((self._frame_slab_bytes,), np.uint8)
+        self.h_frame_slab = PinnedHostBuffer(self.shim, (self._frame_slab_bytes,), np.uint8)
+        base_d = self.d_frame_slab.ptr
+        buf_h = self.h_frame_slab.arr
+        self.d_dm = ChronoArenaSlice(ptr=base_d + 0, shape=(240, 320), dtype=np.dtype(np.float32), nbytes=307200)
+        self.d_fg = ChronoArenaSlice(ptr=base_d + 307200, shape=(240, 320), dtype=np.dtype(np.float32), nbytes=307200)
+        self.d_rv = ChronoArenaSlice(ptr=base_d + 614400, shape=(240, 320), dtype=np.dtype(np.float32), nbytes=307200)
+        self.d_rgb = ChronoArenaSlice(ptr=base_d + 921600, shape=(240, 320, 3), dtype=np.dtype(np.uint8), nbytes=230400)
+        self.h_dm_arr = buf_h[0:307200].view(np.float32).reshape(240, 320)
+        self.h_fg_arr = buf_h[307200:614400].view(np.float32).reshape(240, 320)
+        self.h_rv_arr = buf_h[614400:921600].view(np.float32).reshape(240, 320)
+        self.h_rgb_arr = buf_h[921600:1152000].reshape(240, 320, 3)
+
+        # GPU Depth Frontend zero-copy VRAM & pinned staging buffers (writes directly into d_dm, d_fg, d_rv!)
+        self.d_df_in_slab = self.frame_arena.alloc((307200 * 2 + 230400 + 256,), np.uint8)
+        self.h_df_in_slab = PinnedHostBuffer(self.shim, (307200 * 2 + 230400 + 256,), np.uint8)
+        df_d = self.d_df_in_slab.ptr
+        df_h = self.h_df_in_slab.arr
+        self.d_df_raw = ChronoArenaSlice(ptr=df_d + 0, shape=(240, 320), dtype=np.dtype(np.float32), nbytes=307200)
+        self.d_df_fg_prior = ChronoArenaSlice(ptr=df_d + 307200, shape=(240, 320), dtype=np.dtype(np.float32), nbytes=307200)
+        self.d_df_flags = ChronoArenaSlice(ptr=df_d + 614400, shape=(4,), dtype=np.dtype(np.int32), nbytes=16)
+        self.h_df_raw_arr = df_h[0:307200].view(np.float32).reshape(240, 320)
+        self.h_df_fg_prior_arr = df_h[307200:614400].view(np.float32).reshape(240, 320)
+        self.h_df_flags_arr = df_h[614400:614416].view(np.int32)
+        self.d_df_tmp = self.frame_arena.alloc((240, 320), np.float32)
+        self.d_df_bg = self.frame_arena.alloc((240, 320), np.float32)
+        self._df_bg_init: bool = False
+        self._graph_depth_frontend: int = 0
+        self._init_depth_frontend_graph()
+
+        self._last_frame_sig: tuple[int, int, int, int] | None = None
+        self._last_has_rv: bool = False
+        self._last_has_rgb: bool = False
+
+        # Mark Chrono HIP active on this device so DirectML never collides on the same GPU!
+        try:
+            from gpu_autotune import mark_chrono_hip_active
+            if self.backend == "rocm":
+                mark_chrono_hip_active(self.device_id)
+        except Exception:
+            pass
+
+    def _init_depth_frontend_graph(self) -> None:
+        """Capture 6-kernel GPU Depth Frontend graph (~0.18 ms GPU, 0 B copy into v20.3 & Foot6DoF!)."""
+        grid = ((240 * 320 + 255) // 256, 1, 1)
+        blk = (256, 1, 1)
+        def _record() -> None:
+            self.launch("k_depth_prefilter_240", grid, blk,
+                        [c_uint64(self.d_df_raw.ptr), c_uint64(self.d_dm.ptr), c_uint64(self.d_rv.ptr)])
+            self.launch("k_depth_holefill_step_240", grid, blk,
+                        [c_uint64(self.d_dm.ptr), c_uint64(self.d_rv.ptr), c_uint64(self.d_df_tmp.ptr), c_int(1)])
+            self.launch("k_depth_holefill_step_240", grid, blk,
+                        [c_uint64(self.d_df_tmp.ptr), c_uint64(self.d_rv.ptr), c_uint64(self.d_dm.ptr), c_int(2)])
+            self.launch("k_depth_holefill_step_240", grid, blk,
+                        [c_uint64(self.d_dm.ptr), c_uint64(self.d_rv.ptr), c_uint64(self.d_df_tmp.ptr), c_int(4)])
+            self.launch("k_depth_holefill_step_240", grid, blk,
+                        [c_uint64(self.d_df_tmp.ptr), c_uint64(self.d_rv.ptr), c_uint64(self.d_dm.ptr), c_int(8)])
+            self.launch("k_bg_fg_fuse_240", grid, blk,
+                        [c_uint64(self.d_dm.ptr), c_uint64(self.d_df_fg_prior.ptr),
+                         c_uint64(self.d_df_bg.ptr), c_uint64(self.d_fg.ptr), c_uint64(self.d_df_flags.ptr)])
+            # Async pinned D2H of completed (d_dm, d_fg) in ONE contiguous 614 KB DMA for CPU kinematics!
+            self.shim.cu_memcpy_dtoh_async(self.h_frame_slab.ptr, self.d_frame_slab.ptr, 614400, self.stream)
+        self.reset_gpu_depth_bg()
+        _record()
+        self.shim.cu_stream_synchronize(self.stream)
+        self.reset_gpu_depth_bg()
+        self.shim.cu_stream_begin_capture(self.stream, 0)
+        _record()
+        g = self.shim.cu_stream_end_capture(self.stream)
+        self._graph_depth_frontend = self.shim.cu_graph_instantiate(g)
+        self.shim.cu_graph_destroy(g)
+
+    def reset_gpu_depth_bg(self) -> None:
+        with self.lock:
+            self.h_df_raw_arr.fill(0.0)
+            self.shim.cu_memcpy_htod_async(self.d_df_bg.ptr, self.h_df_raw_arr.ctypes.data, 307200, self.stream)
+            self.shim.cu_stream_synchronize(self.stream)
+            self._df_bg_init = False
+
+    def run_gpu_depth_frontend(
+        self,
+        depth_m: np.ndarray,
+        rgb_bgr: np.ndarray | None = None,
+        fg_prior: np.ndarray | None = None,
+        *,
+        copy_out: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Run 100% GPU-resident 240x320 prefilter + hole-fill + BG/FG fusion (~0.30 ms!) and leave VRAM hot for v20.3 & Foot6DoF."""
+        with self.lock:
+            H, W = int(depth_m.shape[0]), int(depth_m.shape[1])
+            if (H, W) == (240, 320):
+                np.copyto(self.h_df_raw_arr, depth_m)
+            elif (H, W) == (480, 640):
+                _did_rs = False
+                try:
+                    from kononect.rust_backend import rs_subsample2x_f32_into
+                    _did_rs = rs_subsample2x_f32_into(depth_m, self.h_df_raw_arr)
+                except Exception:
+                    pass
+                if not _did_rs:
+                    np.copyto(self.h_df_raw_arr, depth_m[::2, ::2])
+            else:
+                import cv2
+                np.copyto(self.h_df_raw_arr, cv2.resize(depth_m.astype(np.float32, copy=False), (320, 240), interpolation=cv2.INTER_NEAREST))
+
+            has_prior = fg_prior is not None and fg_prior.ndim == 2 and fg_prior.size > 0
+            if has_prior:
+                fh, fw = int(fg_prior.shape[0]), int(fg_prior.shape[1])
+                if (fh, fw) == (120, 160) and fg_prior.dtype in (np.bool_, np.uint8):
+                    _did_rs_up = False
+                    try:
+                        from kononect.rust_backend import rs_upsample2x_u8_to_f32_into
+                        _did_rs_up = rs_upsample2x_u8_to_f32_into(fg_prior, self.h_df_fg_prior_arr)
+                    except Exception:
+                        pass
+                    if not _did_rs_up:
+                        import cv2
+                        np.copyto(self.h_df_fg_prior_arr, cv2.resize(fg_prior.astype(np.float32), (320, 240), interpolation=cv2.INTER_NEAREST))
+                elif (fh, fw) == (240, 320):
+                    np.copyto(self.h_df_fg_prior_arr, fg_prior)
+                elif (fh, fw) == (480, 640):
+                    _did_rs = False
+                    try:
+                        from kononect.rust_backend import rs_subsample2x_f32_into
+                        _did_rs = rs_subsample2x_f32_into(fg_prior, self.h_df_fg_prior_arr)
+                    except Exception:
+                        pass
+                    if not _did_rs:
+                        np.copyto(self.h_df_fg_prior_arr, fg_prior[::2, ::2])
+                else:
+                    import cv2
+                    np.copyto(self.h_df_fg_prior_arr, cv2.resize(fg_prior.astype(np.float32, copy=False), (320, 240), interpolation=cv2.INTER_LINEAR))
+
+            self.h_df_flags_arr[0] = 1 if has_prior else 0
+            self.h_df_flags_arr[1] = 1 if self._df_bg_init else 0
+            self.shim.cu_memcpy_htod_async(self.d_df_in_slab.ptr, self.h_df_in_slab.ptr, 614416, self.stream)
+
+            has_rgb = rgb_bgr is not None and rgb_bgr.ndim == 3 and rgb_bgr.shape[2] == 3 and rgb_bgr.size > 0
+            if has_rgb:
+                if rgb_bgr.shape[:2] == (240, 320):
+                    np.copyto(self.h_rgb_arr, rgb_bgr)
+                elif rgb_bgr.shape[:2] == (480, 640):
+                    _did_rs = False
+                    try:
+                        from kononect.rust_backend import rs_subsample2x_bgr_into
+                        _did_rs = rs_subsample2x_bgr_into(rgb_bgr, self.h_rgb_arr)
+                    except Exception:
+                        pass
+                    if not _did_rs:
+                        np.copyto(self.h_rgb_arr, rgb_bgr[::2, ::2])
+                else:
+                    import cv2
+                    np.copyto(self.h_rgb_arr, cv2.resize(rgb_bgr, (320, 240), interpolation=cv2.INTER_AREA))
+                self.shim.cu_memcpy_htod_async(self.d_rgb.ptr, self.h_frame_slab.ptr + 921600, 230400, self.stream)
+
+            self.shim.cu_graph_launch(self._graph_depth_frontend, self.stream)
+            self.shim.cu_stream_synchronize(self.stream)
+            self._df_bg_init = True
+
+            dm_out = self.h_dm_arr.copy() if copy_out else self.h_dm_arr
+            fg_out = self.h_fg_arr.copy() if copy_out else self.h_fg_arr
+            # Stamp shared VRAM cache signature so v20.3 and Foot6DoF upload 0 BYTES for this frame!
+            self._last_frame_sig = compute_frame_sig(dm_out, fg_out, self.h_rgb_arr if has_rgb else None)
+            self._last_has_rv = True
+            self._last_has_rgb = has_rgb
+            return dm_out, fg_out
+
+    def upload_frame_if_needed(
+        self,
+        dm: np.ndarray,
+        fg: np.ndarray,
+        rv: np.ndarray | None,
+        rgb_bgr: np.ndarray | None,
+        *,
+        frame_sig: tuple[int, int, int, int] | None = None,
+    ) -> tuple[bool, bool]:
+        """Upload 240x320 frame in ONE single pinned H2D DMA; skip entirely (0 B!) if already resident in VRAM!"""
+        has_rv = rv is not None and rv.shape == (240, 320)
+        has_rgb = rgb_bgr is not None and rgb_bgr.ndim == 3 and rgb_bgr.shape[2] == 3 and rgb_bgr.size > 0
+        if frame_sig is not None and frame_sig == self._last_frame_sig:
+            # If RGB/RV wasn't uploaded on the prior call (e.g. 0-lux -> lit), upload only if needed
+            if (not has_rgb or self._last_has_rgb) and (not has_rv or self._last_has_rv):
+                return has_rv, has_rgb
+        np.copyto(self.h_dm_arr, dm)
+        np.copyto(self.h_fg_arr, fg)
+        upload_end = 614400
+        if has_rv:
+            np.copyto(self.h_rv_arr, rv)
+            upload_end = 921600
+        if has_rgb:
+            if rgb_bgr.shape[:2] == (240, 320):
+                np.copyto(self.h_rgb_arr, rgb_bgr)
+            elif rgb_bgr.shape[:2] == (480, 640):
+                np.copyto(self.h_rgb_arr, rgb_bgr[::2, ::2])
+            else:
+                import cv2
+                np.copyto(self.h_rgb_arr, cv2.resize(rgb_bgr, (320, 240), interpolation=cv2.INTER_AREA))
+            upload_end = 1152000
+        self.shim.cu_memcpy_htod_async(self.d_frame_slab.ptr, self.h_frame_slab.ptr, upload_end, self.stream)
+        self._last_frame_sig = frame_sig
+        self._last_has_rv = has_rv
+        self._last_has_rgb = has_rgb
+        return has_rv, has_rgb
+
+    def launch(self, fn_name: str, grid: tuple[int, int, int], block: tuple[int, int, int], params: list[Any]) -> None:
+        self.shim.cu_launch_kernel(self.fns[fn_name], grid, block, params, 0, self.stream)
+
+
+# ============================================================================
+# 2. CHRONO-BLAS + CUGRAPH 100% GPU-RESIDENT `Foot6DoF-ROI-v3` ENGINE
+# ============================================================================
+
+class ChronoFoot6DoFEngine:
+    """100% GPU-Resident `Foot6DoF-ROI-v3` (`26 Convs + 6 Gemms + GPU ROI packing`) via ChronoBLAS + cuGraphLaunch!
+
+    Every single Conv+Bias+SiLU and Conv+Bias+Residual+SiLU fuses into ONE `ChronoBLAS` kernel in NHWC layout,
+    captured into a single-launch GPU Graph (`cuGraphLaunch`) reading directly from shared VRAM `(dm, fg, rv, rgb)`!
+    """
+
+    def __init__(
+        self,
+        onnx_path: str | Path,
+        *,
+        device_id: int = 0,
+        precision: str = "fp16_hybrid",
+        fx_640: float = 529.2151,
+        fy_640: float = 525.5639,
+        cx_640: float = 328.9427,
+        cy_640: float = 236.0,
+    ) -> None:
+        import onnx
+        from onnx import numpy_helper
+
+        self.onnx_path = Path(onnx_path)
+        self.precision = str(precision).lower()
+        self.ctx = ChronoGpuPoseContext.get(device_id)
+        self.fx_240 = float(fx_640) * 0.5
+        self.fy_240 = float(fy_640) * 0.5
+        self.cx_240 = float(cx_640) * 0.5
+        self.cy_240 = float(cy_640) * 0.5
+
+        m = onnx.load(str(self.onnx_path))
+        inits = {t.name: numpy_helper.to_array(t).astype(np.float32) for t in m.graph.initializer}
+        in_shape = [d.dim_value for d in m.graph.input[0].type.tensor_type.shape.dim]
+        self.in_channels = int(in_shape[1]) if len(in_shape) >= 2 and in_shape[1] > 0 else 11
+
+        # Map ONNX node name -> (W, b)
+        raw_w: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+        for n in m.graph.node:
+            if n.op_type in ("Conv", "Gemm"):
+                w = inits[n.input[1]]
+                b = inits[n.input[2]] if len(n.input) > 2 and n.input[2] in inits else None
+                raw_w[n.name] = (w, b)
+
+        # Allocate one contiguous VRAM arena for ALL weights + activations (~16 MB total!)
+        self.arena = ZeroCopyGpuArena(self.ctx.shim, 24 * 1024 * 1024)
+        self.weights: dict[str, tuple[Any, Any | None, bool]] = {}  # name -> (W_sl, b_sl, is_fp16)
+
+        for name, (w, b) in raw_w.items():
+            if w.ndim == 4:
+                # [Cout, Cin, kh, kw] -> [Cout, kh*kw*Cin] (NHWC im2col order!)
+                co, ci, kh, kw = w.shape
+                w2d = np.ascontiguousarray(w.transpose(0, 2, 3, 1).reshape(co, kh * kw * ci), dtype=np.float32)
+            else:
+                co, kh, kw = w.shape[0], 1, 1
+                w2d = np.ascontiguousarray(w, dtype=np.float32)
+            # Hybrid FP16 v_dot2c_f32_f16 on large 3x3 Convs (K >= 360, Cout % 8 == 0) -> 1.4-1.75x faster, <0.3mm err!
+            use_f16 = (
+                (
+                    self.precision == "fp16"
+                    or (self.precision == "fp16_hybrid" and kh == 3 and kw == 3 and w2d.shape[1] >= 360 and (co % 8 == 0))
+                )
+                and (w2d.shape[1] % 2 == 0)
+                and (w2d.shape[0] % 2 == 0)
+                and (not name.startswith("/meta_enc"))
+                and (not name.startswith("/film"))
+                and (not name.startswith("/head"))
+            )
+            if use_f16:
+                w_u16 = np.ascontiguousarray(np.clip(w2d, -65504.0, 65504.0).astype(np.float16)).view(np.uint16)
+                w_sl = self.arena.upload_array(w_u16, np.uint16)
+            else:
+                w_sl = self.arena.upload_array(w2d, np.float32)
+            b_sl = self.arena.upload_array(b, np.float32) if b is not None else None
+            self.weights[name] = (w_sl, b_sl, use_f16)
+
+        # Pre-allocate ALL intermediate activation buffers in the SAME VRAM arena!
+        self.d_roi_nchw = self.arena.alloc((2, self.in_channels, 64, 64), np.float32)
+        self.d_roi_nhwc = self.arena.alloc((2, 64, 64, self.in_channels), np.float32)
+        # ONE contiguous 192-byte slab for (params[24], meta[24]) -> 1 H2D DMA instead of 2!
+        self.d_pm_slab = self.arena.alloc((48,), np.float32)
+        self.d_params = ChronoArenaSlice(ptr=self.d_pm_slab.ptr, shape=(2, 12), dtype=np.dtype(np.float32), nbytes=96)
+        self.d_meta = ChronoArenaSlice(ptr=self.d_pm_slab.ptr + 96, shape=(2, 12), dtype=np.dtype(np.float32), nbytes=96)
+        self.d_valid_cnt = self.arena.alloc((2,), np.int32)
+
+        # Max im2col scratch: 2 * 32 * 32 * (9 * 40) = 737,280 floats (2.95 MB)
+        self.d_col_f32 = self.arena.alloc((2 * 32 * 32 * 360,), np.float32)
+        self.d_col_f16 = self.arena.alloc((2 * 32 * 32 * 360,), np.uint16)
+        self.d_sub2 = self.arena.alloc((2 * 16 * 16 * 120,), np.float32)
+
+        self.d_f2_a = self.arena.alloc((2 * 32 * 32, 40), np.float32)
+        self.d_f2_b = self.arena.alloc((2 * 32 * 32, 40), np.float32)
+        self.d_f2 = self.arena.alloc((2 * 32 * 32, 40), np.float32)
+
+        self.d_f4_skip = self.arena.alloc((2 * 16 * 16, 80), np.float32)
+        self.d_f4_a = self.arena.alloc((2 * 16 * 16, 80), np.float32)
+        self.d_f4_b = self.arena.alloc((2 * 16 * 16, 80), np.float32)
+        self.d_f4 = self.arena.alloc((2 * 16 * 16, 80), np.float32)
+
+        self.d_f8_skip = self.arena.alloc((2 * 8 * 8, 120), np.float32)
+        self.d_f8_a = self.arena.alloc((2 * 8 * 8, 120), np.float32)
+        self.d_f8_b = self.arena.alloc((2 * 8 * 8, 120), np.float32)
+        self.d_f8 = self.arena.alloc((2 * 8 * 8, 120), np.float32)
+
+        self.d_f16_skip = self.arena.alloc((2 * 4 * 4, 160), np.float32)
+        self.d_f16_a = self.arena.alloc((2 * 4 * 4, 160), np.float32)
+        self.d_f16_b = self.arena.alloc((2 * 4 * 4, 160), np.float32)
+        self.d_f16 = self.arena.alloc((2 * 4 * 4, 160), np.float32)
+
+        self.d_lat16 = self.arena.alloc((2 * 4 * 4, 80), np.float32)
+        self.d_lat8 = self.arena.alloc((2 * 8 * 8, 80), np.float32)
+        self.d_p8_in = self.arena.alloc((2 * 8 * 8, 80), np.float32)
+        self.d_p8_a = self.arena.alloc((2 * 8 * 8, 80), np.float32)
+        self.d_p8 = self.arena.alloc((2 * 8 * 8, 80), np.float32)
+
+        self.d_p4_in = self.arena.alloc((2 * 16 * 16, 80), np.float32)
+        self.d_p4_a = self.arena.alloc((2 * 16 * 16, 80), np.float32)
+        self.d_p4 = self.arena.alloc((2 * 16 * 16, 80), np.float32)
+        self.d_p4_m = self.arena.alloc((2 * 16 * 16, 80), np.float32)
+
+        self.d_m0 = self.arena.alloc((2, 80), np.float32)
+        self.d_memb = self.arena.alloc((2, 80), np.float32)
+        self.d_film = self.arena.alloc((2, 160), np.float32)
+
+        self.d_kpt_attn = self.arena.alloc((2 * 16 * 16, 4), np.float32)
+        self.d_kpt_off = self.arena.alloc((2 * 16 * 16, 12), np.float32)
+        self.d_kpts_a2j = self.arena.alloc((2, 4, 3), np.float32)
+        self.d_feat_g = self.arena.alloc((2, 320), np.float32)
+        self.d_h0 = self.arena.alloc((2, 160), np.float32)
+        self.d_h1 = self.arena.alloc((2, 80), np.float32)
+        self.d_ho = self.arena.alloc((2, 19), np.float32)
+        self.d_out20 = self.arena.alloc((2, 20), np.float32)
+
+        # Tiny pinned host staging buffers (ONE 192-byte input slab + 160-byte output!)
+        self.h_pm_slab = PinnedHostBuffer(self.ctx.shim, (48,), np.float32)
+        self.h_params_arr = self.h_pm_slab.arr[0:24].reshape(2, 12)
+        self.h_meta_arr = self.h_pm_slab.arr[24:48].reshape(2, 12)
+        self.h_out20 = PinnedHostBuffer(self.ctx.shim, (2, 20), np.float32)
+        self.h_roi_nchw = PinnedHostBuffer(self.ctx.shim, (2, self.in_channels, 64, 64), np.float32)
+
+        self._graph_exec_vram: int = 0
+        self._graph_exec_nchw: int = 0
+        self._capture_graphs()
+
+    def close(self) -> None:
+        c = getattr(self, "ctx", None)
+        if c is not None:
+            for attr in ("_graph_exec_vram", "_graph_exec_nchw"):
+                g = getattr(self, attr, 0)
+                if g:
+                    try:
+                        c.shim.cu_graph_exec_destroy(g)
+                    except Exception:
+                        pass
+                    setattr(self, attr, 0)
+        for attr in ("h_pm_slab", "h_out20", "h_roi_nchw"):
+            buf = getattr(self, attr, None)
+            if buf is not None:
+                buf.free()
+        ar = getattr(self, "arena", None)
+        if ar is not None:
+            ar.free()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _conv3x3(
+        self,
+        node_name: str,
+        x_sl: Any,
+        H_in: int, W_in: int, C_in: int,
+        H_out: int, W_out: int, stride: int,
+        out_sl: Any,
+        *,
+        act: str = "silu",
+        residual: Any = None,
+    ) -> None:
+        w_sl, b_sl, use_f16 = self.weights[node_name]
+        M = 2 * H_out * W_out
+        K = 9 * C_in
+        grid = (W_out, H_out, 2)
+        blk = (128, 1, 1) if (C_in % 4 == 0 and (9 * (C_in // 4)) <= 128) else (256, 1, 1)
+        if use_f16:
+            self.ctx.launch(
+                "k_im2col_nhwc_3x3_f16", grid, blk,
+                [c_uint64(x_sl.ptr), c_uint64(self.d_col_f16.ptr),
+                 c_int(2), c_int(H_in), c_int(W_in), c_int(C_in), c_int(H_out), c_int(W_out), c_int(stride)],
+            )
+            col_view = ChronoArenaSlice(ptr=self.d_col_f16.ptr, shape=(M, K), dtype=np.dtype(np.uint16), nbytes=M * K * 2)
+            sk = 4 if K >= 360 else 0
+            self.ctx.blas.gemm_tc(
+                col_view, w_sl, bias=b_sl, residual=residual, out=out_sl,
+                dtype="fp16", out_dtype="f32", beta=(1.0 if residual is not None else 0.0),
+                act=act, trans_b=True, split_k=sk, sync=False,
+            )
+        else:
+            self.ctx.launch(
+                "k_im2col_nhwc_3x3_f32", grid, blk,
+                [c_uint64(x_sl.ptr), c_uint64(self.d_col_f32.ptr),
+                 c_int(2), c_int(H_in), c_int(W_in), c_int(C_in), c_int(H_out), c_int(W_out), c_int(stride)],
+            )
+            col_view = ChronoArenaSlice(ptr=self.d_col_f32.ptr, shape=(M, K), dtype=np.dtype(np.float32), nbytes=M * K * 4)
+            self.ctx.blas.gemm_f32(
+                col_view, w_sl, bias=b_sl, residual=residual, out=out_sl,
+                beta=(1.0 if residual is not None else 0.0),
+                act=act, trans_b=True, sync=False,
+            )
+
+    def _conv1x1(
+        self,
+        node_name: str,
+        x_sl: Any,
+        H_in: int, W_in: int, C_in: int,
+        stride: int,
+        out_sl: Any,
+        *,
+        act: str = "linear",
+    ) -> None:
+        w_sl, b_sl, use_f16 = self.weights[node_name]
+        if stride == 2:
+            H_out, W_out = H_in // 2, W_in // 2
+            tot = 2 * H_out * W_out * C_in
+            self.ctx.launch(
+                "k_subsample2x_nhwc_f32", ((tot + 255) // 256, 1, 1), (256, 1, 1),
+                [c_uint64(x_sl.ptr), c_uint64(self.d_sub2.ptr),
+                 c_int(2), c_int(H_in), c_int(W_in), c_int(C_in), c_int(H_out), c_int(W_out)],
+            )
+            in_ptr = self.d_sub2.ptr
+            M = 2 * H_out * W_out
+        else:
+            in_ptr = x_sl.ptr
+            M = 2 * H_in * W_in
+        if use_f16:
+            tot = M * C_in
+            self.ctx.launch(
+                "k_f32_to_f16_vec", ((tot + 255) // 256, 1, 1), (256, 1, 1),
+                [c_uint64(in_ptr), c_uint64(self.d_col_f16.ptr), c_int(tot)],
+            )
+            in_view = ChronoArenaSlice(ptr=self.d_col_f16.ptr, shape=(M, C_in), dtype=np.dtype(np.uint16), nbytes=M * C_in * 2)
+            self.ctx.blas.gemm_tc(in_view, w_sl, bias=b_sl, out=out_sl, dtype="fp16", out_dtype="f32", act=act, trans_b=True, sync=False)
+        else:
+            in_view = ChronoArenaSlice(ptr=in_ptr, shape=(M, C_in), dtype=np.dtype(np.float32), nbytes=M * C_in * 4)
+            self.ctx.blas.gemm_f32(in_view, w_sl, bias=b_sl, out=out_sl, act=act, trans_b=True, sync=False)
+
+    def _gemm(self, node_name: str, x_sl: Any, out_sl: Any, *, act: str = "linear") -> None:
+        w_sl, b_sl, _ = self.weights[node_name]
+        self.ctx.blas.gemm_f32(x_sl, w_sl, bias=b_sl, out=out_sl, act=act, trans_b=True, sync=False)
+
+    def _record_body(self, from_vram: bool) -> None:
+        c = self.ctx
+        if from_vram:
+            c.launch("k_zero_i32_2", (1, 1, 1), (32, 1, 1), [c_uint64(self.d_valid_cnt.ptr)])
+            c.launch(
+                "k_pack_foot_roi_nhwc", (2, 64, 1), (64, 1, 1),
+                [c_uint64(c.d_dm.ptr), c_uint64(c.d_fg.ptr), c_uint64(c.d_rv.ptr), c_uint64(c.d_rgb.ptr),
+                 c_uint64(self.d_params.ptr), c_uint64(self.d_roi_nhwc.ptr), c_uint64(self.d_valid_cnt.ptr),
+                 c_float(self.fx_240), c_float(self.fy_240), c_float(self.cx_240), c_float(self.cy_240),
+                 c_int(self.in_channels)],
+            )
+            valid_cnt_ptr = self.d_valid_cnt.ptr
+        else:
+            tot = 2 * self.in_channels * 64 * 64
+            c.launch(
+                "k_nchw_to_nhwc_f32", ((tot + 255) // 256, 1, 1), (256, 1, 1),
+                [c_uint64(self.d_roi_nchw.ptr), c_uint64(self.d_roi_nhwc.ptr),
+                 c_int(2), c_int(self.in_channels), c_int(64), c_int(64)],
+            )
+            valid_cnt_ptr = 0
+
+        # Stem (64x64 -> 32x32, C=40)
+        self._conv3x3("/stem/stem.0/Conv", self.d_roi_nhwc, 64, 64, self.in_channels, 32, 32, 2, self.d_f2_a, act="silu")
+        self._conv3x3("/stem/stem.3/c1/Conv", self.d_f2_a, 32, 32, 40, 32, 32, 1, self.d_f2_b, act="silu")
+        self._conv3x3("/stem/stem.3/c2/Conv", self.d_f2_b, 32, 32, 40, 32, 32, 1, self.d_f2, act="silu", residual=self.d_f2_a)
+
+        # s4 (32x32 -> 16x16, C=80)
+        self._conv1x1("/s4/s4.0/skip/skip.0/Conv", self.d_f2, 32, 32, 40, 2, self.d_f4_skip)
+        self._conv3x3("/s4/s4.0/c1/Conv", self.d_f2, 32, 32, 40, 16, 16, 2, self.d_f4_a, act="silu")
+        self._conv3x3("/s4/s4.0/c2/Conv", self.d_f4_a, 16, 16, 80, 16, 16, 1, self.d_f4_b, act="silu", residual=self.d_f4_skip)
+        self._conv3x3("/s4/s4.1/c1/Conv", self.d_f4_b, 16, 16, 80, 16, 16, 1, self.d_f4_a, act="silu")
+        self._conv3x3("/s4/s4.1/c2/Conv", self.d_f4_a, 16, 16, 80, 16, 16, 1, self.d_f4, act="silu", residual=self.d_f4_b)
+
+        # s8 (16x16 -> 8x8, C=120)
+        self._conv1x1("/s8/s8.0/skip/skip.0/Conv", self.d_f4, 16, 16, 80, 2, self.d_f8_skip)
+        self._conv3x3("/s8/s8.0/c1/Conv", self.d_f4, 16, 16, 80, 8, 8, 2, self.d_f8_a, act="silu")
+        self._conv3x3("/s8/s8.0/c2/Conv", self.d_f8_a, 8, 8, 120, 8, 8, 1, self.d_f8_b, act="silu", residual=self.d_f8_skip)
+        self._conv3x3("/s8/s8.1/c1/Conv", self.d_f8_b, 8, 8, 120, 8, 8, 1, self.d_f8_a, act="silu")
+        self._conv3x3("/s8/s8.1/c2/Conv", self.d_f8_a, 8, 8, 120, 8, 8, 1, self.d_f8, act="silu", residual=self.d_f8_b)
+
+        # s16 (8x8 -> 4x4, C=160)
+        self._conv1x1("/s16/s16.0/skip/skip.0/Conv", self.d_f8, 8, 8, 120, 2, self.d_f16_skip)
+        self._conv3x3("/s16/s16.0/c1/Conv", self.d_f8, 8, 8, 120, 4, 4, 2, self.d_f16_a, act="silu")
+        self._conv3x3("/s16/s16.0/c2/Conv", self.d_f16_a, 4, 4, 160, 4, 4, 1, self.d_f16_b, act="silu", residual=self.d_f16_skip)
+        self._conv3x3("/s16/s16.1/c1/Conv", self.d_f16_b, 4, 4, 160, 4, 4, 1, self.d_f16_a, act="silu")
+        self._conv3x3("/s16/s16.1/c2/Conv", self.d_f16_a, 4, 4, 160, 4, 4, 1, self.d_f16, act="silu", residual=self.d_f16_b)
+
+        # Meta MLP + FiLM
+        self._gemm("/meta_enc/meta_enc.0/Gemm", self.d_meta, self.d_m0, act="silu")
+        self._gemm("/meta_enc/meta_enc.2/Gemm", self.d_m0, self.d_memb, act="silu")
+        self._gemm("/film/Gemm", self.d_memb, self.d_film, act="linear")
+
+        # FPN: lat16 + lat8 -> upsample2x -> fpn8 -> upsample2x + f4 -> fpn4
+        self._conv1x1("/lat16/Conv", self.d_f16, 4, 4, 160, 1, self.d_lat16)
+        self._conv1x1("/lat8/Conv", self.d_f8, 8, 8, 120, 1, self.d_lat8)
+        tot_p8 = 2 * 8 * 8 * 80
+        c.launch(
+            "k_upsample2x_bilinear_add_nhwc", ((tot_p8 + 255) // 256, 1, 1), (256, 1, 1),
+            [c_uint64(self.d_lat16.ptr), c_uint64(self.d_lat8.ptr), c_uint64(self.d_p8_in.ptr),
+             c_int(2), c_int(4), c_int(4), c_int(80)],
+        )
+        self._conv3x3("/fpn8/c1/Conv", self.d_p8_in, 8, 8, 80, 8, 8, 1, self.d_p8_a, act="silu")
+        self._conv3x3("/fpn8/c2/Conv", self.d_p8_a, 8, 8, 80, 8, 8, 1, self.d_p8, act="silu", residual=self.d_p8_in)
+
+        tot_p4 = 2 * 16 * 16 * 80
+        c.launch(
+            "k_upsample2x_bilinear_add_nhwc", ((tot_p4 + 255) // 256, 1, 1), (256, 1, 1),
+            [c_uint64(self.d_p8.ptr), c_uint64(self.d_f4.ptr), c_uint64(self.d_p4_in.ptr),
+             c_int(2), c_int(8), c_int(8), c_int(80)],
+        )
+        self._conv3x3("/fpn4/c1/Conv", self.d_p4_in, 16, 16, 80, 16, 16, 1, self.d_p4_a, act="silu")
+        self._conv3x3("/fpn4/c2/Conv", self.d_p4_a, 16, 16, 80, 16, 16, 1, self.d_p4, act="silu", residual=self.d_p4_in)
+
+        # FiLM modulation
+        c.launch(
+            "k_film_mod_nhwc", ((tot_p4 + 255) // 256, 1, 1), (256, 1, 1),
+            [c_uint64(self.d_p4.ptr), c_uint64(self.d_film.ptr), c_uint64(self.d_p4_m.ptr),
+             c_int(2), c_int(256), c_int(80)],
+        )
+
+        # A2J spatial attention + offset heads
+        self._conv1x1("/kpt_attn/Conv", self.d_p4_m, 16, 16, 80, 1, self.d_kpt_attn)
+        self._conv1x1("/kpt_off/Conv", self.d_p4_m, 16, 16, 80, 1, self.d_kpt_off)
+        c.launch(
+            "k_foot_a2j_and_pool", (2, 1, 1), (256, 1, 1),
+            [c_uint64(self.d_roi_nhwc.ptr), c_uint64(self.d_kpt_attn.ptr), c_uint64(self.d_kpt_off.ptr),
+             c_uint64(self.d_f16.ptr), c_uint64(self.d_p4_m.ptr), c_uint64(self.d_memb.ptr),
+             c_uint64(self.d_kpts_a2j.ptr), c_uint64(self.d_feat_g.ptr), c_int(self.in_channels)],
+        )
+
+        # 3-layer Head MLP + Gram-Schmidt post-processing -> 160-byte out_20!
+        self._gemm("/head/head.0/Gemm", self.d_feat_g, self.d_h0, act="silu")
+        self._gemm("/head/head.3/Gemm", self.d_h0, self.d_h1, act="silu")
+        self._gemm("/head/head.5/Gemm", self.d_h1, self.d_ho, act="linear")
+        c.launch(
+            "k_foot_head_post", (1, 1, 1), (32, 1, 1),
+            [c_uint64(self.d_ho.ptr), c_uint64(self.d_kpts_a2j.ptr), c_uint64(self.d_meta.ptr),
+             c_uint64(valid_cnt_ptr), c_uint64(self.d_out20.ptr)],
+        )
+        # Graph-captured 160-byte pinned D2H readback!
+        c.shim.cu_memcpy_dtoh_async(self.h_out20.ptr, self.d_out20.ptr, self.h_out20.nbytes, c.stream)
+
+    def _capture_graphs(self) -> None:
+        c = self.ctx
+        with c.lock:
+            # Warmup once eagerly so ChronoBLAS populates its internal dispatch cache before graph capture!
+            self._record_body(from_vram=True)
+            c.shim.cu_stream_synchronize(c.stream)
+
+            # Capture zero-copy VRAM-resident graph
+            c.shim.cu_stream_begin_capture(c.stream, 0)
+            self._record_body(from_vram=True)
+            g_vram = c.shim.cu_stream_end_capture(c.stream)
+            self._graph_exec_vram = c.shim.cu_graph_instantiate(g_vram)
+            c.shim.cu_graph_destroy(g_vram)
+
+            # Capture NCHW parity graph (for direct tensor verification vs ORT)
+            c.shim.cu_stream_begin_capture(c.stream, 0)
+            self._record_body(from_vram=False)
+            g_nchw = c.shim.cu_stream_end_capture(c.stream)
+            self._graph_exec_nchw = c.shim.cu_graph_instantiate(g_nchw)
+            c.shim.cu_graph_destroy(g_nchw)
+
+    def infer_from_nchw(
+        self, roi_nchw: np.ndarray, meta_12: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Direct `[2, 11, 64, 64]` + `[2, 12]` inference (exact ORT parity verification entry point)."""
+        c = self.ctx
+        with c.lock:
+            np.copyto(self.h_roi_nchw.arr, roi_nchw)
+            np.copyto(self.h_meta_arr, meta_12)
+            c.shim.cu_memcpy_htod_async(self.d_roi_nchw.ptr, self.h_roi_nchw.ptr, self.h_roi_nchw.nbytes, c.stream)
+            c.shim.cu_memcpy_htod_async(self.d_pm_slab.ptr, self.h_pm_slab.ptr, self.h_pm_slab.nbytes, c.stream)
+            c.shim.cu_graph_launch(self._graph_exec_nchw, c.stream)
+            c.shim.cu_stream_synchronize(c.stream)
+            o = self.h_out20.arr.copy()
+        return o[:, 0:3], o[:, 3:6], o[:, 6:9], o[:, 9:18].reshape(2, 3, 3), o[:, 18]
+
+    def infer_pair_gpu(
+        self,
+        dm: np.ndarray,
+        fg: np.ndarray,
+        raw_valid: np.ndarray | None,
+        ankles_lr: tuple[np.ndarray, np.ndarray],
+        meta_lr: np.ndarray,
+        rgb_bgr: np.ndarray | None = None,
+        *,
+        frame_sig: tuple[int, int, int, int] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[bool, bool]] | None:
+        """100% GPU-resident Foot6DoF-ROI-v3 inference directly from 240x320 VRAM frame (0 host crop/warp!)."""
+        params = self.h_params_arr
+        params.fill(0.0)
+        any_act = False
+        act_flags = [False, False]
+        for si in range(2):
+            ank = ankles_lr[si]
+            z_a = float(ank[2])
+            if not (0.45 <= z_a <= 4.40):
+                continue
+            u_c = float(ank[0]) * self.fx_240 / z_a + self.cx_240
+            v_c = -float(ank[1]) * self.fy_240 / z_a + self.cy_240
+            hw = float(min(96.0, max(14.0, 0.32 * self.fx_240 / z_a)))
+            hh = float(min(96.0, max(14.0, 0.32 * self.fy_240 / z_a)))
+            if u_c < -0.5 * hw or u_c > 320.0 + 0.5 * hw or v_c < -0.5 * hh or v_c > 240.0 + 0.5 * hh:
+                continue
+            params[si, 0] = u_c - hw
+            params[si, 1] = v_c - hh
+            params[si, 2] = (2.0 * hw) / 64.0
+            params[si, 3] = (2.0 * hh) / 64.0
+            params[si, 4] = self.fx_240 * (64.0 / (2.0 * hw))
+            params[si, 5] = self.fy_240 * (64.0 / (2.0 * hh))
+            params[si, 6] = float(ank[0])
+            params[si, 7] = float(ank[1])
+            params[si, 8] = z_a
+            params[si, 9] = 1.0
+            any_act = True
+            act_flags[si] = True
+        if not any_act:
+            return None
+
+        c = self.ctx
+        with c.lock:
+            has_rv, has_rgb = c.upload_frame_if_needed(dm, fg, raw_valid, rgb_bgr, frame_sig=frame_sig)
+            for si in range(2):
+                params[si, 10] = 1.0 if has_rv else 0.0
+                params[si, 11] = 1.0 if (has_rgb and self.in_channels >= 11) else 0.0
+            np.copyto(self.h_meta_arr, meta_lr)
+            c.shim.cu_memcpy_htod_async(self.d_pm_slab.ptr, self.h_pm_slab.ptr, self.h_pm_slab.nbytes, c.stream)
+            c.shim.cu_graph_launch(self._graph_exec_vram, c.stream)
+            c.shim.cu_stream_synchronize(c.stream)
+            o = self.h_out20.arr.copy()
+
+        valid_lr = (bool(act_flags[0] and o[0, 19] > 0.5), bool(act_flags[1] and o[1, 19] > 0.5))
+        if not (valid_lr[0] or valid_lr[1]):
+            return None
+        return o[:, 0:3], o[:, 3:6], o[:, 6:9], o[:, 9:18].reshape(2, 3, 3), o[:, 18], valid_lr
+
+
+__all__ = [
+    "ChronoGpuPoseContext",
+    "ChronoFoot6DoFEngine",
+    "ZeroCopyGpuArena",
+    "PinnedHostBuffer",
+    "chrono_gpu_pose_available",
+    "compute_frame_sig",
+]

@@ -94,14 +94,22 @@ def get_active_dml_devices() -> frozenset[int]:
 
 
 def _is_chrono_hip_active_on(device_id: int) -> bool:
-    """Return True if `kinect_chrono_gpu._HipRuntime._instances` already holds `device_id` (zero eager import)."""
+    """Return True if `kinect_chrono_gpu._HipRuntime` or `ChronoGpuPoseContext` already holds `device_id`."""
+    did = int(device_id)
     mod = sys.modules.get("kinect_chrono_gpu")
-    if mod is None:
-        return False
-    hip_cls = getattr(mod, "_HipRuntime", None)
-    insts = getattr(hip_cls, "_instances", None)
-    if isinstance(insts, dict):
-        return int(device_id) in insts
+    if mod is not None:
+        hip_cls = getattr(mod, "_HipRuntime", None)
+        insts = getattr(hip_cls, "_instances", None)
+        if isinstance(insts, dict) and did in insts:
+            return True
+    pmod = sys.modules.get("kononect.chrono_gpu_pose")
+    if pmod is not None:
+        pcls = getattr(pmod, "ChronoGpuPoseContext", None)
+        pinsts = getattr(pcls, "_instances", None)
+        if isinstance(pinsts, dict) and did in pinsts:
+            ctx = pinsts[did]
+            if getattr(ctx, "backend", "") == "rocm":
+                return True
     return False
 
 

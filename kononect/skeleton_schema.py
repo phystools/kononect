@@ -1544,6 +1544,14 @@ def compute_all_joint_orientations_6dof(
     """
     pts_raw = np.asarray(pts_in, dtype=np.float64)
     J = int(pts_raw.shape[0])
+    if 20 <= J < 32:
+        try:
+            from kononect.rust_backend import rs_compute_all_joint_orientations_6dof as _rs_q6
+            q_rs = _rs_q6(pts_in, prev_quats=prev_quats, slerp_alpha=slerp_alpha)
+            if q_rs is not None:
+                return q_rs
+        except Exception:
+            pass
     quats = np.zeros((J, 4), dtype=np.float32)
     quats[:, 3] = 1.0
     if J < 20 or not np.all(np.isfinite(pts_raw[:20])):
@@ -1687,6 +1695,17 @@ def compute_all_joint_orientations_6dof(
     return quats
 
 
+def _vnorm3(v: np.ndarray) -> float:
+    x = float(v[0]); y = float(v[1]); z = float(v[2])
+    return math.sqrt(x * x + y * y + z * z)
+
+
+def _vcross3(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ax = float(a[0]); ay = float(a[1]); az = float(a[2])
+    bx = float(b[0]); by = float(b[1]); bz = float(b[2])
+    return np.array([ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx], dtype=np.float64)
+
+
 def validate_biomechanical_orientations(
     pts_in: np.ndarray,
     quats_in: np.ndarray | None = None,
@@ -1705,6 +1724,13 @@ def validate_biomechanical_orientations(
       - Bone length conservation & floor clearance
     Returns `(is_valid, violation_reasons, angles_deg_dict)`.
     """
+    try:
+        from kononect.rust_backend import rs_validate_biomechanical_orientations as _rs_bio
+        _r = _rs_bio(pts_in, quats_in, bone_lengths_19=bone_lengths_19, lt=lt)
+        if _r is not None:
+            return _r
+    except Exception:
+        pass
     pts = np.asarray(pts_in, dtype=np.float64)
     J = int(pts.shape[0])
     reasons: list[str] = []
@@ -1847,22 +1873,24 @@ def enforce_rigid_foot_sole_triangle(
     Returns `(pts_out, fwd_l_out, fwd_r_out)`.
     """
     pts = np.asarray(pts_in, dtype=np.float32).copy()
-    up_w = np.array([0.0, 1.0, 0.0], dtype=np.float64)
     if pts.shape[0] < 26:
         z_f = np.array([0.0, 0.0, -1.0], dtype=np.float32)
         return pts, z_f, z_f
 
-    lt_v = float(lt) if lt is not None else float(np.clip(np.linalg.norm(pts[17] - pts[18]), 0.34, 0.70))
-    sh_r = (pts[6] - pts[5]).astype(np.float64)
-    hp_r = (pts[12] - pts[11]).astype(np.float64)
-    lat_r = 0.55 * hp_r + 0.45 * sh_r
-    sp_u = (pts[17] - pts[18]).astype(np.float64)
-    sp_un = float(np.linalg.norm(sp_u))
-    sp_uu = (sp_u / sp_un) if sp_un > 0.12 else up_w
-    # Fixed sign in tracker space (+X=user left, +Y=up, +Z=back): lat_r = L->R = (-1,0,0), cross(lat_r, sp_u) = (0,0,-1) = FORWARD!
-    body_fwd = np.cross(lat_r, sp_uu)
-    bfn = float(np.linalg.norm(body_fwd))
-    body_fwd = body_fwd / bfn if bfn > 1e-4 else np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    sp_ux = float(pts[17, 0] - pts[18, 0]); sp_uy = float(pts[17, 1] - pts[18, 1]); sp_uz = float(pts[17, 2] - pts[18, 2])
+    sp_un = math.sqrt(sp_ux * sp_ux + sp_uy * sp_uy + sp_uz * sp_uz)
+    lt_v = float(lt) if lt is not None else max(0.34, min(0.70, sp_un))
+    if sp_un > 0.12:
+        sp_ux /= sp_un; sp_uy /= sp_un; sp_uz /= sp_un
+    else:
+        sp_ux, sp_uy, sp_uz = 0.0, 1.0, 0.0
+    lat_rx = 0.55 * float(pts[12, 0] - pts[11, 0]) + 0.45 * float(pts[6, 0] - pts[5, 0])
+    lat_ry = 0.55 * float(pts[12, 1] - pts[11, 1]) + 0.45 * float(pts[6, 1] - pts[5, 1])
+    lat_rz = 0.55 * float(pts[12, 2] - pts[11, 2]) + 0.45 * float(pts[6, 2] - pts[5, 2])
+    bfx, bfy, bfz = _cross(lat_rx, lat_ry, lat_rz, sp_ux, sp_uy, sp_uz)
+    bfx, bfy, bfz, bfn = _norm3(bfx, bfy, bfz)
+    if bfn <= 1e-4:
+        bfx, bfy, bfz = 0.0, 0.0, -1.0
 
     foot_len = 0.32 * lt_v   # ~16 cm ankle_proj -> big_toe
     heel_len = 0.14 * lt_v   # ~7 cm ankle_proj -> heel (total Heel->BigToe ~ 0.46*lt ~ 22-24 cm!)
@@ -1874,131 +1902,129 @@ def enforce_rigid_foot_sole_triangle(
         (11, 13, 15, 20, 21, 22, -1.0, prev_fwd_l),
         (12, 14, 16, 23, 24, 25, +1.0, prev_fwd_r),
     ):
-        hp = pts[hp_i].astype(np.float64)
-        kn = pts[kn_i].astype(np.float64)
-        ank = pts[ank_i].astype(np.float64)
-        bt = pts[bt_i].astype(np.float64)
-        st = pts[st_i].astype(np.float64)
-        hl = pts[hl_i].astype(np.float64)
+        hpx, hpy, hpz = float(pts[hp_i, 0]), float(pts[hp_i, 1]), float(pts[hp_i, 2])
+        knx, kny, knz = float(pts[kn_i, 0]), float(pts[kn_i, 1]), float(pts[kn_i, 2])
+        anx, any_, anz = float(pts[ank_i, 0]), float(pts[ank_i, 1]), float(pts[ank_i, 2])
+        btx, bty, btz = float(pts[bt_i, 0]), float(pts[bt_i, 1]), float(pts[bt_i, 2])
+        stx, sty, stz = float(pts[st_i, 0]), float(pts[st_i, 1]), float(pts[st_i, 2])
+        hlx, hly, hlz = float(pts[hl_i, 0]), float(pts[hl_i, 1]), float(pts[hl_i, 2])
 
         # 1) Exact anatomical shin frame (e_lat_leg, u_shin, e_fwd_leg)
-        v_sh = kn - ank
-        sh_n = float(np.linalg.norm(v_sh))
-        u_shin = (v_sh / sh_n) if sh_n > 0.08 else up_w
+        usx, usy, usz, sh_n = _norm3(knx - anx, kny - any_, knz - anz)
+        if sh_n <= 0.08:
+            usx, usy, usz = 0.0, 1.0, 0.0
 
-        # Blend body forward with knee hinge sagittal plane when knee is genuinely bent (> 16 deg)
-        bf_p = body_fwd - float(np.dot(body_fwd, u_shin)) * u_shin
-        bfpn = float(np.linalg.norm(bf_p))
-        u_bf = (bf_p / bfpn) if bfpn > 0.08 else body_fwd
-        v_th = kn - hp
-        v_tp = v_th - float(np.dot(v_th, u_shin)) * u_shin
-        tpn = float(np.linalg.norm(v_tp))
+        d_bf = bfx * usx + bfy * usy + bfz * usz
+        ubx, uby, ubz, bfpn = _norm3(bfx - d_bf * usx, bfy - d_bf * usy, bfz - d_bf * usz)
+        if bfpn <= 0.08:
+            ubx, uby, ubz = bfx, bfy, bfz
+        vtx, vty, vtz = knx - hpx, kny - hpy, knz - hpz
+        d_vt = vtx * usx + vty * usy + vtz * usz
+        kfx, kfy, kfz, tpn = _norm3(vtx - d_vt * usx, vty - d_vt * usy, vtz - d_vt * usz)
         if tpn > 0.10:
-            u_kf = v_tp / tpn
-            w_kb = float(np.clip((tpn - 0.10) / 0.14, 0.0, 1.0))
+            w_kb = max(0.0, min(1.0, (tpn - 0.10) / 0.14))
             w_kb = w_kb * w_kb * (3.0 - 2.0 * w_kb)
-            # Only blend knee bend plane when consistent with body forward (prevents noisy leg flip!)
-            if float(np.dot(u_kf, u_bf)) > -0.15:
-                e_fl = (1.0 - 0.65 * w_kb) * u_bf + (0.65 * w_kb) * u_kf
+            if (kfx * ubx + kfy * uby + kfz * ubz) > -0.15:
+                efx = (1.0 - 0.65 * w_kb) * ubx + (0.65 * w_kb) * kfx
+                efy = (1.0 - 0.65 * w_kb) * uby + (0.65 * w_kb) * kfy
+                efz = (1.0 - 0.65 * w_kb) * ubz + (0.65 * w_kb) * kfz
             else:
-                e_fl = u_bf
+                efx, efy, efz = ubx, uby, ubz
         else:
-            e_fl = u_bf
-        e_fl = e_fl - float(np.dot(e_fl, u_shin)) * u_shin
-        efln = float(np.linalg.norm(e_fl))
-        e_fl = (e_fl / efln) if efln > 1e-4 else np.array([0.0, 0.0, -1.0], dtype=np.float64)
-        # e_ll = cross(u_shin, e_fl) points toward user's RIGHT ((-1,0,0) when facing camera!)
-        e_ll = np.cross(u_shin, e_fl)
-        elln = float(np.linalg.norm(e_ll))
-        e_ll = (e_ll / elln) if elln > 1e-4 else np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+            efx, efy, efz = ubx, uby, ubz
+        d_ef = efx * usx + efy * usy + efz * usz
+        efx, efy, efz, efln = _norm3(efx - d_ef * usx, efy - d_ef * usy, efz - d_ef * usz)
+        if efln <= 1e-4:
+            efx, efy, efz = 0.0, 0.0, -1.0
+        elx, ely, elz = _cross(usx, usy, usz, efx, efy, efz)
+        elx, ely, elz, elln = _norm3(elx, ely, elz)
+        if elln <= 1e-4:
+            elx, ely, elz = -1.0, 0.0, 0.0
 
-        # 2) Temporal heading smoothing BEFORE shin-frame ROM clamp (guarantees 100% anatomical ROM even mid-spin!)
-        v_hb = bt - hl
-        n_hb = float(np.linalg.norm(v_hb))
-        if n_hb >= 0.05:
-            f_raw = v_hb / n_hb
-        elif p_fwd is not None and float(np.linalg.norm(p_fwd)) > 0.5:
-            f_raw = np.asarray(p_fwd, dtype=np.float64)
-            f_raw /= max(float(np.linalg.norm(f_raw)), 1e-4)
-        else:
-            f_raw = e_fl.copy()
+        # 2) Temporal heading smoothing BEFORE shin-frame ROM clamp
+        frx, fry, frz, n_hb = _norm3(btx - hlx, bty - hly, btz - hlz)
+        has_pf = False
+        pfx = pfy = pfz = 0.0
+        if p_fwd is not None:
+            pfx, pfy, pfz, pfn = _norm3(float(p_fwd[0]), float(p_fwd[1]), float(p_fwd[2]))
+            has_pf = pfn > 0.5
+        if n_hb < 0.05:
+            if has_pf:
+                frx, fry, frz = pfx, pfy, pfz
+            else:
+                frx, fry, frz = efx, efy, efz
 
-        if p_fwd is not None and float(np.linalg.norm(p_fwd)) > 0.5:
-            pf = np.asarray(p_fwd, dtype=np.float64)
-            pf /= max(float(np.linalg.norm(pf)), 1e-4)
-            # Only temporally smooth when previous heading agrees with current shin hemisphere (prevents spin lag!)
-            if float(np.dot(pf, e_fl)) > 0.20:
-                dot_pf = float(np.dot(f_raw, pf))
-                w_cur = 0.35 if dot_pf < 0.35 else 0.55
-                f_raw = (1.0 - w_cur) * pf + w_cur * f_raw
-                f_raw /= max(float(np.linalg.norm(f_raw)), 1e-4)
+        if has_pf and (pfx * efx + pfy * efy + pfz * efz) > 0.20:
+            dot_pf = frx * pfx + fry * pfy + frz * pfz
+            w_cur = 0.35 if dot_pf < 0.35 else 0.55
+            frx, fry, frz, _ = _norm3(
+                (1.0 - w_cur) * pfx + w_cur * frx,
+                (1.0 - w_cur) * pfy + w_cur * fry,
+                (1.0 - w_cur) * pfz + w_cur * frz,
+            )
 
-        c_f = float(np.dot(f_raw, e_fl))
-        c_l = float(np.dot(f_raw, e_ll))
-        c_u = float(np.dot(f_raw, u_shin))
-        # Ankle pitch relative to shin perpendicular: [-50 deg plantarflex, +30 deg dorsiflex]
-        pitch = math.atan2(c_u, math.hypot(c_f, c_l))
-        pitch = max(-0.873, min(0.524, pitch))
-        # Ankle yaw relative to leg forward: [-26 deg internal, +42 deg external] (NEVER backward!)
-        yaw = math.atan2(c_l, max(0.06, c_f))
-        yaw_ext = max(-0.454, min(0.733, sign_out * yaw))
-        yaw = sign_out * yaw_ext
+        c_f = frx * efx + fry * efy + frz * efz
+        c_l = frx * elx + fry * ely + frz * elz
+        c_u = frx * usx + fry * usy + frz * usz
+        pitch = max(-0.873, min(0.524, math.atan2(c_u, math.hypot(c_f, c_l))))
+        yaw = sign_out * max(-0.454, min(0.733, sign_out * math.atan2(c_l, max(0.06, c_f))))
 
-        # Smooth floor-level pitch alignment when foot is planted near floor (still permits tiptoe/heel-strike!)
         grounded_w = 0.0
         if floor_y is not None:
-            h_ank = float(ank[1]) - float(floor_y)
-            t_gr = float(np.clip((0.14 - h_ank) / 0.07, 0.0, 1.0))
+            h_ank = any_ - float(floor_y)
+            t_gr = max(0.0, min(1.0, (0.14 - h_ank) / 0.07))
             grounded_w = t_gr * t_gr * (3.0 - 2.0 * t_gr)
             if grounded_w > 0.01:
-                # Neutral flat-on-floor pitch relative to shin tilt (strictly clamped within ankle pitch ROM!)
-                u_horiz = e_fl.copy(); u_horiz[1] = 0.0
-                uhn = float(np.linalg.norm(u_horiz))
+                uhn = math.hypot(efx, efz)
                 if uhn > 0.25:
-                    u_horiz /= uhn
-                    pitch_flat = math.asin(float(np.clip(np.dot(u_horiz, u_shin), -0.65, 0.50)))
-                    pitch = (1.0 - 0.55 * grounded_w) * pitch + (0.55 * grounded_w) * pitch_flat
-                    pitch = max(-0.873, min(0.524, pitch))
+                    uhx, uhz = efx / uhn, efz / uhn
+                    dp_h = max(-0.65, min(0.50, uhx * usx + uhz * usz))
+                    pitch_flat = math.asin(dp_h)
+                    pitch = max(-0.873, min(0.524, (1.0 - 0.55 * grounded_w) * pitch + (0.55 * grounded_w) * pitch_flat))
 
         cp_a, sp_a = math.cos(pitch), math.sin(pitch)
         cy_a, sy_a = math.cos(yaw), math.sin(yaw)
-        f_dir = cp_a * (cy_a * e_fl + sy_a * e_ll) + sp_a * u_shin
-        f_dir /= max(float(np.linalg.norm(f_dir)), 1e-4)
+        fdx, fdy, fdz, _ = _norm3(
+            cp_a * (cy_a * efx + sy_a * elx) + sp_a * usx,
+            cp_a * (cy_a * efy + sy_a * ely) + sp_a * usy,
+            cp_a * (cy_a * efz + sy_a * elz) + sp_a * usz,
+        )
 
-        # 3) Clamped ankle roll (inversion/eversion in [-24 deg, +24 deg], tapered flat when grounded!)
-        f_lat0 = np.cross(u_shin, f_dir)
-        fl0n = float(np.linalg.norm(f_lat0))
-        f_lat0 = (f_lat0 / fl0n) if fl0n > 1e-4 else e_ll
-        f_up0 = np.cross(f_dir, f_lat0)
-        f_up0 /= max(float(np.linalg.norm(f_up0)), 1e-4)
-        f_lat_raw = (st - bt) * sign_out  # points toward user's RIGHT (+f_lat0)
-        flrn = float(np.linalg.norm(f_lat_raw))
+        # 3) Clamped ankle roll ([-24 deg, +24 deg], tapered flat when grounded)
+        fl0x, fl0y, fl0z = _cross(usx, usy, usz, fdx, fdy, fdz)
+        fl0x, fl0y, fl0z, fl0n = _norm3(fl0x, fl0y, fl0z)
+        if fl0n <= 1e-4:
+            fl0x, fl0y, fl0z = elx, ely, elz
+        fu0x, fu0y, fu0z = _cross(fdx, fdy, fdz, fl0x, fl0y, fl0z)
+        fu0x, fu0y, fu0z, _ = _norm3(fu0x, fu0y, fu0z)
+        rlx = (stx - btx) * sign_out; rly = (sty - bty) * sign_out; rlz = (stz - btz) * sign_out
+        flrn = math.sqrt(rlx * rlx + rly * rly + rlz * rlz)
         if flrn > 0.025:
-            roll = math.atan2(float(np.dot(f_lat_raw, f_up0)), max(0.02, float(np.dot(f_lat_raw, f_lat0))))
+            roll = math.atan2(rlx * fu0x + rly * fu0y + rlz * fu0z, max(0.02, rlx * fl0x + rly * fl0y + rlz * fl0z))
             roll = max(-0.42, min(0.42, roll)) * (1.0 - 0.65 * grounded_w)
-            f_lat = math.cos(roll) * f_lat0 + math.sin(roll) * f_up0
+            cr_a, sr_a = math.cos(roll), math.sin(roll)
+            flx, fly, flz, _ = _norm3(cr_a * fl0x + sr_a * fu0x, cr_a * fl0y + sr_a * fu0y, cr_a * fl0z + sr_a * fu0z)
         else:
-            f_lat = f_lat0
-        f_lat /= max(float(np.linalg.norm(f_lat)), 1e-4)
+            flx, fly, flz = fl0x, fl0y, fl0z
 
         # 4) Reconstruct exact anatomical rigid sole triangle below ankle
-        sole_mid = ank - u_shin * sole_drop
-        hl_r = sole_mid - f_dir * heel_len
-        bt_r = sole_mid + f_dir * foot_len - (sign_out * 0.25 * foot_wid) * f_lat
-        st_r = sole_mid + f_dir * (0.86 * foot_len) + (sign_out * 0.75 * foot_wid) * f_lat
+        smx = anx - usx * sole_drop; smy = any_ - usy * sole_drop; smz = anz - usz * sole_drop
+        hl_rx = smx - fdx * heel_len; hl_ry = smy - fdy * heel_len; hl_rz = smz - fdz * heel_len
+        w_bt = sign_out * 0.25 * foot_wid
+        bt_rx = smx + fdx * foot_len - w_bt * flx; bt_ry = smy + fdy * foot_len - w_bt * fly; bt_rz = smz + fdz * foot_len - w_bt * flz
+        w_st = sign_out * 0.75 * foot_wid
+        st_rx = smx + fdx * (0.86 * foot_len) + w_st * flx; st_ry = smy + fdy * (0.86 * foot_len) + w_st * fly; st_rz = smz + fdz * (0.86 * foot_len) + w_st * flz
 
         if floor_y is not None:
-            min_y = min(float(hl_r[1]), float(bt_r[1]), float(st_r[1]))
+            min_y = min(hl_ry, bt_ry, st_ry)
             if min_y < float(floor_y):
                 lift = float(floor_y) - min_y
-                hl_r[1] += lift
-                bt_r[1] += lift
-                st_r[1] += lift
+                hl_ry += lift; bt_ry += lift; st_ry += lift
 
-        pts[hl_i] = hl_r.astype(np.float32)
-        pts[bt_i] = bt_r.astype(np.float32)
-        pts[st_i] = st_r.astype(np.float32)
-        fwds_out.append(f_dir.astype(np.float32))
+        pts[hl_i, 0] = hl_rx; pts[hl_i, 1] = hl_ry; pts[hl_i, 2] = hl_rz
+        pts[bt_i, 0] = bt_rx; pts[bt_i, 1] = bt_ry; pts[bt_i, 2] = bt_rz
+        pts[st_i, 0] = st_rx; pts[st_i, 1] = st_ry; pts[st_i, 2] = st_rz
+        fwds_out.append(np.array([fdx, fdy, fdz], dtype=np.float32))
 
     return pts, fwds_out[0], fwds_out[1]
 
@@ -2392,12 +2418,21 @@ class ValidReachablePoseGate:
         bone_lengths_19: np.ndarray | None,
         lt: float,
         floor_y: float | None,
+        floor_plane: tuple[np.ndarray, float] | None = None,
+        prev_e_r: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Project a plausible candidate cleanly onto the anatomical human manifold (bones, elbow, knee, floor)."""
+        """Project a plausible candidate cleanly onto the anatomical human manifold (bones, elbow, knee, tilted floor)."""
         out = pts_in.astype(np.float32, copy=True)
         J = int(out.shape[0])
         if J < 20:
             return out
+
+        def _local_fy(xv: float, zv: float) -> float | None:
+            if floor_plane is not None:
+                ng, dfl = floor_plane
+                ny = max(0.35, float(ng[1]))
+                return (float(dfl) - float(ng[0]) * xv - float(ng[2]) * zv) / ny
+            return float(floor_y) if floor_y is not None else None
 
         # 1) Exact O(J) FK bone-length projection (keeps bone15 ~ 4-6 mm, zero BONE>45 / LIMB_ROM!)
         if bone_lengths_19 is not None and len(bone_lengths_19) >= 15:
@@ -2405,29 +2440,33 @@ class ValidReachablePoseGate:
                 bl = float(bone_lengths_19[bi])
                 if bl < 0.05:
                     continue
-                v = out[ch_i] - out[par_i]
-                dn = float(np.linalg.norm(v))
+                vx = float(out[ch_i, 0] - out[par_i, 0])
+                vy = float(out[ch_i, 1] - out[par_i, 1])
+                vz = float(out[ch_i, 2] - out[par_i, 2])
+                dn = math.sqrt(vx * vx + vy * vy + vz * vz)
                 if dn > 1e-4 and abs(dn - bl) > 0.008:
-                    d_new = 0.08 * dn + 0.92 * bl
-                    out[ch_i] = (out[par_i] + v * (d_new / dn)).astype(np.float32)
+                    sc = (0.08 * dn + 0.92 * bl) / dn
+                    out[ch_i, 0] = out[par_i, 0] + vx * sc
+                    out[ch_i, 1] = out[par_i, 1] + vy * sc
+                    out[ch_i, 2] = out[par_i, 2] + vz * sc
 
         # 2) O(1) Elbow impossible hyper-collapse guard (clamp elbow bend <= 156 deg -> eliminates ELBOW_HYP!)
         for sh_i, el_i, wr_i, fa_bi in ((5, 7, 9, 7), (6, 8, 10, 8)):
             v_ua = out[el_i] - out[sh_i]
             v_fa = out[wr_i] - out[el_i]
-            n_ua = float(np.linalg.norm(v_ua))
-            n_fa = float(np.linalg.norm(v_fa))
+            n_ua = _vnorm3(v_ua)
+            n_fa = _vnorm3(v_fa)
             if n_ua > 0.08 and n_fa > 0.08:
                 u_ua = v_ua / n_ua
                 u_fa = v_fa / n_fa
-                cos_a = float(np.clip(np.dot(u_ua, u_fa), -1.0, 1.0))
+                cos_a = float(np.clip(float(u_ua[0] * u_fa[0] + u_ua[1] * u_fa[1] + u_ua[2] * u_fa[2]), -1.0, 1.0))
                 # cos(156 deg) = -0.9135; ang > 156 deg means forearm folds straight back onto upper arm!
                 if cos_a < -0.9135:
                     perp = u_fa - cos_a * u_ua
-                    pn = float(np.linalg.norm(perp))
+                    pn = _vnorm3(perp)
                     if pn < 1e-4:
-                        perp = np.cross(u_ua, np.array([0.0, 1.0, 0.0], dtype=np.float32))
-                        pn = float(np.linalg.norm(perp))
+                        perp = _vcross3(u_ua, np.array([0.0, 1.0, 0.0], dtype=np.float32))
+                        pn = _vnorm3(perp)
                         if pn < 1e-4:
                             perp = np.array([1.0, 0.0, 0.0], dtype=np.float32)
                             pn = 1.0
@@ -2436,24 +2475,27 @@ class ValidReachablePoseGate:
                     u_fix = (-0.905) * u_ua + math.sqrt(max(0.0, 1.0 - 0.905 * 0.905)) * perp
                     out[wr_i] = (out[el_i] + u_fix * bl_fa).astype(np.float32)
 
-        # 3) Floor-plane non-penetration BEFORE knee hinge so floor lift never re-introduces knee hyperextension!
-        if floor_y is not None:
-            fy_lim = float(floor_y) - 0.035
+        # 3) Tilted floor-plane non-penetration BEFORE knee hinge so floor lift never re-introduces knee hyperextension
+        #    AND never lifts floor-sprawled legs 25cm upward on -20 deg pitched cameras!
+        if floor_y is not None or floor_plane is not None:
             for j in (13, 14, 15, 16):
-                if float(out[j, 1]) < fy_lim:
-                    out[j, 1] = fy_lim
+                fy_j = _local_fy(float(out[j, 0]), float(out[j, 2]))
+                if fy_j is not None and float(out[j, 1]) < fy_j - 0.035:
+                    out[j, 1] = fy_j - 0.035
             if J >= 26:
-                for f_sl in (slice(20, 23), slice(23, 26)):
-                    min_fy = float(np.min(out[f_sl, 1]))
-                    if min_fy < float(floor_y):
-                        out[f_sl, 1] += float(floor_y) - min_fy
+                for an_i, f_sl in ((15, slice(20, 23)), (16, slice(23, 26))):
+                    fy_a = _local_fy(float(out[an_i, 0]), float(out[an_i, 2]))
+                    if fy_a is not None:
+                        min_fy = float(np.min(out[f_sl, 1]))
+                        if min_fy < fy_a:
+                            out[f_sl, 1] += fy_a - min_fy
 
         # 3A) Physiological torso-vs-pelvis XZ alignment cap (<= 65 deg -> mathematically eliminates shHp=-1.0 twists!)
         shx0, shz0 = float(out[6, 0] - out[5, 0]), float(out[6, 2] - out[5, 2])
         hpx0, hpz0 = float(out[12, 0] - out[11, 0]), float(out[12, 2] - out[11, 2])
         sh_w0 = math.hypot(shx0, shz0)
         hp_w0 = math.hypot(hpx0, hpz0)
-        if sh_w0 > 0.10 and hp_w0 > 0.05:
+        if sh_w0 > 0.08 and hp_w0 > 0.025:
             sux0, suz0 = shx0 / sh_w0, shz0 / sh_w0
             hux0, huz0 = hpx0 / hp_w0, hpz0 / hp_w0
             cos_tw0 = hux0 * sux0 + huz0 * suz0
@@ -2520,10 +2562,14 @@ class ValidReachablePoseGate:
 
                 w_th = _ss(0.15, 0.25, min(float(out[11, 1] - out[13, 1]), float(out[12, 1] - out[14, 1])))
                 w_sh = _ss(0.08, 0.19, min(float(out[13, 1] - out[15, 1]), float(out[14, 1] - out[16, 1])))
-                # Smoothly disable standing leg un-crossing during active asymmetric kicks (|y_anL - y_anR| > 10..22cm)!
+                # Smoothly disable standing leg un-crossing during active asymmetric kicks (|y_anL - y_anR| > 10..22cm)
+                # AND when narrow side-profile hips collapse (`er_hn < 0.08..0.125m`) so 1cm Z-noise NEVER whips legs +-15cm!
                 w_lvl = _ss(0.22, 0.10, abs(float(out[15, 1] - out[16, 1])))
-                w_stand = w_th * w_sh * w_lvl
-                if er_n <= 0.06 or w_stand <= 0.02:
+                w_hip_clear = _ss(0.080, 0.125, er_hn)
+                w_stand = w_th * w_sh * w_lvl * w_hip_clear
+                if er_n <= 0.08 or w_stand <= 0.02:
+                    return
+                if prev_e_r is not None and er_hn < 0.13 and float(np.dot(e_r_hp / max(er_hn, 1e-6), prev_e_r)) < 0.10:
                     return
                 # Use exact hip-aligned horizontal lateral axis so un-crossing is 100% consistent with hip_r!
                 er_h_xz = np.array([float(e_r_hp[0]), 0.0, float(e_r_hp[2])], dtype=np.float32)
@@ -2556,17 +2602,26 @@ class ValidReachablePoseGate:
                             vn = float(np.linalg.norm(vv))
                             if vn > 1e-4 and abs(vn - bl) > 0.008:
                                 out[ch_i] = (out[par_i] + vv * ((0.08 * vn + 0.92 * bl) / vn)).astype(np.float32)
-                if changed and floor_y is not None:
-                    fy_lim2 = float(floor_y) - 0.035
+                if changed and (floor_y is not None or floor_plane is not None):
                     for j_f in (13, 14, 15, 16):
-                        if float(out[j_f, 1]) < fy_lim2:
-                            out[j_f, 1] = fy_lim2
+                        fy_jf = _local_fy(float(out[j_f, 0]), float(out[j_f, 2]))
+                        if fy_jf is not None and float(out[j_f, 1]) < fy_jf - 0.035:
+                            out[j_f, 1] = fy_jf - 0.035
 
             _uncross_standing_legs()
 
-            # 4) O(1) Anatomical knee anti-hyperextension hinge LAST (exact hip_r axis + both torso/standing p_up -> ~0.0% KNEE_HYP!)
+            # 4) O(1) Anatomical knee anti-hyperextension hinge LAST (consensus hip/shoulder/temporal axis -> zero false INVALID_KNEE_HYP!)
+            e_r_exact: np.ndarray | None = None
             if er_hn > 0.06:
                 e_r_exact = (e_r_hp / er_hn).astype(np.float32)
+            elif er_sn > 0.08:
+                e_r_exact = (e_r_sh / er_sn).astype(np.float32)
+            elif prev_e_r is not None:
+                pr_p = prev_e_r.astype(np.float32) - float(np.dot(prev_e_r, p_up)) * p_up
+                pr_pn = float(np.linalg.norm(pr_p))
+                if pr_pn > 1e-4:
+                    e_r_exact = (pr_p / pr_pn).astype(np.float32)
+            if e_r_exact is not None:
                 e_f = np.cross(e_r_exact, p_up)
                 ef_n = float(np.linalg.norm(e_f))
                 if ef_n > 1e-4:
@@ -2592,8 +2647,9 @@ class ValidReachablePoseGate:
                                             bl_sh = float(bone_lengths_19[sh_bi]) if (bone_lengths_19 is not None and len(bone_lengths_19) > sh_bi and float(bone_lengths_19[sh_bi]) >= 0.10) else n_sh
                                             if n_fix > 1e-4:
                                                 out[an_i] = (out[kn_i] + v_sh_fix * (bl_sh / n_fix)).astype(np.float32)
-                                                if floor_y is not None and float(out[an_i, 1]) < float(floor_y) - 0.035:
-                                                    dy_l = (float(floor_y) - 0.035) - float(out[an_i, 1])
+                                                fy_an = _local_fy(float(out[an_i, 0]), float(out[an_i, 2]))
+                                                if fy_an is not None and float(out[an_i, 1]) < fy_an - 0.035:
+                                                    dy_l = (fy_an - 0.035) - float(out[an_i, 1])
                                                     out[an_i, 1] += dy_l
                                                     v_sh2 = out[an_i] - out[kn_i]
                                                     v_p2 = v_sh2 - float(np.dot(v_sh2, u_th)) * u_th
@@ -2610,60 +2666,81 @@ class ValidReachablePoseGate:
                     continue
                 v = out[ch_i] - out[par_i]
                 dn = float(np.linalg.norm(v))
-                if dn > 1e-4 and abs(dn - bl) > 0.004:
-                    # Hard-clamp residual > 28mm directly to exact bl; gentle blend inside [4..28mm]
-                    d_new = bl if abs(dn - bl) > 0.028 else (0.10 * dn + 0.90 * bl)
+                err_b = abs(dn - bl)
+                if dn > 1e-4 and err_b > 0.008:
+                    # Smooth C0 deadband (0 correction <= 8mm, ramps smoothly 8..28mm -> exact bl above 28mm!)
+                    w_b = min(1.0, (err_b - 0.008) / 0.020)
+                    d_new = (1.0 - w_b) * dn + w_b * bl
                     out[ch_i] = (out[par_i] + v * (d_new / dn)).astype(np.float32)
-            # Re-check floor clearance on BOTH knees (13, 14) AND ankles (15, 16) with exact radial bone rotation!
-            if floor_y is not None:
-                fy_lim3 = float(floor_y) - 0.042
+            # Re-check exact tilted floor clearance on BOTH knees (13, 14) AND ankles (15, 16) with exact radial bone rotation!
+            if floor_y is not None or floor_plane is not None:
                 for hp_i, kn_i, an_i, th_bi, sh_bi in ((11, 13, 15, 11, 13), (12, 14, 16, 12, 14)):
-                    if float(out[kn_i, 1]) < fy_lim3:
+                    fy_kn = _local_fy(float(out[kn_i, 0]), float(out[kn_i, 2]))
+                    fy_lim3_k = (fy_kn - 0.042) if fy_kn is not None else -1e9
+                    if float(out[kn_i, 1]) < fy_lim3_k:
                         bl_th = float(bone_lengths_19[th_bi])
-                        dy_h = max(0.0, float(out[hp_i, 1]) - fy_lim3)
+                        dy_h = max(0.0, float(out[hp_i, 1]) - fy_lim3_k)
                         if bl_th >= 0.10 and dy_h < bl_th:
                             dxz = np.array([float(out[kn_i, 0] - out[hp_i, 0]), float(out[kn_i, 2] - out[hp_i, 2])], dtype=np.float64)
                             rxz = float(np.linalg.norm(dxz))
                             tgt_r = math.sqrt(max(1e-6, bl_th * bl_th - dy_h * dy_h))
                             u_xz = (dxz / rxz) if rxz > 1e-4 else np.array([0.0, -1.0], dtype=np.float64)
                             out[kn_i, 0] = float(out[hp_i, 0]) + float(u_xz[0] * tgt_r)
-                            out[kn_i, 1] = fy_lim3
+                            out[kn_i, 1] = fy_lim3_k
                             out[kn_i, 2] = float(out[hp_i, 2]) + float(u_xz[1] * tgt_r)
                         else:
-                            out[kn_i, 1] = fy_lim3
-                    # Re-project shin length after any knee adjustment, then radially lift ankle above fy_lim3
+                            out[kn_i, 1] = fy_lim3_k
                     bl_sh = float(bone_lengths_19[sh_bi])
                     if bl_sh >= 0.10:
                         vs = out[an_i] - out[kn_i]
                         vsn = float(np.linalg.norm(vs))
                         if vsn > 1e-4 and abs(vsn - bl_sh) > 0.004:
                             out[an_i] = (out[kn_i] + vs * (bl_sh / vsn)).astype(np.float32)
-                    if float(out[an_i, 1]) < fy_lim3:
-                        dy_k = max(0.0, float(out[kn_i, 1]) - fy_lim3)
+                    fy_an = _local_fy(float(out[an_i, 0]), float(out[an_i, 2]))
+                    fy_lim3_a = (fy_an - 0.042) if fy_an is not None else -1e9
+                    if float(out[an_i, 1]) < fy_lim3_a:
+                        dy_k = max(0.0, float(out[kn_i, 1]) - fy_lim3_a)
                         if bl_sh >= 0.10 and dy_k < bl_sh:
                             dxz = np.array([float(out[an_i, 0] - out[kn_i, 0]), float(out[an_i, 2] - out[kn_i, 2])], dtype=np.float64)
                             rxz = float(np.linalg.norm(dxz))
                             tgt_r = math.sqrt(max(1e-6, bl_sh * bl_sh - dy_k * dy_k))
                             u_xz = (dxz / rxz) if rxz > 1e-4 else np.array([0.0, -1.0], dtype=np.float64)
                             out[an_i, 0] = float(out[kn_i, 0]) + float(u_xz[0] * tgt_r)
-                            out[an_i, 1] = fy_lim3
+                            out[an_i, 1] = fy_lim3_a
                             out[an_i, 2] = float(out[kn_i, 2]) + float(u_xz[1] * tgt_r)
                         else:
-                            out[an_i, 1] = fy_lim3
-            # Final zero-stretch sagittal knee hinge guard in exact torso-gravity frame (`compute_knee_hyper_metrics` parity!)
+                            out[an_i, 1] = fy_lim3_a
+            # Final zero-stretch sagittal knee hinge guard in exact torso-gravity frame (includes `avg_leg_down` so
+            # deep 90-degree forward bends `oof_deep_bend_90deg` / `ch2` NEVER flip `p_up2` horizontal!)
             t_up2 = out[17] - out[18]
             t_up2_n = float(np.linalg.norm(t_up2))
             if t_up2_n > 0.15:
                 t_up2_u = t_up2 / t_up2_n
-                wg2 = max(0.0, min(1.0, (float(t_up2_u[1]) - 0.25) / 0.35))
+                v_tl2 = out[13] - out[11]; v_tr2 = out[14] - out[12]
+                ntl2, ntr2 = float(np.linalg.norm(v_tl2)), float(np.linalg.norm(v_tr2))
+                avg_ld2 = (-0.5 * (float(v_tl2[1]) / ntl2 + float(v_tr2[1]) / ntr2)) if (ntl2 > 0.10 and ntr2 > 0.10) else 0.0
+                wg2 = max(0.0, min(1.0, (max(float(t_up2_u[1]), avg_ld2) - 0.25) / 0.35))
                 wg2 = wg2 * wg2 * (3.0 - 2.0 * wg2)
                 p_up2 = np.array([0.0, wg2, 0.0], dtype=np.float32) + (1.0 - wg2) * t_up2_u
                 p_up2 = p_up2 / max(float(np.linalg.norm(p_up2)), 1e-5)
                 hip_r2 = out[12] - out[11]
+                sh_r2 = out[6] - out[5]
                 e_r2 = hip_r2 - float(np.dot(hip_r2, p_up2)) * p_up2
+                e_s2 = sh_r2 - float(np.dot(sh_r2, p_up2)) * p_up2
                 er2_n = float(np.linalg.norm(e_r2))
+                es2_n = float(np.linalg.norm(e_s2))
+                e_r2_u: np.ndarray | None = None
                 if er2_n > 0.06:
-                    e_f2 = np.cross(e_r2 / er2_n, p_up2)
+                    e_r2_u = (e_r2 / er2_n).astype(np.float32)
+                elif es2_n > 0.08:
+                    e_r2_u = (e_s2 / es2_n).astype(np.float32)
+                elif prev_e_r is not None:
+                    pr_p2 = prev_e_r.astype(np.float32) - float(np.dot(prev_e_r, p_up2)) * p_up2
+                    pr2_n = float(np.linalg.norm(pr_p2))
+                    if pr2_n > 1e-4:
+                        e_r2_u = (pr_p2 / pr2_n).astype(np.float32)
+                if e_r2_u is not None:
+                    e_f2 = np.cross(e_r2_u, p_up2)
                     ef2_n = float(np.linalg.norm(e_f2))
                     if ef2_n > 1e-4:
                         e_f2 = e_f2 / ef2_n
@@ -2687,11 +2764,11 @@ class ValidReachablePoseGate:
                                             bl_sh = float(bone_lengths_19[sh_bi]) if float(bone_lengths_19[sh_bi]) >= 0.10 else n_sh
                                             if nf > 1e-4:
                                                 out[an_i] = (out[kn_i] + v_fix * (bl_sh / nf)).astype(np.float32)
-                                                if floor_y is not None and float(out[an_i, 1]) < float(floor_y) - 0.042:
-                                                    fy_c = float(floor_y) - 0.042
+                                                fy_a2 = _local_fy(float(out[an_i, 0]), float(out[an_i, 2]))
+                                                if fy_a2 is not None and float(out[an_i, 1]) < fy_a2 - 0.042:
+                                                    fy_c = fy_a2 - 0.042
                                                     dy_c = max(0.0, float(out[kn_i, 1]) - fy_c)
                                                     if dy_c < bl_sh:
-                                                        # Keep strictly behind e_f2 while clamping Y >= fy_c at exact bl_sh!
                                                         out[an_i, 1] = fy_c
                                                         vs_c = out[an_i] - out[kn_i]
                                                         vsp_c = vs_c - float(np.dot(vs_c, u_th)) * u_th
@@ -2722,18 +2799,18 @@ class ValidReachablePoseGate:
         if not (0.35 <= float(pts[18, 2]) <= 4.95):
             return False, "PELV_Z_OOB"
         t_up = pts[17] - pts[18]
-        t_n = float(np.linalg.norm(t_up))
+        t_n = _vnorm3(t_up)
         if not (0.50 * lt <= t_n <= 1.55 * lt):
             return False, "TORSO_LEN"
         t_up_u = t_up / max(t_n, 1e-5)
         sh_r = pts[6] - pts[5]
         hp_r = pts[12] - pts[11]
-        sh_n = float(np.linalg.norm(sh_r))
-        hp_n = float(np.linalg.norm(hp_r))
+        sh_n = _vnorm3(sh_r)
+        hp_n = _vnorm3(hp_r)
         if sh_n > 0.78 or hp_n > 0.58:
             return False, "SPAN_OOB"
         if sh_n > 0.08 and hp_n > 0.08:
-            if float(np.dot(sh_r / sh_n, hp_r / hp_n)) < -0.35:
+            if (float(sh_r[0] * hp_r[0] + sh_r[1] * hp_r[1] + sh_r[2] * hp_r[2]) / (sh_n * hp_n)) < -0.35:
                 return False, "TORSO_TWIST"
         # Allow inverted/supine torso ONLY if legitimately on the floor (sprawled/lying) OR hands on floor (handstand/cartwheel)!
         if float(t_up_u[1]) < -0.22:
@@ -2744,8 +2821,12 @@ class ValidReachablePoseGate:
         if bone_lengths_19 is not None and len(bone_lengths_19) >= 15:
             for par_i, ch_i, bi in cls._FK_TREE:
                 bl = float(bone_lengths_19[bi])
-                if bl >= 0.08 and abs(float(np.linalg.norm(pts[ch_i] - pts[par_i])) - bl) > 0.075:
-                    return False, "BONE_STRETCH"
+                if bl >= 0.08:
+                    dx = float(pts[ch_i, 0] - pts[par_i, 0])
+                    dy = float(pts[ch_i, 1] - pts[par_i, 1])
+                    dz = float(pts[ch_i, 2] - pts[par_i, 2])
+                    if abs(math.sqrt(dx * dx + dy * dy + dz * dz) - bl) > 0.075:
+                        return False, "BONE_STRETCH"
         # Unified biomechanical orientation rule: reject impossible Core-20 elbow/knee/torso rotations!
         # (Expressive foot triangles 20..25 are projected cleanly into shin-coupled ankle ROM by enforce_rigid_foot_sole_triangle.)
         ok_ori, ori_reasons, _ = validate_biomechanical_orientations(
@@ -3038,6 +3119,7 @@ class ValidReachablePoseGate:
         obs_vr: np.ndarray | None = None,
         lt: float | None = None,
         floor_y: float | None = None,
+        floor_plane: tuple[np.ndarray, float] | None = None,
         bone_lengths_19: np.ndarray | None = None,
         seat_prob: float = 0.0,
     ) -> tuple[np.ndarray, dict[str, Any]]:
@@ -3154,17 +3236,17 @@ class ValidReachablePoseGate:
                     hp_u, hp_sp = self._xz_unit(cand[12] - cand[11], 0.07)
 
             # Check impossible instantaneous >105-deg whole-body L<->R flip within < 0.20s!
-            # Strict whole-body margin (`d_swp + 0.06 < d_orig`) guarantees ZERO 180-deg turn latching!
+            # Strict whole-body margin (`d_swp + 0.10 < d_orig`) guarantees ZERO 180-deg turn latching or 2-frame dim swaps!
             if dt_elapsed < 0.20 and sh_u is not None and self._last_valid_sh_xz is not None:
                 cos_sh = float(np.clip(np.dot(sh_u, self._last_valid_sh_xz), -1.0, 1.0))
-                if cos_sh < -0.25 and sh_sp > 0.11:
+                if cos_sh < -0.35 and sh_sp > 0.14:
                     cand_swp = cand.copy()
                     for la, ra in self._unflip_pairs_26:
                         if la < J and ra < J:
                             cand_swp[la], cand_swp[ra] = cand[ra].copy(), cand[la].copy()
-                    d_orig = float(np.mean(np.linalg.norm(cand[[5, 6, 11, 12, 13, 14]] - self._last_valid_pts[[5, 6, 11, 12, 13, 14]], axis=-1)))
-                    d_swp = float(np.mean(np.linalg.norm(cand_swp[[5, 6, 11, 12, 13, 14]] - self._last_valid_pts[[5, 6, 11, 12, 13, 14]], axis=-1)))
-                    if d_swp + 0.06 < d_orig:
+                    d_orig = float(np.mean(np.linalg.norm(cand[[5, 6, 11, 12, 13, 14, 15, 16]] - self._last_valid_pts[[5, 6, 11, 12, 13, 14, 15, 16]], axis=-1)))
+                    d_swp = float(np.mean(np.linalg.norm(cand_swp[[5, 6, 11, 12, 13, 14, 15, 16]] - self._last_valid_pts[[5, 6, 11, 12, 13, 14, 15, 16]], axis=-1)))
+                    if d_swp + 0.10 < d_orig:
                         cand = cand_swp
                         unflipped = True
 
@@ -3173,7 +3255,7 @@ class ValidReachablePoseGate:
         if J >= 17 and self._last_valid_pts is not None and self._last_valid_pts.shape[0] == J:
             hp_vec = cand[12] - cand[11]
             hp_sp = float(np.linalg.norm(hp_vec))
-            if hp_sp >= 0.08:
+            if hp_sp >= 0.095:
                 hp_u3 = hp_vec / max(hp_sp, 1e-4)
                 for li, ri, min_s, tgt_s in ((13, 14, 0.088, 0.098), (15, 16, 0.086, 0.096)):
                     sp_lr = float(np.linalg.norm(cand[ri] - cand[li]))
@@ -3188,16 +3270,12 @@ class ValidReachablePoseGate:
                         else:
                             cand[li] = (cand[li] - hp_u3 * need).astype(np.float32)
 
-        # 4) Project onto anatomical human manifold & strictly verify anatomical validity!
-        # In minimal_mode (source-clean v12.4+ ONNX where FK/hinges/floor are baked inside ONNX!), skip redundant snap!
-        if self.minimal_mode:
-            is_valid, invalid_reason = self._is_anatomically_valid_pose(cand, bone_lengths_19, lt_v, floor_y)
-            cand_proj = cand if is_valid else self._project_valid_manifold(cand, bone_lengths_19, lt_v, floor_y)
-            if not is_valid:
-                is_valid, invalid_reason = self._is_anatomically_valid_pose(cand_proj, bone_lengths_19, lt_v, floor_y)
-        else:
-            cand_proj = self._project_valid_manifold(cand, bone_lengths_19, lt_v, floor_y)
-            is_valid, invalid_reason = self._is_anatomically_valid_pose(cand_proj, bone_lengths_19, lt_v, floor_y)
+        # 4) Always run smooth continuous manifold projection (eliminates `minimal_mode` 0mm<->250mm binary snap cliffs!)
+        prev_er_ref = self._last_valid_hp_3d if self._last_valid_hp_3d is not None else self._last_valid_sh_3d
+        cand_proj = self._project_valid_manifold(
+            cand, bone_lengths_19, lt_v, floor_y, floor_plane=floor_plane, prev_e_r=prev_er_ref,
+        )
+        is_valid, invalid_reason = self._is_anatomically_valid_pose(cand_proj, bone_lengths_19, lt_v, floor_y)
 
         # 5) First-frame initialization (only accept valid human pose; never bleed invalid uninit frames!)
         if self._last_valid_pts is None or self._last_valid_pts.shape[0] != J:
@@ -3310,7 +3388,7 @@ class ValidReachablePoseGate:
             # Only re-project if the rare per-joint speed cap actually fired (preserves b15~0mm & kh~0% with ZERO normal-frame snap jitter!).
             if self.minimal_mode:
                 if any_clamped:
-                    out = self._project_valid_manifold(out, bone_lengths_19, lt_v, floor_y)
+                    out = self._project_valid_manifold(out, bone_lengths_19, lt_v, floor_y, floor_plane=floor_plane, prev_e_r=prev_er_ref)
             else:
                 # Rigid-coupled filtered-velocity One-Euro denoiser:
                 # Couples torso/hips so turning obliquely never twists shHp=-1.0, while DECOUPLING left vs right legs

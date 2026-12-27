@@ -1,5 +1,5 @@
 @echo off
-title Kononect Studio v4.0.3 - SDK Previewer & Skeleton Tracker
+title Kononect Studio v4.1.0 - SDK Previewer & Skeleton Tracker
 set "PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%PY%" (
     echo [*] First-time setup detected - auto-installing Kononect Studio, GPU runtime, and v4.0 models...

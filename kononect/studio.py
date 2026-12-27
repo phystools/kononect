@@ -1581,6 +1581,11 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
         _log_fh = None
 
     import inspect
+    try:
+        from kononect.precompile import precompile_runtime
+        precompile_runtime(include_capture=False, include_tracker=True, announce_launch=False, verbose=True)
+    except Exception:
+        pass
     from kononect.tracker import BodyTracker
 
     init_calib_path: Path | None = None
@@ -3552,9 +3557,9 @@ def launch_fluent_studio(
                     else ""
                 )
                 InfoBar.info(
-                    "Loading Skeleton Tracker...",
-                    f"Starting isolated GPU BodyTracker in background (~5-8s first load). Video stays live at full speed!{cal_note}",
-                    duration=5000,
+                    "Precompiling Dependencies & Binaries...",
+                    f"Precompiling native JIT binaries & GPU kernels in background (one-time per update so tracking has zero compile stalls). Video stays live!{cal_note}",
+                    duration=6500,
                     position=InfoBarPosition.TOP,
                     parent=self,
                 )
@@ -4193,9 +4198,9 @@ def launch_fluent_studio(
                         if not self._skel_ready_announced:
                             self._skel_ready_announced = True
                             InfoBar.success(
-                                "Skeleton Tracking Active!",
-                                f"Tracking on {self._last_skeleton.backend} ({self._last_skeleton.infer_ms:.1f} ms) across all panes.",
-                                duration=3000,
+                                "Precompilation Complete — Launching Tracker!",
+                                f"All binaries ready — live tracking active on {self._last_skeleton.backend} ({self._last_skeleton.infer_ms:.1f} ms) across all panes.",
+                                duration=3500,
                                 position=InfoBarPosition.TOP,
                                 parent=self,
                             )

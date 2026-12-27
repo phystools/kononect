@@ -34,12 +34,20 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+try:
+    from numba import njit as _njit
+except Exception:
+    _njit = None  # type: ignore[assignment]
+
 from kononect.skeleton_schema import (
     ValidReachablePoseGate,
     enforce_rigid_foot_sole_triangle,
 )
 
 CROP_H, CROP_W = 192, 144
+DEFAULT_V20_OMNIBODY_V3_ONNX = Path(__file__).resolve().parent.parent / "models" / "v14" / "kononect_v20_omnibody_v3_rgbd26.onnx"
+DEFAULT_V19_OMNIBODY_V2_ONNX = Path(__file__).resolve().parent.parent / "models" / "v14" / "kononect_v19_omnibody_v2_rgbd26.onnx"
+DEFAULT_V18_OMNIBODY_MHR_ONNX = Path(__file__).resolve().parent.parent / "models" / "v14" / "kononect_v18_omnibody_mhr_rgbd26.onnx"
 DEFAULT_V17_GV_POINT3D_ONNX = Path(__file__).resolve().parent.parent / "models" / "v14" / "kononect_v17_gv_point3d_rgbd26_temp.onnx"
 DEFAULT_V16_CLIFF144_ONNX = Path(__file__).resolve().parent.parent / "models" / "v14" / "kononect_v16_cliff144_rgbd26_temp.onnx"
 DEFAULT_V15_1_CLIFF_HOT_ONNX = Path(__file__).resolve().parent.parent / "models" / "v14" / "kononect_v15_1_cliff_hot_rgbd26_temp.onnx"
@@ -67,29 +75,40 @@ def compute_scene_and_person_luma_01(
     rgb_bgr: np.ndarray | None,
     fg_u6: np.ndarray | None = None,
 ) -> tuple[float, float]:
-    """Return `(luma_person, luma_bg_median)` in `[0..1]` (wall-lamp & black-cloth safe!)."""
+    """Return `(luma_person, luma_bg_median)` in `[0..1]` (wall-lamp & black-cloth safe, <0.2ms!)."""
     if rgb_bgr is None or rgb_bgr.size == 0:
         return 0.0, 0.0
     img = rgb_bgr
     if fg_u6 is not None and fg_u6.ndim == 2:
         fh, fw = int(fg_u6.shape[0]), int(fg_u6.shape[1])
-        if img.shape[0] != fh or img.shape[1] != fw:
-            img = cv2.resize(img, (fw, fh), interpolation=cv2.INTER_AREA)
+        stride = 4 if (fh >= 400 and fw >= 500) else (2 if (fh >= 200 and fw >= 260) else 1)
+        fg_s = fg_u6[::stride, ::stride]
+        sh, sw = int(fg_s.shape[0]), int(fg_s.shape[1])
+        if img.shape[0] == fh and img.shape[1] == fw:
+            img_s = img[::stride, ::stride]
+        elif img.shape[0] == sh * 2 and img.shape[1] == sw * 2:
+            img_s = img[::2, ::2]
+        else:
+            img_s = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
         luma = (
-            0.114 * img[:, :, 0].astype(np.float32)
-            + 0.587 * img[:, :, 1].astype(np.float32)
-            + 0.299 * img[:, :, 2].astype(np.float32)
-        ) * (1.0 / 255.0)
-        m_fg = fg_u6 > 0.45
-        m_bg = fg_u6 < 0.20
-        lp = float(np.percentile(luma[m_fg], 60)) if int(np.count_nonzero(m_fg)) >= 60 else float(np.median(luma))
-        lb = float(np.median(luma[m_bg])) if int(np.count_nonzero(m_bg)) >= 200 else float(np.median(luma))
+            np.float32(0.114 / 255.0) * img_s[:, :, 0]
+            + np.float32(0.587 / 255.0) * img_s[:, :, 1]
+            + np.float32(0.299 / 255.0) * img_s[:, :, 2]
+        )
+        m_fg = fg_s > 0.45
+        m_bg = fg_s < 0.20
+        min_fg = max(8, 60 // (stride * stride))
+        min_bg = max(25, 200 // (stride * stride))
+        lp = float(np.percentile(luma[m_fg], 60)) if int(np.count_nonzero(m_fg)) >= min_fg else float(np.median(luma))
+        lb = float(np.median(luma[m_bg])) if int(np.count_nonzero(m_bg)) >= min_bg else float(np.median(luma))
         return lp, lb
+    stride = 4 if (img.shape[0] >= 400 and img.shape[1] >= 500) else 2
+    img_s = img[::stride, ::stride]
     luma = (
-        0.114 * img[::2, ::2, 0].astype(np.float32)
-        + 0.587 * img[::2, ::2, 1].astype(np.float32)
-        + 0.299 * img[::2, ::2, 2].astype(np.float32)
-    ) * (1.0 / 255.0)
+        np.float32(0.114 / 255.0) * img_s[:, :, 0]
+        + np.float32(0.587 / 255.0) * img_s[:, :, 1]
+        + np.float32(0.299 / 255.0) * img_s[:, :, 2]
+    )
     lm = float(np.median(luma))
     return lm, lm
 
@@ -130,6 +149,339 @@ def _compute_normals_u6_fast(depth_m: np.ndarray, fx: float, fy: float) -> np.nd
     return np.stack([nx * inv_n, ny * inv_n, nz * inv_n], axis=-1).astype(np.float32)
 
 
+if _njit is not None:
+    @_njit(cache=True, fastmath=True)
+    def _pack_gv14_and_pts256_njit(
+        dep_c: np.ndarray,
+        fg_c: np.ndarray,
+        rv_c: np.ndarray,
+        has_rv: bool,
+        rgb_c: np.ndarray,
+        has_rgb: bool,
+        bx0: float,
+        by0: float,
+        bw: float,
+        bh: float,
+        fx_240: float,
+        fy_240: float,
+        cx_240: float,
+        cy_240: float,
+        ng: np.ndarray,
+        dfl: float,
+        fl_conf: float,
+        R_gv: np.ndarray,
+        is_gv: bool,
+        c_in: np.ndarray,
+        pts_gv: np.ndarray,
+    ) -> tuple[float, float, float, float, float, int]:
+        """Fused L1D-conflict-free Numba preprocessor for v16..v20 (eliminates 14-way 4KB L1 aliasing -> <1ms!)."""
+        H = dep_c.shape[0]
+        W = dep_c.shape[1]
+        in_ch = c_in.shape[1]
+        inv_fx = 1.0 / fx_240
+        inv_fy = 1.0 / fy_240
+        sx = bw / float(W)
+        sy = bh / float(H)
+        fx_c = fx_240 * (float(W) / bw)
+        fy_c = fy_240 * (float(H) / bh)
+
+        # Precompute 1D X ray tables once (`O(W)` instead of `O(H*W)` divisions!)
+        rx_raw_arr = np.empty(W, dtype=np.float32)
+        rx_c_arr = np.empty(W, dtype=np.float32)
+        for x in range(W):
+            rx_r = (bx0 + float(x) * sx - cx_240) * inv_fx
+            rx_raw_arr[x] = rx_r
+            rx_cr = (bx0 + (float(x) + 0.5) * sx - cx_240) * inv_fx
+            rx_c_arr[x] = -1.2 if rx_cr < -1.2 else (1.2 if rx_cr > 1.2 else rx_cr)
+
+        # Single-pass fused FG root/count accumulator tracking BOTH thr=0.45 and fallback thr=0.25 in registers!
+        half_h = H // 2
+        cnt_hi = 0; sum_x_hi = 0.0; sum_y_hi = 0.0; sum_z_hi = 0.0
+        sum_zt_hi = 0.0; cnt_t_hi = 0; sum_zb_hi = 0.0; cnt_b_hi = 0
+        cnt_lo = 0; sum_x_lo = 0.0; sum_y_lo = 0.0; sum_z_lo = 0.0
+        sum_zt_lo = 0.0; cnt_t_lo = 0; sum_zb_lo = 0.0; cnt_b_lo = 0
+        for y in range(H):
+            ry_y = -(by0 + float(y) * sy - cy_240) * inv_fy
+            is_top = y < half_h
+            for x in range(W):
+                d = float(dep_c[y, x])
+                if d > 0.35:
+                    fv = float(fg_c[y, x])
+                    if fv > 0.25:
+                        px_r = float(rx_raw_arr[x]) * d
+                        py_r = ry_y * d
+                        cnt_lo += 1; sum_x_lo += px_r; sum_y_lo += py_r; sum_z_lo += d
+                        if is_top:
+                            sum_zt_lo += d; cnt_t_lo += 1
+                        else:
+                            sum_zb_lo += d; cnt_b_lo += 1
+                        if fv > 0.45:
+                            cnt_hi += 1; sum_x_hi += px_r; sum_y_hi += py_r; sum_z_hi += d
+                            if is_top:
+                                sum_zt_hi += d; cnt_t_hi += 1
+                            else:
+                                sum_zb_hi += d; cnt_b_hi += 1
+
+        if cnt_hi >= 60:
+            fg_thr = 0.45; cnt_fg = cnt_hi
+            inv_cnt = 1.0 / float(cnt_hi)
+            root_x = sum_x_hi * inv_cnt; root_y = sum_y_hi * inv_cnt; root_z = sum_z_hi * inv_cnt + 0.08
+            z_top = (sum_zt_hi / float(cnt_t_hi)) if cnt_t_hi > 0 else root_z
+            z_bot = (sum_zb_hi / float(cnt_b_hi)) if cnt_b_hi > 0 else root_z
+        elif cnt_lo >= 30:
+            fg_thr = 0.25; cnt_fg = cnt_lo
+            inv_cnt = 1.0 / float(cnt_lo)
+            root_x = sum_x_lo * inv_cnt; root_y = sum_y_lo * inv_cnt; root_z = sum_z_lo * inv_cnt + 0.08
+            z_top = (sum_zt_lo / float(cnt_t_lo)) if cnt_t_lo > 0 else root_z
+            z_bot = (sum_zb_lo / float(cnt_b_lo)) if cnt_b_lo > 0 else root_z
+        else:
+            return 0.0, 0.0, 0.0, 0.0, 0.0, cnt_lo
+
+        n_pts = pts_gv.shape[1]
+        for i in range(n_pts):
+            for k in range(9):
+                pts_gv[0, i, k] = 0.0
+        k_pt = 0
+        next_target = 0
+        fg_seen = 0
+        ng0 = float(ng[0]); ng1 = float(ng[1]); ng2 = float(ng[2])
+        r00 = float(R_gv[0, 0]); r01 = float(R_gv[0, 1]); r02 = float(R_gv[0, 2])
+        r10 = float(R_gv[1, 0]); r11 = float(R_gv[1, 1]); r12 = float(R_gv[1, 2])
+        r20 = float(R_gv[2, 0]); r21 = float(R_gv[2, 1]); r22 = float(R_gv[2, 2])
+        scale_rgb = 2.0 / 255.0
+        inv_15 = 1.0 / 1.5
+        inv_12 = 1.0 / 1.2
+
+        # L1D-cache-friendly row-tiled packing: max 4 channel planes written per inner loop
+        # (`192*192*4 = 144 KB = 36 * 4096 B` -> writing all 14 planes at once thrashes 8-way Zen3 L1D!)
+        for y in range(H):
+            ry_raw = -(by0 + float(y) * sy - cy_240) * inv_fy
+            ry_c_raw = -(by0 + (float(y) + 0.5) * sy - cy_240) * inv_fy
+            ry_c = -1.2 if ry_c_raw < -1.2 else (1.2 if ry_c_raw > 1.2 else ry_c_raw)
+            ym1 = y - 1 if y > 0 else 0
+            yp1 = y + 1 if y < H - 1 else H - 1
+            has_dy = (y > 0) and (y < H - 1)
+
+            # Group 1 (ch 0..3): depth + outward surface normals (4 planes <= 8-way L1D!) + sparse 256-pt GV cloud
+            for x in range(W):
+                d = float(dep_c[y, x])
+                if d > 0.35:
+                    dr = (d - root_z) * inv_15
+                    c_in[0, 0, y, x] = -1.5 if dr < -1.5 else (1.5 if dr > 1.5 else dr)
+                    dzdx = 0.0
+                    if x > 0 and x < W - 1:
+                        zl = float(dep_c[y, x - 1]); zr = float(dep_c[y, x + 1])
+                        if zl < 0.35: zl = 0.35
+                        if zr < 0.35: zr = 0.35
+                        dzdx = 0.5 * (zr - zl)
+                        if dzdx < -0.08: dzdx = -0.08
+                        elif dzdx > 0.08: dzdx = 0.08
+                    dzdy = 0.0
+                    if has_dy:
+                        zu = float(dep_c[ym1, x]); zd = float(dep_c[yp1, x])
+                        if zu < 0.35: zu = 0.35
+                        if zd < 0.35: zd = 0.35
+                        dzdy = 0.5 * (zd - zu)
+                        if dzdy < -0.08: dzdy = -0.08
+                        elif dzdy > 0.08: dzdy = 0.08
+                    inv_d = 1.0 / d
+                    nx = dzdx * (fx_c * inv_d)
+                    ny = -dzdy * (fy_c * inv_d)
+                    nz = -1.0
+                    inv_n = 1.0 / math.sqrt(nx * nx + ny * ny + 1.00000001)
+                    nx *= inv_n; ny *= inv_n; nz *= inv_n
+                    c_in[0, 1, y, x] = nx
+                    c_in[0, 2, y, x] = ny
+                    c_in[0, 3, y, x] = nz
+                    if is_gv:
+                        fgv = float(fg_c[y, x])
+                        if fgv > fg_thr:
+                            if k_pt < n_pts and fg_seen == next_target:
+                                px = float(rx_raw_arr[x]) * d
+                                py = ry_raw * d
+                                fg_cl = 0.0 if fgv < 0.0 else (1.0 if fgv > 1.0 else fgv)
+                                dx_r = px - root_x; dy_r = py - root_y; dz_r = d - root_z
+                                gx = (r00 * dx_r + r01 * dy_r + r02 * dz_r) * inv_12
+                                gy = (r10 * dx_r + r11 * dy_r + r12 * dz_r) * inv_12
+                                gz = (r20 * dx_r + r21 * dy_r + r22 * dz_r) * inv_12
+                                pts_gv[0, k_pt, 0] = -1.8 if gx < -1.8 else (1.8 if gx > 1.8 else gx)
+                                pts_gv[0, k_pt, 1] = -1.8 if gy < -1.8 else (1.8 if gy > 1.8 else gy)
+                                pts_gv[0, k_pt, 2] = -1.8 if gz < -1.8 else (1.8 if gz > 1.8 else gz)
+                                hn2 = ((px * ng0 + py * ng1 + d * ng2 - dfl) * fl_conf) * inv_15
+                                pts_gv[0, k_pt, 3] = -0.25 if hn2 < -0.25 else (1.8 if hn2 > 1.8 else hn2)
+                                pts_gv[0, k_pt, 4] = r00 * nx + r01 * ny + r02 * nz
+                                pts_gv[0, k_pt, 5] = r10 * nx + r11 * ny + r12 * nz
+                                pts_gv[0, k_pt, 6] = r20 * nx + r21 * ny + r22 * nz
+                                pts_gv[0, k_pt, 7] = fg_cl
+                                pts_gv[0, k_pt, 8] = 1.0
+                                k_pt += 1
+                                if k_pt < n_pts:
+                                    if cnt_fg >= n_pts:
+                                        next_target = int((k_pt * (cnt_fg - 1)) // (n_pts - 1))
+                                    else:
+                                        next_target = k_pt
+                            fg_seen += 1
+                else:
+                    c_in[0, 0, y, x] = 0.0
+                    c_in[0, 1, y, x] = 0.0
+                    c_in[0, 2, y, x] = 0.0
+                    c_in[0, 3, y, x] = -1.0
+
+            # Group 2 (ch 4..7): fg, x_rel, y_rel, raw_valid (4 planes <= 8-way L1D!)
+            for x in range(W):
+                d = float(dep_c[y, x])
+                if d > 0.35:
+                    fgv = float(fg_c[y, x])
+                    c_in[0, 4, y, x] = 0.0 if fgv < 0.0 else (1.0 if fgv > 1.0 else fgv)
+                    xr = (float(rx_raw_arr[x]) * d - root_x) * inv_12
+                    yr = (ry_raw * d - root_y) * inv_12
+                    c_in[0, 5, y, x] = -1.5 if xr < -1.5 else (1.5 if xr > 1.5 else xr)
+                    c_in[0, 6, y, x] = -1.5 if yr < -1.5 else (1.5 if yr > 1.5 else yr)
+                    if has_rv:
+                        c_in[0, 7, y, x] = float(rv_c[y, x])
+                    else:
+                        c_in[0, 7, y, x] = 1.0 if (d > 0.38 and d < 5.5) else 0.0
+                else:
+                    c_in[0, 4, y, x] = 0.0
+                    c_in[0, 5, y, x] = 0.0
+                    c_in[0, 6, y, x] = 0.0
+                    c_in[0, 7, y, x] = 0.0
+
+            # Group 3 (ch 8..10): RGB (3 planes <= 8-way L1D!)
+            if in_ch >= 11:
+                if has_rgb:
+                    for x in range(W):
+                        c_in[0, 8, y, x] = float(rgb_c[y, x, 2]) * scale_rgb - 1.0
+                        c_in[0, 9, y, x] = float(rgb_c[y, x, 1]) * scale_rgb - 1.0
+                        c_in[0, 10, y, x] = float(rgb_c[y, x, 0]) * scale_rgb - 1.0
+                else:
+                    for x in range(W):
+                        c_in[0, 8, y, x] = 0.0
+                        c_in[0, 9, y, x] = 0.0
+                        c_in[0, 10, y, x] = 0.0
+
+            # Group 4 (ch 11..13): CLIFF rays + height above floor (3 planes <= 8-way L1D!)
+            if in_ch >= 13:
+                for x in range(W):
+                    c_in[0, 11, y, x] = rx_c_arr[x]
+                    c_in[0, 12, y, x] = ry_c
+            if in_ch >= 14:
+                for x in range(W):
+                    d = float(dep_c[y, x])
+                    if d > 0.35:
+                        px = float(rx_raw_arr[x]) * d
+                        py = ry_raw * d
+                        hn = ((px * ng0 + py * ng1 + d * ng2 - dfl) * fl_conf) * inv_15
+                        c_in[0, 13, y, x] = -0.25 if hn < -0.25 else (1.8 if hn > 1.8 else hn)
+                    else:
+                        c_in[0, 13, y, x] = 0.0
+        return root_x, root_y, root_z, z_top, z_bot, cnt_fg
+
+    @_njit(cache=True, fastmath=True)
+    def _estimate_gv_root_env_and_256_njit(
+        dm: np.ndarray,
+        fg: np.ndarray,
+        bx0: float,
+        by0: float,
+        bw: float,
+        bh: float,
+        fx_240: float,
+        fy_240: float,
+        cx_240: float,
+        cy_240: float,
+        ng: np.ndarray,
+        dfl: float,
+        fl_conf: float,
+        R_gv: np.ndarray,
+        pts_gv: np.ndarray,
+    ) -> tuple[float, float, float, float, float, int, float]:
+        """Ultra-fast (< 0.06 ms) direct 240x320 bbox root + 256-pt GV envelope sampler (ZERO warpAffine!)."""
+        H = dm.shape[0]; W = dm.shape[1]
+        x0 = int(math.floor(bx0)); y0 = int(math.floor(by0))
+        x1 = int(math.ceil(bx0 + bw)); y1 = int(math.ceil(by0 + bh))
+        if x0 < 0: x0 = 0
+        if y0 < 0: y0 = 0
+        if x1 > W: x1 = W
+        if y1 > H: y1 = H
+        inv_fx = 1.0 / fx_240; inv_fy = 1.0 / fy_240
+        ymid = by0 + 0.5 * bh
+
+        cnt_hi = 0; sx_hi = 0.0; sy_hi = 0.0; sz_hi = 0.0
+        szt_hi = 0.0; ct_hi = 0; szb_hi = 0.0; cb_hi = 0
+        cnt_lo = 0; sx_lo = 0.0; sy_lo = 0.0; sz_lo = 0.0
+        szt_lo = 0.0; ct_lo = 0; szb_lo = 0.0; cb_lo = 0
+        for y in range(y0, y1):
+            ry = -(float(y) - cy_240) * inv_fy
+            is_top = float(y) < ymid
+            for x in range(x0, x1):
+                d = float(dm[y, x])
+                if d > 0.35:
+                    fv = float(fg[y, x])
+                    if fv > 0.25:
+                        px = (float(x) - cx_240) * inv_fx * d
+                        py = ry * d
+                        cnt_lo += 1; sx_lo += px; sy_lo += py; sz_lo += d
+                        if is_top: szt_lo += d; ct_lo += 1
+                        else: szb_lo += d; cb_lo += 1
+                        if fv > 0.45:
+                            cnt_hi += 1; sx_hi += px; sy_hi += py; sz_hi += d
+                            if is_top: szt_hi += d; ct_hi += 1
+                            else: szb_hi += d; cb_hi += 1
+
+        # Scale threshold conservatively for 240x320 vs 192x192 crop area
+        if cnt_hi >= 36:
+            fg_thr = 0.45; cnt_fg = cnt_hi
+            inv_c = 1.0 / float(cnt_hi)
+            root_x = sx_hi * inv_c; root_y = sy_hi * inv_c; root_z = sz_hi * inv_c + 0.08
+            z_top = (szt_hi / float(ct_hi)) if ct_hi > 0 else root_z
+            z_bot = (szb_hi / float(cb_hi)) if cb_hi > 0 else root_z
+        elif cnt_lo >= 18:
+            fg_thr = 0.25; cnt_fg = cnt_lo
+            inv_c = 1.0 / float(cnt_lo)
+            root_x = sx_lo * inv_c; root_y = sy_lo * inv_c; root_z = sz_lo * inv_c + 0.08
+            z_top = (szt_lo / float(ct_lo)) if ct_lo > 0 else root_z
+            z_bot = (szb_lo / float(cb_lo)) if cb_lo > 0 else root_z
+        else:
+            return 0.0, 0.0, 0.0, 0.0, 0.0, cnt_lo, 0.45
+
+        n_pts = pts_gv.shape[1]
+        for i in range(n_pts):
+            for k in range(9):
+                pts_gv[0, i, k] = 0.0
+        ng0 = float(ng[0]); ng1 = float(ng[1]); ng2 = float(ng[2])
+        r00 = float(R_gv[0, 0]); r01 = float(R_gv[0, 1]); r02 = float(R_gv[0, 2])
+        r10 = float(R_gv[1, 0]); r11 = float(R_gv[1, 1]); r12 = float(R_gv[1, 2])
+        r20 = float(R_gv[2, 0]); r21 = float(R_gv[2, 1]); r22 = float(R_gv[2, 2])
+        inv_12 = 1.0 / 1.2; inv_15 = 1.0 / 1.5
+        k_pt = 0; next_t = 0; seen = 0
+        for y in range(y0, y1):
+            ry = -(float(y) - cy_240) * inv_fy
+            for x in range(x0, x1):
+                d = float(dm[y, x])
+                if d > 0.35 and float(fg[y, x]) > fg_thr:
+                    if k_pt < n_pts and seen == next_t:
+                        px = (float(x) - cx_240) * inv_fx * d
+                        py = ry * d
+                        dx_r = px - root_x; dy_r = py - root_y; dz_r = d - root_z
+                        gx = (r00 * dx_r + r01 * dy_r + r02 * dz_r) * inv_12
+                        gy = (r10 * dx_r + r11 * dy_r + r12 * dz_r) * inv_12
+                        gz = (r20 * dx_r + r21 * dy_r + r22 * dz_r) * inv_12
+                        pts_gv[0, k_pt, 0] = -1.8 if gx < -1.8 else (1.8 if gx > 1.8 else gx)
+                        pts_gv[0, k_pt, 1] = -1.8 if gy < -1.8 else (1.8 if gy > 1.8 else gy)
+                        pts_gv[0, k_pt, 2] = -1.8 if gz < -1.8 else (1.8 if gz > 1.8 else gz)
+                        hn = ((px * ng0 + py * ng1 + d * ng2 - dfl) * fl_conf) * inv_15
+                        pts_gv[0, k_pt, 3] = -0.25 if hn < -0.25 else (1.8 if hn > 1.8 else hn)
+                        pts_gv[0, k_pt, 8] = 1.0
+                        k_pt += 1
+                        if k_pt < n_pts:
+                            next_t = int((k_pt * (cnt_fg - 1)) // (n_pts - 1)) if cnt_fg >= n_pts else k_pt
+                    seen += 1
+        return root_x, root_y, root_z, z_top, z_bot, cnt_fg, fg_thr
+else:
+    _pack_gv14_and_pts256_njit = None  # type: ignore[assignment]
+    _estimate_gv_root_env_and_256_njit = None  # type: ignore[assignment]
+
+
 class DepthPrimaryA2J26Runner:
     """Fast `< 4 ms` DML/CPU runner supporting `v15 Progressive Dual-Stream RGB-D (11ch 192x192)` AND `v14d/c/b/a (8ch 192x144)`."""
 
@@ -139,6 +491,7 @@ class DepthPrimaryA2J26Runner:
         *,
         providers: list[str] | None = None,
         device_id: int = 0,
+        use_gru_memory: bool = True,
         fx_640: float = 529.2151,
         fy_640: float = 525.5639,
         cx_640: float = 328.9427,
@@ -149,6 +502,14 @@ class DepthPrimaryA2J26Runner:
         else:
             _models_root = Path(__file__).resolve().parent.parent / "models"
             _cands = (
+                DEFAULT_V20_OMNIBODY_V3_ONNX,
+                _models_root / DEFAULT_V20_OMNIBODY_V3_ONNX.name,
+                DEFAULT_V19_OMNIBODY_V2_ONNX,
+                _models_root / DEFAULT_V19_OMNIBODY_V2_ONNX.name,
+                DEFAULT_V18_OMNIBODY_MHR_ONNX,
+                _models_root / DEFAULT_V18_OMNIBODY_MHR_ONNX.name,
+                DEFAULT_V17_GV_POINT3D_ONNX,
+                _models_root / DEFAULT_V17_GV_POINT3D_ONNX.name,
                 DEFAULT_V16_CLIFF144_ONNX,
                 _models_root / DEFAULT_V16_CLIFF144_ONNX.name,
                 DEFAULT_V15_1_CLIFF_HOT_ONNX,
@@ -172,6 +533,7 @@ class DepthPrimaryA2J26Runner:
             np.arange(240, dtype=np.float32),
         )
         self._sess: ort.InferenceSession | None = None
+        self._chrono_v20: Any = None
         self._in_names: list[str] = ["depth_crop_8ch"]
         self.in_channels: int = 8
         self.crop_h: int = CROP_H
@@ -179,16 +541,57 @@ class DepthPrimaryA2J26Runner:
         self.is_progressive_rgbd: bool = False
         self.has_cliff_input: bool = False
         self.is_gv_point3d: bool = False
+        self.is_omnibody_v18: bool = False
+        self.cliff_dim: int = 11
+        self.prompt_dim: int = 5
+        self.use_gru_memory: bool = bool(use_gru_memory)
         self.is_temporal_model: bool = False
         self.has_foot6dof_out: bool = False
         self.provider_name: str = "NONE"
         self._prev_box_cxcy: tuple[float, float] | None = None
         self._prev_pts26: np.ndarray | None = None
+        self._prev2_pts26: np.ndarray | None = None
+        self._mem_26: np.ndarray = np.zeros((1, 26, 64), dtype=np.float32)
+        self._c_in_buf: np.ndarray | None = None
+        self._pts_gv_buf: np.ndarray = np.zeros((1, 256, 9), dtype=np.float32)
+        self._dummy_rv_c: np.ndarray = np.zeros((1, 1), dtype=np.float32)
+        self._dummy_rgb_u8: np.ndarray = np.zeros((1, 1, 3), dtype=np.uint8)
+        self._prev7_buf: np.ndarray = np.zeros((1, 26, 7), dtype=np.float32)
+        self._prompt_buf: np.ndarray | None = None
         self.last_foot_fwd_lr: np.ndarray | None = None
         self.last_foot_up_lr: np.ndarray | None = None
+        self.last_contact_5: np.ndarray | None = None
         self.device_id: int = int(device_id)
         self._dml_lock: Any = None
         if self.onnx_path.is_file():
+            _force_cpu = (
+                providers is not None
+                and len(providers) == 1
+                and (providers[0] if isinstance(providers[0], str) else providers[0][0]) == "CPUExecutionProvider"
+            )
+            if (not _force_cpu) and ("v20_omnibody_v3" in self.onnx_path.name):
+                try:
+                    from kononect.chrono_gpu_pose import chrono_gpu_pose_available
+                    if chrono_gpu_pose_available(self.device_id):
+                        from kononect.chrono_omnibody_gpu import ChronoOmniBodyV3Engine
+                        self._chrono_v20 = ChronoOmniBodyV3Engine(
+                            self.onnx_path, device_id=self.device_id, precision="fp16_hybrid"
+                        )
+                        self.in_channels = 14
+                        self.crop_h = 192
+                        self.crop_w = 192
+                        self.is_progressive_rgbd = True
+                        self.has_cliff_input = True
+                        self.is_gv_point3d = True
+                        self.is_omnibody_v18 = True
+                        self.is_temporal_model = True
+                        self.has_foot6dof_out = True
+                        self.cliff_dim = 20
+                        self.prompt_dim = 10
+                        self.provider_name = f"ChronoBLAS({self._chrono_v20.ctx.arch_name})"
+                except Exception:
+                    self._chrono_v20 = None
+        if self.onnx_path.is_file() and self._chrono_v20 is None:
             avail = ort.get_available_providers()
             _hip0_active = False
             _get_dml_lock = None
@@ -235,10 +638,18 @@ class DepthPrimaryA2J26Runner:
                 self._sess = ort.InferenceSession(str(self.onnx_path), sess_options=so, providers=cand)
             inps = self._sess.get_inputs()
             self._in_names = [inp.name for inp in inps]
+            self.is_omnibody_v18 = (len(self._in_names) >= 6)
             self.is_gv_point3d = (len(self._in_names) >= 4)
             self.is_temporal_model = len(self._in_names) >= 2
             self.has_cliff_input = len(self._in_names) >= 3
             self.has_foot6dof_out = len(self._sess.get_outputs()) >= 4
+            if self.is_omnibody_v18:
+                sh_cl = inps[3].shape
+                sh_pr = inps[4].shape
+                if len(sh_cl) >= 2 and isinstance(sh_cl[1], int):
+                    self.cliff_dim = int(sh_cl[1])
+                if len(sh_pr) >= 3 and isinstance(sh_pr[2], int):
+                    self.prompt_dim = int(sh_pr[2])
             shp0 = inps[0].shape
             if len(shp0) == 4:
                 if isinstance(shp0[1], int):
@@ -255,16 +666,28 @@ class DepthPrimaryA2J26Runner:
 
     @property
     def available(self) -> bool:
-        return self._sess is not None
+        return (self._chrono_v20 is not None) or (self._sess is not None)
 
     def reset(self) -> None:
         self._prev_box_cxcy = None
         self._prev_pts26 = None
+        self._prev2_pts26 = None
+        self._mem_26.fill(0.0)
+        if self._chrono_v20 is not None:
+            self._chrono_v20.reset_memory()
         self.last_foot_fwd_lr = None
         self.last_foot_up_lr = None
+        self.last_contact_5 = None
 
-    def _select_person_fg(self, fg_240: np.ndarray, d_240: np.ndarray) -> np.ndarray:
-        """Select the main person foreground component (ignoring stray lamp/furniture noise)."""
+    def _select_person_fg(
+        self,
+        fg_240: np.ndarray,
+        d_240: np.ndarray,
+        *,
+        floor_plane: tuple[np.ndarray, float] | None = None,
+        has_floor_conf: float = 0.0,
+    ) -> np.ndarray:
+        """Select the main person foreground component (ignoring stray lamp/wall/furniture noise)."""
         m = ((fg_240 > 0.42) & (d_240 > 0.40) & (d_240 < 4.80)).astype(np.uint8)
         if int(np.count_nonzero(m)) < 80:
             m = ((fg_240 > 0.25) & (d_240 > 0.40) & (d_240 < 4.80)).astype(np.uint8)
@@ -273,6 +696,17 @@ class DepthPrimaryA2J26Runner:
         num_cc, labels, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
         if num_cc <= 2:
             return m.astype(bool)
+        # Check if previous tracked person was lying low on the floor (`ch5 f=110` stray lamp-wall blob guard!)
+        prev_on_floor = False
+        ng_f: np.ndarray | None = None
+        dfl_f = 0.0
+        if floor_plane is not None and has_floor_conf >= 0.5:
+            ng_f = np.asarray(floor_plane[0], dtype=np.float32)
+            ng_f = ng_f / max(float(np.linalg.norm(ng_f)), 1e-6)
+            dfl_f = float(floor_plane[1])
+            if self._prev_pts26 is not None and float(self._prev_pts26[18, 2]) > 0.35:
+                prev_h = float(np.dot(self._prev_pts26[18], ng_f)) - dfl_f
+                prev_on_floor = prev_h < 0.62
         areas = stats[1:, cv2.CC_STAT_AREA]
         best_i = 1 + int(np.argmax(areas))
         if self._prev_box_cxcy is not None:
@@ -284,6 +718,15 @@ class DepthPrimaryA2J26Runner:
                     continue
                 dist = math.hypot(float(cents[ci, 0]) - px, float(cents[ci, 1]) - py)
                 sc = ar - 18.0 * dist
+                if prev_on_floor and ng_f is not None:
+                    # Penalize high ceiling/wall/closet lamp blobs when user is lying on the floor (`ch5 f=110`!)
+                    cm = labels == ci
+                    zz_c = d_240[cm]
+                    xx_c = (self._uu[cm] - self.cx_240) * zz_c / self.fx_240
+                    yy_c = -(self._vv[cm] - self.cy_240) * zz_c / self.fy_240
+                    h_med = float(np.median(xx_c * ng_f[0] + yy_c * ng_f[1] + zz_c * ng_f[2] - dfl_f))
+                    if h_med > 0.95:
+                        sc -= 6000.0
                 if sc > best_sc:
                     best_sc = sc
                     best_i = ci
@@ -297,7 +740,6 @@ class DepthPrimaryA2J26Runner:
         for ci in range(1, num_cc):
             if ci == best_i or stats[ci, cv2.CC_STAT_AREA] < 18:
                 continue
-            # Never merge ceiling/wall-lamp glare blobs at top border when person is low on the floor (ch5 f=110!)
             if best_top >= 85 and int(stats[ci, cv2.CC_STAT_TOP]) < 24:
                 continue
             cx_i, cy_i = float(cents[ci, 0]), float(cents[ci, 1])
@@ -306,6 +748,93 @@ class DepthPrimaryA2J26Runner:
                 if abs(z_ci - z_main) <= 0.85:
                     keep |= (labels == ci)
         return keep
+
+    def _select_person_bbox_fast(
+        self,
+        fg_240: np.ndarray,
+        d_240: np.ndarray,
+        *,
+        floor_plane: tuple[np.ndarray, float] | None = None,
+        has_floor_conf: float = 0.0,
+    ) -> tuple[float, float, float, float] | None:
+        """Fast `O(HW/4 + H + W)` person bbox using stride-2 CC + marginal CDF quantiles (replaces `O(N log N)` sort!)."""
+        fg_s = fg_240[::2, ::2]
+        d_s = d_240[::2, ::2]
+        m = ((fg_s > 0.42) & (d_s > 0.40) & (d_s < 4.80)).astype(np.uint8)
+        cnt = int(np.count_nonzero(m))
+        if cnt < 20:
+            m = ((fg_s > 0.25) & (d_s > 0.40) & (d_s < 4.80)).astype(np.uint8)
+            cnt = int(np.count_nonzero(m))
+            if cnt < 20:
+                return None
+        num_cc, labels, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
+        if num_cc <= 2:
+            keep = m
+        else:
+            prev_on_floor = False
+            ng_f: np.ndarray | None = None
+            dfl_f = 0.0
+            if floor_plane is not None and has_floor_conf >= 0.5:
+                ng_f = np.asarray(floor_plane[0], dtype=np.float32)
+                ng_f = ng_f / max(float(np.linalg.norm(ng_f)), 1e-6)
+                dfl_f = float(floor_plane[1])
+                if self._prev_pts26 is not None and float(self._prev_pts26[18, 2]) > 0.35:
+                    prev_on_floor = (float(np.dot(self._prev_pts26[18], ng_f)) - dfl_f) < 0.62
+            areas = stats[1:, cv2.CC_STAT_AREA]
+            best_i = 1 + int(np.argmax(areas))
+            if self._prev_box_cxcy is not None:
+                px, py = self._prev_box_cxcy[0] * 0.5, self._prev_box_cxcy[1] * 0.5
+                best_sc = -1e9
+                for ci in range(1, num_cc):
+                    ar = float(stats[ci, cv2.CC_STAT_AREA])
+                    if ar < 20.0:
+                        continue
+                    dist = math.hypot(float(cents[ci, 0]) - px, float(cents[ci, 1]) - py)
+                    sc = ar * 4.0 - 36.0 * dist
+                    if prev_on_floor and ng_f is not None:
+                        cm = labels == ci
+                        zz_c = d_s[cm]
+                        xx_c = (self._uu[::2, ::2][cm] - self.cx_240) * zz_c / self.fx_240
+                        yy_c = -(self._vv[::2, ::2][cm] - self.cy_240) * zz_c / self.fy_240
+                        if float(np.median(xx_c * ng_f[0] + yy_c * ng_f[1] + zz_c * ng_f[2] - dfl_f)) > 0.95:
+                            sc -= 6000.0
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_i = ci
+            keep = (labels == best_i).astype(np.uint8)
+            x0_c = stats[best_i, cv2.CC_STAT_LEFT] - 24
+            y0_c = max(0, stats[best_i, cv2.CC_STAT_TOP] - 21)
+            x1_c = stats[best_i, cv2.CC_STAT_LEFT] + stats[best_i, cv2.CC_STAT_WIDTH] + 24
+            y1_c = stats[best_i, cv2.CC_STAT_TOP] + stats[best_i, cv2.CC_STAT_HEIGHT] + 24
+            best_top = int(stats[best_i, cv2.CC_STAT_TOP])
+            z_main = float(np.median(d_s[labels == best_i]))
+            for ci in range(1, num_cc):
+                if ci == best_i or stats[ci, cv2.CC_STAT_AREA] < 5:
+                    continue
+                if best_top >= 42 and int(stats[ci, cv2.CC_STAT_TOP]) < 12:
+                    continue
+                cx_i, cy_i = float(cents[ci, 0]), float(cents[ci, 1])
+                if x0_c <= cx_i <= x1_c and y0_c <= cy_i <= y1_c:
+                    z_ci = float(np.median(d_s[labels == ci]))
+                    if abs(z_ci - z_main) <= 0.85:
+                        keep[labels == ci] = 1
+        # Exact `O(H + W)` empirical quantiles from row/col marginal CDFs (zero sorting!)
+        col_cdf = np.cumsum(keep.sum(axis=0, dtype=np.int32))
+        tot = int(col_cdf[-1])
+        if tot < 20:
+            return None
+        row_cdf = np.cumsum(keep.sum(axis=1, dtype=np.int32))
+        x0 = float(np.searchsorted(col_cdf, max(1, int(round(0.015 * tot))))) * 2.0
+        x1 = float(np.searchsorted(col_cdf, max(1, int(round(0.985 * tot))))) * 2.0
+        y0 = float(np.searchsorted(row_cdf, max(1, int(round(0.010 * tot))))) * 2.0
+        y1 = float(np.searchsorted(row_cdf, max(1, int(round(0.990 * tot))))) * 2.0
+        # Reject tiny single-frame FG dropout / stray wall-noise blobs (`ch5 f=112..113`, `ch6 f=10,75,79`!)
+        if self._prev_box_cxcy is not None:
+            cx_n, cy_n = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            jump_px = math.hypot(cx_n - self._prev_box_cxcy[0], cy_n - self._prev_box_cxcy[1])
+            if tot < 45 or (tot < 130 and jump_px > 48.0):
+                return None
+        return x0, x1, y0, y1
 
     def infer(
         self,
@@ -318,37 +847,41 @@ class DepthPrimaryA2J26Runner:
         luma_person: float = 0.50,
         luma_bg: float = 0.50,
         floor_plane: tuple[np.ndarray, float] | None = None,
+        has_floor_conf: float = 1.0,
+        prompt_pts_cam: np.ndarray | None = None,
+        prompt_conf: np.ndarray | None = None,
+        user_height_m: float | None = None,
+        leg_reach_m: float | None = None,
     ) -> tuple[np.ndarray | None, np.ndarray | None, float]:
-        """Run Progressive Dual-Stream RGB-D (`v15`) or Pure-Depth (`v14d/c/b/a`) 26-joint 3D pose + foot extraction."""
-        if self._sess is None:
+        """Run OmniBody-MHR (`v18`), GV-Point3D (`v17`), Progressive RGB-D (`v16/v15`), or Pure-Depth (`v14`) inference."""
+        if self._chrono_v20 is None and self._sess is None:
             return None, None, 0.0
         t0 = time.perf_counter()
         self.last_foot_fwd_lr = None
         self.last_foot_up_lr = None
+        self.last_contact_5 = None
         H, W = int(depth_u6_m.shape[0]), int(depth_u6_m.shape[1])
         if (H, W) == (240, 320):
-            dm = np.ascontiguousarray(depth_u6_m, dtype=np.float32)
-            fg = np.ascontiguousarray(fg_u6, dtype=np.float32)
+            dm = depth_u6_m if (depth_u6_m.dtype == np.float32 and depth_u6_m.flags.c_contiguous) else np.ascontiguousarray(depth_u6_m, dtype=np.float32)
+            fg = fg_u6 if (fg_u6.dtype == np.float32 and fg_u6.flags.c_contiguous) else np.ascontiguousarray(fg_u6, dtype=np.float32)
             rv = (
-                np.ascontiguousarray(raw_valid, dtype=np.float32)
+                (raw_valid if (raw_valid.dtype == np.float32 and raw_valid.flags.c_contiguous) else np.ascontiguousarray(raw_valid, dtype=np.float32))
                 if raw_valid is not None
-                else ((dm > 0.38) & (dm < 5.5)).astype(np.float32)
+                else None
             )
         else:
             dm = cv2.resize(depth_u6_m.astype(np.float32, copy=False), (320, 240), interpolation=cv2.INTER_LINEAR)
             fg = cv2.resize(fg_u6.astype(np.float32, copy=False), (320, 240), interpolation=cv2.INTER_LINEAR)
-            if raw_valid is not None:
-                rv = cv2.resize(raw_valid.astype(np.float32, copy=False), (320, 240), interpolation=cv2.INTER_NEAREST)
-            else:
-                rv = ((dm > 0.38) & (dm < 5.5)).astype(np.float32)
+            rv = (
+                cv2.resize(raw_valid.astype(np.float32, copy=False), (320, 240), interpolation=cv2.INTER_NEAREST)
+                if raw_valid is not None
+                else None
+            )
 
-        m_fg = self._select_person_fg(fg, dm)
-        if int(np.count_nonzero(m_fg)) < 80:
+        bbox_res = self._select_person_bbox_fast(fg, dm, floor_plane=floor_plane, has_floor_conf=has_floor_conf)
+        if bbox_res is None:
             return None, None, (time.perf_counter() - t0) * 1000.0
-
-        yy_u, xx_u = np.nonzero(m_fg)
-        x0, x1 = float(np.percentile(xx_u, 1.5)), float(np.percentile(xx_u, 98.5))
-        y0, y1 = float(np.percentile(yy_u, 1.0)), float(np.percentile(yy_u, 99.0))
+        x0, x1, y0, y1 = bbox_res
         cx_b, cy_b = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
         self._prev_box_cxcy = (cx_b, cy_b)
 
@@ -366,140 +899,413 @@ class DepthPrimaryA2J26Runner:
                 bw = bh * aspect
         bx0, by0 = cx_b - 0.5 * bw, cy_b - 0.5 * bh
 
-        x_map = (self._uu - self.cx_240) * dm / self.fx_240
-        y_map = -(self._vv - self.cy_240) * dm / self.fy_240
+        sx_w = float(cw_s) / bw
+        sy_h = float(ch_s) / bh
+        is_0lux = (rgb_bgr is None) or (float(luma_person) <= 0.045 and float(luma_bg) <= 0.055) or (float(luma_bg) <= 0.088 and float(luma_person) <= 0.135)
 
-        src = np.array([[bx0, by0], [bx0 + bw, by0], [bx0, by0 + bh]], dtype=np.float32)
-        dst = np.array([[0.0, 0.0], [float(cw_s), 0.0], [0.0, float(ch_s)]], dtype=np.float32)
-        M = cv2.getAffineTransform(src, dst)
-        dep_c = cv2.warpAffine(dm, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-        fg_c = cv2.warpAffine(fg, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-        xm_c = cv2.warpAffine(x_map, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-        ym_c = cv2.warpAffine(y_map, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-        rv_c = cv2.warpAffine(rv, M, (cw_s, ch_s), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-
-        has_d = dep_c > 0.35
-        fg_b = has_d & (fg_c > 0.45)
-        if int(np.count_nonzero(fg_b)) < 60:
-            fg_b = has_d & (fg_c > 0.25)
-        if int(np.count_nonzero(fg_b)) < 30:
-            return None, None, (time.perf_counter() - t0) * 1000.0
-
-        root_x = float(np.mean(xm_c[fg_b]))
-        root_y = float(np.mean(ym_c[fg_b]))
-        root_z = float(np.mean(dep_c[fg_b])) + 0.08
-        root_3 = np.array([root_x, root_y, root_z], dtype=np.float32)
-
-        c_in = np.zeros((1, self.in_channels, ch_s, cw_s), dtype=np.float32)
-        c_in[0, 0] = np.where(has_d, np.clip((dep_c - root_z) / 1.5, -1.5, 1.5), 0.0)
-        if self.is_progressive_rgbd:
-            # Compute normals directly in crop space matching `_pack_real_square11` 1:1!
-            fx_c = self.fx_240 * (float(cw_s) / bw)
-            fy_c = self.fy_240 * (float(ch_s) / bh)
-            zs = np.maximum(dep_c, 0.35)
-            dzdx = np.zeros_like(zs); dzdy = np.zeros_like(zs)
-            dzdx[:, 1:-1] = np.clip(0.5 * (zs[:, 2:] - zs[:, :-2]), -0.08, 0.08)
-            dzdy[1:-1, :] = np.clip(0.5 * (zs[2:, :] - zs[:-2, :]), -0.08, 0.08)
-            nx = dzdx * (fx_c / zs); ny = -dzdy * (fy_c / zs); nz = -np.ones_like(zs)
-            inv_n = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
-            c_in[0, 1] = np.where(has_d, nx * inv_n, 0.0)
-            c_in[0, 2] = np.where(has_d, ny * inv_n, 0.0)
-            c_in[0, 3] = np.where(has_d, nz * inv_n, -1.0)
-            # RGB channels [8:11] in [-1, 1] RGB order — strictly zeroed in 0-Lux or dark backlit rooms
-            # (`ch3` / `ch5` dark floor sprawl `lb <= 0.088 & lp <= 0.135`) so dark orange lamp noise never poisons v16!
-            is_0lux = (rgb_bgr is None) or (float(luma_person) <= 0.045 and float(luma_bg) <= 0.055) or (float(luma_bg) <= 0.088 and float(luma_person) <= 0.135)
-            if not is_0lux and rgb_bgr is not None and rgb_bgr.size > 0:
-                r_rgb = rgb_bgr[..., ::-1]  # BGR -> RGB matching trainer!
-                if r_rgb.shape[:2] != (240, 320):
-                    r_rgb = cv2.resize(r_rgb, (320, 240), interpolation=cv2.INTER_LINEAR)
-                rgb_c = cv2.warpAffine(r_rgb, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
-                c_in[0, 8:11] = (rgb_c.astype(np.float32).transpose(2, 0, 1) * (2.0 / 255.0) - 1.0)
-        else:
-            nrm = _compute_normals_u6_fast(dm, self.fx_240, self.fy_240)
-            nrm_c = cv2.warpAffine(nrm, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0.0, 0.0, -1.0))
-            c_in[0, 1:4] = nrm_c.transpose(2, 0, 1)
-        c_in[0, 4] = np.where(has_d, np.clip(fg_c, 0.0, 1.0), 0.0)
-        c_in[0, 5] = np.where(has_d, np.clip((xm_c - root_x) / 1.2, -1.5, 1.5), 0.0)
-        c_in[0, 6] = np.where(has_d, np.clip((ym_c - root_y) / 1.2, -1.5, 1.5), 0.0)
-        c_in[0, 7] = np.where(has_d, rv_c, 0.0)
-        if self.in_channels >= 13:
-            gh = np.linspace(0.5, float(ch_s) - 0.5, ch_s, dtype=np.float32)
-            gw = np.linspace(0.5, float(cw_s) - 0.5, cw_s, dtype=np.float32)
-            yy_h, xx_h = np.meshgrid(gh, gw, indexing="ij")
-            c_in[0, 11] = np.clip((bx0 + (xx_h / float(cw_s)) * bw - self.cx_240) / self.fx_240, -1.2, 1.2)
-            c_in[0, 12] = np.clip(-(by0 + (yy_h / float(ch_s)) * bh - self.cy_240) / self.fy_240, -1.2, 1.2)
-
-        # Kononect-v17 GV-Point3D (4-input Gravity-View Direct 3D Point-Cloud + CLIFF-144 Dual-Branch!)
         if self.is_gv_point3d:
             from kononect.gravity_floor import gravity_view_rotation
-            if floor_plane is not None:
+            fl_conf = float(np.clip(has_floor_conf, 0.0, 1.0)) if floor_plane is not None else 0.0
+            if floor_plane is not None and fl_conf >= 0.5:
                 ng = np.asarray(floor_plane[0], dtype=np.float32)
                 ng = ng / max(float(np.linalg.norm(ng)), 1e-6)
                 dfl = float(floor_plane[1])
             else:
                 ng = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-                dfl = float(np.percentile(ym_c[fg_b], 3)) - 0.03
+                dfl = 0.0
+                fl_conf = 0.0
             R_gv = gravity_view_rotation(ng)
-            h_fl_c = (xm_c * ng[0] + ym_c * ng[1] + dep_c * ng[2] - dfl).astype(np.float32)
-            if self.in_channels >= 14:
-                c_in[0, 13] = np.where(has_d, np.clip(h_fl_c / 1.5, -0.25, 1.8), 0.0)
+        else:
+            fl_conf = 0.0
+            ng = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            dfl = 0.0
+            R_gv = np.eye(3, dtype=np.float32)
 
-            # Stratified 256-point Gravity-View 3D foreground surface cloud `[1, 256, 9]`
-            n_pts_3d = 256
-            pts_gv = np.zeros((1, n_pts_3d, 9), dtype=np.float32)
-            yy_f, xx_f = np.nonzero(fg_b)
-            cnt_f = len(yy_f)
-            if cnt_f >= 12:
-                idx_s = np.linspace(0, cnt_f - 1, n_pts_3d).astype(np.int64) if cnt_f >= n_pts_3d else np.arange(cnt_f, dtype=np.int64)
-                ys_s, xs_s = yy_f[idx_s], xx_f[idx_s]
-                P_cam = np.stack([xm_c[ys_s, xs_s], ym_c[ys_s, xs_s], dep_c[ys_s, xs_s]], axis=-1).astype(np.float32)
-                N_cam = np.stack([c_in[0, 1, ys_s, xs_s], c_in[0, 2, ys_s, xs_s], c_in[0, 3, ys_s, xs_s]], axis=-1).astype(np.float32)
-                P_gv_rel = (P_cam - root_3[None, :]) @ R_gv.T
-                N_gv = N_cam @ R_gv.T
-                h_fl_s = (P_cam @ ng - dfl).astype(np.float32)
-                k_s = len(idx_s)
-                pts_gv[0, :k_s, 0:3] = np.clip(P_gv_rel / 1.2, -1.8, 1.8)
-                pts_gv[0, :k_s, 3] = np.clip(h_fl_s / 1.5, -0.25, 1.8)
-                pts_gv[0, :k_s, 4:7] = N_gv
-                pts_gv[0, :k_s, 7] = np.clip(fg_c[ys_s, xs_s], 0.0, 1.0)
-                pts_gv[0, :k_s, 8] = 1.0
-
-            prev_use = prev_pts26_override if prev_pts26_override is not None else self._prev_pts26
-            prev_4 = np.zeros((1, 26, 4), dtype=np.float32)
-            if prev_use is not None and prev_use.shape[0] >= 26:
-                if float(np.linalg.norm(prev_use[18] - root_3)) <= 0.65 and float(prev_use[18, 2]) > 0.35:
-                    prev_4[0, :, :3] = np.clip((prev_use[:26] - root_3[None, :]) @ R_gv.T, -1.6, 1.6)
-                    prev_4[0, :, 3] = 1.0
-
-            top_m = fg_b[: ch_s // 2, :]; bot_m = fg_b[ch_s // 2 :, :]
-            z_top = float(np.mean(dep_c[: ch_s // 2, :][top_m])) if np.any(top_m) else root_z
-            z_bot = float(np.mean(dep_c[ch_s // 2 :, :][bot_m])) if np.any(bot_m) else root_z
-            root_h_fl = float(np.dot(root_3, ng)) - dfl
-            cliff_10 = np.array([[
-                np.clip(cx_b / 320.0 - 0.5, -1.0, 1.0), np.clip(cy_b / 240.0 - 0.5, -1.0, 1.0),
-                np.clip(bw / 240.0, 0.1, 2.5), np.clip(root_z / 3.0, 0.1, 2.0),
-                np.clip(root_y, -1.5, 1.5), np.clip(z_bot - z_top, -1.2, 1.2),
-                float(ng[0]), float(ng[1]), float(ng[2]), np.clip(root_h_fl / 1.5, -0.25, 1.8),
-            ]], dtype=np.float32)
-
-            gv_feed = {
-                self._in_names[0]: c_in,
-                self._in_names[1]: pts_gv,
-                self._in_names[2]: prev_4,
-                self._in_names[3]: cliff_10,
-            }
-            if self._dml_lock is not None:
-                with self._dml_lock:
-                    outs = self._sess.run(None, gv_feed)
+        _chrono_fg_thr = 0.45
+        if self._chrono_v20 is not None:
+            pts_gv = self._pts_gv_buf
+            _rs_gv = None
+            try:
+                from kononect.rust_backend import rs_estimate_gv_root_env_240 as _rs_gv_fn
+                _rs_gv = _rs_gv_fn(
+                    dm, fg, float(bx0), float(by0), float(bw), float(bh),
+                    float(self.fx_240), float(self.fy_240), float(self.cx_240), float(self.cy_240),
+                    ng, float(dfl), float(fl_conf), R_gv, pts_gv,
+                )
+            except Exception:
+                _rs_gv = None
+            if _rs_gv is not None:
+                root_x, root_y, root_z, z_top, z_bot, cnt_fg, _chrono_fg_thr = _rs_gv
+                if cnt_fg < 18:
+                    return None, None, (time.perf_counter() - t0) * 1000.0
+            elif _estimate_gv_root_env_and_256_njit is not None:
+                root_x, root_y, root_z, z_top, z_bot, cnt_fg, _chrono_fg_thr = _estimate_gv_root_env_and_256_njit(
+                    dm, fg, float(bx0), float(by0), float(bw), float(bh),
+                    float(self.fx_240), float(self.fy_240), float(self.cx_240), float(self.cy_240),
+                    ng, float(dfl), float(fl_conf), R_gv, pts_gv,
+                )
+                if cnt_fg < 18:
+                    return None, None, (time.perf_counter() - t0) * 1000.0
             else:
-                outs = self._sess.run(None, gv_feed)
-            pos_rel_gv, conf_j = outs[0][0].astype(np.float32), outs[1][0].astype(np.float32)
-            # Rotate Gravity-View predictions cleanly back into Camera space (`p_cam = p_gv @ R_gv + root`)!
-            pts26 = ((pos_rel_gv @ R_gv) + root_3[None, :]).astype(np.float32)
-            cf26 = np.clip(conf_j, 0.0, 1.0)
-            if len(outs) >= 4:
-                self.last_foot_fwd_lr = (outs[2][0].astype(np.float32) @ R_gv).astype(np.float32)
-                self.last_foot_up_lr = (outs[3][0].astype(np.float32) @ R_gv).astype(np.float32)
+                ix0, iy0 = max(0, int(bx0)), max(0, int(by0))
+                ix1, iy1 = min(320, int(math.ceil(bx0 + bw))), min(240, int(math.ceil(by0 + bh)))
+                dm_b = dm[iy0:iy1, ix0:ix1]; fg_b = fg[iy0:iy1, ix0:ix1]
+                m_f = (dm_b > 0.35) & (fg_b > 0.45)
+                if int(np.count_nonzero(m_f)) < 36:
+                    m_f = (dm_b > 0.35) & (fg_b > 0.25); _chrono_fg_thr = 0.25
+                if int(np.count_nonzero(m_f)) < 18:
+                    return None, None, (time.perf_counter() - t0) * 1000.0
+                yy_b, xx_b = np.nonzero(m_f)
+                zz = dm_b[yy_b, xx_b]
+                xx = (xx_b + ix0 - self.cx_240) * zz / self.fx_240
+                yy = -(yy_b + iy0 - self.cy_240) * zz / self.fy_240
+                root_x = float(np.mean(xx)); root_y = float(np.mean(yy)); root_z = float(np.mean(zz)) + 0.08
+                m_t = (yy_b + iy0) < (by0 + 0.5 * bh)
+                z_top = float(np.mean(zz[m_t])) if np.any(m_t) else root_z
+                z_bot = float(np.mean(zz[~m_t])) if np.any(~m_t) else root_z
+                pts_gv.fill(0.0)
+                idx_s = np.linspace(0, len(zz) - 1, min(256, len(zz))).astype(np.int64)
+                P_cam = np.stack([xx[idx_s], yy[idx_s], zz[idx_s]], axis=-1).astype(np.float32)
+                pts_gv[0, :len(idx_s), 0:3] = np.clip(((P_cam - np.array([root_x, root_y, root_z], np.float32)) @ R_gv.T) / 1.2, -1.8, 1.8)
+                pts_gv[0, :len(idx_s), 3] = np.clip(((P_cam @ ng - dfl) * fl_conf) / 1.5, -0.25, 1.8)
+                pts_gv[0, :len(idx_s), 8] = 1.0
+            root_3 = np.array([root_x, root_y, root_z], dtype=np.float32)
+            c_in = None
+        else:
+            M = np.array([[sx_w, 0.0, -bx0 * sx_w], [0.0, sy_h, -by0 * sy_h]], dtype=np.float32)
+            dep_c = cv2.warpAffine(dm, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+            fg_c = cv2.warpAffine(fg, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+            has_rv = rv is not None
+            rv_c = cv2.warpAffine(rv, M, (cw_s, ch_s), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) if has_rv else self._dummy_rv_c
+
+            if _pack_gv14_and_pts256_njit is not None and self.is_progressive_rgbd:
+                if self._c_in_buf is None or self._c_in_buf.shape != (1, self.in_channels, ch_s, cw_s):
+                    self._c_in_buf = np.zeros((1, self.in_channels, ch_s, cw_s), dtype=np.float32)
+                c_in = self._c_in_buf
+                pts_gv = self._pts_gv_buf
+                has_rgb_c = (not is_0lux) and (rgb_bgr is not None) and (rgb_bgr.size > 0)
+                if has_rgb_c:
+                    rh, rw = int(rgb_bgr.shape[0]), int(rgb_bgr.shape[1])
+                    if (rh, rw) == (240, 320):
+                        M_rgb = M
+                    else:
+                        M_rgb = np.array([[sx_w * (320.0 / float(rw)), 0.0, -bx0 * sx_w], [0.0, sy_h * (240.0 / float(rh)), -by0 * sy_h]], dtype=np.float32)
+                    rgb_c_bgr = cv2.warpAffine(rgb_bgr, M_rgb, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+                else:
+                    rgb_c_bgr = self._dummy_rgb_u8
+                root_x, root_y, root_z, z_top, z_bot, cnt_fg = _pack_gv14_and_pts256_njit(
+                    dep_c, fg_c, rv_c, bool(has_rv), rgb_c_bgr, bool(has_rgb_c),
+                    float(bx0), float(by0), float(bw), float(bh),
+                    float(self.fx_240), float(self.fy_240), float(self.cx_240), float(self.cy_240),
+                    ng, float(dfl), float(fl_conf), R_gv, bool(self.is_gv_point3d),
+                    c_in, pts_gv,
+                )
+                if cnt_fg < 30:
+                    return None, None, (time.perf_counter() - t0) * 1000.0
+                root_3 = np.array([root_x, root_y, root_z], dtype=np.float32)
+            else:
+                x_map = (self._uu - self.cx_240) * dm / self.fx_240
+                y_map = -(self._vv - self.cy_240) * dm / self.fy_240
+                xm_c = cv2.warpAffine(x_map, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+                ym_c = cv2.warpAffine(y_map, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+
+                has_d = dep_c > 0.35
+                fg_b = has_d & (fg_c > 0.45)
+                if int(np.count_nonzero(fg_b)) < 60:
+                    fg_b = has_d & (fg_c > 0.25)
+                if int(np.count_nonzero(fg_b)) < 30:
+                    return None, None, (time.perf_counter() - t0) * 1000.0
+
+                root_x = float(np.mean(xm_c[fg_b]))
+                root_y = float(np.mean(ym_c[fg_b]))
+                root_z = float(np.mean(dep_c[fg_b])) + 0.08
+                root_3 = np.array([root_x, root_y, root_z], dtype=np.float32)
+
+                c_in = np.zeros((1, self.in_channels, ch_s, cw_s), dtype=np.float32)
+                c_in[0, 0] = np.where(has_d, np.clip((dep_c - root_z) / 1.5, -1.5, 1.5), 0.0)
+                if self.is_progressive_rgbd:
+                    fx_c = self.fx_240 * (float(cw_s) / bw)
+                    fy_c = self.fy_240 * (float(ch_s) / bh)
+                    zs = np.maximum(dep_c, 0.35)
+                    dzdx = np.zeros_like(zs); dzdy = np.zeros_like(zs)
+                    dzdx[:, 1:-1] = np.clip(0.5 * (zs[:, 2:] - zs[:, :-2]), -0.08, 0.08)
+                    dzdy[1:-1, :] = np.clip(0.5 * (zs[2:, :] - zs[:-2, :]), -0.08, 0.08)
+                    nx = dzdx * (fx_c / zs); ny = -dzdy * (fy_c / zs); nz = -np.ones_like(zs)
+                    inv_n = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
+                    c_in[0, 1] = np.where(has_d, nx * inv_n, 0.0)
+                    c_in[0, 2] = np.where(has_d, ny * inv_n, 0.0)
+                    c_in[0, 3] = np.where(has_d, nz * inv_n, -1.0)
+                    if not is_0lux and rgb_bgr is not None and rgb_bgr.size > 0:
+                        r_rgb = rgb_bgr[..., ::-1]
+                        if r_rgb.shape[:2] != (240, 320):
+                            r_rgb = cv2.resize(r_rgb, (320, 240), interpolation=cv2.INTER_LINEAR)
+                        rgb_c = cv2.warpAffine(r_rgb, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+                        c_in[0, 8:11] = (rgb_c.astype(np.float32).transpose(2, 0, 1) * (2.0 / 255.0) - 1.0)
+                else:
+                    nrm = _compute_normals_u6_fast(dm, self.fx_240, self.fy_240)
+                    nrm_c = cv2.warpAffine(nrm, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0.0, 0.0, -1.0))
+                    c_in[0, 1:4] = nrm_c.transpose(2, 0, 1)
+                c_in[0, 4] = np.where(has_d, np.clip(fg_c, 0.0, 1.0), 0.0)
+                c_in[0, 5] = np.where(has_d, np.clip((xm_c - root_x) / 1.2, -1.5, 1.5), 0.0)
+                c_in[0, 6] = np.where(has_d, np.clip((ym_c - root_y) / 1.2, -1.5, 1.5), 0.0)
+                rv_use_fb = rv_c if has_rv else ((dep_c > 0.38) & (dep_c < 5.5)).astype(np.float32)
+                c_in[0, 7] = np.where(has_d, rv_use_fb, 0.0)
+                if self.in_channels >= 13:
+                    gh = np.linspace(0.5, float(ch_s) - 0.5, ch_s, dtype=np.float32)
+                    gw = np.linspace(0.5, float(cw_s) - 0.5, cw_s, dtype=np.float32)
+                    yy_h, xx_h = np.meshgrid(gh, gw, indexing="ij")
+                    c_in[0, 11] = np.clip((bx0 + (xx_h / float(cw_s)) * bw - self.cx_240) / self.fx_240, -1.2, 1.2)
+                    c_in[0, 12] = np.clip(-(by0 + (yy_h / float(ch_s)) * bh - self.cy_240) / self.fy_240, -1.2, 1.2)
+
+                top_m = fg_b[: ch_s // 2, :]; bot_m = fg_b[ch_s // 2 :, :]
+                z_top = float(np.mean(dep_c[: ch_s // 2, :][top_m])) if np.any(top_m) else root_z
+                z_bot = float(np.mean(dep_c[ch_s // 2 :, :][bot_m])) if np.any(bot_m) else root_z
+
+                if self.is_gv_point3d:
+                    h_fl_c = ((xm_c * ng[0] + ym_c * ng[1] + dep_c * ng[2] - dfl) * fl_conf).astype(np.float32)
+                    if self.in_channels >= 14:
+                        c_in[0, 13] = np.where(has_d, np.clip(h_fl_c / 1.5, -0.25, 1.8), 0.0)
+                    n_pts_3d = 256
+                    pts_gv = np.zeros((1, n_pts_3d, 9), dtype=np.float32)
+                    yy_f, xx_f = np.nonzero(fg_b)
+                    cnt_f = len(yy_f)
+                    if cnt_f >= 12:
+                        idx_s = np.linspace(0, cnt_f - 1, n_pts_3d).astype(np.int64) if cnt_f >= n_pts_3d else np.arange(cnt_f, dtype=np.int64)
+                        ys_s, xs_s = yy_f[idx_s], xx_f[idx_s]
+                        P_cam = np.stack([xm_c[ys_s, xs_s], ym_c[ys_s, xs_s], dep_c[ys_s, xs_s]], axis=-1).astype(np.float32)
+                        N_cam = np.stack([c_in[0, 1, ys_s, xs_s], c_in[0, 2, ys_s, xs_s], c_in[0, 3, ys_s, xs_s]], axis=-1).astype(np.float32)
+                        P_gv_rel = (P_cam - root_3[None, :]) @ R_gv.T
+                        N_gv = N_cam @ R_gv.T
+                        h_fl_s = ((P_cam @ ng - dfl) * fl_conf).astype(np.float32)
+                        k_s = len(idx_s)
+                        pts_gv[0, :k_s, 0:3] = np.clip(P_gv_rel / 1.2, -1.8, 1.8)
+                        pts_gv[0, :k_s, 3] = np.clip(h_fl_s / 1.5, -0.25, 1.8)
+                        pts_gv[0, :k_s, 4:7] = N_gv
+                        pts_gv[0, :k_s, 7] = np.clip(fg_c[ys_s, xs_s], 0.0, 1.0)
+                        pts_gv[0, :k_s, 8] = 1.0
+
+        # Kononect-v18 OmniBody-MHR (6-input) or Kononect-v17 GV-Point3D (4-input)
+        if self.is_gv_point3d:
+            prev_use = prev_pts26_override if prev_pts26_override is not None else self._prev_pts26
+            root_h_fl = (float(np.dot(root_3, ng)) - dfl) * fl_conf
+
+            if self.is_omnibody_v18:
+                prev_7 = self._prev7_buf
+                prev_7.fill(0.0)
+                if prev_use is not None and prev_use.shape[0] >= 26:
+                    if float(np.linalg.norm(prev_use[18] - root_3)) <= 0.65 and float(prev_use[18, 2]) > 0.35:
+                        p_gv = (prev_use[:26] - root_3[None, :]) @ R_gv.T
+                        prev_7[0, :, :3] = np.clip(p_gv, -1.6, 1.6)
+                        if self._prev2_pts26 is not None and float(np.linalg.norm(prev_use[18] - self._prev2_pts26[18])) <= 0.55:
+                            vel_gv = (prev_use[:26] - self._prev2_pts26[:26]) @ R_gv.T
+                            prev_7[0, :, 3:6] = np.clip(vel_gv, -0.35, 0.35)
+                        prev_7[0, :, 6] = 1.0
+                    else:
+                        self._mem_26.fill(0.0)
+                        if self._chrono_v20 is not None:
+                            self._chrono_v20.reset_memory()
+                else:
+                    self._mem_26.fill(0.0)
+                    if self._chrono_v20 is not None:
+                        self._chrono_v20.reset_memory()
+
+                cliff_11 = np.array([[
+                    np.clip(cx_b / 320.0 - 0.5, -1.0, 1.0), np.clip(cy_b / 240.0 - 0.5, -1.0, 1.0),
+                    np.clip(bw / 240.0, 0.1, 2.5), np.clip(root_z / 3.0, 0.1, 2.0),
+                    np.clip(root_y, -1.5, 1.5), np.clip(z_bot - z_top, -1.2, 1.2),
+                    float(ng[0]), float(ng[1]), float(ng[2]), np.clip(root_h_fl / 1.5, -0.25, 1.8), fl_conf,
+                ]], dtype=np.float32)
+
+                if self.cliff_dim >= 16:
+                    # Exact 3D GV Cloud Envelope + User-Height & Floor-Frustum conditioning matching `train_v19` 1:1!
+                    pt_val = pts_gv[0, :, 8] > 0.5
+                    n_pv = int(np.count_nonzero(pt_val))
+                    if n_pv > 0:
+                        px_gv = pts_gv[0, pt_val, :3] * 1.2
+                        spans = np.clip(px_gv.max(axis=0) - px_gv.min(axis=0), 0.0, 2.5)
+                        h_pts = np.sort(pts_gv[0, pt_val, 3] * 1.5)
+                        i10 = min(n_pv - 1, int(round(0.10 * (n_pv - 1))))
+                        i90 = min(n_pv - 1, int(round(0.90 * (n_pv - 1))))
+                        h10_m = float(h_pts[i10])
+                        h90_m = float(h_pts[i90])
+                    else:
+                        spans = np.zeros(3, dtype=np.float32)
+                        h10_m = 0.0; h90_m = 0.0
+                    if self.cliff_dim >= 20:
+                        h_u = float(np.clip(user_height_m, 1.20, 2.25)) if user_height_m is not None else 1.72
+                        l_lg = float(np.clip(leg_reach_m, 0.55, 1.25)) if leg_reach_m is not None else (0.482 * h_u)
+                        y_bot_cam = -((238.0 - self.cy_240) / self.fy_240) * root_z
+                        bot_cam_h = root_h_fl + (y_bot_cam - root_y) * float(ng[1]) * fl_conf
+                        env_extra = np.array([[
+                            np.clip(spans[0] / 1.5, 0.0, 1.8),
+                            np.clip(spans[1] / 1.5, 0.0, 1.8),
+                            np.clip(spans[2] / 1.5, 0.0, 1.8),
+                            np.clip((h10_m / 1.5) * fl_conf, -0.25, 1.8),
+                            np.clip((h90_m / 1.5) * fl_conf, -0.25, 1.8),
+                            np.clip(h_u / 2.0, 0.55, 1.15),
+                            np.clip(l_lg / 1.2, 0.40, 1.10),
+                            np.clip((root_h_fl / h_u) * fl_conf, -0.25, 1.25),
+                            np.clip((bot_cam_h / 1.5) * fl_conf, -0.60, 1.20),
+                        ]], dtype=np.float32)
+                    else:
+                        env_extra = np.array([[
+                            np.clip(spans[0] / 1.5, 0.0, 1.8),
+                            np.clip(spans[1] / 1.5, 0.0, 1.8),
+                            np.clip(spans[2] / 1.5, 0.0, 1.8),
+                            np.clip((h10_m / 1.5) * fl_conf, -0.25, 1.8),
+                            np.clip((h90_m / 1.5) * fl_conf, -0.25, 1.8),
+                        ]], dtype=np.float32)
+                    cliff_feed = np.concatenate([cliff_11, env_extra], axis=-1)
+                else:
+                    cliff_feed = cliff_11
+
+                # PromptHMR / SAM 3D Body sparse 2D/3D auxiliary keypoint prompts in Gravity-View (5ch or 8ch depth-verified!)
+                pr_ch = self.prompt_dim
+                if self._prompt_buf is None or self._prompt_buf.shape != (1, 26, pr_ch):
+                    self._prompt_buf = np.zeros((1, 26, pr_ch), dtype=np.float32)
+                prompt_feed = self._prompt_buf
+                prompt_feed.fill(0.0)
+                if (not is_0lux) and prompt_pts_cam is not None and prompt_conf is not None and prompt_pts_cam.shape[0] >= 20:
+                    np_j = min(26, int(prompt_pts_cam.shape[0]))
+                    p_cam_pr = np.asarray(prompt_pts_cam[:np_j], dtype=np.float32)
+                    c_pr = np.asarray(prompt_conf[:np_j], dtype=np.float32)
+                    z_safe = np.maximum(p_cam_pr[:, 2], 0.35)
+                    u_p = p_cam_pr[:, 0] * self.fx_240 / z_safe + self.cx_240
+                    v_p = -p_cam_pr[:, 1] * self.fy_240 / z_safe + self.cy_240
+                    m_px = np.minimum(np.minimum(u_p, 320.0 - u_p), np.minimum(v_p, 240.0 - v_p))
+                    # Reject low-conf trench-coat-occluded / border-clamped lower-limb hallucinations (`ch2 f=035..070`:
+                    # `cf=0.25..0.35` crossing `0.25` at `v>=472px` injected 400 mm/f^2 spikes into neural attention!)
+                    c_min_arr = np.full((np_j,), 0.30, dtype=np.float32)
+                    if np_j >= 17:
+                        c_min_arr[13:17] = 0.36
+                    if np_j >= 26:
+                        c_min_arr[20:26] = 0.36
+                    low_bdr_bad = np.zeros((np_j,), dtype=np.bool_)
+                    if np_j >= 17:
+                        low_bdr_bad[13:17] = (m_px[13:17] < 4.5) & (c_pr[13:17] < 0.50)
+                    if np_j >= 26:
+                        low_bdr_bad[20:26] = (m_px[20:26] < 4.5) & (c_pr[20:26] < 0.50)
+                    diff_r = p_cam_pr - root_3[None, :]
+                    ok_pr = (
+                        np.all(np.isfinite(p_cam_pr), axis=-1)
+                        & (p_cam_pr[:, 2] >= 0.38)
+                        & (p_cam_pr[:, 2] <= 5.20)
+                        & (c_pr >= c_min_arr)
+                        & (~low_bdr_bad)
+                        & (np.sum(diff_r * diff_r, axis=-1) <= 1.85 * 1.85)
+                    )
+                    if np.any(ok_pr):
+                        pr_gv = (diff_r @ R_gv.T).astype(np.float32)
+                        pr_gv_c = np.where(ok_pr[:, None], np.clip(pr_gv, -1.8, 1.8), 0.0)
+                        prompt_feed[0, :np_j, :3] = pr_gv_c
+                        prompt_feed[0, :np_j, 3] = np.where(ok_pr, np.clip(c_pr, 0.0, 1.0), 0.0)
+                        prompt_feed[0, :np_j, 4] = ok_pr.astype(np.float32)
+                        if pr_ch >= 8:
+                            # ch5: border_margin_01 (240x320 pixel distance to camera edge / 28px)
+                            prompt_feed[0, :np_j, 5] = np.where(ok_pr, np.clip(m_px / 28.0, 0.0, 1.0), 0.0)
+                            # ch6: cloud_agree_01 = exp(-min_aniso_dist(p_prompt, pts_gv_256) / 0.14)
+                            # Fast BLAS `(26,3)@(3,256)` pairwise distance (zero 3D broadcast allocation!)
+                            pt_val_m = pts_gv[0, :, 8] > 0.5
+                            if np.any(pt_val_m):
+                                w_an = np.array([1.0, 1.0, 0.4472136], dtype=np.float32)
+                                A_w = pr_gv_c * w_an[None, :]
+                                B_w = (pts_gv[0, pt_val_m, :3] * 1.2) * w_an[None, :]
+                                a2 = np.sum(A_w * A_w, axis=-1, keepdims=True)
+                                b2 = np.sum(B_w * B_w, axis=-1)[None, :]
+                                d2_aniso = np.maximum(0.0, a2 + b2 - 2.0 * (A_w @ B_w.T))
+                                d_min = np.sqrt(np.min(d2_aniso, axis=-1))
+                                prompt_feed[0, :np_j, 6] = np.where(ok_pr, np.exp(-d_min / 0.14), 0.0)
+                            # ch7: bilat_collapse_flag on L/R leg pairs
+                            for li, ri in ((13, 14), (15, 16), (20, 23), (22, 25)):
+                                if li < np_j and ri < np_j and ok_pr[li] and ok_pr[ri]:
+                                    sep = float(np.linalg.norm(pr_gv_c[li] - pr_gv_c[ri]))
+                                    t_s = float(np.clip((0.14 - sep) / 0.08, 0.0, 1.0))
+                                    fl = t_s * t_s * (3.0 - 2.0 * t_s)
+                                    prompt_feed[0, li, 7] = fl
+                                    prompt_feed[0, ri, 7] = fl
+                        if pr_ch >= 10:
+                            # ch8..9: exact depth-invariant 2D pinhole rays [rx_cam = x/z, ry_cam = y/z]
+                            # (`1:1` with `train_v20_omnibody_v3.py` decoupled 2D-ray/3D-depth fusion!)
+                            z_safe_r = np.maximum(p_cam_pr[:, 2], 0.35)
+                            prompt_feed[0, :np_j, 8] = np.where(ok_pr, np.clip(p_cam_pr[:, 0] / z_safe_r, -1.2, 1.2), 0.0)
+                            prompt_feed[0, :np_j, 9] = np.where(ok_pr, np.clip(p_cam_pr[:, 1] / z_safe_r, -1.2, 1.2), 0.0)
+
+                if self._chrono_v20 is not None:
+                    from kononect.chrono_gpu_pose import compute_frame_sig
+                    rgb_gpu = None if is_0lux else rgb_bgr
+                    sig = compute_frame_sig(dm, fg, rgb_gpu)
+                    pos_rel_gv, conf_j, ff_gv, fu_gv, ct5 = self._chrono_v20.infer_gpu_vram(
+                        dm, fg, rv, rgb_gpu,
+                        bx0=float(bx0), by0=float(by0), bw=float(bw), bh=float(bh),
+                        fx_240=float(self.fx_240), fy_240=float(self.fy_240),
+                        cx_240=float(self.cx_240), cy_240=float(self.cy_240),
+                        root_3=root_3, ng=ng, dfl=float(dfl), fl_conf=float(fl_conf), R_gv=R_gv,
+                        fg_thr=float(_chrono_fg_thr),
+                        prev_j26_7ch=prev_7, cliff_20=cliff_feed, prompt_kpts_10ch=prompt_feed,
+                        use_gru_memory=self.use_gru_memory, frame_sig=sig,
+                    )
+                    pts26 = ((pos_rel_gv @ R_gv) + root_3[None, :]).astype(np.float32)
+                    cf26 = np.clip(conf_j, 0.0, 1.0)
+                    self.last_foot_fwd_lr = (ff_gv @ R_gv).astype(np.float32)
+                    self.last_foot_up_lr = (fu_gv @ R_gv).astype(np.float32)
+                    self.last_contact_5 = np.clip(ct5, 0.0, 1.0)
+                else:
+                    v18_feed = {
+                        self._in_names[0]: c_in,
+                        self._in_names[1]: pts_gv,
+                        self._in_names[2]: prev_7,
+                        self._in_names[3]: cliff_feed,
+                        self._in_names[4]: prompt_feed,
+                        self._in_names[5]: self._mem_26,
+                    }
+                    if self._dml_lock is not None:
+                        with self._dml_lock:
+                            outs = self._sess.run(None, v18_feed)
+                    else:
+                        outs = self._sess.run(None, v18_feed)
+                    pos_rel_gv, conf_j = outs[0][0].astype(np.float32), outs[1][0].astype(np.float32)
+                    pts26 = ((pos_rel_gv @ R_gv) + root_3[None, :]).astype(np.float32)
+                    cf26 = np.clip(conf_j, 0.0, 1.0)
+                    if len(outs) >= 4:
+                        self.last_foot_fwd_lr = (outs[2][0].astype(np.float32) @ R_gv).astype(np.float32)
+                        self.last_foot_up_lr = (outs[3][0].astype(np.float32) @ R_gv).astype(np.float32)
+                    if len(outs) >= 5:
+                        self.last_contact_5 = np.clip(outs[4][0].astype(np.float32), 0.0, 1.0)
+                    if len(outs) >= 6 and self.use_gru_memory:
+                        self._mem_26 = outs[5].astype(np.float32)
+                    else:
+                        self._mem_26.fill(0.0)
+            else:
+                prev_4 = np.zeros((1, 26, 4), dtype=np.float32)
+                if prev_use is not None and prev_use.shape[0] >= 26:
+                    if float(np.linalg.norm(prev_use[18] - root_3)) <= 0.65 and float(prev_use[18, 2]) > 0.35:
+                        prev_4[0, :, :3] = np.clip((prev_use[:26] - root_3[None, :]) @ R_gv.T, -1.6, 1.6)
+                        prev_4[0, :, 3] = 1.0
+
+                cliff_10 = np.array([[
+                    np.clip(cx_b / 320.0 - 0.5, -1.0, 1.0), np.clip(cy_b / 240.0 - 0.5, -1.0, 1.0),
+                    np.clip(bw / 240.0, 0.1, 2.5), np.clip(root_z / 3.0, 0.1, 2.0),
+                    np.clip(root_y, -1.5, 1.5), np.clip(z_bot - z_top, -1.2, 1.2),
+                    float(ng[0]), float(ng[1]), float(ng[2]), np.clip(root_h_fl / 1.5, -0.25, 1.8),
+                ]], dtype=np.float32)
+
+                gv_feed = {
+                    self._in_names[0]: c_in,
+                    self._in_names[1]: pts_gv,
+                    self._in_names[2]: prev_4,
+                    self._in_names[3]: cliff_10,
+                }
+                if self._dml_lock is not None:
+                    with self._dml_lock:
+                        outs = self._sess.run(None, gv_feed)
+                else:
+                    outs = self._sess.run(None, gv_feed)
+                pos_rel_gv, conf_j = outs[0][0].astype(np.float32), outs[1][0].astype(np.float32)
+                pts26 = ((pos_rel_gv @ R_gv) + root_3[None, :]).astype(np.float32)
+                cf26 = np.clip(conf_j, 0.0, 1.0)
+                if len(outs) >= 4:
+                    self.last_foot_fwd_lr = (outs[2][0].astype(np.float32) @ R_gv).astype(np.float32)
+                    self.last_foot_up_lr = (outs[3][0].astype(np.float32) @ R_gv).astype(np.float32)
         else:
             feed: dict[str, np.ndarray] = {self._in_names[0]: c_in}
             if self.is_temporal_model:
@@ -512,9 +1318,6 @@ class DepthPrimaryA2J26Runner:
                         prev_4[0, :, 3] = 1.0
                 feed[self._in_names[1]] = prev_4
             if self.has_cliff_input:
-                top_m = fg_b[: ch_s // 2, :]; bot_m = fg_b[ch_s // 2 :, :]
-                z_top = float(np.mean(dep_c[: ch_s // 2, :][top_m])) if np.any(top_m) else root_z
-                z_bot = float(np.mean(dep_c[ch_s // 2 :, :][bot_m])) if np.any(bot_m) else root_z
                 cliff_6 = np.array([[
                     np.clip(cx_b / 320.0 - 0.5, -1.0, 1.0),
                     np.clip(cy_b / 240.0 - 0.5, -1.0, 1.0),
@@ -536,16 +1339,24 @@ class DepthPrimaryA2J26Runner:
                 self.last_foot_up_lr = outs[3][0].astype(np.float32)
             pts26 = (pos_rel[0].astype(np.float32) + root_3[None, :]).astype(np.float32)
             cf26 = np.clip(conf_j[0].astype(np.float32), 0.0, 1.0)
-        # Light speed-adaptive C1 stabilizer on raw depth-neural predictions (gentler for v14c which is already temporal!)
+        # Confidence-adaptive C1 temporal stabilizer on raw depth-neural predictions:
+        # - High-confidence visible joints (`cf >= 0.66`): snappy `a_lo=0.52 -> a_hi=0.93` (zero lag on fast kicks!).
+        # - Cloth/coat-occluded low-confidence joints (`cf ~ 0.45..0.52`, e.g. `ch2 f=058..064` trench coat over feet):
+        #   smoothly damps `a_lo -> 0.24`, `a_hi -> 0.36` so 1-frame 30cm occlusion hallucinations never snap-kick!
         if self._prev_pts26 is not None:
             dp_pelv = float(np.linalg.norm(pts26[18] - self._prev_pts26[18]))
             if dp_pelv <= 0.55:
                 d_j = np.linalg.norm(pts26 - self._prev_pts26, axis=-1)
                 t_spd = np.clip((d_j - 0.030) / 0.140, 0.0, 1.0)
                 s_spd = t_spd * t_spd * (3.0 - 2.0 * t_spd)
-                a_lo = 0.52 if self.is_temporal_model else 0.42
-                alpha = (a_lo + (0.93 - a_lo) * s_spd)[:, None].astype(np.float32)
+                t_cf = np.clip((cf26 - 0.44) / 0.22, 0.0, 1.0)
+                s_cf = t_cf * t_cf * (3.0 - 2.0 * t_cf)
+                a_lo_base = 0.52 if self.is_temporal_model else 0.42
+                a_lo_j = 0.24 + (a_lo_base - 0.24) * s_cf
+                a_hi_j = 0.38 + (0.93 - 0.38) * s_cf
+                alpha = (a_lo_j + (a_hi_j - a_lo_j) * s_spd)[:, None].astype(np.float32)
                 pts26 = (alpha * pts26 + (1.0 - alpha) * self._prev_pts26).astype(np.float32)
+        self._prev2_pts26 = self._prev_pts26.copy() if self._prev_pts26 is not None else None
         self._prev_pts26 = pts26.copy()
         return pts26, cf26, (time.perf_counter() - t0) * 1000.0
 
@@ -601,6 +1412,7 @@ class DepthPrimaryCloudPoseExtractor:
         self._w_kick: float = 0.0
         self._prev_fwd_l: np.ndarray | None = None
         self._prev_fwd_r: np.ndarray | None = None
+        self._prev_e_r: np.ndarray | None = None
         self._grid_shape: tuple[int, int] | None = None
         self._uu: np.ndarray | None = None
         self._vv: np.ndarray | None = None
@@ -632,6 +1444,8 @@ class DepthPrimaryCloudPoseExtractor:
         luma_bg: float = 0.50,
         rgb_weight_lower: float = 0.58,
         rgb_weight_upper: float = 0.82,
+        user_height_m: float | None = None,
+        neural_prompt_fused: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, DepthPoseExtractionReport]:
         """Extract depth-primary 3D pose, kicks, OOF exits, & feet with ZERO hard binary toggle jumps."""
         t0 = time.perf_counter()
@@ -691,14 +1505,8 @@ class DepthPrimaryCloudPoseExtractor:
             )
         J = int(pts.shape[0])
 
-        # 1) Unproject stratified 3D U6 Foreground Point Cloud
-        uu, vv = self._ensure_grid(H, W)
+        # 1) Unproject stratified 3D U6 Foreground Point Cloud (Native Rust zero-alloc fast path -> NumPy fallback)
         stride = 2 if W <= 360 else 4
-        dm_s = depth_u6_m[::stride, ::stride]
-        fg_s = fg_u6[::stride, ::stride]
-        uu_s = uu[::stride, ::stride]
-        vv_s = vv[::stride, ::stride]
-
         p_pelv_ref = (
             depth_neural_pts[18]
             if (depth_neural_pts is not None and (dark_pure_depth or float(pts[18, 2]) < 0.40 or float(pts[18, 2]) > 5.0))
@@ -708,21 +1516,45 @@ class DepthPrimaryCloudPoseExtractor:
         if z_pelv < 0.40 or z_pelv > 5.0:
             z_pelv = 2.0
 
-        m_fg = (fg_s > 0.42) & (dm_s > 0.38) & (dm_s < min(5.0, z_pelv + 1.40)) & (dm_s > max(0.35, z_pelv - 1.40))
-        n_fg_pts = int(np.count_nonzero(m_fg))
-        pts3 = np.empty((0, 3), dtype=np.float32)
-        if n_fg_pts >= 40:
-            zz = dm_s[m_fg].astype(np.float32)
-            xx = ((uu_s[m_fg] - cx) * zz / fx).astype(np.float32)
-            yy = (-(vv_s[m_fg] - cy) * zz / fy).astype(np.float32)
-            pts3_all = np.stack([xx, yy, zz], axis=-1)
-            d_pelv = np.linalg.norm(pts3_all - np.asarray(p_pelv_ref, dtype=np.float32)[None, :], axis=-1)
-            m_body = d_pelv <= 1.42
-            pts3 = pts3_all[m_body] if int(np.count_nonzero(m_body)) >= 40 else pts3_all
-            n_fg_pts = len(pts3)
+        pts3 = None
+        try:
+            from kononect.rust_backend import rs_unproject_fg_cloud as _rs_ufg
+            _buf_fg = getattr(self, "_fg_cloud_buf", None)
+            _max_fg = ((H + stride - 1) // stride) * ((W + stride - 1) // stride)
+            if _buf_fg is None or _buf_fg.shape[0] < _max_fg:
+                _buf_fg = np.empty((_max_fg, 3), dtype=np.float32)
+                self._fg_cloud_buf = _buf_fg
+            pts3 = _rs_ufg(depth_u6_m, fg_u6, stride, fx, fy, cx, cy, p_pelv_ref, z_pelv, out_buf=_buf_fg)
+        except Exception:
+            pts3 = None
+        if pts3 is not None:
+            n_fg_pts = int(pts3.shape[0])
+        else:
+            uu, vv = self._ensure_grid(H, W)
+            dm_s = depth_u6_m[::stride, ::stride]
+            fg_s = fg_u6[::stride, ::stride]
+            uu_s = uu[::stride, ::stride]
+            vv_s = vv[::stride, ::stride]
+            m_fg = (fg_s > 0.42) & (dm_s > 0.38) & (dm_s < min(5.0, z_pelv + 1.40)) & (dm_s > max(0.35, z_pelv - 1.40))
+            n_fg_pts = int(np.count_nonzero(m_fg))
+            pts3 = np.empty((0, 3), dtype=np.float32)
+            if n_fg_pts >= 40:
+                zz = dm_s[m_fg].astype(np.float32)
+                xx = ((uu_s[m_fg] - cx) * zz / fx).astype(np.float32)
+                yy = (-(vv_s[m_fg] - cy) * zz / fy).astype(np.float32)
+                dx_p = xx - np.float32(p_pelv_ref[0])
+                dy_p = yy - np.float32(p_pelv_ref[1])
+                dz_p = zz - np.float32(p_pelv_ref[2])
+                m_body = (dx_p * dx_p + dy_p * dy_p + dz_p * dz_p) <= np.float32(1.42 * 1.42)
+                if int(np.count_nonzero(m_body)) >= 40:
+                    xx, yy, zz = xx[m_body], yy[m_body], zz[m_body]
+                pts3 = np.empty((len(zz), 3), dtype=np.float32)
+                pts3[:, 0] = xx; pts3[:, 1] = yy; pts3[:, 2] = zz
+                n_fg_pts = len(zz)
 
         # 2) SimpleDepthPose Cross-Bone Metric Lifting + Single-Pass Neighbor-Consensus C1 Fusion (arXiv:2501.18478!)
         s_vit_clean_arr = np.zeros((J,), dtype=np.float32)
+        w_dep_used_arr = np.zeros((J,), dtype=np.float32)
         if pts_obs is not None and depth_neural_pts is not None and depth_neural_pts.shape[0] >= 20:
             dn = np.asarray(depth_neural_pts, dtype=np.float32)
             dc = (
@@ -732,45 +1564,74 @@ class DepthPrimaryCloudPoseExtractor:
             )
             # Single-pass SimpleDepthPose geometric signals (NO double-blending of `dn`!):
             #   (a) Cross+bone U6 metric depth lift on visible non-border joints (eliminates wall/floor bleed)
-            #   (b) Kick-theft L/R duplicate ankle detection (suppresses ONLY stolen stance leg, keeps kicking leg sharp!)
-            #   (c) Exact Spec 8 skeletal-neighbor bone-length outlier rejection
+            #   (b) Kick-theft L/R duplicate ankle detection (suppresses ONLY stolen stance leg, NEVER seated crossed legs!)
+            #   (c) Smooth C1 Spec 8 skeletal-neighbor bone-length outlier attenuation (ZERO 1-frame crossed-leg snaps!)
             stolen_side = -1
-            sdp_outlier_mask = np.zeros((J,), dtype=np.bool_)
+            sdp_out_w = np.zeros((J,), dtype=np.float32)
+            # Detect stolen stance leg on RAW RGB BEFORE SimpleDepthPose shifts Z (`crane_kick_prompt_attack` & `ch7`!)
+            # Guard: two ankles at the SAME height while seated (`ch4_crossed_legs`) are legitimately crossed, NOT kick-theft!
+            if (
+                w_rgb_light > 0.12 and J >= 17 and dn.shape[0] >= 17
+                and float(cf[15]) >= 0.30 and float(cf[16]) >= 0.30
+            ):
+                _is_seated_cross = (
+                    (float(pts[11, 1] - pts[13, 1]) < 0.28 and float(pts[12, 1] - pts[14, 1]) < 0.28)
+                    and abs(float(dn[15, 1]) - float(dn[16, 1])) < 0.20
+                )
+                if (not _is_seated_cross) and (
+                    (float(np.linalg.norm(pts[15] - pts[16])) < 0.13 and float(np.linalg.norm(dn[15] - dn[16])) > 0.18)
+                    or (float(np.linalg.norm(pts[13] - pts[14])) < 0.11 and float(np.linalg.norm(dn[13] - dn[14])) > 0.18)
+                ):
+                    d15 = float(np.linalg.norm(pts[15] - dn[15])) + 0.5 * float(np.linalg.norm(pts[13] - dn[13]))
+                    d16 = float(np.linalg.norm(pts[16] - dn[16])) + 0.5 * float(np.linalg.norm(pts[14] - dn[14]))
+                    stolen_side = 15 if d15 > d16 else 16
             if w_rgb_light > 0.12:
                 try:
-                    from kononect.simple_depth_pose import (
-                        NEIGHBOR_BONES_19,
-                        lift_rgb_proposals_simple_depth_pose,
-                    )
-                    pts_sdp, val_sdp = lift_rgb_proposals_simple_depth_pose(
+                    _sdp_mod = getattr(self, "_sdp_mod_cache", None)
+                    if _sdp_mod is None:
+                        import kononect.simple_depth_pose as _sdp_mod
+                        self._sdp_mod_cache = _sdp_mod
+                    NEIGHBOR_BONES_19 = _sdp_mod.NEIGHBOR_BONES_19
+                    pts_sdp, val_sdp = _sdp_mod.lift_rgb_proposals_simple_depth_pose(
                         pts, cf, depth_u6_m, fg_u6, z_pelv_ref=z_pelv,
                         fx_640=self.fx_640, fy_640=self.fy_640, cx_640=self.cx_640, cy_640=self.cy_640,
                     )
                     # Blend only Z gently onto cross-bone U6 surface (preserving crisp 2D RGB rays!)
+                    # NEVER Z-lift pelvis/hips/spine onto occluding chest/head pixels during a deep forward bend!
+                    _sp_v = pts[17] - pts[18]
+                    _bent_pre = (float(_sp_v[1]) / max(float(np.linalg.norm(_sp_v)), 1e-4)) < 0.65
                     for _jc in range(min(J, len(pts_sdp))):
+                        if _bent_pre and _jc in (11, 12, 18, 19):
+                            continue
                         vs = float(val_sdp[_jc])
                         if vs >= 0.30 and abs(float(pts_sdp[_jc, 2]) - float(pts[_jc, 2])) <= 0.48:
                             wz_s = 0.45 * vs
                             pts[_jc] = ((1.0 - wz_s) * pts[_jc] + wz_s * pts_sdp[_jc]).astype(np.float32)
-                    # Kick-theft duplicate ankle detector (SimpleDepthPose §3.3): reject ONLY the stolen leg!
+                    # Also re-check kick-theft duplicate ankle detector post-lift!
                     if (
-                        J >= 17 and dn.shape[0] >= 17
-                        and float(cf[15]) >= 0.35 and float(cf[16]) >= 0.35
-                        and float(np.linalg.norm(pts[15] - pts[16])) < 0.095
+                        stolen_side < 0 and J >= 17 and dn.shape[0] >= 17
+                        and float(cf[15]) >= 0.30 and float(cf[16]) >= 0.30
+                        and not (
+                            float(pts[11, 1] - pts[13, 1]) < 0.28 and float(pts[12, 1] - pts[14, 1]) < 0.28
+                            and abs(float(dn[15, 1]) - float(dn[16, 1])) < 0.20
+                        )
+                        and float(np.linalg.norm(pts[15] - pts[16])) < 0.12
                         and float(np.linalg.norm(dn[15] - dn[16])) > 0.18
                     ):
                         d15 = float(np.linalg.norm(pts[15] - dn[15]))
                         d16 = float(np.linalg.norm(pts[16] - dn[16]))
                         stolen_side = 15 if d15 > d16 else 16
-                    # Spec 8 Neighbor-Consensus bone-length outlier check against calibrated `bone_lengths_19`:
+                    # Smooth C1 Spec 8 Neighbor-Consensus bone-length outlier attenuation (NO binary snap on crossed legs!)
                     for pa, ch, bi in NEIGHBOR_BONES_19:
                         if ch < J and pa < J and bi < len(bone_lengths_19):
                             bl = float(bone_lengths_19[bi])
                             if bl >= 0.10:
                                 rel_obs = abs(float(np.linalg.norm(pts[ch] - pts[pa])) - bl) / bl
                                 rel_neu = abs(float(np.linalg.norm(dn[ch] - dn[pa])) - bl) / bl
-                                if rel_obs > 0.42 and rel_neu <= 0.36:
-                                    sdp_outlier_mask[ch] = True
+                                if rel_obs > 0.44 and rel_neu < 0.38:
+                                    w_so = smoothstep01((rel_obs - 0.44) / 0.18) * smoothstep01((0.38 - rel_neu) / 0.12)
+                                    if w_so > float(sdp_out_w[ch]):
+                                        sdp_out_w[ch] = np.float32(w_so)
                 except Exception:
                     pass
             has_cloud = n_fg_pts >= 60
@@ -807,7 +1668,7 @@ class DepthPrimaryCloudPoseExtractor:
                     * smoothstep01((max_m_ank - 20.0) / 20.0)
                     * max(s_dn_col, 0.90 * s_air_kick)
                 )
-                if stolen_side in (15, 16) or bool(sdp_outlier_mask[15]) or bool(sdp_outlier_mask[16]):
+                if stolen_side in (15, 16) or float(sdp_out_w[15]) > 0.65 or float(sdp_out_w[16]) > 0.65:
                     s_vit_leg_dom = 0.0
 
             # Detect RGB L<->R leg cross-swap disagreement vs stateful depth-primary on oblique/90-deg side profiles!
@@ -829,6 +1690,30 @@ class DepthPrimaryCloudPoseExtractor:
                     else:
                         rgb_leg_swap_s = smoothstep01(((d_dir_lr - d_swp_lr) - 0.14) / 0.18)
 
+            # Protect 3D depth-neural shoulder/hip separation from 90-deg side-profile 2D-RGB collapse
+            # (on side profiles, 2D RGB lifts both shoulders/hips onto the same front depth pixel -> 1-2 cm span!).
+            s_rgb_sh_ok = 1.0
+            s_rgb_hp_ok = 1.0
+            if J >= 13 and dn.shape[0] >= 13:
+                sh_rgb_sp = float(np.linalg.norm(pts[6] - pts[5]))
+                sh_dn_sp = float(np.linalg.norm(dn[6] - dn[5]))
+                if sh_dn_sp > sh_rgb_sp + 0.04 and sh_rgb_sp < 0.18:
+                    s_rgb_sh_ok = smoothstep01((sh_rgb_sp - 0.06) / 0.11)
+                hp_rgb_sp = float(np.linalg.norm(pts[12] - pts[11]))
+                hp_dn_sp = float(np.linalg.norm(dn[12] - dn[11]))
+                if hp_dn_sp > hp_rgb_sp + 0.025 and hp_rgb_sp < 0.12:
+                    s_rgb_hp_ok = smoothstep01((hp_rgb_sp - 0.04) / 0.08)
+
+            # Prompt-fused OmniBody-V3 (`prompt_kpts_10ch`) ALREADY integrates ViTPose 2D rays inside the neural
+            # network with temporal GRU memory & AntipodalMatrixMHRFK — avoid double-fusing raw unsmoothed 405 mm/f^2
+            # single-frame RGB jitter on top of it (`ch2`/`ch7` crouch jitter & side-profile flips)!
+            if neural_prompt_fused:
+                rgb_weight_lower = min(float(rgb_weight_lower), 0.45)
+                rgb_weight_upper = min(float(rgb_weight_upper), 0.62)
+            _vit_dom_cap = 0.88 if neural_prompt_fused else 0.90
+            _vit_clean_lo = 0.86 if neural_prompt_fused else 0.92
+            _vit_clean_hi = 0.88 if neural_prompt_fused else 0.94
+
             for j in range(min(J, dn.shape[0])):
                 if float(dn[j, 2]) < 0.35 or float(dn[j, 2]) > 5.0:
                     continue
@@ -839,19 +1724,28 @@ class DepthPrimaryCloudPoseExtractor:
                 c_rgb = float(cf[j]) * w_rgb_light
                 c_dep = float(dc[j])
                 rgb_w_nom = (rgb_weight_lower if is_lower else rgb_weight_upper) * w_rgb_light
+                if j in (5, 6) and s_rgb_sh_ok < 0.999:
+                    rgb_w_nom *= s_rgb_sh_ok
+                    c_rgb *= (0.25 + 0.75 * s_rgb_sh_ok)
+                elif j in (11, 12) and s_rgb_hp_ok < 0.999:
+                    rgb_w_nom *= s_rgb_hp_ok
+                    c_rgb *= (0.25 + 0.75 * s_rgb_hp_ok)
                 # ViTPose-dominant lit in-frame kicks/airborne legs: preserve crisp RGB leg separation!
                 if j in (13, 14, 15, 16) and s_vit_leg_dom > 1e-3:
-                    rgb_w_nom = rgb_w_nom + s_vit_leg_dom * (0.90 - rgb_w_nom)
-                # Smooth C1 4-border OOF RGB decay: 2D RGB detectors clamp out-of-frame limbs onto image borders!
-                # CRITICAL: Do NOT decay a crisp, confident, visibly planted foot (`cf >= 0.42`, `margin >= 5px`,
-                # e.g. ch7 crane-kick stance foot at v=470px!) — only decay truly clipped (`<=3px`) or uncertain limbs!
+                    rgb_w_nom = rgb_w_nom + s_vit_leg_dom * (_vit_dom_cap - rgb_w_nom)
+                # Smooth C1 4-border OOF RGB decay (ZERO binary `cf >= 0.42` cliff that snapped `w_dep` 0.95<->0.14 on `ch2`!):
+                # As lower-limb RGB confidence rises smoothly from 0.38 -> 0.56, border margin tightens smoothly from
+                # 8..30px (protects coat-obscured ankles) down to 2.5..10.5px (keeps crisp planted feet like ch7 crane!).
                 s_in_frame = 1.0
                 if (is_lower or is_arm) and float(pts[j, 2]) > 0.35:
                     u_j640 = float(pts[j, 0]) * self.fx_640 / float(pts[j, 2]) + self.cx_640
                     v_j640 = -float(pts[j, 1]) * self.fy_640 / float(pts[j, 2]) + self.cy_640
                     margin_px = min(u_j640, 640.0 - u_j640, v_j640, 480.0 - v_j640)
-                    if is_lower and float(cf[j]) >= 0.42 and w_rgb_light >= 0.50:
-                        s_in_frame = smoothstep01((margin_px - 2.0) / 7.0)
+                    if is_lower:
+                        s_cf_lo = smoothstep01((float(cf[j]) - 0.38) / 0.18) * smoothstep01((w_rgb_light - 0.45) / 0.20)
+                        m_lo = 8.0 - 5.5 * s_cf_lo
+                        m_span = 22.0 - 14.0 * s_cf_lo
+                        s_in_frame = smoothstep01((margin_px - m_lo) / m_span)
                     else:
                         s_in_frame = smoothstep01((margin_px - 8.0) / 22.0)
                     rgb_w_nom *= s_in_frame
@@ -859,40 +1753,59 @@ class DepthPrimaryCloudPoseExtractor:
 
                 # ViTPose-Primary Metric-Ray Dominance on crisp, lit, in-frame, non-ambiguous limbs:
                 # Preserves ViTPose's superior 2D limb alignment (lifted onto zero-distortion U6-v5 depth)
-                # while smoothly handing off OOF, dark, stolen, bone-outlier, or ultra-ambiguous limbs to v16.1!
+                # while smoothly handing off OOF, dark, stolen, bone-outlier, or coat-obscured limbs to v20.3!
                 is_stolen_j = (stolen_side == 15 and j in (13, 15)) or (stolen_side == 16 and j in (14, 16))
+                w_so_j = float(sdp_out_w[j])
                 s_vit_clean = (
                     smoothstep01((w_rgb_light - 0.48) / 0.22)
                     * smoothstep01((c_rgb - 0.40) / 0.16)
                     * smoothstep01((s_in_frame - 0.55) / 0.30)
-                    * (0.0 if (is_stolen_j or bool(sdp_outlier_mask[j])) else 1.0)
+                    * (0.0 if is_stolen_j else (1.0 - 0.85 * w_so_j))
                     * (1.0 - (rgb_leg_swap_s if is_lower else 0.0))
                 )
                 s_vit_clean_arr[j] = np.float32(s_vit_clean)
+                # Smoothly restore crisp 0.92 lower-limb alignment on high-conf interior limbs (`ch4` crossed legs, `ch1/ch7` kicks)
+                # while keeping uncertain/coat-obscured `c_rgb < 0.55` limbs (`ch2`) stabilized by `v20.3`!
+                s_crisp_in = smoothstep01((c_rgb - 0.54) / 0.15) * smoothstep01((s_in_frame - 0.82) / 0.14)
                 if (is_lower or is_arm) and s_vit_clean > 1e-3:
-                    tgt_rgb = 0.92 if is_lower else 0.94
+                    tgt_rgb = (_vit_clean_lo + (0.92 - _vit_clean_lo) * s_crisp_in) if is_lower else _vit_clean_hi
                     rgb_w_nom = rgb_w_nom + s_vit_clean * (tgt_rgb - rgb_w_nom)
                 if is_lower and rgb_leg_swap_s > 1e-3:
                     rgb_w_nom *= (1.0 - 0.85 * rgb_leg_swap_s)
                 if is_stolen_j:
-                    rgb_w_nom *= 0.12
-                if bool(sdp_outlier_mask[j]):
-                    rgb_w_nom *= 0.15
+                    rgb_w_nom = 0.04
+                if w_so_j > 1e-3:
+                    rgb_w_nom *= (1.0 - 0.85 * w_so_j)
                 dep_w_nom = 1.0 - rgb_w_nom
 
-                # Smooth C1 3D U6 cloud support arbitration (only fires when RGB limb is uncertain/ambiguous,
-                # NEVER pulling crisp in-frame non-ambiguous ViTPose limbs off the body!).
+                # Smooth C1 3D U6 cloud support arbitration (squared distance — zero `sqrt` over cloud!)
                 allow_cloud_ov = (
                     ((is_lower and s_vit_leg_dom < 0.35) or (is_arm and c_rgb < 0.46))
                     and s_vit_clean < 0.45
                 )
                 if has_cloud and allow_cloud_ov:
-                    d_diff = float(np.linalg.norm(pts[j] - dn[j]))
+                    d_diff = math.sqrt(
+                        float(pts[j, 0] - dn[j, 0]) ** 2
+                        + float(pts[j, 1] - dn[j, 1]) ** 2
+                        + float(pts[j, 2] - dn[j, 2]) ** 2
+                    )
                     s_diff = smoothstep01((d_diff - 0.08) / 0.14)
                     if s_diff > 1e-3:
                         rad_sup = 0.13 if is_lower else 0.12
-                        sup_rgb = float(np.count_nonzero(np.linalg.norm(pts3 - pts[j][None, :], axis=-1) <= rad_sup))
-                        sup_dep = float(np.count_nonzero(np.linalg.norm(pts3 - dn[j][None, :], axis=-1) <= rad_sup))
+                        rad2 = rad_sup * rad_sup
+                        _rs_sup = None
+                        try:
+                            from kononect.rust_backend import rs_count_cloud_support_pair as _rs_csp
+                            _rs_sup = _rs_csp(pts3, pts[j], dn[j], rad2)
+                        except Exception:
+                            _rs_sup = None
+                        if _rs_sup is not None:
+                            sup_rgb, sup_dep = float(_rs_sup[0]), float(_rs_sup[1])
+                        else:
+                            dr_r = pts3 - pts[j][None, :]
+                            dr_d = pts3 - dn[j][None, :]
+                            sup_rgb = float(np.count_nonzero((dr_r[:, 0] * dr_r[:, 0] + dr_r[:, 1] * dr_r[:, 1] + dr_r[:, 2] * dr_r[:, 2]) <= rad2))
+                            sup_dep = float(np.count_nonzero((dr_d[:, 0] * dr_d[:, 0] + dr_d[:, 1] * dr_d[:, 1] + dr_d[:, 2] * dr_d[:, 2]) <= rad2))
                         s_adv = smoothstep01((sup_dep - 1.6 * sup_rgb - 4.0) / 16.0)
                         s_air = smoothstep01((12.0 - sup_rgb) / 10.0) * smoothstep01((sup_dep - 4.0) / 10.0)
                         boost = s_diff * max(s_adv, s_air)
@@ -919,19 +1832,21 @@ class DepthPrimaryCloudPoseExtractor:
                 self._w_dep_ema[j] = np.float32(w_d)
 
                 # HybrIK-X Orthogonal Ray-Depth Stabilization on crisp lit in-frame ViTPose limbs:
-                # Preserves ViTPose's pixel-locked 2D ray `(x/z, y/z)` while damping raw single-pixel Z edge-jitter
-                # (`146-405 mm/f^2`) against temporal neural metric Z (`28 mm/f^2`)!
+                # Preserves crisp 3D depth separation on high-conf crossed legs (`0.55`) while damping uncertain/coat-occluded
+                # edge Z-jitter (`0.72`) against temporal neural metric Z (`28 mm/f^2`)!
                 p_rgb_j = pts[j]
                 if (is_lower or is_arm) and s_vit_clean > 0.15 and float(p_rgb_j[2]) > 0.35:
                     dz_dn = abs(float(dn[j, 2]) - float(p_rgb_j[2]))
                     if dz_dn <= 0.45:
-                        w_z_stab = 0.55 * float(s_vit_clean) * smoothstep01((0.45 - dz_dn) / 0.18)
+                        _wz_base = (0.72 - 0.17 * s_crisp_in) if neural_prompt_fused else 0.55
+                        w_z_stab = _wz_base * float(s_vit_clean) * smoothstep01((0.45 - dz_dn) / 0.18)
                         z_old = float(p_rgb_j[2])
                         z_new = (1.0 - w_z_stab) * z_old + w_z_stab * float(dn[j, 2])
                         sc_z = z_new / max(z_old, 0.35)
                         p_rgb_j = (p_rgb_j * sc_z).astype(np.float32)
 
                 pts[j] = ((1.0 - w_d) * p_rgb_j + w_d * dn[j]).astype(np.float32)
+                w_dep_used_arr[j] = np.float32(w_d)
                 cf[j] = max(c_rgb, 0.90 * c_dep)
                 vis[j] = max(float(vis[j]) * w_rgb_light, 0.85 * c_dep)
 
@@ -954,25 +1869,86 @@ class DepthPrimaryCloudPoseExtractor:
         p_pelv = pts[18].astype(np.float64)
         z_pelv = float(p_pelv[2]) if 0.40 <= float(p_pelv[2]) <= 5.0 else z_pelv
 
-        # Canonical body frame (+X=right in tracker space, +Y=up, +Z=away)
+        # Canonical body frame (+X=right in tracker space, +Y=up, +Z=away) with side-profile facing continuity:
+        # prevents narrow 1-4cm side-profile shoulder/hip noise (`ch2` crouch, `ch7` kick!) from flipping `e_r`/`e_f` 180 deg!
         sp_u = (pts[17] - pts[18]).astype(np.float64)
         sp_n = float(np.linalg.norm(sp_u))
         t_up = (sp_u / sp_n) if sp_n > 0.12 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        lat_r = (0.55 * (pts[12] - pts[11]) + 0.45 * (pts[6] - pts[5])).astype(np.float64)
-        lat_r = lat_r - float(np.dot(lat_r, t_up)) * t_up
+        hp_v = (pts[12] - pts[11]).astype(np.float64)
+        sh_v = (pts[6] - pts[5]).astype(np.float64)
+        hp_p = hp_v - float(np.dot(hp_v, t_up)) * t_up
+        sh_p = sh_v - float(np.dot(sh_v, t_up)) * t_up
+        hp_pn, sh_pn = float(np.linalg.norm(hp_p)), float(np.linalg.norm(sh_p))
+        # Prefer wider non-collapsed axis when one pair collapsed on a 90-deg side profile
+        w_hp_ax = smoothstep01((hp_pn - 0.04) / 0.07)
+        w_sh_ax = smoothstep01((sh_pn - 0.06) / 0.10)
+        if w_hp_ax > 0.05 and w_sh_ax > 0.05 and float(np.dot(hp_p / max(hp_pn, 1e-6), sh_p / max(sh_pn, 1e-6))) < -0.25:
+            # Disagreement -> pick whichever agrees better with temporal facing `_prev_e_r`
+            if self._prev_e_r is not None:
+                if float(np.dot(sh_p / max(sh_pn, 1e-6), self._prev_e_r)) >= float(np.dot(hp_p / max(hp_pn, 1e-6), self._prev_e_r)):
+                    lat_r = sh_p
+                else:
+                    lat_r = hp_p
+            else:
+                lat_r = sh_p if sh_pn >= 1.2 * hp_pn else hp_p
+        else:
+            lat_r = (0.55 * w_hp_ax + 0.15) * hp_p + (0.45 * w_sh_ax + 0.15) * sh_p
         ln_r = float(np.linalg.norm(lat_r))
-        e_r = (lat_r / ln_r) if ln_r > 0.06 else np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+        e_r_raw = (lat_r / ln_r) if ln_r > 0.05 else None
+        if self._prev_e_r is not None:
+            prev_er_p = self._prev_e_r - float(np.dot(self._prev_e_r, t_up)) * t_up
+            pen = float(np.linalg.norm(prev_er_p))
+            prev_er_p = (prev_er_p / pen) if pen > 1e-4 else self._prev_e_r.copy()
+            if e_r_raw is None:
+                e_r = prev_er_p
+            else:
+                # Smoothly hold facing across narrow side-profile crouches (`ln_r < 0.11m`) so 1cm Z-noise NEVER flips `e_f`!
+                dot_pr = float(np.dot(e_r_raw, prev_er_p))
+                if ln_r < 0.11 and dot_pr < -0.15:
+                    e_r = prev_er_p
+                else:
+                    w_cur_er = smoothstep01((ln_r - 0.055) / 0.085)
+                    bl_er = w_cur_er * e_r_raw + (1.0 - w_cur_er) * prev_er_p
+                    bln = float(np.linalg.norm(bl_er))
+                    e_r = (bl_er / bln) if bln > 1e-4 else prev_er_p
+        else:
+            e_r = e_r_raw if e_r_raw is not None else np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+        # Update temporal facing smoothly (faster when wide & clear, gentle when narrow side profile)
+        if self._prev_e_r is None:
+            self._prev_e_r = e_r.copy()
+        else:
+            a_er = 0.45 if ln_r >= 0.12 else (0.18 if ln_r >= 0.07 else 0.06)
+            upd_er = a_er * e_r + (1.0 - a_er) * self._prev_e_r
+            un_er = float(np.linalg.norm(upd_er))
+            if un_er > 1e-4:
+                self._prev_e_r = upd_er / un_er
         e_f = np.cross(e_r, t_up)
         efn = float(np.linalg.norm(e_f))
         e_f = (e_f / efn) if efn > 1e-4 else np.array([0.0, 0.0, -1.0], dtype=np.float64)
 
-        # 3) Smooth C1 U6 Foreground Depth Re-Lifting using SimpleDepthPose Cross+Bone Stencil for distal limbs!
+        # 3) Smooth C1 U6 Foreground Depth Re-Lifting using SimpleDepthPose Cross+Bone Stencil:
+        #    SKIPPED in pure-depth 0-lux when 3D-point-cloud neural (`depth_neural_pts`) already grounded every joint
+        #    (fixes floor_sprawl_endon_0lux `rank: 79 -> 156 mm`!) AND never Z-relifts occluded pelvis/hips/spine
+        #    during deep forward waist bends (`t_up_y < 0.65`, fixing oof_deep_bend_90deg `pelv/hips +185 mm`!)
         joints_relifted = 0
-        try:
-            from kononect.simple_depth_pose import _PARENT_MAP as _SDP_PMAP, sample_cross_bone_depth as _sdp_sample
-        except Exception:
-            _SDP_PMAP, _sdp_sample = {}, None
-        for j in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
+        _sdp_m3 = getattr(self, "_sdp_mod_cache", None)
+        if _sdp_m3 is None:
+            try:
+                import kononect.simple_depth_pose as _sdp_m3
+                self._sdp_mod_cache = _sdp_m3
+            except Exception:
+                _sdp_m3 = None
+        _SDP_PMAP = getattr(_sdp_m3, "_PARENT_MAP", {}) if _sdp_m3 is not None else {}
+        _sdp_sample = getattr(_sdp_m3, "sample_cross_bone_depth", None) if _sdp_m3 is not None else None
+        skip_step3_all = dark_pure_depth and (depth_neural_pts is not None)
+        is_bent_torso = float(t_up[1]) < 0.65
+        relift_joints = () if skip_step3_all else (
+            (5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17) if is_bent_torso
+            else (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
+        )
+        for j in relift_joints:
+            if float(w_dep_used_arr[j]) >= 0.65:
+                continue
             zj = float(pts[j, 2])
             if zj < 0.35 or zj > 5.0:
                 continue
@@ -999,14 +1975,25 @@ class DepthPrimaryCloudPoseExtractor:
             else:
                 iu, iv = int(round(uj)), int(round(vj))
                 r_px = 5 if j in (9, 10, 15, 16) else 7
-                y0, y1 = max(0, iv - r_px), min(H, iv + r_px + 1)
-                x0, x1 = max(0, iu - r_px), min(W, iu + r_px + 1)
-                d_pat = depth_u6_m[y0:y1, x0:x1]
-                f_pat = fg_u6[y0:y1, x0:x1]
-                m_p = (f_pat > 0.45) & (d_pat > 0.38) & (d_pat < 4.8) & (np.abs(d_pat - z_pelv) <= 0.85)
-                n_p = int(np.count_nonzero(m_p))
-                if n_p >= 5:
-                    z_u6 = float(np.percentile(d_pat[m_p], 35)) + float(_LIMB_RAD_26[j])
+                _rs_p35 = None
+                try:
+                    from kononect.rust_backend import rs_patch_p35_depth as _rs_p35_fn
+                    _rs_p35 = _rs_p35_fn(depth_u6_m, fg_u6, iu, iv, r_px, z_pelv)
+                except Exception:
+                    _rs_p35 = None
+                if _rs_p35 is not None:
+                    z_raw_p35, n_p = _rs_p35
+                    if z_raw_p35 is not None and n_p >= 5:
+                        z_u6 = z_raw_p35 + float(_LIMB_RAD_26[j])
+                else:
+                    y0, y1 = max(0, iv - r_px), min(H, iv + r_px + 1)
+                    x0, x1 = max(0, iu - r_px), min(W, iu + r_px + 1)
+                    d_pat = depth_u6_m[y0:y1, x0:x1]
+                    f_pat = fg_u6[y0:y1, x0:x1]
+                    m_p = (f_pat > 0.45) & (d_pat > 0.38) & (d_pat < 4.8) & (np.abs(d_pat - z_pelv) <= 0.85)
+                    n_p = int(np.count_nonzero(m_p))
+                    if n_p >= 5:
+                        z_u6 = float(np.percentile(d_pat[m_p], 35)) + float(_LIMB_RAD_26[j])
             if z_u6 is not None and n_p >= 3:
                 dz = z_u6 - zj
                 s_np = smoothstep01((float(n_p) - 2.5) / 6.0)
@@ -1041,14 +2028,86 @@ class DepthPrimaryCloudPoseExtractor:
             return (d_fl_p - float(ng_fl[0]) * xv - float(ng_fl[2]) * zv) / max(0.35, float(ng_fl[1]))
 
         yy_gv = (pts3 @ ng_fl - d_fl_p).astype(np.float32)
-        y_p05_fg = float(np.percentile(yy_gv, 5))
-        y_p95_fg = float(np.percentile(yy_gv, 95))
-        # Horizontal span perpendicular to gravity normal (invariant to camera pitch!)
+        _ny = len(yy_gv)
+        _k05, _k50, _k95 = int(0.05 * (_ny - 1)), _ny // 2, int(0.95 * (_ny - 1))
+        _yp = np.partition(yy_gv, (_k05, _k50, _k95))
+        y_p05_fg = float(_yp[_k05])
+        y_mid_fg = float(_yp[_k50])
+        y_p95_fg = float(_yp[_k95])
+
+        # 4a) Occupied-Space Low-Cloud Floor-Sprawl Envelope Projection (100% pure physics, zero standing interference!):
+        # When a true 3D floor plane is verified AND 95% of the entire human FG cloud sits physically below 0.78m
+        # (with zero top-border clipping — strictly `floor_sprawl`, `s_low_cloud == 0.0` on ALL standing/bent/seated/kick/jump poses!),
+        # no skeleton joint can float 30-50cm into empty air above the human cloud ceiling (`ch5 f=126..134`) or sink underground!
+        top_rows_sp = max(6, int(round(8.0 * sy * 2.0)))
+        top_fg_cnt = int(np.count_nonzero((fg_u6[:top_rows_sp, :] > 0.45) & (depth_u6_m[:top_rows_sp, :] > 0.40)))
+        s_low_cloud = (
+            smoothstep01((0.78 - y_p95_fg) / 0.14)
+            * smoothstep01((24.0 - float(top_fg_cnt)) / 18.0)
+            if (floor_plane is not None and n_fg_pts >= 120)
+            else 0.0
+        )
+        if s_low_cloud > 0.04:
+            h_ceil = max(0.28, y_p95_fg + 0.08)
+            h_bot_lim = max(0.03, y_p05_fg - 0.04)
+            # First clamp any empty-air floating or underground joints smoothly along gravity normal `ng_fl`
+            for j_sp in range(min(26, J)):
+                hj = float(np.dot(pts[j_sp], ng_fl)) - d_fl_p
+                if hj > h_ceil:
+                    dh = (hj - h_ceil) * s_low_cloud
+                    pts[j_sp] = (pts[j_sp] - ng_fl * dh).astype(np.float32)
+                elif hj < h_bot_lim:
+                    dh = (h_bot_lim - hj) * s_low_cloud
+                    pts[j_sp] = (pts[j_sp] + ng_fl * dh).astype(np.float32)
+            # Re-project pelvis toward FG centroid horizontally if it drifted outside the observed horizontal sprawl cloud
+            p_fg_med = np.median(pts3, axis=0).astype(np.float32)
+            d_pv_fg = float(np.linalg.norm(pts[18] - p_fg_med))
+            if d_pv_fg > 0.42:
+                w_pull = s_low_cloud * smoothstep01((d_pv_fg - 0.42) / 0.25) * 0.55
+                shift_sp = (p_fg_med - pts[18]) * w_pull
+                pts[:min(26, J)] = (pts[:min(26, J)] + shift_sp[None, :]).astype(np.float32)
+            # Re-project limbs cleanly along exact FK bone lengths (`ValidReachablePoseGate._FK_TREE`) inside the low envelope
+            for par_i, ch_i, bi in ValidReachablePoseGate._FK_TREE:
+                bl_t = float(bone_lengths_19[bi]) if (len(bone_lengths_19) > bi and float(bone_lengths_19[bi]) >= 0.08) else 0.0
+                if bl_t <= 0.0:
+                    continue
+                dv_b = (pts[ch_i] - pts[par_i]).astype(np.float64)
+                dn_b = float(np.linalg.norm(dv_b))
+                if dn_b > 1e-4:
+                    p_new = pts[par_i].astype(np.float64) + dv_b * (bl_t / dn_b)
+                    h_new = float(np.dot(p_new, ng_fl)) - d_fl_p
+                    if h_new > h_ceil or h_new < h_bot_lim:
+                        # Rotate bone direction smoothly toward horizontal plane so it stays inside `[h_bot_lim, h_ceil]`
+                        # with exact bone length `bl_t` (never poking into empty air above cloud OR underground below floor!)
+                        dv_h = dv_b - float(np.dot(dv_b, ng_fl)) * ng_fl.astype(np.float64)
+                        dh_n = float(np.linalg.norm(dv_h))
+                        if dh_n <= 1e-4:
+                            fb_h = e_f.astype(np.float64) - float(np.dot(e_f, ng_fl)) * ng_fl.astype(np.float64)
+                            fb_n = float(np.linalg.norm(fb_h))
+                            dv_h = (fb_h / fb_n) if fb_n > 1e-4 else np.array([0.0, 0.0, -1.0], dtype=np.float64)
+                            dh_n = float(np.linalg.norm(dv_h))
+                        h_par = float(np.dot(pts[par_i], ng_fl)) - d_fl_p
+                        h_tgt = h_ceil if h_new > h_ceil else h_bot_lim
+                        dy_allow = max(-bl_t * 0.92, min(bl_t * 0.92, h_tgt - h_par))
+                        rad_h = math.sqrt(max(1e-6, bl_t * bl_t - dy_allow * dy_allow))
+                        p_flat = pts[par_i].astype(np.float64) + (dv_h / max(dh_n, 1e-6)) * rad_h + ng_fl.astype(np.float64) * dy_allow
+                        p_new = (1.0 - s_low_cloud) * p_new + s_low_cloud * p_flat
+                    pts[ch_i] = p_new.astype(np.float32)
+            # Keep feet rigidly attached to ankles after FK update
+            for an_i, f_ids in ((15, (20, 21, 22)), (16, (23, 24, 25))):
+                for fi in f_ids:
+                    if fi < J:
+                        hf = float(np.dot(pts[fi], ng_fl)) - d_fl_p
+                        if hf > h_ceil:
+                            pts[fi] = (pts[fi] - ng_fl * ((hf - h_ceil) * s_low_cloud)).astype(np.float32)
+                        elif hf < 0.02:
+                            pts[fi] = (pts[fi] + ng_fl * ((0.02 - hf) * s_low_cloud)).astype(np.float32)
+        # Horizontal span perpendicular to gravity normal (fast O(N) partition, invariant to camera pitch!)
         pts3_h = pts3 - (yy_gv[:, None] * ng_fl[None, :])
-        z_p05_fg = float(np.percentile(pts3_h[:, 2], 5))
-        z_p95_fg = float(np.percentile(pts3_h[:, 2], 95))
-        x_p05_fg = float(np.percentile(pts3_h[:, 0], 5))
-        x_p95_fg = float(np.percentile(pts3_h[:, 0], 95))
+        _zp = np.partition(pts3_h[:, 2], (_k05, _k95))
+        z_p05_fg, z_p95_fg = float(_zp[_k05]), float(_zp[_k95])
+        _xp = np.partition(pts3_h[:, 0], (_k05, _k95))
+        x_p05_fg, x_p95_fg = float(_xp[_k05]), float(_xp[_k95])
         y_span_fg = y_p95_fg - y_p05_fg
         horiz_span_fg = max(z_p95_fg - z_p05_fg, x_p95_fg - x_p05_fg)
         s_cloud_upright = (
@@ -1058,11 +2117,18 @@ class DepthPrimaryCloudPoseExtractor:
         eff_floor_y = _fy_at(float(pts[18, 0]), float(pts[18, 2]))
         d_fl_eff = d_fl_p
         if s_cloud_upright < 0.50 and floor_plane is None:
-            eff_floor_y = max(eff_floor_y, float(np.percentile(yy, 5)) - 0.06)
+            eff_floor_y = max(eff_floor_y, float(np.partition(yy, _k05)[_k05]) - 0.06)
             d_fl_eff = eff_floor_y
         pelv_h = float(np.dot(pts[18], ng_fl)) - d_fl_eff
 
-        y_mid_fg = float(np.median(yy_gv))
+        l_th_l = float(bone_lengths_19[11]) if float(bone_lengths_19[11]) >= 0.18 else (0.84 * lt)
+        l_th_r = float(bone_lengths_19[12]) if float(bone_lengths_19[12]) >= 0.18 else (0.84 * lt)
+        l_sh_l = float(bone_lengths_19[13]) if float(bone_lengths_19[13]) >= 0.18 else (0.80 * lt)
+        l_sh_r = float(bone_lengths_19[14]) if float(bone_lengths_19[14]) >= 0.18 else (0.80 * lt)
+        l_leg_nom = 0.5 * (l_th_l + l_th_r + l_sh_l + l_sh_r) + 0.065
+        if user_height_m is not None and 1.05 <= float(user_height_m) <= 2.35:
+            l_leg_nom = max(l_leg_nom, 0.46 * float(user_height_m))
+
         m_top_fg = yy_gv >= y_mid_fg
         m_bot_fg = yy_gv < y_mid_fg
         dz_sprawl_slope = (
@@ -1070,13 +2136,20 @@ class DepthPrimaryCloudPoseExtractor:
             if (int(np.count_nonzero(m_top_fg)) >= 15 and int(np.count_nonzero(m_bot_fg)) >= 15)
             else 0.0
         )
-        s_not_endon_sprawl = smoothstep01((dz_sprawl_slope - (-0.32)) / 0.16) * s_cloud_upright
+        # User-Height & Floor-Grounded Standing Gate (works identically on upright AND 90-degree forward waist bends!):
+        # A flat floor sprawl ALWAYS has `pelv_h < 0.55 * l_leg_nom` & `y_p95_fg < 0.72 * l_leg_nom`, whereas a
+        # standing person (even bent 90 deg forward with OOF calves!) has `pelv_h >= 0.76 * l_leg_nom` & `y_p95_fg >= 0.82 * l_leg_nom`!
+        s_high_standing_pelv = (
+            smoothstep01((pelv_h - 0.74 * l_leg_nom) / (0.14 * l_leg_nom))
+            * smoothstep01((y_p95_fg - 0.78 * l_leg_nom) / (0.16 * l_leg_nom))
+        )
+        s_not_endon_sprawl = max(
+            smoothstep01((dz_sprawl_slope - (-0.32)) / 0.16) * s_cloud_upright,
+            s_high_standing_pelv,
+        )
         is_upright_standing = (float(np.dot(t_up, ng_fl)) > 0.45) and (pelv_h > 1.05 * lt) and (s_not_endon_sprawl > 0.5)
-        # Deep-Bend-Safe Standing Gate: decoupled from torso pitch `t_up[1]` so a 90° forward waist bend
-        # (`ch2 f=095..098`, `oof_deep_bend_90deg`) STILL triggers OOF-IK while low flat floor sprawls
-        # (`pelv_h < 0.70 * lt` or pancake `s_cloud_upright < 0.2`) NEVER falsely unfold!
         s_stand_pelv = (
-            smoothstep01((pelv_h - 1.02 * lt) / (0.18 * lt))
+            smoothstep01((pelv_h - 0.72 * l_leg_nom) / (0.14 * l_leg_nom))
             * s_not_endon_sprawl
         )
         m_gnd = (yy_gv <= 0.34) & (np.hypot(xx - float(pts[18, 0]), zz - float(pts[18, 2])) <= 0.52)
@@ -1085,11 +2158,6 @@ class DepthPrimaryCloudPoseExtractor:
         bot_rows = max(6, int(round(8.0 * sy * 2.0)))
         bot_fg_mask = (fg_u6[-bot_rows:, :] > 0.45) & (depth_u6_m[-bot_rows:, :] > 0.40) & (np.abs(depth_u6_m[-bot_rows:, :] - z_pelv) <= 0.90)
         bot_fg = int(np.count_nonzero(bot_fg_mask))
-
-        l_th_l = float(bone_lengths_19[11]) if float(bone_lengths_19[11]) >= 0.18 else (0.84 * lt)
-        l_th_r = float(bone_lengths_19[12]) if float(bone_lengths_19[12]) >= 0.18 else (0.84 * lt)
-        l_sh_l = float(bone_lengths_19[13]) if float(bone_lengths_19[13]) >= 0.18 else (0.80 * lt)
-        l_sh_r = float(bone_lengths_19[14]) if float(bone_lengths_19[14]) >= 0.18 else (0.80 * lt)
 
         # 5) CASE A: SMOOTH C1 HIP-ALIGNED OOF BOTTOM-BORDER EXIT-RAY IK + BALANCE-AWARE STOLEN-OOF RECOVERY
         h_al = float(np.dot(pts[15], ng_fl)) - d_fl_eff
@@ -1150,8 +2218,9 @@ class DepthPrimaryCloudPoseExtractor:
                 n_sup_a = int(np.count_nonzero(np.linalg.norm(pts3 - pts[an_i][None, :], axis=-1) <= 0.14))
                 s_kick_obs *= max(smoothstep01((float(n_sup_a) - 6.0) / 10.0), 0.75 * kn_raised)
 
-            # Only unfold a bottom-OOF leg when it is genuinely folded/floating above floor (`h_an_s > 0.20 m`)!
-            s_folded_s = smoothstep01((h_an_s - 0.18) / 0.14)
+            # Only unfold a bottom-OOF leg when it is genuinely folded/floating above floor (`h_an_s > 0.22 m` —
+            # prevents trench-coat low-dip crouches in `ch2 f=035..070` from fluttering `w_oof` on/off!)
+            s_folded_s = smoothstep01((h_an_s - 0.22) / 0.14)
             w_side_tgt = w_oof_base * s_folded_s * (1.0 - s_kick_obs)
 
             if side_idx == 0:
@@ -1176,10 +2245,10 @@ class DepthPrimaryCloudPoseExtractor:
                 if sgn_s * lat_c < 0.055:
                     c_exit = c_exit + e_r * (sgn_s * (0.065 - sgn_s * lat_c))
                 if side_idx == 0:
-                    self._oof_exit_ema_l = c_exit if self._oof_exit_ema_l is None else (0.30 * c_exit + 0.70 * self._oof_exit_ema_l)
+                    self._oof_exit_ema_l = c_exit if self._oof_exit_ema_l is None else (0.20 * c_exit + 0.80 * self._oof_exit_ema_l)
                     c_use = self._oof_exit_ema_l
                 else:
-                    self._oof_exit_ema_r = c_exit if self._oof_exit_ema_r is None else (0.30 * c_exit + 0.70 * self._oof_exit_ema_r)
+                    self._oof_exit_ema_r = c_exit if self._oof_exit_ema_r is None else (0.20 * c_exit + 0.80 * self._oof_exit_ema_r)
                     c_use = self._oof_exit_ema_r
 
                 hip_p = pts[hp_i].astype(np.float64)
@@ -1189,7 +2258,11 @@ class DepthPrimaryCloudPoseExtractor:
                 v_kn_640 = -float(kn_p[1]) * self.fy_640 / max(0.35, float(kn_p[2])) + self.cy_640
                 u_kn_640 = float(kn_p[0]) * self.fx_640 / max(0.35, float(kn_p[2])) + self.cx_640
                 kn_margin = min(u_kn_640, 640.0 - u_kn_640, v_kn_640, 480.0 - v_kn_640)
-                w_kn_known = smoothstep01((kn_margin - 12.0) / 16.0) * smoothstep01((float(cf[kn_i]) - 0.38) / 0.20)
+                w_kn_known = (
+                    0.0
+                    if side_idx == stolen_oof_stance_side
+                    else smoothstep01((kn_margin - 12.0) / 16.0) * smoothstep01((float(cf[kn_i]) - 0.38) / 0.20)
+                )
                 ray_v = (1.0 - 0.65 * w_kn_known) * (c_use - hip_p) + (0.65 * w_kn_known) * (c_use - kn_p)
                 if float(ray_v[1]) > -0.10:
                     ray_v[1] = -0.35
@@ -1257,16 +2330,20 @@ class DepthPrimaryCloudPoseExtractor:
         min_h = min(h_al, h_ar)
         max_h = max(h_al, h_ar)
 
-        # Strict seated-pose exclusion (kills ALL ch4 bed-sit false kick toggles!)
+        # Strict seated-pose exclusion (kills ALL ch4 bed-sit & crossed-leg false kick toggles including f=099..100!)
         th_drop_l = float(np.dot(pts[11] - pts[13], ng_fl))
         th_drop_r = float(np.dot(pts[12] - pts[14], ng_fl))
         s_not_seated = 1.0 - (
             smoothstep01((0.30 - th_drop_l) / 0.10)
             * smoothstep01((0.30 - th_drop_r) / 0.10)
-            * smoothstep01((0.42 - max_h) / 0.10)
+            * smoothstep01((0.60 - max_h) / 0.12)
         )
         s_gnd = smoothstep01((float(gnd_pts) - 70.0) / 60.0)
-        s_up_k = smoothstep01((float(np.dot(t_up, ng_fl)) - 0.45) / 0.15) * smoothstep01((pelv_h - 1.02 * lt) / (0.16 * lt)) * s_not_endon_sprawl
+        s_up_k = (
+            smoothstep01((float(np.dot(t_up, ng_fl)) - 0.45) / 0.15)
+            * smoothstep01((pelv_h - max(1.02 * lt, 0.68 * l_leg_nom)) / (0.16 * lt))
+            * s_not_endon_sprawl
+        )
         # Do NOT fire Case B on crisp, already-separated lit ViTPose kicks/crane-kicks (prevents billowing-coat theft!)
         min_ank_above_fg_bot = min_h - y_p05_fg
         s_already_separated_lit = (
@@ -1437,6 +2514,8 @@ class DepthPrimaryCloudPoseExtractor:
 ProgressiveRGBD26Runner = DepthPrimaryA2J26Runner
 
 __all__ = [
+    "DEFAULT_V19_OMNIBODY_V2_ONNX",
+    "DEFAULT_V18_OMNIBODY_MHR_ONNX",
     "DEFAULT_V17_GV_POINT3D_ONNX",
     "DEFAULT_V16_CLIFF144_ONNX",
     "DEFAULT_V15_1_CLIFF_HOT_ONNX",

@@ -125,6 +125,85 @@ def estimate_floor_plane_ransac(
     return n_out, float(best_d), pitch_rad
 
 
+def assess_floor_plane_confidence(
+    n_grav: np.ndarray,
+    d_floor: float,
+    depth_frames: np.ndarray | list[np.ndarray],
+    fg_frames: np.ndarray | list[np.ndarray] | None = None,
+    *,
+    fx_240: float = 529.2151 * 0.5,
+    fy_240: float = 525.5639 * 0.5,
+    cx_240: float = 328.9427 * 0.5,
+    cy_240: float = 236.0 * 0.5,
+) -> tuple[np.ndarray, float, float]:
+    """Verify whether a RANSAC floor plane is a true visible room floor (`has_floor_conf = 1.0`)
+    or a bogus close-up wall/couch surface (`has_floor_conf = 0.0`, e.g. `ch1` floorless close-up!).
+
+    Works identically in bright light and `0-lux` darkness (zero RGB dependency!).
+    When `has_floor_conf < 0.5`, resets `n_grav = [0, 1, 0]` cleanly so Gravity-View never tilts
+    a close-up person 35 deg off-axis!
+    """
+    ng = np.asarray(n_grav, dtype=np.float32)
+    ng = ng / max(float(np.linalg.norm(ng)), 1e-6)
+    d_fl = float(d_floor)
+    frames = depth_frames if isinstance(depth_frames, (list, tuple)) else [depth_frames[i] for i in range(len(depth_frames))]
+    fgs = None
+    if fg_frames is not None:
+        fgs = fg_frames if isinstance(fg_frames, (list, tuple)) else [fg_frames[i] for i in range(len(fg_frames))]
+    if not frames:
+        return np.array([0.0, 1.0, 0.0], dtype=np.float32), -0.92, 0.0
+
+    H, W = int(frames[0].shape[0]), int(frames[0].shape[1])
+    sx, sy = float(W) / 320.0, float(H) / 240.0
+    fx, fy, cx, cy = fx_240 * sx, fy_240 * sy, cx_240 * sx, cy_240 * sy
+    uu, vv = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    step_f = max(1, len(frames) // 16)
+    n_bg_inl = 0
+    fg_p05_list: list[float] = []
+    bot_clip_cnt = 0
+    n_fg_f = 0
+    for idx in range(0, len(frames), step_f):
+        d = np.asarray(frames[idx], dtype=np.float32)
+        m_bg = (d > 0.55) & (d < 4.60) & (vv >= int(H * 0.45))
+        if fgs is not None and idx < len(fgs):
+            f_i = np.asarray(fgs[idx], dtype=np.float32)
+            m_bg = m_bg & (f_i < 0.22)
+            m_fg = (f_i > 0.45) & (d > 0.40) & (d < 4.50)
+            if int(np.count_nonzero(m_fg)) >= 80:
+                n_fg_f += 1
+                zz_f = d[m_fg]
+                xx_f = (uu[m_fg] - cx) * zz_f / fx
+                yy_f = -(vv[m_fg] - cy) * zz_f / fy
+                h_fg = xx_f * ng[0] + yy_f * ng[1] + zz_f * ng[2] - d_fl
+                fg_p05_list.append(float(np.percentile(h_fg, 5)))
+                if int(np.count_nonzero(m_fg[H - 8 :, :])) >= 25:
+                    bot_clip_cnt += 1
+        n_m = int(np.count_nonzero(m_bg))
+        if n_m >= 60:
+            sub = max(1, n_m // 200)
+            zz = d[m_bg][::sub]
+            xx = (uu[m_bg][::sub] - cx) * zz / fx
+            yy = -(vv[m_bg][::sub] - cy) * zz / fy
+            dist = xx * ng[0] + yy * ng[1] + zz * ng[2] - d_fl
+            n_bg_inl += int(np.count_nonzero(np.abs(dist) < 0.05))
+
+    fg_p05_med = float(np.median(fg_p05_list)) if fg_p05_list else 0.0
+    bot_clip_frac = (float(bot_clip_cnt) / float(max(1, n_fg_f))) if n_fg_f > 0 else 0.0
+    # True floor plane requires >= 220 background inliers, plausible upward normal (`ny >= 0.72`),
+    # physically downward-or-level Kinect pitch (`ng[2] <= +0.08`, rejecting bogus upward-sloping couch/wall
+    # planes like ch7 `+14.9°` when bottom border is 100% clipped!), AND visible floor contact!
+    bogus_upward_clip = (float(ng[2]) > 0.08) and (bot_clip_frac >= 0.75)
+    floor_ok = (
+        (not bogus_upward_clip)
+        and (n_bg_inl >= 220)
+        and (float(ng[1]) >= 0.72)
+        and (fg_p05_med <= 0.24 or bot_clip_frac < 0.75)
+    )
+    if not floor_ok:
+        return np.array([0.0, 1.0, 0.0], dtype=np.float32), -0.95, 0.0
+    return ng, d_fl, 1.0
+
+
 def gravity_view_rotation(n_grav: np.ndarray) -> np.ndarray:
     """Return 3x3 orthonormal `R_cam2gv` mapping camera space into GVHMR Gravity-View space.
 
@@ -160,6 +239,43 @@ def floor_y_at_xz(x: float, z: float, n_grav: np.ndarray, d_floor: float) -> flo
     return (float(d_floor) - float(n_grav[0]) * float(x) - float(n_grav[2]) * float(z)) / ny
 
 
+def estimate_user_height_and_leg_reach(
+    lt: float,
+    bone_lengths_19: np.ndarray | None = None,
+    user_height_m: float | None = None,
+) -> tuple[float, float]:
+    """Return canonical `(user_height_m, leg_reach_m)` from user stature & calibrated body proportions.
+
+    `leg_reach_m = l_thigh + l_shin + ankle_to_sole (~0.065m)` is the physical standing hip-to-floor
+    distance used to anchor out-of-frame (OOF) legs onto the true floor plane without guessing!
+    """
+    lt_v = float(np.clip(lt, 0.36, 0.64))
+    l_leg_obs = 0.0
+    l_head_obs = 0.34 * lt_v
+    if bone_lengths_19 is not None and len(bone_lengths_19) >= 15:
+        l_th = 0.5 * (float(bone_lengths_19[11]) + float(bone_lengths_19[12]))
+        l_sh = 0.5 * (float(bone_lengths_19[13]) + float(bone_lengths_19[14]))
+        if l_th >= 0.24 and l_sh >= 0.24:
+            l_leg_obs = l_th + l_sh + 0.065
+        if float(bone_lengths_19[2]) >= 0.10:
+            l_head_obs = float(bone_lengths_19[2])
+    if user_height_m is not None and 1.05 <= float(user_height_m) <= 2.35:
+        h_u = float(user_height_m)
+        l_leg_h = 0.482 * h_u
+        # Blend gently with observed leg length only when consistent (guards against bottom-clipped underestimation!)
+        if l_leg_obs >= 0.85 * l_leg_h and l_leg_obs <= 1.15 * l_leg_h:
+            l_leg = 0.55 * l_leg_h + 0.45 * l_leg_obs
+        else:
+            l_leg = l_leg_h
+        return float(h_u), float(np.clip(l_leg, 0.55, 1.20))
+    # Auto-calibrate stature cleanly from torso + verified leg proportions (never underestimate clipped OOF legs!)
+    l_leg_min = 1.62 * lt_v + 0.065
+    l_leg = max(l_leg_obs, l_leg_min) if l_leg_obs > 0.45 else l_leg_min
+    l_leg = float(np.clip(l_leg, 0.62, 1.12))
+    h_u = float(np.clip(l_leg + lt_v + l_head_obs + 0.11, 1.42, 2.12))
+    return h_u, l_leg
+
+
 def anchor_floor_plane_to_person(
     n_grav: np.ndarray,
     d_ransac: float,
@@ -167,37 +283,76 @@ def anchor_floor_plane_to_person(
     bone_lengths_19: np.ndarray,
     lt: float,
     fg_p05_h: float | None = None,
+    *,
+    user_height_m: float | None = None,
+    fy_640: float = 525.5639,
+    cy_640: float = 236.0,
 ) -> tuple[np.ndarray, float]:
     """Keep RANSAC's exact 3D floor plane when the physical floor is visible (`fg_p05_h <= 0.16 m`),
-    while preventing close-up floorless clips (`ch1`, where camera never sees the floor & `fg_p05_h ~ 0.38 m`)
-    from anchoring `d_floor` 35cm too low on a distant wall/chair!
+    while anchoring close-up floorless clips (`ch1`, `ch2`, `ch7`) using **user height & standing leg reach**
+    (`head_top - H_user` / `pelvis - L_leg`) and strictly IGNORING bottom-border-clipped ViTPose feet (`v >= 452px`)!
     """
     ng = np.asarray(n_grav, dtype=np.float32)
     ng = ng / max(float(np.linalg.norm(ng)), 1e-6)
     d_fl = float(d_ransac)
-    # If the foreground cloud already sits right on the RANSAC floor (`<= 6 cm`, e.g. ch4..ch7), keep exact!
+    # If the foreground cloud already sits right on the RANSAC floor (`<= 6 cm`, e.g. ch4..ch6), keep exact!
     if fg_p05_h is not None and float(fg_p05_h) <= 0.06:
         return ng, d_fl
     if j3_valid is None or len(j3_valid) < 4:
         return ng, d_fl
-    l_leg = (
-        0.5 * (float(bone_lengths_19[11]) + float(bone_lengths_19[12]))
-        + 0.5 * (float(bone_lengths_19[13]) + float(bone_lengths_19[14]))
-    )
-    if l_leg < 0.45:
-        l_leg = 1.64 * float(lt)
-    # 1) When standing upright with visible in-frame feet (e.g. ch2 step-back), anchor `d_fl` gently to feet
-    if j3_valid.shape[1] >= 26:
-        ft_h = np.concatenate([j3_valid[:, 20] @ ng, j3_valid[:, 22] @ ng, j3_valid[:, 23] @ ng, j3_valid[:, 25] @ ng])
-        d_feet = float(np.percentile(ft_h, 5)) - 0.025
-        if d_feet > d_fl + 0.08:
-            d_fl = d_feet
+    h_user, l_leg = estimate_user_height_and_leg_reach(lt, bone_lengths_19, user_height_m=user_height_m)
+
+    # 1) Precompute stature-anchored standing virtual floor (`head_top - H_user` & `pelvis - L_leg`)
     pelv_p = j3_valid[:, 18] @ ng
     sp_up = (j3_valid[:, 17] - j3_valid[:, 18]) @ ng
-    if float(np.median(sp_up)) > 0.45 * float(lt):
-        d_pelv_min = float(np.percentile(pelv_p, 25)) - (l_leg + 0.08)
-        if d_pelv_min > d_fl + 0.06:
-            d_fl = d_pelv_min
+    upright_m = sp_up > (0.55 * float(lt))
+    d_from_pelv: float | None = None
+    d_anthro: float | None = None
+    if int(np.count_nonzero(upright_m)) >= 4:
+        pelv_u = pelv_p[upright_m]
+        head_u = (j3_valid[upright_m, 0] @ ng) + 0.11  # nose -> top of skull (~11 cm)
+        # Normal standing posture has ~14 deg slight knee flexion (`0.97 * (l_th + l_sh) + 0.060` sole height)
+        # so anchoring at `pelv_p35 - (l_leg - 0.025)` puts the virtual floor dead-on the real soles (no +8cm fake air gap!).
+        d_from_pelv = float(np.percentile(pelv_u, 35)) - (l_leg - 0.025)
+        d_from_head = float(np.percentile(head_u, 35)) - (h_user - 0.025)
+        d_anthro = (0.35 * d_from_pelv + 0.65 * d_from_head) if user_height_m is not None else (0.60 * d_from_pelv + 0.40 * d_from_head)
+
+    # 2) ONLY use observed feet when they are genuinely INSIDE the frame (`v_640 < 452 px`, NOT bottom-clipped!)
+    #    AND physically consistent with standing leg reach (`d_feet <= d_from_pelv + 0.10`, rejecting airborne kicking feet like `ch7`!)
+    has_inframe_feet = False
+    if j3_valid.shape[1] >= 26:
+        ft_h_list: list[float] = []
+        for fi in (20, 22, 23, 25):
+            pf = j3_valid[:, fi]
+            zf = np.maximum(pf[:, 2], 0.35)
+            vf = -pf[:, 1] * float(fy_640) / zf + float(cy_640)
+            in_m = (pf[:, 2] >= 0.45) & (pf[:, 2] <= 4.80) & (vf < 452.0)
+            if int(np.count_nonzero(in_m)) >= 4:
+                ft_h_list.extend((pf[in_m] @ ng).tolist())
+        if len(ft_h_list) >= 12:
+            d_feet = float(np.percentile(ft_h_list, 5)) - 0.025
+            if d_from_pelv is None or d_feet <= d_from_pelv + 0.10:
+                d_fl = float(d_feet)
+                has_inframe_feet = True
+
+    # 3) Height & standing-leg-reach virtual floor anchor fallback when no grounded in-frame feet exist!
+    #    Enforce physical reachability against calibrated `bone_lengths_19` so straight legs never sit > 5 cm short of floor!
+    l_leg_skel: float | None = None
+    if bone_lengths_19 is not None and len(bone_lengths_19) >= 15:
+        _th = 0.5 * (float(bone_lengths_19[11]) + float(bone_lengths_19[12]))
+        _sh = 0.5 * (float(bone_lengths_19[13]) + float(bone_lengths_19[14]))
+        if _th >= 0.22 and _sh >= 0.22:
+            l_leg_skel = _th + _sh + 0.065
+    if d_anthro is not None and d_from_pelv is not None:
+        if not has_inframe_feet:
+            d_fl = float(d_anthro)
+        elif d_fl < d_from_pelv - 0.12:
+            d_fl = float(d_from_pelv - 0.04)
+        if l_leg_skel is not None and int(np.count_nonzero(upright_m)) >= 4:
+            pelv_p35 = float(np.percentile(pelv_p[upright_m], 35))
+            d_reach_min = pelv_p35 - (l_leg_skel - 0.015)
+            if d_fl < d_reach_min:
+                d_fl = float(d_reach_min)
     return ng, float(d_fl)
 
 
@@ -276,6 +431,14 @@ class KinematicOneEuroFK:
         self._ddirs: np.ndarray | None = None
         self._aux: np.ndarray | None = None   # (4, 3) head aux offsets
         self._feet: np.ndarray | None = None  # (6, 3) ankle-relative foot offsets
+        self._prev_er_k: np.ndarray | None = None
+        self._rs_state: Any = None
+        try:
+            from kononect.rust_backend import KinOneEuroStateC, rust_backend_available
+            if rust_backend_available():
+                self._rs_state = KinOneEuroStateC()
+        except Exception:
+            self._rs_state = None
 
     @staticmethod
     def _alpha(cutoff: np.ndarray | float, dt: float) -> np.ndarray | float:
@@ -289,8 +452,30 @@ class KinematicOneEuroFK:
         *,
         bone_lengths_19: np.ndarray,
         floor_plane: tuple[np.ndarray, float] | None = None,
+        conf: np.ndarray | None = None,
     ) -> np.ndarray:
         pts = np.asarray(pts_in, dtype=np.float32)
+        if self._rs_state is not None and pts.shape[0] >= 20:
+            try:
+                from kononect.rust_backend import rs_kinematic_one_euro_fk_step as _rs_fk
+                res = _rs_fk(
+                    self._rs_state,
+                    pts,
+                    dt,
+                    bone_lengths_19,
+                    conf,
+                    floor_plane,
+                    self.root_min_cutoff,
+                    self.dir_min_cutoff_upper,
+                    self.dir_min_cutoff_lower,
+                    self.beta_root,
+                    self.beta_dir,
+                    self.d_cutoff,
+                )
+                if res is not None:
+                    return res
+            except Exception:
+                self._rs_state = None
         J = int(pts.shape[0])
         dt_s = float(np.clip(dt, 0.008, 0.15))
         n_e = len(_FK_EDGES_20)
@@ -298,15 +483,39 @@ class KinematicOneEuroFK:
         pelv_cur = pts[18].copy()
         dirs_cur = np.zeros((n_e, 3), dtype=np.float32)
         lens_cur = np.zeros((n_e,), dtype=np.float32)
+        c_edge = np.ones((n_e, 1), dtype=np.float32)
         for ei, (pa, ch, bi) in enumerate(_FK_EDGES_20):
-            v = pts[ch] - pts[pa]
-            vn = float(np.linalg.norm(v))
-            dirs_cur[ei] = (v / vn) if vn > 1e-5 else np.array([0.0, -1.0, 0.0], dtype=np.float32)
+            dx = float(pts[ch, 0] - pts[pa, 0])
+            dy = float(pts[ch, 1] - pts[pa, 1])
+            dz = float(pts[ch, 2] - pts[pa, 2])
+            vn = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if vn > 1e-5:
+                inv_v = 1.0 / vn
+                dirs_cur[ei, 0] = dx * inv_v
+                dirs_cur[ei, 1] = dy * inv_v
+                dirs_cur[ei, 2] = dz * inv_v
+            else:
+                dirs_cur[ei, 0] = 0.0; dirs_cur[ei, 1] = -1.0; dirs_cur[ei, 2] = 0.0
             bl = float(bone_lengths_19[bi]) if (bi < len(bone_lengths_19) and float(bone_lengths_19[bi]) >= 0.06) else max(0.08, vn)
             lens_cur[ei] = bl
+            if conf is not None and ch < len(conf):
+                tc = (float(conf[ch]) - 0.42) / 0.24
+                tc = 0.0 if tc < 0.0 else (1.0 if tc > 1.0 else tc)
+                sc = tc * tc * (3.0 - 2.0 * tc)
+                c_edge[ei, 0] = 0.38 + 0.62 * sc
 
-        aux_cur = np.stack([pts[ch] - pts[pa] for pa, ch in _HEAD_AUX_EDGES], axis=0) if J >= 5 else np.zeros((4, 3), np.float32)
-        feet_cur = np.stack([pts[ch] - pts[pa] for pa, ch in _FOOT_EDGES], axis=0) if J >= 26 else np.zeros((6, 3), np.float32)
+        aux_cur = np.empty((4, 3), dtype=np.float32)
+        if J >= 5:
+            for ai, (pa, ch) in enumerate(_HEAD_AUX_EDGES):
+                aux_cur[ai] = pts[ch] - pts[pa]
+        else:
+            aux_cur.fill(0.0)
+        feet_cur = np.empty((6, 3), dtype=np.float32)
+        if J >= 26:
+            for fi, (pa, ch) in enumerate(_FOOT_EDGES):
+                feet_cur[fi] = pts[ch] - pts[pa]
+        else:
+            feet_cur.fill(0.0)
 
         if self._pelv is None or self._dirs is None:
             self._pelv = pelv_cur.copy()
@@ -320,22 +529,30 @@ class KinematicOneEuroFK:
             # 1) Filter pelvis 3D root
             dp_raw = (pelv_cur - self._pelv) / dt_s
             self._dpelv = (a_d * dp_raw + (1.0 - a_d) * self._dpelv).astype(np.float32)
-            sp_p = float(np.linalg.norm(self._dpelv))
+            sp_p = math.sqrt(float(self._dpelv[0]) ** 2 + float(self._dpelv[1]) ** 2 + float(self._dpelv[2]) ** 2)
             a_p = float(self._alpha(self.root_min_cutoff + self.beta_root * (sp_p * 25.0), dt_s))
             self._pelv = (a_p * pelv_cur + (1.0 - a_p) * self._pelv).astype(np.float32)
 
-            # 2) Filter unit bone directions (angular speed in rad/s!)
+            # 2) Filter unit bone directions (confidence-modulated angular speed in rad/s!)
             dd_raw = (dirs_cur - self._dirs) / dt_s
             self._ddirs = (a_d * dd_raw + (1.0 - a_d) * self._ddirs).astype(np.float32)
-            ang_spd = np.linalg.norm(self._ddirs, axis=-1, keepdims=True)  # ~rad/s
+            ang_spd = np.sqrt(np.sum(self._ddirs * self._ddirs, axis=-1, keepdims=True))  # ~rad/s
             mc = np.full((n_e, 1), self.dir_min_cutoff_upper, dtype=np.float32)
-            # Edges 11..14 are L/R thighs and shins (firm when stationary, snappy when kicking!)
             mc[11:15, 0] = self.dir_min_cutoff_lower
-            cutoff_d = mc + self.beta_dir * (ang_spd * 18.0)
+            # Scale velocity responsiveness smoothly by joint confidence: crisp visible kicks get 100% speed,
+            # while cloth-occluded uncertain joints damp hallucinated spikes instead of boosting cutoff to 12 Hz!
+            cutoff_d = mc * (0.65 + 0.35 * c_edge) + (self.beta_dir * c_edge) * (ang_spd * 18.0)
             a_dir = self._alpha(cutoff_d, dt_s).astype(np.float32)
-            blended = a_dir * dirs_cur + (1.0 - a_dir) * self._dirs
-            bn = np.linalg.norm(blended, axis=-1, keepdims=True)
-            self._dirs = np.where(bn > 1e-5, blended / np.maximum(bn, 1e-5), dirs_cur).astype(np.float32)
+            # Shortest-arc spherical interpolation (SLERP) on unit bone directions:
+            dots_d = np.clip(np.sum(self._dirs * dirs_cur, axis=-1, keepdims=True), -1.0, 1.0)
+            omega = np.arccos(dots_d)
+            sin_om = np.sin(omega)
+            use_slerp = sin_om > 1e-3
+            s0 = np.where(use_slerp, np.sin((1.0 - a_dir) * omega) / np.maximum(sin_om, 1e-5), 1.0 - a_dir)
+            s1 = np.where(use_slerp, np.sin(a_dir * omega) / np.maximum(sin_om, 1e-5), a_dir)
+            blended = s0 * self._dirs + s1 * dirs_cur
+            bn = np.sqrt(np.sum(blended * blended, axis=-1, keepdims=True))
+            self._dirs = np.where(bn > 1e-4, blended / np.maximum(bn, 1e-4), dirs_cur).astype(np.float32)
 
             # 3) Filter head aux & ankle-relative foot offsets gently
             self._aux = (0.45 * aux_cur + 0.55 * self._aux).astype(np.float32)
@@ -346,6 +563,68 @@ class KinematicOneEuroFK:
         out[18] = self._pelv
         for ei, (pa, ch, _) in enumerate(_FK_EDGES_20):
             out[ch] = (out[pa] + self._dirs[ei] * lens_cur[ei]).astype(np.float32)
+
+        # Zero-stretch C0 sagittal knee-hinge guard on independently filtered (u_thigh, u_shin) directions:
+        t_up_x = float(out[17, 0] - out[18, 0]); t_up_y = float(out[17, 1] - out[18, 1]); t_up_z = float(out[17, 2] - out[18, 2])
+        t_kn = math.sqrt(t_up_x * t_up_x + t_up_y * t_up_y + t_up_z * t_up_z)
+        if t_kn > 0.15:
+            inv_tk = 1.0 / t_kn
+            t_up_ku = np.array([t_up_x * inv_tk, t_up_y * inv_tk, t_up_z * inv_tk], dtype=np.float32)
+            v_tl_k = out[13] - out[11]; v_tr_k = out[14] - out[12]
+            ntl_k = math.sqrt(float(v_tl_k[0]) ** 2 + float(v_tl_k[1]) ** 2 + float(v_tl_k[2]) ** 2)
+            ntr_k = math.sqrt(float(v_tr_k[0]) ** 2 + float(v_tr_k[1]) ** 2 + float(v_tr_k[2]) ** 2)
+            avg_ld_k = (-0.5 * (float(v_tl_k[1]) / ntl_k + float(v_tr_k[1]) / ntr_k)) if (ntl_k > 0.10 and ntr_k > 0.10) else 0.0
+            wg_k = max(0.0, min(1.0, (max(float(t_up_ku[1]), avg_ld_k) - 0.25) / 0.35))
+            wg_k = wg_k * wg_k * (3.0 - 2.0 * wg_k)
+            p_up_k = np.array([(1.0 - wg_k) * float(t_up_ku[0]), wg_k + (1.0 - wg_k) * float(t_up_ku[1]), (1.0 - wg_k) * float(t_up_ku[2])], dtype=np.float32)
+            p_up_n = math.sqrt(float(p_up_k[0]) ** 2 + float(p_up_k[1]) ** 2 + float(p_up_k[2]) ** 2)
+            p_up_k /= max(p_up_n, 1e-6)
+            hp_r_k = out[12] - out[11]
+            sh_r_k = out[6] - out[5]
+            e_rk = hp_r_k - float(hp_r_k[0] * p_up_k[0] + hp_r_k[1] * p_up_k[1] + hp_r_k[2] * p_up_k[2]) * p_up_k
+            e_sk = sh_r_k - float(sh_r_k[0] * p_up_k[0] + sh_r_k[1] * p_up_k[1] + sh_r_k[2] * p_up_k[2]) * p_up_k
+            erkn = math.sqrt(float(e_rk[0]) ** 2 + float(e_rk[1]) ** 2 + float(e_rk[2]) ** 2)
+            eskn = math.sqrt(float(e_sk[0]) ** 2 + float(e_sk[1]) ** 2 + float(e_sk[2]) ** 2)
+            e_rk_u: np.ndarray | None = None
+            if erkn > 0.07:
+                e_rk_u = (e_rk / erkn).astype(np.float32)
+            elif eskn > 0.09:
+                e_rk_u = (e_sk / eskn).astype(np.float32)
+            elif self._prev_er_k is not None:
+                pk_p = self._prev_er_k - float(self._prev_er_k[0] * p_up_k[0] + self._prev_er_k[1] * p_up_k[1] + self._prev_er_k[2] * p_up_k[2]) * p_up_k
+                pkn = math.sqrt(float(pk_p[0]) ** 2 + float(pk_p[1]) ** 2 + float(pk_p[2]) ** 2)
+                if pkn > 1e-4:
+                    e_rk_u = (pk_p / pkn).astype(np.float32)
+            if e_rk_u is not None:
+                if self._prev_er_k is not None and erkn < 0.09 and float(e_rk_u[0] * self._prev_er_k[0] + e_rk_u[1] * self._prev_er_k[1] + e_rk_u[2] * self._prev_er_k[2]) < -0.25:
+                    pk_p = self._prev_er_k - float(self._prev_er_k[0] * p_up_k[0] + self._prev_er_k[1] * p_up_k[1] + self._prev_er_k[2] * p_up_k[2]) * p_up_k
+                    pkn = math.sqrt(float(pk_p[0]) ** 2 + float(pk_p[1]) ** 2 + float(pk_p[2]) ** 2)
+                    if pkn > 1e-4:
+                        e_rk_u = (pk_p / pkn).astype(np.float32)
+                if erkn > 0.09 or eskn > 0.12 or self._prev_er_k is None:
+                    self._prev_er_k = e_rk_u.copy()
+                efx = float(e_rk_u[1] * p_up_k[2] - e_rk_u[2] * p_up_k[1])
+                efy = float(e_rk_u[2] * p_up_k[0] - e_rk_u[0] * p_up_k[2])
+                efz = float(e_rk_u[0] * p_up_k[1] - e_rk_u[1] * p_up_k[0])
+                efkn = math.sqrt(efx * efx + efy * efy + efz * efz)
+                if efkn > 1e-4:
+                    e_fk = np.array([efx / efkn, efy / efkn, efz / efkn], dtype=np.float32)
+                    for th_ei, sh_ei, kn_i, an_i in ((11, 13, 13, 15), (12, 14, 14, 16)):
+                        u_th = self._dirs[th_ei]
+                        if float(u_th[0] * p_up_k[0] + u_th[1] * p_up_k[1] + u_th[2] * p_up_k[2]) < -0.25:
+                            u_sh = self._dirs[sh_ei]
+                            v_sp = u_sh - float(u_sh[0] * u_th[0] + u_sh[1] * u_th[1] + u_sh[2] * u_th[2]) * u_th
+                            e_fp = e_fk - float(e_fk[0] * u_th[0] + e_fk[1] * u_th[1] + e_fk[2] * u_th[2]) * u_th
+                            efpn = math.sqrt(float(e_fp[0]) ** 2 + float(e_fp[1]) ** 2 + float(e_fp[2]) ** 2)
+                            if efpn > 1e-4:
+                                e_fp = e_fp / efpn
+                                fwd_p = float(v_sp[0] * e_fp[0] + v_sp[1] * e_fp[1] + v_sp[2] * e_fp[2])
+                                if fwd_p > 0.0:
+                                    u_fix = u_sh - fwd_p * e_fp
+                                    ufn = math.sqrt(float(u_fix[0]) ** 2 + float(u_fix[1]) ** 2 + float(u_fix[2]) ** 2)
+                                    if ufn > 1e-4:
+                                        self._dirs[sh_ei] = (u_fix / ufn).astype(np.float32)
+                                        out[an_i] = (out[kn_i] + self._dirs[sh_ei] * lens_cur[sh_ei]).astype(np.float32)
 
         if J >= 5 and self._aux is not None:
             for ai, (pa, ch) in enumerate(_HEAD_AUX_EDGES):
@@ -368,6 +647,8 @@ class KinematicOneEuroFK:
 
 __all__ = [
     "estimate_floor_plane_ransac",
+    "assess_floor_plane_confidence",
+    "estimate_user_height_and_leg_reach",
     "anchor_floor_plane_to_person",
     "gravity_view_rotation",
     "height_above_floor",

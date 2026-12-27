@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 import sys
 
-__version__ = "4.0.3"
+__version__ = "4.1.0"
 
 # PEP 562 lazy export table: keeps `import kononect` / `python -m kononect.autoinstall` /
 # `python -m kononect.studio` 100% stdlib-only on fresh environments before cv2/numpy/ORT are installed,
@@ -23,6 +23,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "autoinstall": ("autoinstall", None),
     "compat": ("compat", None),
     "multikonnect": ("multikonnect", None),
+    "precompile": ("precompile", None),
+    "precompile_runtime": ("precompile", "precompile_runtime"),
     # camera
     "HARDWARE_PROFILES": ("camera", "HARDWARE_PROFILES"),
     "FramePacket": ("camera", "FramePacket"),
@@ -264,6 +266,7 @@ __all__ = [
     "list_uvc_cameras",
     "overlay_vr_headset_rgbd",
     "pixel_depth_to_world_xyz",
+    "precompile_runtime",
     "preview_dataset_bundle",
     "refine_joints_with_silhouette_volume",
     "render_depth_colormap",

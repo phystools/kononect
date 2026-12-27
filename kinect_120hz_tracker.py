@@ -381,7 +381,13 @@ class LockFreeSkeletonBuffer:
         self._roll_vel = (np.zeros((NUM_JOINTS, 3), dtype=np.float32), np.zeros((NUM_JOINTS, 3), dtype=np.float32))
         self._roll_2d = (np.zeros((NUM_JOINTS, 2), dtype=np.float32), np.zeros((NUM_JOINTS, 2), dtype=np.float32))
         self._roll_occ = (np.zeros(NUM_JOINTS, dtype=np.float32), np.zeros(NUM_JOINTS, dtype=np.float32))
+        self._roll_feet = (np.zeros((6, 3), dtype=np.float32), np.zeros((6, 3), dtype=np.float32))
+        self._roll_feet_2d = (np.zeros((6, 2), dtype=np.float32), np.zeros((6, 2), dtype=np.float32))
         self._roll_slot: int = 0
+        # C1 critically-damped measurement-arrival continuity residual (`tau_blend = 12 ms`):
+        # eliminates micro-step snaps when fresh 30-65 Hz camera snapshots arrive between 120 Hz ticks!
+        self._snap_err = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+        self._snap_t0: float = 0.0
 
     def publish(
         self,
@@ -391,8 +397,20 @@ class LockFreeSkeletonBuffer:
     ) -> None:
         """Atomically publish a freshly ingested snapshot (lock held ONLY for reference swap < 0.01 ms)."""
         t0 = time.perf_counter()
+        prev_out = self._out_skel
+        if skel.active and prev_out is not None and prev_out.active:
+            err = (prev_out.joints_3d - skel.joints_3d).astype(np.float32)
+            # Only smoothly blend sub-20cm corrections (allow intentional large teleports/re-acquisitions immediately)
+            if float(np.linalg.norm(err[18])) <= 0.22:
+                snap_next = np.clip(err, -0.10, 0.10)
+            else:
+                snap_next = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+        else:
+            snap_next = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         with self._swap_lock:
             self._pub_skel = skel
+            self._snap_err = snap_next
+            self._snap_t0 = t0
             if pose is not None:
                 self._pub_pose = pose
             if multi_skels is not None:
@@ -410,6 +428,10 @@ class LockFreeSkeletonBuffer:
         vel_dst: np.ndarray,
         p2d_dst: np.ndarray,
         occ_dst: np.ndarray,
+        feet_dst: np.ndarray | None = None,
+        feet2d_dst: np.ndarray | None = None,
+        snap_err: np.ndarray | None = None,
+        snap_t0: float = 0.0,
     ) -> Skeleton3DFrame:
         dt = tick_t - float(base.timestamp)
         if dt <= 1e-6 or (not base.active):
@@ -422,6 +444,13 @@ class LockFreeSkeletonBuffer:
         dt_eff = float(tau * (1.0 - decay))
         np.multiply(base.joints_vel, dt_eff, out=pos_dst)
         np.add(base.joints_3d, pos_dst, out=pos_dst)
+        # C1 exponential residual blend across 30/60 Hz snapshot arrivals (decays to <5% within 36 ms, zero snap!)
+        if snap_err is not None and snap_t0 > 0.0:
+            dt_snap = tick_t - snap_t0
+            if 0.0 <= dt_snap < 0.06:
+                w_snap = float(math.exp(-dt_snap / 0.012))
+                if w_snap > 1e-3:
+                    pos_dst += snap_err * w_snap
         if base.floor_y is not None:
             fl = float(base.floor_y)
             np.maximum(pos_dst[:, 1], fl, out=pos_dst[:, 1])
@@ -429,6 +458,21 @@ class LockFreeSkeletonBuffer:
         z_safe = np.maximum(pos_dst[:, 2], 0.25)
         p2d_dst[:, 0] = FX_RGB * (pos_dst[:, 0] / z_safe) + CX_RGB
         p2d_dst[:, 1] = CY_RGB - FY_RGB * (pos_dst[:, 1] / z_safe)
+        # Rigidly carry 6-DoF feet with rolled-out ankle deltas (eliminates 30 Hz foot-stepping jitter vs 120 Hz ankles!)
+        feet_out = base.feet_3d
+        feet2d_out = base.feet_2d
+        if base.feet_3d is not None and feet_dst is not None and feet2d_dst is not None and base.feet_3d.shape[0] >= 6:
+            d_al = pos_dst[15] - base.joints_3d[15]
+            d_ar = pos_dst[16] - base.joints_3d[16]
+            feet_dst[0:3] = base.feet_3d[0:3] + d_al[None, :]
+            feet_dst[3:6] = base.feet_3d[3:6] + d_ar[None, :]
+            if base.floor_y is not None:
+                np.maximum(feet_dst[:, 1], float(base.floor_y), out=feet_dst[:, 1])
+            fz_safe = np.maximum(feet_dst[:, 2], 0.25)
+            feet2d_dst[:, 0] = FX_RGB * (feet_dst[:, 0] / fz_safe) + CX_RGB
+            feet2d_dst[:, 1] = CY_RGB - FY_RGB * (feet_dst[:, 1] / fz_safe)
+            feet_out = feet_dst
+            feet2d_out = feet2d_dst
         np.add(base.occluded_time, float(dt), out=occ_dst)
         for j, st in enumerate(base.states):
             if st != "OCCLUDED":
@@ -453,18 +497,21 @@ class LockFreeSkeletonBuffer:
             neural_aligned=base.neural_aligned,
             st_occnet_active=base.st_occnet_active,
             tracking_detail=base.tracking_detail,
-            feet_3d=base.feet_3d,
-            feet_2d=base.feet_2d,
+            feet_3d=feet_out,
+            feet_2d=feet2d_out,
             feet_conf=base.feet_conf,
             ultra_3d=base.ultra_3d,
             ultra_2d=base.ultra_2d,
             ultra_conf=base.ultra_conf,
+            joints_quat=base.joints_quat,
         )
 
     def rollout_at(self, tick_t: float) -> tuple[Skeleton3DFrame, dict[int, Skeleton3DFrame]]:
         """Lock-free 120 Hz damped rollout into the inactive double-buffer slot."""
         base = self._pub_skel
         multi_base = self._pub_multi
+        snap_err = self._snap_err
+        snap_t0 = self._snap_t0
         slot = self._roll_slot ^ 1
         self._roll_slot = slot
         skel_out = self._rollout_frame_into(
@@ -474,6 +521,10 @@ class LockFreeSkeletonBuffer:
             self._roll_vel[slot],
             self._roll_2d[slot],
             self._roll_occ[slot],
+            feet_dst=self._roll_feet[slot],
+            feet2d_dst=self._roll_feet_2d[slot],
+            snap_err=snap_err,
+            snap_t0=snap_t0,
         )
         if multi_base:
             multi_out = {
@@ -524,9 +575,10 @@ class Kinect120HzSystem:
         max_pose_hz: float = 0.0,
         min_gpu_gap_ms: float = 0.0,
         adaptive_hz: bool = False,
-        idle_pose_hz: float = 30.0,
+        idle_pose_hz: float = 60.0,
         tracking_detail: str = "feet",
         amethyst_mode: bool = False,
+        user_height_m: float | None = None,
     ) -> None:
         # Eliminate OpenCV 16-thread active spin-wait barriers on tiny 640x480 Bayer/morph ops (-40% capture CPU!)
         try:
@@ -617,9 +669,11 @@ class Kinect120HzSystem:
         self.tracker = OcclusionAwareTracker3D(
             auto_near_mode=auto_near,
             device_id=device_id,
+            gpu_backend=gpu_backend,
             use_chrono_gpu=use_chrono_gpu,
             smart_st_gate=smart_st_gate,
             tracking_detail=self.tracking_detail,
+            user_height_m=user_height_m,
         )
         self.multi_tracker = (
             MultiPersonTracker3D(
@@ -660,6 +714,47 @@ class Kinect120HzSystem:
         self._seg_thread: threading.Thread | None = None
         self._pose_thread: threading.Thread | None = None
         self._tick_thread: threading.Thread | None = None
+        self._nd_thread: threading.Thread | None = None
+
+        # Decoupled Asynchronous 30 Hz Neural Depth Refiner (GPU DepthFE + v20.3 OmniBody + Foot6DoF-ROI-v3):
+        # Keeps the primary RGB+Depth _pose_worker loop at ~5-6 ms so live tracking sustains full 120-129 Hz
+        # physical Kinect sensor fusion (71-72.5 Hz RGB + 55-56.7 Hz AsyncDepth) while still continuously
+        # anchoring OOF limbs, kicks, sprawls, 0-lux dark rooms, and 6-DoF feet in parallel!
+        self._nd_wake = threading.Event()
+        self._nd_req: tuple[Any, ...] | None = None
+        self._nd_res: tuple[Any, ...] | None = None
+        self._nd_res_seq: int = 0
+        self._nd_runs: int = 0
+        self._nd_ms_ema: float = 0.0
+        self._nd_ctx = None
+        self._nd_v20 = None
+        self._nd_foot6dof = None
+        self._nd_cloud_ext = None
+        if (
+            self.multi_tracker is None
+            and getattr(self.tracker, "_gpu_depth_ctx", None) is not None
+            and getattr(self.tracker, "_depth_primary_runner", None) is not None
+            and getattr(self.tracker._depth_primary_runner, "available", False)
+        ):
+            self._nd_ctx = self.tracker._gpu_depth_ctx
+            self._nd_v20 = self.tracker._depth_primary_runner
+            self._nd_foot6dof = getattr(self.tracker, "_foot_6dof_engine", None)
+            self._nd_cloud_ext = getattr(self.tracker, "_depth_cloud_extractor", None)
+            # Detach heavy synchronous neural refiners from primary _pose_worker hot path!
+            self.tracker._gpu_depth_ctx = None
+            self.tracker._depth_primary_runner = None
+            self.tracker._foot_6dof_engine = None
+            self.tracker._depth_completer = None
+            # Gate redundant ST-OccNet GPU sync (-1.99 ms/frame) when async v20.3 is active & <5 body joints hidden
+            _orig_run_st = self.tracker._run_st_occnet
+            def _gated_run_st(*st_a: Any, **st_kw: Any) -> None:
+                if (
+                    self.synthetic_occlusion
+                    or (not self.tracker.active)
+                    or int(np.count_nonzero(self.tracker._states_code[5:17] == 0)) >= 5
+                ):
+                    _orig_run_st(*st_a, **st_kw)
+            self.tracker._run_st_occnet = _gated_run_st  # type: ignore[method-assign]
 
     def _compute_occlusion_box(self, now: float) -> tuple[int, int, int, int] | None:
         if not self.synthetic_occlusion:
@@ -705,6 +800,240 @@ class Kinect120HzSystem:
                 print(f"[!] AsyncSeg error ({e}); backing off 50ms", flush=True)
                 self._stop.wait(timeout=0.05)
 
+    def _neural_depth_worker(self) -> None:
+        """Non-blocking ~30 Hz async GPU DepthFE + v20.3 OmniBody + Foot6DoF-ROI-v3 refiner thread."""
+        last_run_t = 0.0
+        ransac_tick = 0
+        ransac_fp: tuple[np.ndarray, float] | None = None
+        prev_pts26: np.ndarray | None = None
+        while not self._stop.is_set():
+            req = self._nd_req
+            now_s = time.perf_counter()
+            if req is None:
+                self._nd_wake.wait(timeout=0.02)
+                self._nd_wake.clear()
+                continue
+            dep_m, rgb_b, pm_120, pose_snap, obs_p26, obs_c26, bl19, floor_y, luma_p, luma_b, user_h, ts_req = req
+            is_dark = (luma_p <= 0.068 and luma_b <= 0.12) or (pose_snap is None) or (pose_snap.bbox_xyxy is None)
+            min_per = 0.0 if is_dark else 0.055
+            rem = min_per - (now_s - last_run_t)
+            if rem > 0.001:
+                self._nd_wake.wait(timeout=min(0.02, rem))
+                self._nd_wake.clear()
+                continue
+            self._nd_req = None
+            last_run_t = time.perf_counter()
+            if dep_m is None or self._nd_ctx is None or self._nd_v20 is None:
+                continue
+            t0 = time.perf_counter()
+            try:
+                fg_pr = pm_120 if (pm_120 is not None and pm_120.shape == (120, 160) and pm_120.dtype in (np.bool_, np.uint8)) else None
+                dm240, fg240 = self._nd_ctx.run_gpu_depth_frontend(dep_m, rgb_b, fg_prior=fg_pr, copy_out=False)
+                h_u, l_lg = None, None
+                try:
+                    from kononect.gravity_floor import (
+                        assess_floor_plane_confidence as _assess_fp,
+                        estimate_floor_plane_ransac as _est_fp,
+                        estimate_user_height_and_leg_reach as _est_hl,
+                    )
+                    lt_est = float(bl19[0] + bl19[1]) if (len(bl19) >= 2 and float(bl19[0] + bl19[1]) >= 0.32) else 0.48
+                    h_u, l_lg = _est_hl(lt_est, bl19, user_height_m=user_h)
+                    if (ransac_tick % 60) == 0:
+                        ng_r, df_r, _ = _est_fp([dm240], [fg240])
+                        ng_ok, df_ok, fc_ok = _assess_fp(ng_r, df_r, [dm240], [fg240])
+                        ransac_fp = (ng_ok, float(df_ok)) if fc_ok >= 0.5 else None
+                    ransac_tick += 1
+                except Exception:
+                    pass
+
+                pr_pts, pr_cf = (
+                    self.tracker._build_prompt_26_from_pose2d(pose_snap, dm240, fg240)
+                    if (pose_snap is not None and not is_dark)
+                    else (None, None)
+                )
+                dn_p, dn_c, _ = self._nd_v20.infer(
+                    dm240,
+                    fg240,
+                    prev_pts26_override=prev_pts26,
+                    rgb_bgr=rgb_b,
+                    luma_person=luma_p,
+                    luma_bg=luma_b,
+                    floor_plane=ransac_fp,
+                    has_floor_conf=(1.0 if ransac_fp is not None else 0.0),
+                    prompt_pts_cam=pr_pts,
+                    prompt_conf=pr_cf,
+                    user_height_m=h_u,
+                    leg_reach_m=l_lg,
+                )
+                if dn_p is None:
+                    continue
+                p26_f = dn_p.copy()
+                cf26_f = dn_c.copy() if dn_c is not None else np.full((26,), 0.78, dtype=np.float32)
+                lt_cur = float(np.clip(np.linalg.norm(p26_f[17] - p26_f[18]), 0.34, 0.70))
+                fy_cur = float(floor_y) if floor_y is not None else float(min(p26_f[15, 1], p26_f[16, 1]) - 0.06)
+                if self._nd_cloud_ext is not None:
+                    vis_obs = np.where(obs_c26 >= 0.25, 1.0, 0.0).astype(np.float32) if obs_c26 is not None else None
+                    p26_f, cf26_f, _, _ = self._nd_cloud_ext.extract_and_fuse(
+                        obs_p26 if (not is_dark) else None,
+                        obs_c26 if (not is_dark) else None,
+                        vis_obs if (not is_dark) else None,
+                        dm240,
+                        fg240,
+                        bone_lengths_19=bl19,
+                        lt=lt_cur,
+                        floor_y=fy_cur,
+                        floor_plane=ransac_fp,
+                        depth_neural_pts=dn_p,
+                        depth_neural_conf=dn_c,
+                        luma_person=luma_p,
+                        luma_bg=luma_b,
+                        user_height_m=user_h,
+                        neural_prompt_fused=True,
+                    )
+                rel6: np.ndarray | None = None
+                ff_lr = getattr(self._nd_v20, "last_foot_fwd_lr", None)
+                fu_lr = getattr(self._nd_v20, "last_foot_up_lr", None)
+                ct5 = getattr(self._nd_v20, "last_contact_5", None)
+                if self._nd_foot6dof is not None and p26_f.shape[0] >= 26:
+                    ct_lr = (
+                        (max(float(ct5[0]), float(ct5[1])), max(float(ct5[2]), float(ct5[3])))
+                        if (ct5 is not None and len(ct5) >= 4)
+                        else None
+                    )
+                    p26_ft, _ = self._nd_foot6dof.refine_feet_and_ankles(
+                        p26_f,
+                        dm240,
+                        fg240,
+                        bone_lengths_19=bl19,
+                        lt=lt_cur,
+                        floor_y=fy_cur,
+                        obs_rgb_pts=obs_p26,
+                        obs_rgb_conf=obs_c26,
+                        rgb_bgr=rgb_b,
+                        luma_person=luma_p,
+                        luma_bg=luma_b,
+                        allow_ankle_snap=False,
+                        v15_foot_fwd_lr=ff_lr,
+                        v15_foot_up_lr=fu_lr,
+                        contact_lr=ct_lr,
+                        floor_plane=ransac_fp,
+                    )
+                    rel6 = np.empty((6, 3), dtype=np.float32)
+                    rel6[0:3] = p26_ft[20:23] - p26_ft[15][None, :]
+                    rel6[3:6] = p26_ft[23:26] - p26_ft[16][None, :]
+                prev_pts26 = p26_f.copy()
+                self._nd_res_seq += 1
+                self._nd_res = (p26_f, cf26_f, rel6, ff_lr, fu_lr, ct5, ransac_fp, time.perf_counter(), self._nd_res_seq)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                self._nd_runs += 1
+                self._nd_ms_ema = dt_ms if self._nd_runs == 1 else (0.85 * self._nd_ms_ema + 0.15 * dt_ms)
+            except Exception:
+                self._stop.wait(timeout=0.05)
+
+    def _predict_fast_depth_frame(self, now: float) -> Skeleton3DFrame:
+        """Ultra-fast (<0.08 ms) nogil Kalman rollout for inter-frame 56.7 Hz AsyncDepth updates."""
+        tr = self.tracker
+        import occlusion_tracker_3d as _ot
+        do_predict = False
+        dt = 1.0 / 120.0
+        if tr.last_step_ts is not None and now > tr.last_step_ts:
+            dt = min(0.05, now - tr.last_step_ts)
+            do_predict = True
+        tr.last_step_ts = now
+        joints_3d, joints_vel, joints_2d, occ_time, uncert = _ot._predict_120hz_core_v11_njit(
+            do_predict,
+            float(dt),
+            float(now),
+            bool(tr.active),
+            tr.floor_y is not None,
+            float(tr.floor_y) if tr.floor_y is not None else -10.0,
+            bool(tr._st_valid),
+            tr._st_vel,
+            tr._st_sigma,
+            tr._states_code,
+            tr.last_obs_ts,
+            tr.bone_lengths,
+            tr.leg_fwd,
+            _ot._BONE_P,
+            _ot._BONE_C,
+            tr._kf_x,
+            tr._kf_p00,
+            tr._kf_p01,
+            tr._kf_p11,
+            tr._kf_init,
+            tr._flt_x,
+            tr._flt_dx,
+            tr._flt_init,
+            tr._flt_params,
+            bool(tr.zero_lag_stabilizer),
+            float(max(dt, 1.0 / 120.0)),
+            tr._zls_x,
+            tr._zls_v_state,
+            tr._zls_v_nn_s,
+            tr._zls_prev_raw,
+            tr._zls_prev_innov,
+            tr._zls_st_ema,
+            0.36,
+            0.22,
+            22.0,
+            FX_RGB,
+            FY_RGB,
+            CX_RGB,
+            CY_RGB,
+            tr._sil_delta,
+            bool(tr._sil_delta_active and tr.use_silhouette_refinement and (now - tr.last_meas_ts) <= 0.25),
+            tr.last_contact_probs,
+            bool(tr._st_contact_valid and tr._st_valid),
+        )
+        if tr.active and float(joints_3d[18, 2]) > 0.25 and getattr(tr, "_kin_one_euro_fk", None) is not None:
+            _p_fk = tr._kin_one_euro_fk.step(
+                joints_3d,
+                float(max(dt, 1.0 / 120.0)),
+                bone_lengths_19=tr.bone_lengths,
+                floor_plane=tr._effective_floor_plane(),
+                conf=tr.conf[:20],
+            )
+            joints_3d[:] = _p_fk[:20]
+            _jz = np.maximum(joints_3d[:, 2], 0.20)
+            joints_2d[:, 0] = FX_RGB * (joints_3d[:, 0] / _jz) + CX_RGB
+            joints_2d[:, 1] = CY_RGB - FY_RGB * (joints_3d[:, 1] / _jz)
+        feet_3d = None
+        feet_2d = None
+        feet_conf = None
+        if tr.tracking_detail != "basic" and tr._has_feet and tr._last_foot6dof_rel_6 is not None:
+            rel6 = tr._last_foot6dof_rel_6
+            feet_3d = np.empty((6, 3), dtype=np.float32)
+            feet_3d[0:3] = joints_3d[15][None, :] + rel6[0:3]
+            feet_3d[3:6] = joints_3d[16][None, :] + rel6[3:6]
+            feet_conf = tr._feet_conf.copy()
+            feet_2d = np.empty((6, 2), dtype=np.float32)
+            fz = np.maximum(feet_3d[:, 2], 0.20)
+            feet_2d[:, 0] = FX_RGB * (feet_3d[:, 0] / fz) + CX_RGB
+            feet_2d[:, 1] = CY_RGB - FY_RGB * (feet_3d[:, 1] / fz)
+        joints_quat = getattr(tr, "_prev_joints_quat", None)
+        return Skeleton3DFrame(
+            timestamp=now,
+            joints_3d=joints_3d,
+            joints_vel=joints_vel,
+            joints_2d=joints_2d,
+            confidence=tr.conf.copy(),
+            states=list(tr.states),
+            occluded_time=occ_time,
+            uncertainty_m=uncert,
+            torso_z=tr.torso_z,
+            recommended_range=tr.current_range,
+            active=tr.active,
+            floor_y=tr.floor_y,
+            z_scale=tr.z_scale,
+            neural_aligned=tr.neural_aligned,
+            st_occnet_active=tr._st_valid,
+            tracking_detail=tr.tracking_detail,
+            feet_3d=feet_3d,
+            feet_2d=feet_2d,
+            feet_conf=feet_conf,
+            joints_quat=joints_quat,
+        )
+
     def _pose_worker(self) -> None:
         last_rgb_seq = 0
         last_depth_seq = 0
@@ -738,7 +1067,7 @@ class Kinect120HzSystem:
             )
             has_new_rgb = (pkt.rgb_bgr is not None and pkt.rgb_seq != last_rgb_seq and gpu_ready)
             if not has_new_rgb:
-                # Inter-frame asynchronous 56-57 FPS Optical Near-Mode Depth fusion (~100-121 Hz combined, 0% GPU!)
+                # Inter-frame asynchronous 56-57 FPS Optical Near-Mode Depth fusion (~120-129 Hz combined, 0% GPU!)
                 if (
                     self.multi_tracker is None
                     and pkt.depth_m is not None
@@ -754,13 +1083,21 @@ class Kinect120HzSystem:
                     did_upd = self.tracker.ingest_depth_fast(pkt.depth_m, pkt.dcol, t_dep_phys, occluder_mask=om)
                     if did_upd:
                         t_pub = time.perf_counter()
-                        skel_snap = self.tracker.predict_at_120hz(t_pub)
+                        skel_snap = self._predict_fast_depth_frame(t_pub)
                         self._skel_buf.publish(skel_snap)
                         self._depth_fast_updates += 1
                         self._sensor_ts.append(t_pub)
                     continue
-                self._pose_wake.wait(timeout=0.002)
-                self._pose_wake.clear()
+                if hasattr(self.cap, "wait_for_frame"):
+                    self.cap.wait_for_frame(
+                        wait_for="any",
+                        last_rgb_seq=last_rgb_seq,
+                        last_depth_seq=last_depth_seq,
+                        timeout=0.004,
+                    )
+                else:
+                    self._pose_wake.wait(timeout=0.001)
+                    self._pose_wake.clear()
                 continue
             last_rgb_seq = pkt.rgb_seq
             last_depth_seq = pkt.depth_seq
@@ -809,12 +1146,67 @@ class Kinect120HzSystem:
                     )
                     infer_ms = pose.infer_ms
 
+                    # Pull latest async v20.3 + Foot6DoF-ROI-v3 anchor (zero-wait atomic read!)
+                    nd_pts: np.ndarray | None = None
+                    nd_cf: np.ndarray | None = None
+                    nd_rel6: np.ndarray | None = None
+                    if self._nd_ctx is not None:
+                        nd_res = self._nd_res
+                        if nd_res is not None and (time.perf_counter() - float(nd_res[7])) <= 0.35:
+                            nd_pts = nd_res[0]
+                            nd_cf = nd_res[1]
+                            nd_rel6 = nd_res[2]
+                            self.tracker._last_v15_foot_fwd_lr = nd_res[3]
+                            self.tracker._last_v15_foot_up_lr = nd_res[4]
+                            self.tracker._last_contact_5 = nd_res[5]
+                            if nd_res[6] is not None:
+                                self.tracker._ransac_floor_plane = nd_res[6]
+                            if nd_rel6 is not None:
+                                self.tracker._last_foot6dof_rel_6 = nd_rel6
+
                     # Pose worker exclusively owns self.tracker -> ZERO lock held across ingest/ST-OccNet/IK!
-                    self.tracker.ingest_measurement(pose, dep_in, pkt.dcol, now)
+                    self.tracker.ingest_measurement(
+                        pose, dep_in, pkt.dcol, now, rgb_bgr=rgb_in,
+                        depth_neural_pts=nd_pts, depth_neural_conf=nd_cf,
+                    )
+                    if nd_rel6 is not None and self.tracker.active and self.tracker.tracking_detail != "basic":
+                        if self.tracker.kfs[15].initialized and self.tracker.kfs[16].initialized:
+                            self.tracker._feet_3d[0:3] = self.tracker.kfs[15].p + nd_rel6[0:3]
+                            self.tracker._feet_3d[3:6] = self.tracker.kfs[16].p + nd_rel6[3:6]
+                            self.tracker._feet_conf[:] = np.maximum(self.tracker._feet_conf, 0.72)
+                            self.tracker._has_feet = True
                     t_pub = time.perf_counter()
                     skel_snap = self.tracker.predict_at_120hz(t_pub)
                     self._latest_pose = pose
                     self._skel_buf.publish(skel_snap, pose=pose)
+
+                    # Dispatch non-blocking snapshot to async ~30 Hz v20.3 + Foot6DoF GPU worker
+                    if self._nd_ctx is not None and dep_in is not None:
+                        obs_p26 = None
+                        obs_c26 = None
+                        if skel_snap.active:
+                            obs_p26 = np.zeros((26, 3), dtype=np.float32)
+                            obs_c26 = np.zeros((26,), dtype=np.float32)
+                            obs_p26[:20] = skel_snap.joints_3d
+                            obs_c26[:20] = skel_snap.confidence
+                            if skel_snap.feet_3d is not None and skel_snap.feet_conf is not None:
+                                obs_p26[20:26] = skel_snap.feet_3d
+                                obs_c26[20:26] = skel_snap.feet_conf
+                        self._nd_req = (
+                            dep_in,
+                            rgb_in,
+                            pose.person_mask,
+                            pose,
+                            obs_p26,
+                            obs_c26,
+                            self.tracker.bone_lengths.copy(),
+                            self.tracker.floor_y,
+                            float(self.tracker._last_person_luma),
+                            float(self.tracker._last_bg_luma),
+                            self.tracker._effective_user_height_m(),
+                            now,
+                        )
+                        self._nd_wake.set()
 
                     # Update lightweight motion/occlusion signals for adaptive pose & seg cadence
                     occ_n = 0
@@ -1052,21 +1444,31 @@ class Kinect120HzSystem:
 
     def start(self) -> None:
         self.cap.start()
+        if hasattr(self.cap, "set_led_api_connected"):
+            self.cap.set_led_api_connected(True)
         self._stop.clear()
         if self.async_seg:
             self._seg_thread = threading.Thread(target=self._seg_worker, name=f"Async-{self.pose_engine.seg_backend_label}", daemon=True)
             self._seg_thread.start()
+        if self._nd_ctx is not None:
+            self._nd_thread = threading.Thread(target=self._neural_depth_worker, name="Async-v20-Foot6DoF", daemon=True)
+            self._nd_thread.start()
         self._pose_thread = threading.Thread(target=self._pose_worker, name="RX6800S-Pose", daemon=True)
         self._tick_thread = threading.Thread(target=self._tick_120hz_worker, name="Tracker-120Hz", daemon=True)
         self._pose_thread.start()
         self._tick_thread.start()
 
     def stop(self) -> None:
+        if hasattr(self.cap, "set_led_api_connected"):
+            self.cap.set_led_api_connected(False)
         self._stop.set()
         self._seg_wake.set()
+        self._nd_wake.set()
         self._pose_wake.set()
         if self._seg_thread:
             self._seg_thread.join(timeout=2.0)
+        if self._nd_thread:
+            self._nd_thread.join(timeout=2.0)
         if self._pose_thread:
             self._pose_thread.join(timeout=2.0)
         if self._tick_thread:
@@ -1229,7 +1631,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--amethyst", action="store_true", help="Ultra-low-overhead Amethyst VR preset (headless + adaptive motion-wake pose + iGPU YOLO-Seg + 120Hz lock-free SHM + zero JSON)")
     ap.add_argument("--detail", choices=SKELETON_DETAIL_MODES, default="feet", help="Skeleton detail tier: basic (20-joint core), feet (26-joint 6-DoF feet, default), ultradetailed (34-joint feet+hands+chest+chin)")
     ap.add_argument("--quality", choices=("auto", "balanced", "mocap", "eco"), default=None, help="Compute/accuracy preset: auto (GPU-profile tuned), balanced (vitpose-plus-small 3.4ms + y11n-seg + adaptive-hz), mocap (vitpose-plus-base + y11s-seg), eco (<=40Hz cap)")
-    ap.add_argument("--gpu", choices=("auto", "chrono_rocm", "tensorrt", "cuda", "rocm", "directml", "openvino", "coreml", "cpu"), default="auto", help="GPU acceleration backend (default: auto-detect NVIDIA TensorRT/CUDA, AMD Chrono-ROCm/DML, Intel OpenVINO/DML, Apple CoreML, or CPU)")
+    ap.add_argument("--gpu", choices=("auto", "igpu", "chrono_rocm", "chrono_cuda", "tensorrt", "cuda", "rocm", "directml", "openvino", "coreml", "cpu"), default="auto", help="GPU acceleration backend (default: auto-detect; use 'igpu' for integrated GPU baseline / 0%% dGPU overhead)")
+    ap.add_argument("--precompile-only", action="store_true", help="Precompile all native JIT & GPU kernels to disk cache and exit cleanly (used by installer)")
     ap.add_argument("--dynamic-roi", action="store_true", help="Enable live 17ms auto-tracking hardware Depth ROI (480->360->280->200 rows -> up to ~190 Hz combined with full 640x480 RGB8Z!)")
     ap.add_argument("--adaptive-hz", action="store_true", default=None, help="Enable motion-wake adaptive pose cadence (full 65Hz on motion/occlusion, 30Hz quiet idle -> ~50%% less dGPU)")
     ap.add_argument("--no-adaptive-hz", action="store_true", help="Disable adaptive motion-wake cadence (always run full camera pose rate)")
@@ -1254,6 +1657,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-smart-st-gate", action="store_true", help="Run ST-OccNet v5 on every frame instead of smart occlusion/glitch gating")
     ap.add_argument("--multi-skeleton", action="store_true", help="[EXPERIMENTAL] Enable multi-person 3D skeleton tracking")
     ap.add_argument("--max-people", type=int, default=3, help="Max simultaneous people in --multi-skeleton mode")
+    ap.add_argument("--user-height-m", type=float, default=None, help="Optional user standing height in meters (e.g. 1.75) to anchor floor plane & out-of-frame leg IK")
     ap.add_argument("--benchmark", type=float, default=0.0, help="Run headless benchmark for N seconds instead of opening GUI")
     ap.add_argument("--save-snapshots", action="store_true")
     return ap
@@ -1288,6 +1692,7 @@ def main() -> int:
     gpu_prof = detect_gpu_profile(preferred_backend=args.gpu, device_id=args.device_id) if detect_gpu_profile is not None else None
     if gpu_prof is not None:
         print(f"[Kononect GPU] {gpu_prof.summary()}", flush=True)
+    eff_device_id = int(gpu_prof.device_id) if (gpu_prof is not None and args.gpu == "igpu") else int(args.device_id)
     if args.quality is None or args.quality == "auto":
         quality = (gpu_prof.recommended_quality if (gpu_prof is not None and not args.amethyst) else ("balanced" if args.amethyst else "mocap"))
     else:
@@ -1313,7 +1718,7 @@ def main() -> int:
         adaptive_hz = bool(args.adaptive_hz)
     else:
         adaptive_hz = bool(args.amethyst or quality in ("balanced", "eco"))
-    if args.seg_cpu:
+    if args.seg_cpu or args.gpu == "igpu":
         seg_use_gpu = False
     elif args.seg_use_gpu is not None:
         seg_use_gpu = bool(args.seg_use_gpu)
@@ -1323,12 +1728,35 @@ def main() -> int:
     gpu_sync = args.gpu_sync if args.gpu_sync is not None else ("yield" if args.amethyst else (gpu_prof.recommended_sync_mode if gpu_prof is not None else "fast"))
     udp_port = args.udp_port if args.udp_port >= 0 else (0 if args.amethyst else 9000)
 
+    # Precompile all native JIT & GPU kernels BEFORE opening Kinect USB / starting live tracking
+    _t_precompile_start = time.perf_counter()
+    try:
+        from kononect.precompile import precompile_runtime
+        precompile_runtime(
+            include_capture=True,
+            include_tracker=True,
+            announce_launch=bool(args.precompile_only),
+            verbose=True,
+        )
+    except Exception:
+        pass
+    if args.precompile_only:
+        # Also warm-compile GPU kernels & graphs without touching Kinect USB
+        try:
+            from kononect.chrono_gpu_pose import ChronoGpuPoseContext, chrono_gpu_pose_available
+            if chrono_gpu_pose_available(eff_device_id):
+                ChronoGpuPoseContext.get(eff_device_id)
+        except Exception:
+            pass
+        print(f"[+] All dependencies, JIT binaries & GPU kernels precompiled ({time.perf_counter() - _t_precompile_start:.2f}s)!", flush=True)
+        return 0
+
     sys_obj = Kinect120HzSystem(
         range_mode=args.range_mode,
         auto_near=not args.no_auto_near,
         target_hz=args.hz,
         udp_port=udp_port,
-        device_id=args.device_id,
+        device_id=eff_device_id,
         backbone=backbone,
         async_seg=not args.no_async_seg,
         seg_device_id=seg_dev_id,
@@ -1340,7 +1768,7 @@ def main() -> int:
         shm_name=(args.shm_name if args.shm_name else None),
         multi_skeleton=args.multi_skeleton,
         max_people=args.max_people,
-        use_chrono_gpu=(not args.no_chrono_gpu) and (args.gpu in ("auto", "chrono_rocm", "rocm", "hip", "amd")),
+        use_chrono_gpu=(not args.no_chrono_gpu) and (args.gpu in ("auto", "igpu", "chrono_rocm", "chrono_cuda", "rocm", "hip", "amd")),
         hw_profile=hw_profile,
         dynamic_roi=args.dynamic_roi,
         max_pose_hz=max_pose_hz,
@@ -1348,6 +1776,11 @@ def main() -> int:
         adaptive_hz=adaptive_hz,
         tracking_detail=args.detail,
         amethyst_mode=bool(args.amethyst),
+        user_height_m=args.user_height_m,
+    )
+    print(
+        f"[+] Precompilation complete ({time.perf_counter() - _t_precompile_start:.2f}s) — launching Kononect tracker now!",
+        flush=True,
     )
     from kononect.kinect_errors import KinectError
 

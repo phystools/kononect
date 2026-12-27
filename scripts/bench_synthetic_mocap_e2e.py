@@ -34,12 +34,16 @@ if str(REPO_DIR) not in sys.path:
 
 from kononect.depth_pose_extractor import (  # noqa: E402
     DEFAULT_V16_CLIFF144_ONNX,
+    DEFAULT_V18_OMNIBODY_MHR_ONNX,
+    DEFAULT_V19_OMNIBODY_V2_ONNX,
+    DEFAULT_V20_OMNIBODY_V3_ONNX,
     DepthPrimaryA2J26Runner,
     DepthPrimaryCloudPoseExtractor,
 )
 from kononect.foot_6dof_engine import DEFAULT_FOOT6DOF_ROI_V3_ONNX, Foot6DoFEngine  # noqa: E402
 from kononect.gravity_floor import (  # noqa: E402
     KinematicOneEuroFK,
+    estimate_user_height_and_leg_reach,
     floor_y_at_xz,
     gravity_view_rotation,
     height_above_floor,
@@ -143,6 +147,58 @@ def _make_parametric_pose(kind: str, phase: float) -> tuple[np.ndarray, np.ndarr
         j20[15] = j20[13] + l_sh * _norm(np.array([-0.96, -0.14, -0.16], dtype=np.float32))
         j20[14] = j20[12] + l_th * _norm(np.array([-0.92, 0.22, 0.25], dtype=np.float32))
         j20[16] = j20[14] + l_sh * _norm(np.array([-0.95, -0.16, 0.20], dtype=np.float32))
+    elif kind == "floor_sprawl_prone_arms_up_0lux":
+        # Exact `ch5 f=114..134` prone / low-crawl end-on sprawl: hips/butt slightly higher than head (`tuY < 0`),
+        # BOTH arms stretched straight overhead, splayed legs toward camera on -20 deg tilted Kinect in 0-lux!
+        pitch, d_fl = -0.35, -1.91
+        pelv = np.array([0.0, 0.34, 2.80], dtype=np.float32)
+        tu = _norm(np.array([0.04 * math.sin(phase), -0.24, 0.97], dtype=np.float32))
+        tr = _norm(np.array([1.0, 0.0, -0.04 * math.sin(phase)], dtype=np.float32))  # prone -> flipped right!
+        j20[18] = pelv; j20[19] = pelv + 0.5 * lt * tu; j20[17] = pelv + lt * tu
+        j20[0] = j20[17] + 0.34 * lt * tu
+        j20[5] = j20[17] - 0.17 * tr; j20[6] = j20[17] + 0.17 * tr
+        j20[7] = j20[5] + l_ua * _norm(0.92 * tu - 0.30 * tr); j20[9] = j20[7] + l_fa * _norm(0.95 * tu - 0.12 * tr)
+        j20[8] = j20[6] + l_ua * _norm(0.92 * tu + 0.30 * tr); j20[10] = j20[8] + l_fa * _norm(0.95 * tu + 0.12 * tr)
+        j20[11] = pelv - 0.10 * tr; j20[12] = pelv + 0.10 * tr
+        sp = 0.28 + 0.04 * math.sin(phase)
+        j20[13] = j20[11] + l_th * _norm(np.array([-sp, -0.38, -0.88], dtype=np.float32))
+        j20[15] = j20[13] + l_sh * _norm(np.array([-sp, -0.22, -0.93], dtype=np.float32))
+        j20[14] = j20[12] + l_th * _norm(np.array([sp, -0.38, -0.88], dtype=np.float32))
+        j20[16] = j20[14] + l_sh * _norm(np.array([sp, -0.22, -0.93], dtype=np.float32))
+    elif kind == "crane_kick_tucked_side90_oof":
+        # Exact `ch7 f=13..38`: 90-degree side profile, deep-tucked 135-deg crane shin tucked back under raised knee
+        # inside billowing black coat sail, with planted stance foot right at bottom camera border (`v~472`)!
+        pitch, d_fl = -0.05, -0.92
+        pelv = np.array([0.08, 0.85, 1.85], dtype=np.float32)
+        tu = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        tr = _norm(np.array([0.12, 0.0, -0.99], dtype=np.float32))  # Facing +X (90-deg side profile!)
+        e_fwd = _norm(np.cross(tr, tu))  # +X
+        j20[18] = pelv; j20[19] = pelv + 0.5 * lt * tu; j20[17] = pelv + lt * tu; j20[0] = j20[17] + 0.34 * lt * tu
+        j20[5] = j20[17] - 0.17 * tr; j20[6] = j20[17] + 0.17 * tr
+        j20[7] = j20[5] + l_ua * _norm(0.75 * e_fwd + 0.25 * tu); j20[9] = j20[7] + l_fa * _norm(0.85 * e_fwd + 0.30 * tu)
+        j20[8] = j20[6] + l_ua * _norm(0.65 * e_fwd - 0.20 * tu); j20[10] = j20[8] + l_fa * _norm(0.80 * e_fwd + 0.20 * tu)
+        j20[11] = pelv - 0.10 * tr; j20[12] = pelv + 0.10 * tr
+        # Left leg (11,13,15) = vertical grounded stance leg; Right leg (12,14,16) = deep-tucked 135-deg crane kick!
+        j20[13] = j20[11] + np.array([0.0, -l_th, 0.0], dtype=np.float32)
+        j20[15] = j20[13] + np.array([0.0, -l_sh, 0.0], dtype=np.float32)
+        u_th_r = _norm(np.array([0.92, 0.25 + 0.08 * math.sin(phase), -0.15], dtype=np.float32))
+        j20[14] = j20[12] + l_th * u_th_r
+        # Shin tucked ~135 deg BACK underneath the thigh (ankle sits right beside stance knee!)
+        u_sh_r = _norm(np.array([-0.82, -0.56, 0.05], dtype=np.float32))
+        j20[16] = j20[14] + l_sh * u_sh_r
+    elif kind == "oof_height_floor_closeup":
+        # Close-up standing/stepping pose where BOTH feet are ~24 cm BELOW bottom border (`has_floor_conf=0.0`!),
+        # directly benchmarking user-height + virtual-floor OOF leg anchoring (`ch2` / `ch1` close-up regime)!
+        pitch, d_fl = -0.06, -1.06
+        pelv = np.array([0.05 * math.sin(phase), 0.86, 1.38], dtype=np.float32)
+        tu = _norm(np.array([0.0, 0.96, -0.28], dtype=np.float32)); tr = np.array([-1.0, 0.0, 0.0], dtype=np.float32)
+        j20[18] = pelv; j20[19] = pelv + 0.5 * lt * tu; j20[17] = pelv + lt * tu; j20[0] = j20[17] + 0.34 * lt * tu
+        j20[5] = j20[17] - 0.18 * tr; j20[6] = j20[17] + 0.18 * tr
+        j20[7] = j20[5] + np.array([0.08, -l_ua, -0.06], dtype=np.float32); j20[9] = j20[7] + np.array([0.04, -l_fa, -0.08], dtype=np.float32)
+        j20[8] = j20[6] + np.array([-0.08, -l_ua, -0.06], dtype=np.float32); j20[10] = j20[8] + np.array([-0.04, -l_fa, -0.08], dtype=np.float32)
+        j20[11] = pelv - 0.10 * tr; j20[12] = pelv + 0.10 * tr
+        j20[13] = j20[11] + np.array([0.02, -l_th, -0.04], dtype=np.float32); j20[15] = j20[13] + np.array([0.02, -l_sh, 0.02], dtype=np.float32)
+        j20[14] = j20[12] + np.array([-0.02, -l_th, -0.04], dtype=np.float32); j20[16] = j20[14] + np.array([-0.02, -l_sh, 0.02], dtype=np.float32)
     elif kind == "crane_kick_trench_coat":
         pitch, d_fl = -0.10, -1.18
         pelv = np.array([0.0, 0.86, 2.15], dtype=np.float32)
@@ -183,6 +239,27 @@ def _make_parametric_pose(kind: str, phase: float) -> tuple[np.ndarray, np.ndarr
         j20[11] = pelv - 0.10 * tr; j20[12] = pelv + 0.10 * tr
         j20[13] = j20[11] + np.array([0.0, -l_th, -0.04], dtype=np.float32); j20[15] = j20[13] + np.array([0.0, -l_sh, 0.02], dtype=np.float32)
         j20[14] = j20[12] + np.array([0.0, -l_th, -0.04], dtype=np.float32); j20[16] = j20[14] + np.array([0.0, -l_sh, 0.02], dtype=np.float32)
+    elif kind == "crouch_side90_trench":
+        # Exact `ch2 f=38..67` stress case: 90-deg side-profile deep crouch/bend in billowing black coat (`pelv_h=0.54..0.68m`)
+        # with collapsed 2D-RGB side-profile hips/shoulders (`shXZ~0.02m, hpXZ~0.02m`) & bottom-clipped calves!
+        pitch, d_fl = -0.08, -1.04
+        hp_y = 0.58 + 0.07 * math.cos(phase)
+        pelv = np.array([-0.08, hp_y, 1.52], dtype=np.float32)
+        bend = 0.95 + 0.18 * math.sin(phase)
+        tr = _norm(np.array([0.08, 0.0, -0.996], dtype=np.float32))  # 90-deg side profile facing +X
+        ef = _norm(np.array([0.996, 0.0, 0.08], dtype=np.float32))
+        tu = _norm(np.array([math.sin(bend) * ef[0], math.cos(bend), math.sin(bend) * ef[2]], dtype=np.float32))
+        j20[18] = pelv; j20[19] = pelv + 0.5 * lt * tu; j20[17] = pelv + lt * tu; j20[0] = j20[17] + 0.34 * lt * tu
+        j20[5] = j20[17] - 0.17 * tr; j20[6] = j20[17] + 0.17 * tr
+        j20[7] = j20[5] + l_ua * _norm(0.45 * ef - 0.85 * np.array([0.0, 1.0, 0.0], np.float32))
+        j20[9] = j20[7] + l_fa * _norm(0.65 * ef - 0.70 * np.array([0.0, 1.0, 0.0], np.float32))
+        j20[8] = j20[6] + l_ua * _norm(0.40 * ef - 0.88 * np.array([0.0, 1.0, 0.0], np.float32))
+        j20[10] = j20[8] + l_fa * _norm(0.60 * ef - 0.72 * np.array([0.0, 1.0, 0.0], np.float32))
+        j20[11] = pelv - 0.10 * tr; j20[12] = pelv + 0.10 * tr
+        for hp_i, kn_i, an_i, sgn_s in ((11, 13, 15, -1.0), (12, 14, 16, +1.0)):
+            ank_t = np.array([pelv[0] - 0.04, 0.065, pelv[2]], dtype=np.float32) + (sgn_s * 0.11) * tr
+            kn_p, an_p = ValidReachablePoseGate._solve_2bone_leg_ik(j20[hp_i], ank_t, l_th, l_sh, ef)
+            j20[kn_i] = kn_p; j20[an_i] = an_p
     elif kind == "crossed_legs_seated":
         pitch, d_fl = -0.32, -1.82
         pelv = np.array([0.0, 0.48, 2.75], dtype=np.float32)
@@ -231,7 +308,13 @@ def _make_parametric_pose(kind: str, phase: float) -> tuple[np.ndarray, np.ndarr
 
 
 def _render_kinect_240x320(
-    gt26: np.ndarray, n_grav: np.ndarray, d_floor: float, *, add_coat: bool = False, dark: bool = False
+    gt26: np.ndarray,
+    n_grav: np.ndarray,
+    d_floor: float,
+    *,
+    add_coat: bool = False,
+    dark: bool = False,
+    add_bed_clutter: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Exact CPU vectorized Kinect `240x320` synthetic depth + FG + raw_valid + RGB renderer."""
     H, W = 240, 320
@@ -269,12 +352,20 @@ def _render_kinect_240x320(
     denom = rx * float(n_grav[0]) + ry * float(n_grav[1]) + float(n_grav[2])
     z_fl = np.where(denom < -0.05, float(d_floor) / np.minimum(denom, -0.05), 5.5)
     z_bg = np.minimum(np.clip(z_fl, 0.5, 5.5), float(gt26[:, 2].max()) + 1.1)
-    dep = np.where(fg > 0.5, z_best, z_bg).astype(np.float32)
+    if add_bed_clutter:
+        # Simulate real `ch5` bedroom bed/dresser clutter box right next to floor-sprawled person (`x=128..201`)
+        # + realistic attached leaked FG strip (~900 px merged into person crop, testing neural clutter gating!)
+        bed_m = (xx >= 55) & (xx <= 136) & (yy >= 128) & (yy <= 222)
+        z_bed = np.clip(float(gt26[18, 2]) - 0.12 + 0.002 * (yy - 128), 0.8, 4.5).astype(np.float32)
+        z_bg = np.where(bed_m, np.minimum(z_bg, z_bed), z_bg)
+        leak_m = bed_m & (fg < 0.5) & (xx >= 114) & (yy >= 146) & (yy <= 206)
+        fg = np.where(leak_m, 0.78, fg).astype(np.float32)
+    dep = np.where(z_best < 6.5, z_best, z_bg).astype(np.float32)
     rv = np.ones((H, W), dtype=np.bool_)
 
     rgb = np.full((H, W, 3), 18 if dark else 155, dtype=np.uint8)
     if not dark:
-        rgb[fg > 0.5] = (145, 165, 195)
+        rgb[z_best < 6.5] = (145, 165, 195)
         rgb[is_coat] = (24, 24, 28)
     return dep, fg, rv, rgb
 
@@ -293,10 +384,16 @@ def run_synthetic_mocap_suite(
 
     scenarios = [
         "floor_sprawl_endon_0lux",
+        "floor_sprawl_prone_arms_up_0lux",
         "floor_sprawl_side_0lux",
+        "floor_sprawl_bed_clutter_0lux",
         "crane_kick_trench_coat",
+        "crane_kick_tucked_side90_oof",
+        "crane_kick_prompt_attack",
         "oof_high_kick_stolen",
         "oof_deep_bend_90deg",
+        "oof_height_floor_closeup",
+        "crouch_side90_trench",
         "crossed_legs_seated",
         "extreme_yoga_split",
         "noisy_z_jitter_stress",
@@ -313,7 +410,11 @@ def run_synthetic_mocap_suite(
         airborne_impossible = 0
         bio_ok = 0
 
-        gt0, ng0, dfl0 = _make_parametric_pose(sc, 0.0)
+        pose_kind = (
+            "floor_sprawl_endon_0lux" if sc == "floor_sprawl_bed_clutter_0lux"
+            else ("crane_kick_trench_coat" if sc == "crane_kick_prompt_attack" else sc)
+        )
+        gt0, ng0, dfl0 = _make_parametric_pose(pose_kind, 0.0)
         lt = float(np.linalg.norm(gt0[17] - gt0[18]))
         b19 = np.zeros(19, dtype=np.float32)
         for par_i, ch_i, bi in ValidReachablePoseGate._FK_TREE:
@@ -322,13 +423,14 @@ def run_synthetic_mocap_suite(
         prev_out: np.ndarray | None = None
         prev_q = None
         for fi in range(n_frames):
-            gt, ng, dfl = _make_parametric_pose(sc, fi * 0.22)
+            gt, ng, dfl = _make_parametric_pose(pose_kind, fi * 0.22)
             fy_pelv = floor_y_at_xz(float(gt[18, 0]), float(gt[18, 2]), ng, dfl)
-            is_dark = sc in ("floor_sprawl_endon_0lux", "floor_sprawl_side_0lux")
-            add_coat = sc in ("crane_kick_trench_coat", "oof_high_kick_stolen")
-            dep, fg, rv, rgb = _render_kinect_240x320(gt, ng, dfl, add_coat=add_coat, dark=is_dark)
+            is_dark = sc in ("floor_sprawl_endon_0lux", "floor_sprawl_prone_arms_up_0lux", "floor_sprawl_side_0lux", "floor_sprawl_bed_clutter_0lux")
+            add_coat = sc in ("crane_kick_trench_coat", "crane_kick_tucked_side90_oof", "crane_kick_prompt_attack", "oof_high_kick_stolen", "crouch_side90_trench")
+            add_clut = (sc == "floor_sprawl_bed_clutter_0lux")
+            dep, fg, rv, rgb = _render_kinect_240x320(gt, ng, dfl, add_coat=add_coat, dark=is_dark, add_bed_clutter=add_clut)
 
-            # Realistic ViTPose RGB input (crisp 2D ray + noisy edge Z in jitter stress; stolen on OOF kick!)
+            # Realistic ViTPose RGB input (crisp 2D ray + noisy edge Z in jitter stress; stolen on OOF/attack!)
             obs_rgb = gt.copy() + rng.normal(0.0, 0.015, size=gt.shape).astype(np.float32)
             obs_cf = np.full((26,), 0.72, dtype=np.float32)
             obs_vis = np.ones((26,), dtype=np.float32)
@@ -339,9 +441,26 @@ def run_synthetic_mocap_suite(
                 obs_rgb[14] = obs_rgb[13] + np.array([0.01, -0.02, 0.02], dtype=np.float32)
                 obs_rgb[16] = obs_rgb[15] + np.array([0.01, -0.02, 0.02], dtype=np.float32)
                 obs_cf[14] = 0.44; obs_cf[16] = 0.42
-            elif sc == "oof_deep_bend_90deg":
-                obs_rgb[15, 1] = fy_pelv + 0.38; obs_rgb[16, 1] = fy_pelv + 0.38
-                obs_cf[15] = 0.22; obs_cf[16] = 0.22
+            elif sc == "crane_kick_prompt_attack":
+                # Adversarial high-confidence ViTPose stolen-leg attack (fake conf=0.88 on copied stance leg!)
+                obs_rgb[14] = obs_rgb[13] + np.array([0.02, -0.03, 0.02], dtype=np.float32)
+                obs_rgb[16] = obs_rgb[15] + np.array([0.02, -0.03, 0.02], dtype=np.float32)
+                obs_cf[14] = 0.88; obs_cf[16] = 0.88
+            elif sc in ("oof_deep_bend_90deg", "oof_height_floor_closeup"):
+                # Realistic border-clamped OOF ViTPose ankles (pulled up inside bottom frame!)
+                obs_rgb[15, 1] = fy_pelv + 0.36; obs_rgb[16, 1] = fy_pelv + 0.36
+                obs_cf[15] = 0.24; obs_cf[16] = 0.24
+            elif sc == "crouch_side90_trench":
+                # Simulate exact real Kinect+ViTPose 90-deg side-profile 2D->3D depth collapse on shoulders & hips
+                # plus uncertain OOF calves!
+                p_sh_f = obs_rgb[6].copy() if obs_rgb[6, 2] < obs_rgb[5, 2] else obs_rgb[5].copy()
+                p_hp_f = obs_rgb[12].copy() if obs_rgb[12, 2] < obs_rgb[11, 2] else obs_rgb[11].copy()
+                obs_rgb[5] = p_sh_f + rng.normal(0.0, 0.012, size=(3,)).astype(np.float32)
+                obs_rgb[6] = p_sh_f + rng.normal(0.0, 0.012, size=(3,)).astype(np.float32)
+                obs_rgb[11] = p_hp_f + rng.normal(0.0, 0.012, size=(3,)).astype(np.float32)
+                obs_rgb[12] = p_hp_f + rng.normal(0.0, 0.012, size=(3,)).astype(np.float32)
+                obs_rgb[15, 1] = fy_pelv + 0.30; obs_rgb[16, 1] = fy_pelv + 0.30
+                obs_cf[13] = 0.28; obs_cf[14] = 0.26; obs_cf[15] = 0.18; obs_cf[16] = 0.16
             elif sc == "noisy_z_jitter_stress":
                 # Keep crisp 2D ray `(x/z, y/z)` but inject realistic ±10cm alternating edge Z-jitter!
                 z_jit = rng.normal(0.0, 0.095, size=(26,)).astype(np.float32)
@@ -350,30 +469,53 @@ def run_synthetic_mocap_suite(
 
             lp = 0.04 if is_dark else 0.48
             lb = 0.05 if is_dark else 0.55
+            h_user, l_leg_u = estimate_user_height_and_leg_reach(lt, b19)
+            is_fl_less = (sc == "oof_height_floor_closeup")
+            # For floorless close-up (`oof_height_floor_closeup`), hide true RANSAC floor from neural & test
+            # exact user-height + leg-reach virtual floor recovery (`head_top - H_user` / `pelvis - L_leg`)!
+            if is_fl_less:
+                ng_use = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+                dfl_use = float(obs_rgb[18, 1]) - (l_leg_u + 0.02)
+                fy_use = dfl_use
+                fp_neural_arg = None
+                flc_arg = 0.0
+            else:
+                ng_use, dfl_use, fy_use = ng, dfl, fy_pelv
+                fp_neural_arg = (ng, dfl)
+                flc_arg = 1.0
             p_n, c_n, _ = runner.infer(
                 dep, fg, rv, prev_pts26_override=prev_out,
                 rgb_bgr=(None if is_dark else rgb), luma_person=lp, luma_bg=lb,
-                floor_plane=(ng, dfl),
+                floor_plane=fp_neural_arg, has_floor_conf=flc_arg,
+                prompt_pts_cam=(None if is_dark else obs_rgb),
+                prompt_conf=(None if is_dark else obs_cf),
+                user_height_m=h_user, leg_reach_m=l_leg_u,
             )
             p_dp, c_dp, _, _ = ext.extract_and_fuse(
                 obs_rgb, obs_cf, obs_vis, dep, fg,
-                bone_lengths_19=b19, lt=lt, floor_y=fy_pelv,
-                floor_plane=(ng, dfl),
+                bone_lengths_19=b19, lt=lt, floor_y=fy_use,
+                floor_plane=(ng_use, dfl_use),
                 depth_neural_pts=p_n, depth_neural_conf=c_n, luma_person=lp, luma_bg=lb,
+                user_height_m=h_user,
+                neural_prompt_fused=(int(getattr(runner, "prompt_dim", 0)) >= 8),
             )
             # HybrIK-X Order: Gate BEFORE Kinematic One-Euro FK -> zero post-filter snap jitter!
             p_g, _ = gate.step_validate_and_update(
                 p_dp, 1.0 / 30.0, obs_valid=True, obs_pts=None, obs_conf=c_dp,
-                obs_vr=obs_vis, lt=lt, floor_y=fy_pelv, bone_lengths_19=b19,
+                obs_vr=obs_vis, lt=lt, floor_y=fy_use, floor_plane=(ng_use, dfl_use), bone_lengths_19=b19,
             )
             if use_kinematic_fk_filter:
-                p_w = kin_oe.step(p_g, 1.0 / 30.0, bone_lengths_19=b19, floor_plane=(ng, dfl))
+                p_w = kin_oe.step(p_g, 1.0 / 30.0, bone_lengths_19=b19, floor_plane=(ng_use, dfl_use))
             else:
                 p_w = p_g
+            ct5 = runner.last_contact_5
+            ct_lr = (max(float(ct5[0]), float(ct5[1])), max(float(ct5[2]), float(ct5[3]))) if ct5 is not None else None
             p_w, _ = foot_eng.refine_feet_and_ankles(
-                p_w, dep, fg, bone_lengths_19=b19, lt=lt, floor_y=fy_pelv, raw_valid=rv,
+                p_w, dep, fg, bone_lengths_19=b19, lt=lt, floor_y=fy_use, raw_valid=rv,
                 obs_rgb_pts=(None if is_dark else obs_rgb), obs_rgb_conf=(None if is_dark else obs_cf),
                 rgb_bgr=(None if is_dark else rgb), luma_person=lp, luma_bg=lb, allow_ankle_snap=False,
+                v15_foot_fwd_lr=runner.last_foot_fwd_lr, v15_foot_up_lr=runner.last_foot_up_lr,
+                contact_lr=ct_lr, floor_plane=(ng_use, dfl_use),
             )
             q26 = compute_all_joint_orientations_6dof(p_w, prev_quats=prev_q, slerp_alpha=0.55)
             prev_q = q26; prev_out = p_w.copy()
@@ -418,7 +560,8 @@ def run_synthetic_mocap_suite(
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model-onnx", type=Path, default=DEFAULT_V16_CLIFF144_ONNX)
+    _default_m = next((p for p in (DEFAULT_V20_OMNIBODY_V3_ONNX, DEFAULT_V19_OMNIBODY_V2_ONNX, DEFAULT_V18_OMNIBODY_MHR_ONNX, DEFAULT_V16_CLIFF144_ONNX) if p.is_file()), DEFAULT_V16_CLIFF144_ONNX)
+    ap.add_argument("--model-onnx", type=Path, default=_default_m)
     ap.add_argument("--foot-onnx", type=Path, default=DEFAULT_FOOT6DOF_ROI_V3_ONNX)
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
