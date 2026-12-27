@@ -24,8 +24,10 @@ from __future__ import annotations
 from collections import deque
 import argparse
 import ctypes
+import faulthandler
 import json
 import math
+import os
 import socket
 import sys
 import threading
@@ -1257,9 +1259,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _enable_tracker_crash_log() -> tuple[Any, Path | None]:
+    """Enable native SEH (0xC0000005) & thread crash logging to `%LOCALAPPDATA%/Kononect/logs/amethyst_tracker.log`."""
+    try:
+        base = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else Path(__file__).resolve().parent
+        log_dir = (base / "Kononect" / "logs") if os.environ.get("LOCALAPPDATA") else (base / "logs")
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "amethyst_tracker.log"
+        fh = open(log_path, "a", encoding="utf-8", buffering=1)
+        fh.write(f"\n=== Kononect 120Hz Tracker start ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n")
+        faulthandler.enable(file=fh, all_threads=True)
+        return fh, log_path
+    except Exception:
+        return None, None
+
+
 def main() -> int:
+    _crash_fh, _crash_log_path = _enable_tracker_crash_log()
     ap = build_arg_parser()
     args = ap.parse_args()
+    if _crash_log_path is not None:
+        print(f"[Kononect Log] {_crash_log_path}", flush=True)
 
     # Resolve --quality / --amethyst compute-optimal defaults without overriding explicit user flags:
     #   balanced (default in --amethyst): vitpose-plus-small (3.4ms HIP Graph) + yolo11n-seg on idle iGPU + adaptive motion-wake!
@@ -1348,6 +1368,15 @@ def main() -> int:
         return 2
     finally:
         sys_obj.stop()
+        if _crash_fh is not None:
+            try:
+                faulthandler.disable()
+            except Exception:
+                pass
+            try:
+                _crash_fh.close()
+            except Exception:
+                pass
     return 0
 
 

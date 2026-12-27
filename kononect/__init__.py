@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 import sys
 
-__version__ = "4.0.2"
+__version__ = "4.0.3"
 
 # PEP 562 lazy export table: keeps `import kononect` / `python -m kononect.autoinstall` /
 # `python -m kononect.studio` 100% stdlib-only on fresh environments before cv2/numpy/ORT are installed,

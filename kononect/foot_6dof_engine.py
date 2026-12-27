@@ -62,6 +62,7 @@ class Foot6DoFROIRunner:
         onnx_path: str | Path | None = None,
         *,
         providers: list[str] | None = None,
+        device_id: int = 0,
         fx_640: float = 529.2151,
         fy_640: float = 525.5639,
         cx_640: float = 328.9427,
@@ -92,33 +93,59 @@ class Foot6DoFROIRunner:
         self._roi_in_name: str = "roi_8ch"
         self.in_channels: int = 8
         self.provider_name: str = "NONE"
+        self.device_id: int = int(device_id)
         self._dml_lock: Any = None
         if self.onnx_path.is_file():
             avail = ort.get_available_providers()
             _hip0_active = False
             _get_dml_lock = None
+            _retain_dml = None
             try:
-                from gpu_autotune import get_dml_device_lock as _gdl, is_chrono_hip_active_on as _hip_chk
+                from gpu_autotune import (
+                    get_dml_device_lock as _gdl,
+                    is_chrono_hip_active_on as _hip_chk,
+                    retain_dml_session as _ret_dml,
+                )
 
-                _hip0_active = bool(_hip_chk(0))
+                _hip0_active = bool(_hip_chk(self.device_id))
                 _get_dml_lock = _gdl
+                _retain_dml = _ret_dml
             except Exception:
                 pass
             if providers is None:
-                _order = ("CUDAExecutionProvider", "CPUExecutionProvider") if _hip0_active else ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider")
-                cand = [p for p in _order if p in avail] or ["CPUExecutionProvider"]
+                cand: list[Any] = []
+                if "CUDAExecutionProvider" in avail:
+                    cand.append("CUDAExecutionProvider")
+                if (not _hip0_active) and ("DmlExecutionProvider" in avail):
+                    cand.append(("DmlExecutionProvider", {"device_id": self.device_id}))
+                cand.append("CPUExecutionProvider")
             else:
-                cand = [p for p in providers if p in avail] or ["CPUExecutionProvider"]
+                cand = [
+                    ("DmlExecutionProvider", {"device_id": self.device_id})
+                    if p == "DmlExecutionProvider"
+                    else p
+                    for p in providers
+                    if (p[0] if isinstance(p, (tuple, list)) else p) in avail
+                ] or ["CPUExecutionProvider"]
             so = ort.SessionOptions()
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             so.enable_mem_pattern = False
             so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             so.intra_op_num_threads = 4
             so.inter_op_num_threads = 1
-            self._sess = ort.InferenceSession(str(self.onnx_path), sess_options=so, providers=cand)
+            _uses_dml = any((pr[0] if isinstance(pr, (tuple, list)) else pr) == "DmlExecutionProvider" for pr in cand)
+            if _uses_dml:
+                self._sess = ort.InferenceSession(
+                    str(self.onnx_path), sess_options=so, providers=cand, disabled_optimizers=["SimplifiedLayerNormFusion"]
+                )
+            else:
+                self._sess = ort.InferenceSession(str(self.onnx_path), sess_options=so, providers=cand)
             self.provider_name = self._sess.get_providers()[0]
-            if self.provider_name == "DmlExecutionProvider" and _get_dml_lock is not None:
-                self._dml_lock = _get_dml_lock(0)
+            if self.provider_name == "DmlExecutionProvider":
+                if _get_dml_lock is not None:
+                    self._dml_lock = _get_dml_lock(self.device_id)
+                if _retain_dml is not None:
+                    _retain_dml(self._sess, self.device_id)
             inp0 = self._sess.get_inputs()[0]
             self._roi_in_name = inp0.name
             if len(inp0.shape) >= 2 and isinstance(inp0.shape[1], int):
@@ -241,6 +268,7 @@ class Foot6DoFEngine:
         roi_onnx: str | Path | None = None,
         *,
         providers: list[str] | None = None,
+        device_id: int = 0,
         fx_640: float = 529.2151,
         fy_640: float = 525.5639,
         cx_640: float = 328.9427,
@@ -255,7 +283,7 @@ class Foot6DoFEngine:
             np.arange(240, dtype=np.float32),
         )
         self.roi_runner = Foot6DoFROIRunner(
-            onnx_path=roi_onnx, providers=providers, fx_640=fx_640, fy_640=fy_640, cx_640=cx_640, cy_640=cy_640
+            onnx_path=roi_onnx, providers=providers, device_id=device_id, fx_640=fx_640, fy_640=fy_640, cx_640=cx_640, cy_640=cy_640
         )
         self.reset()
 

@@ -158,3 +158,68 @@ def test_studio_log_path_and_worker_error_formatting() -> None:
     assert res.returncode == 0
     assert "found in sys.modules" not in (res.stderr or "")
     assert "RuntimeWarning" not in (res.stderr or "")
+
+
+def test_st_occnet_skips_incompatible_26j_v12_model_before_dml_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression test for v4.0.2 DirectML 0xC0000005 ([rcx+0x90] BucketizedBufferAllocator UAF).
+
+    When `tracking_detail='feet'` and `st_model='auto'`, `kinect_st_occnet_v12_feet26.onnx` has 26 joints
+    whereas `OcclusionAwareTracker3D._st_feat` has 20 joints. `_get_st_occnet_session` MUST detect the
+    26 != 20 shape mismatch BEFORE instantiating a DirectML session and fall back cleanly to Core-20
+    (e.g. `kinect_st_occnet_v8.onnx` / `v11.onnx`), never creating & tearing down a doomed DML session.
+    """
+    import occlusion_tracker_3d as ot
+
+    v12_fake = tmp_path / "kinect_st_occnet_v12_feet26.onnx"
+    v8_fake = tmp_path / "kinect_st_occnet_v8.onnx"
+    v12_fake.write_bytes(b"fake-v12-26j")
+    v8_fake.write_bytes(b"fake-v8-20j")
+
+    monkeypatch.setattr(ot, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(ot, "_ST_OCCNET_CACHE", {})
+    seen_paths: list[str] = []
+
+    class _FakeIn:
+        name = "feat"
+        shape = [1, 48, 20, 16]
+
+    class _FakeSess:
+        def get_inputs(self):
+            return [_FakeIn()]
+        def get_outputs(self):
+            return [object(), object(), object(), object()]
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+        def run(self, _outs, feed):
+            arr = feed["feat"]
+            assert arr.shape == (1, 48, 20, 16)
+            return [np.zeros((1, 20, 3), dtype=np.float32)] * 4
+
+    def _fake_create(path, **_kw):
+        seen_paths.append(Path(path).name)
+        return _FakeSess(), "CPUExecutionProvider"
+
+    monkeypatch.setattr(ot, "create_optimized_ort_session", _fake_create)
+    monkeypatch.setattr(ot, "detect_gpu_profile", lambda **_kw: MagicMock(backend="directml"))
+
+    info = ot._get_st_occnet_session(
+        device_id=0, use_chrono_gpu=False, gpu_backend="directml", st_model="auto", tracking_detail="feet"
+    )
+    assert info is not None
+    assert seen_paths == ["kinect_st_occnet_v8.onnx"], f"Must never attempt to load 26-joint v12 into 20-joint session: {seen_paths}"
+    assert info[2] == 48 and info[4] == 16
+
+
+def test_retain_dml_session_ignores_non_ort_mocks_and_cpu() -> None:
+    """`retain_dml_session` pins only real `ort.InferenceSession` DML objects (never mocks/CPU)."""
+    import gpu_autotune as ga
+    from gpu_autotune import get_dml_device_lock, is_chrono_hip_active_on, retain_dml_session
+
+    assert callable(get_dml_device_lock)
+    assert callable(is_chrono_hip_active_on)
+    assert callable(retain_dml_session)
+    before = len(ga._DML_RETAINED_SESSIONS)
+    retain_dml_session(None, 0)
+    retain_dml_session(MagicMock(), 0)
+    assert len(ga._DML_RETAINED_SESSIONS) == before
+

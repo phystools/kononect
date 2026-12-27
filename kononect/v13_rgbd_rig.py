@@ -169,8 +169,10 @@ class KononectV13Tracker:
         register_ir_to_rgb: bool = True,
         cy_ir_640: float = 242.7391,
         providers: list[Any] | None = None,
+        device_id: int = 0,
         work_resolution: tuple[int, int] = (240, 320),
     ) -> None:
+        self.device_id: int = int(device_id)
         models_dir = Path(__file__).resolve().parent.parent / "models"
         if rig_onnx is not None:
             rig_p = Path(rig_onnx)
@@ -192,11 +194,17 @@ class KononectV13Tracker:
         so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         _hip0_active = False
         _get_dml_lock = None
+        _retain_dml = None
         try:
-            from gpu_autotune import get_dml_device_lock as _gdl, is_chrono_hip_active_on as _hip_chk
+            from gpu_autotune import (
+                get_dml_device_lock as _gdl,
+                is_chrono_hip_active_on as _hip_chk,
+                retain_dml_session as _ret_dml,
+            )
 
-            _hip0_active = bool(_hip_chk(0))
+            _hip0_active = bool(_hip_chk(self.device_id))
             _get_dml_lock = _gdl
+            _retain_dml = _ret_dml
         except Exception:
             pass
         if providers is None:
@@ -204,16 +212,28 @@ class KononectV13Tracker:
             if "CUDAExecutionProvider" in avail:
                 providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
             elif "DmlExecutionProvider" in avail and not _hip0_active:
-                providers = [("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
+                providers = [("DmlExecutionProvider", {"device_id": self.device_id}), "CPUExecutionProvider"]
             else:
                 providers = ["CPUExecutionProvider"]
 
         self.rig_onnx_path = rig_p
-        self._rig_sess = ort.InferenceSession(str(rig_p), sess_options=so, providers=providers)
+        _uses_dml = any((pr[0] if isinstance(pr, (tuple, list)) else pr) == "DmlExecutionProvider" for pr in providers)
+        if _uses_dml:
+            self._rig_sess = ort.InferenceSession(
+                str(rig_p), sess_options=so, providers=providers, disabled_optimizers=["SimplifiedLayerNormFusion"]
+            )
+        else:
+            self._rig_sess = ort.InferenceSession(str(rig_p), sess_options=so, providers=providers)
         self._rig_in = [i.name for i in self._rig_sess.get_inputs()]
         self._rig_out = [o.name for o in self._rig_sess.get_outputs()]
         _rp = self._rig_sess.get_providers()
-        self._rig_dml_lock = _get_dml_lock(0) if (_rp and _rp[0] == "DmlExecutionProvider" and _get_dml_lock is not None) else None
+        self._rig_dml_lock = (
+            _get_dml_lock(self.device_id)
+            if (_rp and _rp[0] == "DmlExecutionProvider" and _get_dml_lock is not None)
+            else None
+        )
+        if _rp and _rp[0] == "DmlExecutionProvider" and _retain_dml is not None:
+            _retain_dml(self._rig_sess, self.device_id)
 
         self.work_h, self.work_w = int(work_resolution[0]), int(work_resolution[1])
         sx = self.work_w / 640.0
@@ -227,6 +247,7 @@ class KononectV13Tracker:
             tier=depth_tier,
             fx=self.fx, fy=self.fy, cx=self.cx, cy=self.cy,
             nano_onnx_path=nano_p if nano_p.exists() else None,
+            device_id=self.device_id,
         )
         self.enable_depth_cloud_fit = bool(enable_depth_cloud_fit)
         self.register_ir_to_rgb = bool(register_ir_to_rgb)

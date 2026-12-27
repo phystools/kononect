@@ -20,7 +20,7 @@ $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 $PluginZipUrl = "https://github.com/phystools/kononectplugin/releases/download/v1.0.0/plugin_Kinect1473Turbo-v1.0.0-win-x64.zip"
 
 Write-Host "========================================================================" -ForegroundColor Cyan
-Write-Host "  KONONECT v4.0.2 — One-Click Auto-Installer (129 Hz Kinect SDK + Auto Multi-GPU)" -ForegroundColor Cyan
+Write-Host "  KONONECT v4.0.3 — One-Click Auto-Installer (129 Hz Kinect SDK + Auto Multi-GPU)" -ForegroundColor Cyan
 Write-Host "  https://github.com/phystools/kononect" -ForegroundColor DarkCyan
 Write-Host "========================================================================" -ForegroundColor Cyan
 

@@ -138,6 +138,7 @@ class DepthPrimaryA2J26Runner:
         onnx_path: str | Path | None = None,
         *,
         providers: list[str] | None = None,
+        device_id: int = 0,
         fx_640: float = 529.2151,
         fy_640: float = 525.5639,
         cx_640: float = 328.9427,
@@ -185,30 +186,53 @@ class DepthPrimaryA2J26Runner:
         self._prev_pts26: np.ndarray | None = None
         self.last_foot_fwd_lr: np.ndarray | None = None
         self.last_foot_up_lr: np.ndarray | None = None
+        self.device_id: int = int(device_id)
         self._dml_lock: Any = None
         if self.onnx_path.is_file():
             avail = ort.get_available_providers()
             _hip0_active = False
             _get_dml_lock = None
+            _retain_dml = None
             try:
-                from gpu_autotune import get_dml_device_lock as _gdl, is_chrono_hip_active_on as _hip_chk
+                from gpu_autotune import (
+                    get_dml_device_lock as _gdl,
+                    is_chrono_hip_active_on as _hip_chk,
+                    retain_dml_session as _ret_dml,
+                )
 
-                _hip0_active = bool(_hip_chk(0))
+                _hip0_active = bool(_hip_chk(self.device_id))
                 _get_dml_lock = _gdl
+                _retain_dml = _ret_dml
             except Exception:
                 pass
             if providers is None:
-                _order = ("CUDAExecutionProvider", "CPUExecutionProvider") if _hip0_active else ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider")
-                cand = [p for p in _order if p in avail] or ["CPUExecutionProvider"]
+                cand: list[Any] = []
+                if "CUDAExecutionProvider" in avail:
+                    cand.append("CUDAExecutionProvider")
+                if (not _hip0_active) and ("DmlExecutionProvider" in avail):
+                    cand.append(("DmlExecutionProvider", {"device_id": self.device_id}))
+                cand.append("CPUExecutionProvider")
             else:
-                cand = [p for p in providers if p in avail] or ["CPUExecutionProvider"]
+                cand = [
+                    ("DmlExecutionProvider", {"device_id": self.device_id})
+                    if p == "DmlExecutionProvider"
+                    else p
+                    for p in providers
+                    if (p[0] if isinstance(p, (tuple, list)) else p) in avail
+                ] or ["CPUExecutionProvider"]
             so = ort.SessionOptions()
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             so.enable_mem_pattern = False
             so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             so.intra_op_num_threads = 4
             so.inter_op_num_threads = 1
-            self._sess = ort.InferenceSession(str(self.onnx_path), sess_options=so, providers=cand)
+            _uses_dml = any((pr[0] if isinstance(pr, (tuple, list)) else pr) == "DmlExecutionProvider" for pr in cand)
+            if _uses_dml:
+                self._sess = ort.InferenceSession(
+                    str(self.onnx_path), sess_options=so, providers=cand, disabled_optimizers=["SimplifiedLayerNormFusion"]
+                )
+            else:
+                self._sess = ort.InferenceSession(str(self.onnx_path), sess_options=so, providers=cand)
             inps = self._sess.get_inputs()
             self._in_names = [inp.name for inp in inps]
             self.is_gv_point3d = (len(self._in_names) >= 4)
@@ -223,8 +247,11 @@ class DepthPrimaryA2J26Runner:
                     self.crop_h, self.crop_w = int(shp0[2]), int(shp0[3])
             self.is_progressive_rgbd = (self.in_channels >= 11)
             self.provider_name = self._sess.get_providers()[0]
-            if self.provider_name == "DmlExecutionProvider" and _get_dml_lock is not None:
-                self._dml_lock = _get_dml_lock(0)
+            if self.provider_name == "DmlExecutionProvider":
+                if _get_dml_lock is not None:
+                    self._dml_lock = _get_dml_lock(self.device_id)
+                if _retain_dml is not None:
+                    _retain_dml(self._sess, self.device_id)
 
     @property
     def available(self) -> bool:

@@ -2703,8 +2703,10 @@ class ChronoDepthCompleter:
         promptda_onnx: str | Path | None = None,
         nano_onnx_path: str | Path | None = None,
         providers: list[Any] | None = None,
+        device_id: int = 0,
     ) -> None:
         self.tier_req = str(tier)
+        self.device_id = int(device_id)
         self.fx = float(fx)
         self.fy = float(fy)
         self.cx = float(cx)
@@ -2758,11 +2760,17 @@ class ChronoDepthCompleter:
                 avail = ort.get_available_providers()
                 _hip0_active = False
                 _get_dml_lock = None
+                _retain_dml = None
                 try:
-                    from gpu_autotune import get_dml_device_lock as _gdl, is_chrono_hip_active_on as _hip_chk
+                    from gpu_autotune import (
+                        get_dml_device_lock as _gdl,
+                        is_chrono_hip_active_on as _hip_chk,
+                        retain_dml_session as _ret_dml,
+                    )
 
-                    _hip0_active = bool(_hip_chk(0))
+                    _hip0_active = bool(_hip_chk(self.device_id))
                     _get_dml_lock = _gdl
+                    _retain_dml = _ret_dml
                 except Exception:
                     pass
                 if providers is not None:
@@ -2770,14 +2778,23 @@ class ChronoDepthCompleter:
                 elif "CUDAExecutionProvider" in avail:
                     provs: list[Any] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
                 elif "DmlExecutionProvider" in avail and not _hip0_active:
-                    provs = [("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
+                    provs = [("DmlExecutionProvider", {"device_id": self.device_id}), "CPUExecutionProvider"]
                 else:
                     provs = ["CPUExecutionProvider"]
-                self._ort_sess = ort.InferenceSession(str(onnx_use), sess_options=so, providers=provs)
+                _uses_dml = any((pr[0] if isinstance(pr, (tuple, list)) else pr) == "DmlExecutionProvider" for pr in provs)
+                if _uses_dml:
+                    self._ort_sess = ort.InferenceSession(
+                        str(onnx_use), sess_options=so, providers=provs, disabled_optimizers=["SimplifiedLayerNormFusion"]
+                    )
+                else:
+                    self._ort_sess = ort.InferenceSession(str(onnx_use), sess_options=so, providers=provs)
                 self._ort_in_names = [i.name for i in self._ort_sess.get_inputs()]
                 _ort_provs = self._ort_sess.get_providers()
-                if _ort_provs and _ort_provs[0] == "DmlExecutionProvider" and _get_dml_lock is not None:
-                    self._ort_dml_lock = _get_dml_lock(0)
+                if _ort_provs and _ort_provs[0] == "DmlExecutionProvider":
+                    if _get_dml_lock is not None:
+                        self._ort_dml_lock = _get_dml_lock(self.device_id)
+                    if _retain_dml is not None:
+                        _retain_dml(self._ort_sess, self.device_id)
                 self._tier_active = "tier2_promptda_nano"
             except Exception:
                 self._ort_sess = None

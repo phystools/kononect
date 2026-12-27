@@ -12,7 +12,7 @@
 **Hardware-Roofline Modded Xbox 360 Kinect `1414` & `1473` Capture (`129.2 Hz` Full-VGA / `325.5 Hz` ROI), Next-Gen `26-Joint` Depth-Primary + `6-DoF` Foot & `0-Lux` Tracking (`Kononect-v16.2` + Opt-In `v17 GV-Point3D`), Lean 4 Formally Verified Invariants (`21/21` Theorems), `ChronoLogic v4.3.0 / ChronoBLAS`, & Multi-Vendor GPU/iGPU SDK**
 
 [![Docs: Starlight](https://img.shields.io/badge/Docs-phystools.github.io%2Fkononect-4f46e5.svg)](https://phystools.github.io/kononect/)
-[![Release: v4.0.2](https://img.shields.io/badge/Release-v4.0.2-6366f1.svg)](https://github.com/phystools/kononect/releases)
+[![Release: v4.0.3](https://img.shields.io/badge/Release-v4.0.3-6366f1.svg)](https://github.com/phystools/kononect/releases)
 [![Kononect Studio & Avalonia Installer](https://img.shields.io/badge/Desktop%20Suite-Installer%20%7C%20Studio%20%7C%20Recorder-2ea043.svg)](docs/KONONECT_STUDIO.md)
 [![Multikonnect: Multi-Kinect + PS3 Eye + Webcams](https://img.shields.io/badge/Multikonnect-RGB--D%20%7C%20Depth%20%7C%20PS3%20Eye%20%7C%20Webcam-ec4899.svg)](docs/MULTIKONNECT_GUIDE.md)
 [![Hardware: Kinect 1414 + 1473](https://img.shields.io/badge/Kinect%201414%20%2B%201473-129.2%20Hz%20Full--VGA%20%7C%20325.5%20Hz%20ROI-0ea5e9.svg)](#kinect-1473-hardware-silicon-profiles)
@@ -210,7 +210,7 @@ Zero Python install, zero webcam, and zero firmware flashing required — works 
 
 | Standalone Windows App | UI Framework | Key Capabilities |
 |---|---|---|
-| [**`KononectInstaller-Windows-x64.exe`**](https://github.com/phystools/kononect/releases/latest) | **Avalonia 11 (`net8.0`, `v4.0.2`)** | Pre-flight physical PCI GPU scan (strictly filters virtual display adapters like `Parsec`, `Virtual Desktop`, `IddSampleDriver`), Kinect USB (`045E:02AE` vs `045E:02B0` 12 V power), & Amethyst scan; one-click install/in-place upgrade of SDK, hardware-aware GPU dependencies (`install_deps.py`), FP16 models, Amethyst VR plugin, desktop tools, & optional Bank B firmware |
+| [**`KononectInstaller-Windows-x64.exe`**](https://github.com/phystools/kononect/releases/latest) | **Avalonia 11 (`net8.0`, `v4.0.3`)** | Pre-flight physical PCI GPU scan (strictly filters virtual display adapters like `Parsec`, `Virtual Desktop`, `IddSampleDriver`), Kinect USB (`045E:02AE` vs `045E:02B0` 12 V power), & Amethyst scan; one-click install/in-place upgrade of SDK, hardware-aware GPU dependencies (`install_deps.py`), FP16 models, Amethyst VR plugin, desktop tools, & optional Bank B firmware |
 | [**`KononectStudio-Windows-x64.exe`**](https://github.com/phystools/kononect/releases/latest) | **Windows 11 Fluent UI** *(+ Avalonia 11 GPU prototype in `studio_avalonia/`)* | Standalone Kinect Studio-style SDK previewer: **`60+ Hz` zero-freeze triple-buffered Quad View** (`RGB | Depth | 3D Point Cloud | Stereo Alignment`), **`360° Calibrate` depth-silhouette wizard** (12-sector yaw HUD + live zero-restart SHM hot-reload), isolated `SharedMemory` skeleton overlay, `.ply` 3D export, live Near Mode & `OP 0x1F` IR laser switch, **One-Click Install**, & USB diagnostics |
 | [**`KononectRecorder-Windows-x64.exe`**](https://github.com/phystools/kononect/releases/latest) | **Windows 11 Fluent UI** | Community Data Collector with **Face Blurring checkbox (ON by default)** + **Standard (`during`) / Fast (`after`) post-recording blur**, true headless **`120.0 Hz`** CLI recording, guided 60s choreography, `<= 6 Hz` compact debug preview, `.zip` Clip Player, and 8–12× lossless `.kdepz` depth compression |
 

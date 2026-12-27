@@ -117,11 +117,17 @@ except Exception:
     _ORIG_REFINE_SIL_FN = None
     warmup_silhouette_jit = None  # type: ignore[assignment]
 try:
-    from gpu_autotune import create_optimized_ort_session, detect_gpu_profile, get_dml_device_lock
+    from gpu_autotune import (
+        create_optimized_ort_session,
+        detect_gpu_profile,
+        get_dml_device_lock,
+        retain_dml_session,
+    )
 except Exception:
     create_optimized_ort_session = None  # type: ignore[assignment]
     detect_gpu_profile = None  # type: ignore[assignment]
     get_dml_device_lock = None  # type: ignore[assignment]
+    retain_dml_session = None  # type: ignore[assignment]
 try:
     import kinect_chrono_gpu as _kcg_mod
     from kinect_chrono_gpu import ChronoSTOccNetV5HIP, is_chrono_cuda_available, is_chrono_rocm_available
@@ -608,26 +614,54 @@ def _resolve_st_model_path(
     return p if p.exists() else None
 
 
-def _peek_onnx_in_dim(path: Path) -> int | None:
-    """Lightweight ONNX input channel probe (lazy `onnx` import with filename fallback)."""
+def _peek_onnx_input_shape(path: Path) -> tuple[int | None, int | None, int | None]:
+    """Lightweight ONNX `(seq_len, n_joints, in_dim)` probe (avoids loading incompatible tensors onto DirectML!)."""
     try:
         import onnx  # type: ignore[import-not-found]
         m = onnx.load(str(path), load_external_data=False)
         if m.graph.input:
             dims = m.graph.input[0].type.tensor_type.shape.dim
-            if len(dims) >= 4 and int(dims[3].dim_value) > 0:
-                return int(dims[3].dim_value)
+            if len(dims) >= 4:
+                seq_len = int(dims[1].dim_value) if int(dims[1].dim_value) > 0 else None
+                n_j = int(dims[2].dim_value) if int(dims[2].dim_value) > 0 else None
+                in_d = int(dims[3].dim_value) if int(dims[3].dim_value) > 0 else None
+                return seq_len, n_j, in_d
     except Exception:
         pass
     name_l = path.name.lower()
+    n_j_fb = 34 if "ultra34" in name_l else (26 if "feet26" in name_l else 20)
     if "v12" in name_l or "v11" in name_l:
-        return 32
+        return 48, n_j_fb, 32
     if "v10" in name_l or "biohybrid" in name_l:
-        return 25
+        return 48, 20, 25
     if "v8" in name_l or "v9" in name_l:
-        return 16
+        return 48, 20, 16
     if any(tag in name_l for tag in ("v7", "v6", "v5")):
-        return 12
+        return 48, 20, 12
+    return None, n_j_fb, None
+
+
+def _peek_onnx_in_dim(path: Path) -> int | None:
+    """Lightweight ONNX input channel probe (lazy `onnx` import with filename fallback)."""
+    return _peek_onnx_input_shape(path)[2]
+
+
+def _resolve_core20_st_fallback(exclude_path: Path | None = None) -> Path | None:
+    """Find the best available 20-joint ST-OccNet ONNX model compatible with `OcclusionAwareTracker3D._st_feat`."""
+    for fname in (
+        "kinect_st_occnet_v11.onnx",
+        "kinect_st_occnet_v8.onnx",
+        "kinect_st_occnet_v10.onnx",
+        "kinect_st_occnet_v7.onnx",
+        "kinect_st_occnet_v6.onnx",
+        "kinect_st_occnet_v5.onnx",
+        "kinect_st_occnet.onnx",
+    ):
+        cand = MODELS_DIR / fname
+        if cand.exists() and (exclude_path is None or cand != exclude_path):
+            _, nj, _ = _peek_onnx_input_shape(cand)
+            if nj is None or nj == 20:
+                return cand
     return None
 
 
@@ -646,6 +680,16 @@ def _get_st_occnet_session(
     p = _resolve_st_model_path(st_model=st_model, model_name=model_name, tracking_detail=detail_mode)
     if p is None or not p.exists():
         return None
+    # Guard against loading 26/34-joint v12 detail models directly into the 20-joint OcclusionAwareTracker3D ring buffer!
+    # On onnxruntime-directml 1.24.x, a failed DML warmup + session teardown corrupts BucketizedBufferAllocator
+    # and causes 0xC0000005 ([rcx+0x90]) on surviving DML sessions; fall back cleanly to Core-20 BEFORE creating a session!
+    _, probed_n_joints, probed_in_dim = _peek_onnx_input_shape(p)
+    if probed_n_joints is not None and probed_n_joints != 20:
+        fb_p = _resolve_core20_st_fallback(exclude_path=p)
+        if fb_p is None:
+            return None
+        p = fb_p
+        _, probed_n_joints, probed_in_dim = _peek_onnx_input_shape(p)
     prof = (
         detect_gpu_profile(preferred_backend=gpu_backend, device_id=device_id)
         if detect_gpu_profile is not None
@@ -662,7 +706,6 @@ def _get_st_occnet_session(
         or (gpu_backend in ("chrono_rocm", "rocm", "hip", "amd", "igpu", "amd_igpu"))
         or (prof is None and gpu_backend == "auto")
     )
-    probed_in_dim = _peek_onnx_in_dim(p)
     v11_cls = getattr(_kcg_mod, "ChronoSTOccNetV11HIP", None) if _kcg_mod is not None else ChronoSTOccNetV11HIP
     v11_cuda_cls = getattr(_kcg_mod, "ChronoSTOccNetV11CUDA", None) if _kcg_mod is not None else None
     v10_cls = getattr(_kcg_mod, "ChronoSTOccNetV10HIP", None) if _kcg_mod is not None else ChronoSTOccNetV10HIP
@@ -737,13 +780,18 @@ def _get_st_occnet_session(
         try:
             role = "cpu" if (use_chrono_gpu and prof_be == "chrono_rocm") else "pose"
             sess, _ = create_optimized_ort_session(p, profile=prof, role=role, device_id_override=device_id, cache_dir=MODELS_DIR / "trt_cache")
+            _st_provs = sess.get_providers()
+            if retain_dml_session is not None and _st_provs and _st_provs[0] == "DmlExecutionProvider":
+                retain_dml_session(sess, device_id)
             inp = sess.get_inputs()[0]
             in_name = inp.name
             seq_len = int(inp.shape[1]) if isinstance(inp.shape[1], int) and inp.shape[1] > 0 else 24
+            n_joints_in = int(inp.shape[2]) if len(inp.shape) >= 3 and isinstance(inp.shape[2], int) and inp.shape[2] > 0 else 20
             in_dim = int(inp.shape[3]) if len(inp.shape) >= 4 and isinstance(inp.shape[3], int) and inp.shape[3] > 0 else 12
+            if n_joints_in != 20:
+                raise ValueError(f"Incompatible ST-OccNet joint count {n_joints_in} != 20 for {p.name}")
             n_outs = len(sess.get_outputs())
             _warmup_feed = {in_name: np.zeros((1, seq_len, 20, in_dim), dtype=np.float32)}
-            _st_provs = sess.get_providers()
             if get_dml_device_lock is not None and _st_provs and _st_provs[0] == "DmlExecutionProvider":
                 with get_dml_device_lock(device_id):
                     sess.run(None, _warmup_feed)
@@ -767,14 +815,23 @@ def _get_st_occnet_session(
             so.inter_op_num_threads = 1
             so.add_session_config_entry("session.intra_op.allow_spinning", "0")
             so.add_session_config_entry("session.inter_op.allow_spinning", "0")
-            sess = ort.InferenceSession(str(p), sess_options=so, providers=provs)
+            _uses_dml_fb = any((pr[0] if isinstance(pr, (tuple, list)) else pr) == "DmlExecutionProvider" for pr in provs)
+            if _uses_dml_fb:
+                sess = ort.InferenceSession(str(p), sess_options=so, providers=provs, disabled_optimizers=["SimplifiedLayerNormFusion"])
+            else:
+                sess = ort.InferenceSession(str(p), sess_options=so, providers=provs)
+            _st_provs = sess.get_providers()
+            if retain_dml_session is not None and _st_provs and _st_provs[0] == "DmlExecutionProvider":
+                retain_dml_session(sess, device_id)
             inp = sess.get_inputs()[0]
             in_name = inp.name
             seq_len = int(inp.shape[1]) if isinstance(inp.shape[1], int) and inp.shape[1] > 0 else 24
+            n_joints_in = int(inp.shape[2]) if len(inp.shape) >= 3 and isinstance(inp.shape[2], int) and inp.shape[2] > 0 else 20
             in_dim = int(inp.shape[3]) if len(inp.shape) >= 4 and isinstance(inp.shape[3], int) and inp.shape[3] > 0 else 12
+            if n_joints_in != 20:
+                continue
             n_outs = len(sess.get_outputs())
             _warmup_feed = {in_name: np.zeros((1, seq_len, 20, in_dim), dtype=np.float32)}
-            _st_provs = sess.get_providers()
             if get_dml_device_lock is not None and _st_provs and _st_provs[0] == "DmlExecutionProvider":
                 with get_dml_device_lock(device_id):
                     sess.run(None, _warmup_feed)
@@ -7094,12 +7151,12 @@ class OcclusionAwareTracker3D:
             else None
         )
         self._depth_completer: Any = (
-            ChronoDepthCompleter(tier=self.depth_upscaler_tier, providers=_aux_ort_providers)
+            ChronoDepthCompleter(tier=self.depth_upscaler_tier, providers=_aux_ort_providers, device_id=device_id)
             if (self.use_depth_upscaler and ChronoDepthCompleter is not None)
             else None
         )
         self._depth_primary_runner: Any = (
-            DepthPrimaryA2J26Runner(onnx_path=depth_primary_onnx, providers=_aux_ort_providers)
+            DepthPrimaryA2J26Runner(onnx_path=depth_primary_onnx, providers=_aux_ort_providers, device_id=device_id)
             if (self.use_depth_primary and DepthPrimaryA2J26Runner is not None)
             else None
         )
@@ -7109,7 +7166,7 @@ class OcclusionAwareTracker3D:
             else None
         )
         self._foot_6dof_engine: Any = (
-            Foot6DoFEngine(roi_onnx=foot6dof_roi_onnx, providers=_aux_ort_providers)
+            Foot6DoFEngine(roi_onnx=foot6dof_roi_onnx, providers=_aux_ort_providers, device_id=device_id)
             if (self.use_depth_primary and Foot6DoFEngine is not None)
             else None
         )

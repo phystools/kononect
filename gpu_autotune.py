@@ -29,6 +29,7 @@ microarchitectural silicon registry in `chrono/native/gpu_runtime.hpp` & `chrono
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
 import importlib.util
 import json
@@ -102,6 +103,9 @@ def _is_chrono_hip_active_on(device_id: int) -> bool:
     if isinstance(insts, dict):
         return int(device_id) in insts
     return False
+
+
+is_chrono_hip_active_on = _is_chrono_hip_active_on
 
 
 VENDOR_IDS = {
@@ -1582,15 +1586,30 @@ def create_optimized_ort_session(
     )
 
     mpath_s = str(model_path)
-    # Preemptively avoid ORT 1.24 SimplifiedLayerNormFusion crash on mixed-precision FP16 graphs (keeps all other fusions!)
-    is_fp16_name = "fp16" in Path(mpath_s).name.lower()
+    try:
+        mpath_key = str(Path(mpath_s).resolve())
+    except Exception:
+        mpath_key = mpath_s
+
+    dml_dev_req = _resolve_dml_device_id(prof, device_id_override) if uses_dml else -1
+    if uses_dml and primary_prov == "DmlExecutionProvider":
+        cached = _get_cached_dml_session(mpath_key, dml_dev_req)
+        if cached is not None:
+            register_active_dml_device(dml_dev_req)
+            return cached, "DmlExecutionProvider"
+
+    # Preemptively avoid ORT 1.24 SimplifiedLayerNormFusion crash on mixed-precision FP16 AND DirectML graphs!
+    # On onnxruntime-directml 1.24.x, even a failed attempt #1 InferenceSession constructor tears down the shared
+    # per-device BucketizedBufferAllocator and triggers 0xC0000005 ([rcx+0x90]) on surviving DML sessions.
+    is_fp16_name = ("fp16" in Path(mpath_s).name.lower()) or uses_dml
     attempts: list[tuple[Any, list[Any], list[str] | None, int]] = []
     if is_fp16_name:
         attempts.append((first_opt, providers, ["SimplifiedLayerNormFusion"], 3))
-    attempts.append((first_opt, providers, None, 4))
+    if not uses_dml:
+        attempts.append((first_opt, providers, None, 4))
     if not is_fp16_name:
         attempts.append((first_opt, providers, ["SimplifiedLayerNormFusion"], 3))
-    attempts.append((ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED, providers, None, 3))
+    attempts.append((ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED, providers, ["SimplifiedLayerNormFusion"] if uses_dml else None, 3))
 
     minimal_provs: list[Any] = []
     for p in providers:
@@ -1637,11 +1656,63 @@ def create_optimized_ort_session(
                     dml_dev_used = int(p[1]["device_id"])
                 break
         register_active_dml_device(dml_dev_used)
+        retain_dml_session(sess, dml_dev_used, cache_key=(mpath_key, dml_dev_used))
     return sess, active
 
 
 _DML_LOCKS_GUARD = threading.Lock()
 _DML_DEVICE_LOCKS: dict[int, threading.RLock] = {}
+_DML_RETAINED_SESSIONS: list[Any] = []
+_DML_SESSION_CACHE: dict[tuple[str, int], Any] = {}
+
+
+def _release_retained_dml_sessions_at_exit() -> None:
+    """Release process-lifetime DirectML session anchors only at interpreter shutdown."""
+    with _DML_LOCKS_GUARD:
+        _DML_SESSION_CACHE.clear()
+        _DML_RETAINED_SESSIONS.clear()
+
+
+atexit.register(_release_retained_dml_sessions_at_exit)
+
+
+def _get_cached_dml_session(model_key: str, device_id: int) -> Any | None:
+    with _DML_LOCKS_GUARD:
+        return _DML_SESSION_CACHE.get((model_key, int(device_id)))
+
+
+def retain_dml_session(
+    sess: Any,
+    device_id: int = 0,
+    *,
+    cache_key: tuple[str, int] | None = None,
+) -> None:
+    """Pin a live `DmlExecutionProvider` `ort.InferenceSession` for the process lifetime.
+
+    Workaround for an upstream `onnxruntime-directml 1.24.x` bug in `BucketizedBufferAllocator.cpp`:
+    destroying ANY `DmlExecutionProvider` session on `device_id=D` while another `DmlExecutionProvider`
+    session on `device_id=D` remains alive nulls out the shared per-device allocator pointer, causing
+    an immediate native `0xC0000005` Access Violation (read at `0x0000000000000090`) on the next `.run()`.
+    Real `ort.InferenceSession` instances are retained (and optionally reused via `cache_key`); unit-test
+    mocks and non-DirectML sessions are ignored.
+    """
+    if sess is None or ort is None:
+        return
+    if not isinstance(sess, ort.InferenceSession):
+        return
+    try:
+        provs = sess.get_providers()
+    except Exception:
+        return
+    if not provs or provs[0] != "DmlExecutionProvider":
+        return
+    dev = int(device_id)
+    register_active_dml_device(dev)
+    with _DML_LOCKS_GUARD:
+        if not any(s is sess for s in _DML_RETAINED_SESSIONS):
+            _DML_RETAINED_SESSIONS.append(sess)
+        if cache_key is not None:
+            _DML_SESSION_CACHE[(str(cache_key[0]), int(cache_key[1]))] = sess
 
 
 def get_dml_device_lock(device_id: int = 0) -> threading.RLock:

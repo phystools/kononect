@@ -62,12 +62,11 @@ except Exception:
 
 
 def _register_session_dml_device(sess: Any, active_provider: str, fallback_device_id: int) -> None:
-    """Record an active DirectML adapter index with `gpu_autotune` (safe no-op if unavailable)."""
+    """Record & pin an active DirectML adapter session with `gpu_autotune` (safe no-op if unavailable)."""
     if active_provider != "DmlExecutionProvider":
         return
     reg = getattr(_gpu_autotune, "register_active_dml_device", None) if _gpu_autotune is not None else None
-    if reg is None:
-        return
+    ret = getattr(_gpu_autotune, "retain_dml_session", None) if _gpu_autotune is not None else None
     dml_dev = int(fallback_device_id)
     if sess is not None and hasattr(sess, "get_provider_options"):
         try:
@@ -76,10 +75,16 @@ def _register_session_dml_device(sess: Any, active_provider: str, fallback_devic
                 dml_dev = int(dml_opts["device_id"])
         except Exception:
             pass
-    try:
-        reg(dml_dev)
-    except Exception:
-        pass
+    if reg is not None:
+        try:
+            reg(dml_dev)
+        except Exception:
+            pass
+    if ret is not None:
+        try:
+            ret(sess, dml_dev)
+        except Exception:
+            pass
 try:
     from kinect_chrono_gpu import (
         ChronoViTPoseHIP,
@@ -1628,7 +1633,9 @@ class DirectMLPoseEngine:
                 if AcceleratedORTSession is not None:
                     self._rtm_accel = AcceleratedORTSession(self.rtm_sess, self._pose_active_provider, device_id=self.device_id)
             else:
-                self.rtm_sess = ort.InferenceSession(str(rtm_path), sess_options=so, providers=provs_pose)
+                self.rtm_sess = ort.InferenceSession(
+                    str(rtm_path), sess_options=so, providers=provs_pose, disabled_optimizers=["SimplifiedLayerNormFusion"]
+                )
                 self._pose_active_provider = (self.rtm_sess.get_providers() or ["CPU"])[0]
                 _register_session_dml_device(self.rtm_sess, self._pose_active_provider, self.device_id)
             self.rtm_in = self.rtm_sess.get_inputs()[0].name
@@ -1671,7 +1678,9 @@ class DirectMLPoseEngine:
                         short_seg = f"DML{self.seg_device_id}"
                     self.seg_backend_label = f"{short_seg}-Seg({tag_sz})"
                 else:
-                    self.det_sess = ort.InferenceSession(str(seg_path), sess_options=so, providers=provs_seg)
+                    self.det_sess = ort.InferenceSession(
+                        str(seg_path), sess_options=so, providers=provs_seg, disabled_optimizers=["SimplifiedLayerNormFusion"]
+                    )
                     _register_session_dml_device(
                         self.det_sess, (self.det_sess.get_providers() or ["CPU"])[0], self.seg_device_id,
                     )
@@ -2895,7 +2904,9 @@ class DirectMLPoseEngine:
             )
 
         if self.rtm_sess is None:
-            self.rtm_sess = ort.InferenceSession(str(self._rtm_path), sess_options=self._ort_so, providers=self._provs_pose)
+            self.rtm_sess = ort.InferenceSession(
+                str(self._rtm_path), sess_options=self._ort_so, providers=self._provs_pose, disabled_optimizers=["SimplifiedLayerNormFusion"]
+            )
             self.rtm_in = self.rtm_sess.get_inputs()[0].name
             _register_session_dml_device(
                 self.rtm_sess, (self.rtm_sess.get_providers() or ["CPU"])[0], self.device_id,
