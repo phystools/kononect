@@ -1,0 +1,6 @@
+name = "kononect_proofs"
+version = "1.0.0"
+defaultTargets = ["KononectProofs"]
+
+[[lean_lib]]
+name = "KononectProofs"

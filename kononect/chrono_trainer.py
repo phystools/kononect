@@ -108,17 +108,14 @@ def _require_torch() -> Any:
 
 
 def _smooth_1d_fallback(y: np.ndarray, window_length: int = 7, polyorder: int = 2) -> np.ndarray:
-    """Savitzky-Golay smoother via SciPy if installed, else exact pure-NumPy 7-tap quadratic SG."""
-    try:
-        from scipy.signal import savgol_filter  # type: ignore[import-not-found]
-        return savgol_filter(y, window_length=window_length, polyorder=polyorder).astype(np.float32)
-    except Exception:
-        # Exact Savitzky-Golay coefficients for window=7, polyorder=2: [-2, 3, 6, 7, 6, 3, -2] / 21
-        if y.size < 7:
-            return y.astype(np.float32, copy=True)
-        k = np.array([-2.0, 3.0, 6.0, 7.0, 6.0, 3.0, -2.0], dtype=np.float32) / 21.0
-        pad = np.pad(y.astype(np.float32), (3, 3), mode="edge")
-        return np.convolve(pad, k, mode="valid").astype(np.float32)
+    """Exact pure-NumPy 7-tap quadratic Savitzky-Golay FIR smoother (zero SciPy dependency)."""
+    y32 = np.asarray(y, dtype=np.float32)
+    if y32.size < 7:
+        return y32.copy()
+    # Exact Savitzky-Golay FIR coefficients for window=7, polyorder=2: [-2, 3, 6, 7, 6, 3, -2] / 21
+    k = np.array([-2.0, 3.0, 6.0, 7.0, 6.0, 3.0, -2.0], dtype=np.float32) / 21.0
+    pad = np.pad(y32, (3, 3), mode="edge")
+    return np.convolve(pad, k, mode="valid").astype(np.float32)
 
 
 # ---------------------------------------------------------------------------

@@ -52,6 +52,83 @@ def _maybe_njit(fn):
     return _njit(nogil=True, cache=True)(fn) if _njit is not None else fn
 
 
+@_maybe_njit
+def _quickselect_f32_njit(buf: np.ndarray, n: int, k: int) -> float:
+    """In-place O(N) 3-way Dutch-National-Flag quickselect returning exact k-th order statistic (zero heap alloc)."""
+    lo = 0
+    hi = n - 1
+    while lo < hi:
+        piv = buf[(lo + hi) >> 1]
+        lt = lo
+        i = lo
+        gt = hi
+        while i <= gt:
+            v = buf[i]
+            if v < piv:
+                buf[i] = buf[lt]
+                buf[lt] = v
+                lt += 1
+                i += 1
+            elif v > piv:
+                buf[i] = buf[gt]
+                buf[gt] = v
+                gt -= 1
+            else:
+                i += 1
+        if k < lt:
+            hi = lt - 1
+        elif k > gt:
+            lo = gt + 1
+        else:
+            return float(piv)
+    return float(buf[k])
+
+
+def _fast_quantile_1d(arr: np.ndarray, q: float) -> float:
+    """Exact O(N) linear-interpolated quantile via `np.partition` (matches `np.percentile(arr, q*100)` without O(N log N) sort)."""
+    a = np.asarray(arr, dtype=np.float64).ravel()
+    n = int(a.size)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(a[0])
+    pos = float(q) * float(n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo < 0:
+        lo = 0
+    elif lo >= n:
+        lo = n - 1
+    if hi < 0:
+        hi = 0
+    elif hi >= n:
+        hi = n - 1
+    if lo == hi:
+        return float(np.partition(a, lo)[lo])
+    p = np.partition(a, (lo, hi))
+    frac = pos - float(lo)
+    return float(p[lo] + frac * (p[hi] - p[lo]))
+
+
+def _hist_quantile(hist: np.ndarray, total: int, q: float, lo: float, bin_w: float) -> float:
+    """O(1) constant-bin quantile lookup from a fixed physical histogram (zero sort, zero array copy)."""
+    if total <= 0:
+        return lo
+    target = float(q) * float(total - 1)
+    acc = 0
+    n_bins = int(hist.size)
+    for bi in range(n_bins):
+        c = int(hist[bi])
+        if c <= 0:
+            continue
+        if float(acc + c) > target:
+            # Linear intra-bin interpolation for sub-bin accuracy
+            frac = (target - float(acc)) / float(c)
+            return lo + (float(bi) + frac) * bin_w
+        acc += c
+    return lo + float(n_bins - 1) * bin_w
+
+
 # ---------------------------------------------------------------------------
 # Exact Kononect 20-Joint / 19-Bone & Kinect v1 Stereo Constants
 # (Duplicated locally so this module has ZERO heavy top-level dependencies!)
@@ -704,14 +781,7 @@ def _score_components_njit(
         if nb < 8:
             continue
 
-        for i in range(1, nb):
-            key = buf[i]
-            j = i - 1
-            while j >= 0 and buf[j] > key:
-                buf[j + 1] = buf[j]
-                j -= 1
-            buf[j + 1] = key
-        zc = float(buf[nb >> 1])
+        zc = _quickselect_f32_njit(buf, nb, nb >> 1)
         if zc < z_min or zc > z_max:
             continue
 
@@ -1065,14 +1135,7 @@ def _mask_prep_roi_njit(
     if v1 <= v0 + 8 or u1 <= u0 + 4 or nb < 4:
         return np.zeros((1, 1), dtype=np.uint8), np.zeros((1, 1), dtype=np.float32), 0.0, 0, 0, 0, 0
 
-    for i in range(1, nb):
-        key = buf[i]
-        j = i - 1
-        while j >= 0 and buf[j] > key:
-            buf[j + 1] = buf[j]
-            j -= 1
-        buf[j + 1] = key
-    z_body_ir = float(buf[nb >> 1])
+    z_body_ir = _quickselect_f32_njit(buf, nb, nb >> 1)
 
     pad = 2
     rv0 = max(0, v0 - pad)
@@ -1755,14 +1818,7 @@ def _sample_patch_roi_njit(
     if nb == 0:
         return 0.0, float(n_valid) / float(max(1, n_tot)), n_behind, n_front_occ, in_sil_center
 
-    for i in range(1, nb):
-        key = buf[i]
-        j = i - 1
-        while j >= 0 and buf[j] > key:
-            buf[j + 1] = buf[j]
-            j -= 1
-        buf[j + 1] = key
-    z_surf = float(buf[int(0.35 * (nb - 1))])
+    z_surf = _quickselect_f32_njit(buf, nb, int(0.35 * (nb - 1)))
     return z_surf, float(n_valid) / float(max(1, n_tot)), n_behind, n_front_occ, in_sil_center
 
 
@@ -2299,8 +2355,8 @@ def _segment_person_roi(
         d_sub = d_val[15::16][:1024]
         if d_sub.size < 4:
             return np.zeros((1, 1), dtype=np.uint8), np.zeros((1, 1), dtype=np.float32), fp, 0.0, (0, 0, 0, 0), intr_s, step_s
-        d_sorted = np.sort(d_sub)
-        z_body_ir = float(d_sorted[d_sorted.size >> 1])
+        k_mid = int(d_sub.size) >> 1
+        z_body_ir = float(np.partition(d_sub, k_mid)[k_mid])
         z_body = z_body_ir + tz
         d_fin = (roi_dep > 0.25) & (roi_dep < 1e6)
         d_safe = np.where(d_fin, roi_dep, 0.0)
@@ -2855,6 +2911,14 @@ class TurnaroundBodyCalibrator:
         self._prev_ts: float | None = None
         self._torso_rx_hist: list[float] = []
         self._height_samples: list[float] = []
+        # O(1) fixed-bin physical histograms (zero per-frame array rebuild / sort!)
+        self._rx_hist_bins = np.zeros(90, dtype=np.int32)   # [0.075, 0.300] m in 2.5 mm bins
+        self._rx_hist_count: int = 0
+        self._rx_max_seen: float = 0.0
+        self._h_hist_bins = np.zeros(260, dtype=np.int32)   # [0.950, 2.250] m in 5.0 mm bins
+        self._h_hist_count: int = 0
+        self._cached_h_med: float = 0.0
+        self._cached_h_p88: float = 0.0
 
     @property
     def sectors_covered(self) -> int:
@@ -2894,17 +2958,25 @@ class TurnaroundBodyCalibrator:
         torso_slope: float,
         profile_skew_x: float,
     ) -> float:
-        """Exact closed-form elliptical-cylinder 2*theta unwrapping with outlier-resistant quantile (a, b)."""
-        rx_clamped = float(np.clip(torso_rx, 0.075, 0.30))
-        self._torso_rx_hist.append(rx_clamped)
-        n_h = len(self._torso_rx_hist)
+        """Exact closed-form elliptical-cylinder 2*theta unwrapping with O(1) fixed-bin physical quantile (a, b)."""
+        rx_clamped = 0.075 if torso_rx < 0.075 else (0.30 if torso_rx > 0.30 else float(torso_rx))
+        self._rx_hist_count += 1
+        if rx_clamped > self._rx_max_seen:
+            self._rx_max_seen = rx_clamped
+        bi = int((rx_clamped - 0.075) * 400.0)  # 1 / 0.0025 m
+        if bi < 0:
+            bi = 0
+        elif bi >= 90:
+            bi = 89
+        self._rx_hist_bins[bi] += 1
+        n_h = self._rx_hist_count
         if n_h >= 6:
-            arr = np.asarray(self._torso_rx_hist, dtype=np.float64)
-            a = float(np.clip(np.percentile(arr, 92.0), 0.145, 0.28))
-            b_emp = float(np.percentile(arr, 8.0))
+            a_raw = _hist_quantile(self._rx_hist_bins, n_h, 0.92, 0.075, 0.0025)
+            a = 0.145 if a_raw < 0.145 else (0.28 if a_raw > 0.28 else a_raw)
+            b_emp = _hist_quantile(self._rx_hist_bins, n_h, 0.08, 0.075, 0.0025)
             b = min(b_emp, 0.85 * a) if (b_emp < 0.88 * a) else (0.64 * a)
         else:
-            a = max(max(self._torso_rx_hist), 0.165)
+            a = max(self._rx_max_seen, 0.165)
             b = 0.64 * a
         b = max(0.068, min(b, 0.88 * a))
 
@@ -2921,7 +2993,8 @@ class TurnaroundBodyCalibrator:
             return yaw0 % (2.0 * math.pi)
 
         d_two = _wrap_pi(two_theta - self._prev_two_theta)
-        d_yaw = float(np.clip(0.5 * d_two, -0.70, 0.70))
+        half_d = 0.5 * d_two
+        d_yaw = -0.70 if half_d < -0.70 else (0.70 if half_d > 0.70 else half_d)
         self._unwrapped_yaw += d_yaw
         self._prev_two_theta = two_theta
 
@@ -2960,7 +3033,7 @@ class TurnaroundBodyCalibrator:
                 progress_pct=100.0 * self.sectors_covered / float(NUM_YAW_SECTORS),
                 ready_to_finalize=self.sectors_covered >= self.min_sectors_ready,
                 guidance="Waiting for valid depth frame...",
-                estimated_height_m=float(np.median(self._height_samples)) if self._height_samples else 0.0,
+                estimated_height_m=self._cached_h_med,
                 standing_quality=0.0,
             )
         depth_m = _ensure_depth_f32(depth_m)
@@ -2994,7 +3067,7 @@ class TurnaroundBodyCalibrator:
             self._floor_plane = fp
 
         hs, ws = intr_s.height, intr_s.width
-        est_h = float(np.median(self._height_samples)) if self._height_samples else 0.0
+        est_h = self._cached_h_med
         if z_body <= 0.45 or (rv1 - rv0) < 28 or (ru1 - ru0) < 10:
             return TurnaroundProgress(
                 accepted=False, yaw_deg=0.0, sector_idx=-1,
@@ -3059,8 +3132,8 @@ class TurnaroundBodyCalibrator:
                 estimated_height_m=est_h, standing_quality=0.2,
             )
 
-        if len(self._height_samples) >= 8:
-            h_ref = float(np.percentile(self._height_samples, 88.0))
+        if self._h_hist_count >= 8:
+            h_ref = self._cached_h_p88
             if height_m < 0.84 * h_ref:
                 return TurnaroundProgress(
                     accepted=False, yaw_deg=0.0, sector_idx=-1,
@@ -3163,6 +3236,15 @@ class TurnaroundBodyCalibrator:
         sector_idx = int(yaw_deg // (360.0 / float(NUM_YAW_SECTORS))) % NUM_YAW_SECTORS
 
         self._height_samples.append(height_m)
+        self._h_hist_count += 1
+        h_bi = int((height_m - 0.95) * 200.0)  # 1 / 0.005 m
+        if h_bi < 0:
+            h_bi = 0
+        elif h_bi >= 260:
+            h_bi = 259
+        self._h_hist_bins[h_bi] += 1
+        self._cached_h_med = _hist_quantile(self._h_hist_bins, self._h_hist_count, 0.50, 0.95, 0.005)
+        self._cached_h_p88 = _hist_quantile(self._h_hist_bins, self._h_hist_count, 0.88, 0.95, 0.005)
         self._sector_counts[sector_idx] += 1
         self._samples.append(
             _TurnaroundSample(
@@ -3197,7 +3279,7 @@ class TurnaroundBodyCalibrator:
             self._prev_ts = float(timestamp)
 
         sec_cov = self.sectors_covered
-        est_h_now = float(np.percentile(self._height_samples, 88.0)) if len(self._height_samples) >= 5 else height_m
+        est_h_now = self._cached_h_p88 if self._h_hist_count >= 5 else height_m
         standing_q = float(np.clip(1.0 - (0.25 if top_clipped else 0.0) - (0.25 if bot_clipped else 0.0), 0.2, 1.0))
 
         return TurnaroundProgress(
@@ -3222,8 +3304,8 @@ class TurnaroundBodyCalibrator:
 
         trx = np.clip(np.array([s.torso_rx for s in self._samples], dtype=np.float64), 0.075, 0.30)
         tsl = np.array([s.torso_slope for s in self._samples], dtype=np.float64)
-        a = float(np.percentile(trx, 92.0))
-        b = float(np.percentile(trx, 8.0))
+        a = _fast_quantile_1d(trx, 0.92)
+        b = _fast_quantile_1d(trx, 0.08)
         if a <= b + 0.015:
             return yaws
 
@@ -3250,8 +3332,8 @@ class TurnaroundBodyCalibrator:
         sec_cov = int(np.sum(sec_counts >= 1))
 
         heights = np.array([s.height_m for s in self._samples], dtype=np.float64)
-        height_m = float(np.clip(np.percentile(heights, 90.0), 1.05, 2.20))
-        floor_y = float(np.median([s.floor_y for s in self._samples]))
+        height_m = float(np.clip(_fast_quantile_1d(heights, 0.90), 1.05, 2.20))
+        floor_y = _fast_quantile_1d(np.array([s.floor_y for s in self._samples], dtype=np.float64), 0.50)
         fp_tup = self._floor_plane.as_tuple() if self._floor_plane.valid else (0.0, 0.0, floor_y)
         h_scale = height_m / 1.70
 
@@ -3260,17 +3342,39 @@ class TurnaroundBodyCalibrator:
         all_cnt = np.array([s.sl_cnt for s in self._samples], dtype=np.int32)
         all_lr_cnt = np.array([s.sl_lr_cnt for s in self._samples], dtype=np.int32)
 
+        # Single-pass O(N) sector bucket groupby (eliminates 24x12=288 full-array boolean mask scans!)
+        sector_buckets: list[list[int]] = [[] for _ in range(NUM_YAW_SECTORS)]
+        for i_s, k_s in enumerate(sec_bins.tolist()):
+            sector_buckets[k_s].append(i_s)
+        sec_rx_by_k: list[np.ndarray | None] = [None] * NUM_YAW_SECTORS
+        sec_cnt_by_k: list[np.ndarray | None] = [None] * NUM_YAW_SECTORS
+        sec_ang_by_k: list[float] = [
+            (float(k) + 0.5) * (2.0 * math.pi / float(NUM_YAW_SECTORS))
+            for k in range(NUM_YAW_SECTORS)
+        ]
+        active_sectors: list[int] = []
+        for k in range(NUM_YAW_SECTORS):
+            b_idx = sector_buckets[k]
+            if b_idx:
+                idx_arr = np.asarray(b_idx, dtype=np.intp)
+                sec_rx_by_k[k] = all_rx_core[idx_arr]
+                sec_cnt_by_k[k] = all_cnt[idx_arr]
+                active_sectors.append(k)
+
         for sl in range(NUM_HEIGHT_SLICES):
             fb_rx = float(_BASE_SLICE_RX_M[sl]) * h_scale
             fb_rz = float(_BASE_SLICE_RZ_M[sl]) * h_scale
             sec_ang: list[float] = []
             sec_rad: list[float] = []
-            for k in range(NUM_YAW_SECTORS):
-                sel = (sec_bins == k) & (all_cnt[:, sl] > 0)
-                if not np.any(sel):
+            for k in active_sectors:
+                rx_k = sec_rx_by_k[k]
+                cnt_k = sec_cnt_by_k[k]
+                assert rx_k is not None and cnt_k is not None
+                vals = rx_k[cnt_k[:, sl] > 0, sl]
+                if vals.size == 0:
                     continue
-                sec_ang.append((float(k) + 0.5) * (2.0 * math.pi / float(NUM_YAW_SECTORS)))
-                sec_rad.append(float(np.median(all_rx_core[sel, sl])))
+                sec_ang.append(sec_ang_by_k[k])
+                sec_rad.append(_fast_quantile_1d(vals, 0.50))
             rx, rz = _fit_ellipse_radii_from_sectors(
                 np.asarray(sec_ang, dtype=np.float64),
                 np.asarray(sec_rad, dtype=np.float64),
@@ -3358,7 +3462,7 @@ class TurnaroundBodyCalibrator:
                 vj = hdz_arr[:, j]
                 vj = vj[np.isfinite(vj)]
                 if vj.size >= 5:
-                    med_dz = float(np.median(vj))
+                    med_dz = _fast_quantile_1d(vj, 0.50)
                     w_h = min(0.55, float(vj.size) / 30.0)
                     surf_r[j] = float((1.0 - w_h) * surf_r[j] + w_h * med_dz)
             for a_j, b_j in ((1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16)):
@@ -3366,9 +3470,9 @@ class TurnaroundBodyCalibrator:
                 surf_r[a_j] = avg
                 surf_r[b_j] = avg
 
-        h_neck_med = float(np.median([s.h_neck for s in self._samples]))
+        h_neck_med = _fast_quantile_1d(np.array([s.h_neck for s in self._samples], dtype=np.float64), 0.50)
         crotch_vals = [s.h_crotch for s in self._samples if np.any(s.sl_lr_cnt[4:12] > 0)]
-        h_crotch_med = float(np.median(crotch_vals)) if len(crotch_vals) >= 3 else 0.458
+        h_crotch_med = _fast_quantile_1d(np.asarray(crotch_vals, dtype=np.float64), 0.50) if len(crotch_vals) >= 3 else 0.458
 
         y_neck_rel = h_neck_med * height_m
         y_pelvis_rel = float(np.clip((h_crotch_med + 0.048) * height_m, 0.46 * height_m, 0.56 * height_m))
@@ -3390,9 +3494,9 @@ class TurnaroundBodyCalibrator:
                 if 0.12 <= sep <= 0.36:
                     thigh_seps.append(0.5 * sep)
         if len(thigh_seps) >= 4:
-            l_hip_half = float(0.55 * l_hip_half + 0.45 * float(np.percentile(thigh_seps, 65.0)))
+            l_hip_half = float(0.55 * l_hip_half + 0.45 * _fast_quantile_1d(np.asarray(thigh_seps, dtype=np.float64), 0.65))
 
-        max_span = float(np.percentile([s.arm_span_m for s in self._samples], 95.0))
+        max_span = _fast_quantile_1d(np.array([s.arm_span_m for s in self._samples], dtype=np.float64), 0.95)
         if max_span > 2.0 * r_sh_x + 0.45:
             arm_len = float(np.clip(0.5 * max_span - l_sh_half - 0.095 * height_m, 0.36, 0.72))
             l_uarm = 0.535 * arm_len
@@ -3430,7 +3534,7 @@ class TurnaroundBodyCalibrator:
                 vb = hb_arr[:, bi]
                 vb = vb[np.isfinite(vb)]
                 if vb.size >= 4:
-                    med_b = float(np.median(vb))
+                    med_b = _fast_quantile_1d(vb, 0.50)
                     w_h = min(0.75, float(vb.size) / 24.0)
                     bones[bi] = float((1.0 - w_h) * bones[bi] + w_h * med_b)
 

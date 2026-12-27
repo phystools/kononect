@@ -45,6 +45,15 @@ from .recorder import (
     verify_dataset_bundle,
 )
 
+from .skeleton_schema import (
+    CORE20_SKELETON_EDGES,
+    FEET_EXTRA_EDGES,
+    ULTRA_EXTRA_EDGES,
+    WB34_LEFT_JOINTS,
+    WB34_RIGHT_JOINTS,
+    WB34_SKELETON_EDGES,
+)
+
 STUDIO_CMAPS: dict[str, int] = {
     "TURBO": cv2.COLORMAP_TURBO,
     "INFERNO": cv2.COLORMAP_INFERNO,
@@ -62,32 +71,34 @@ STUDIO_LAYOUTS: tuple[str, ...] = (
     "Depth Only",
 )
 
-# Exact 17 anatomical edges of Kononect's 20-joint 3D skeleton (matches occlusion_tracker_3d.SKELETON_EDGES)
-STUDIO_SKELETON_EDGES: tuple[tuple[int, int], ...] = (
-    (18, 19), (19, 17), (17, 0),
-    (17, 5), (5, 7), (7, 9),
-    (17, 6), (6, 8), (8, 10),
-    (18, 11), (11, 13), (13, 15),
-    (18, 12), (12, 14), (14, 16),
-    (5, 6), (11, 12),
-)
-_LEFT_JOINTS = frozenset({1, 3, 5, 7, 9, 11, 13, 15})
-_RIGHT_JOINTS = frozenset({2, 4, 6, 8, 10, 12, 14, 16})
+# Core-20 edges (17) + expressive 6-DoF feet (20..25) + ultra-detailed hands/chest/chin (26..33).
+# Renderers guard `a < n_j and b < n_j`, so 20-joint, 26-joint, and 34-joint frames all draw cleanly!
+STUDIO_CORE_SKELETON_EDGES: tuple[tuple[int, int], ...] = CORE20_SKELETON_EDGES
+STUDIO_FEET_SKELETON_EDGES: tuple[tuple[int, int], ...] = FEET_EXTRA_EDGES
+STUDIO_ULTRA_SKELETON_EDGES: tuple[tuple[int, int], ...] = ULTRA_EXTRA_EDGES
+STUDIO_SKELETON_EDGES: tuple[tuple[int, int], ...] = WB34_SKELETON_EDGES
+_LEFT_JOINTS = WB34_LEFT_JOINTS
+_RIGHT_JOINTS = WB34_RIGHT_JOINTS
 
 
 @dataclass(frozen=True)
 class StudioSkeletonOverlay:
-    """Lightweight 20-joint 2D + 3D skeleton snapshot for Kononect Studio viewport rendering."""
+    """Lightweight 20/26/34-joint 2D + 3D skeleton snapshot for Kononect Studio viewport rendering.
 
-    joints_3d: np.ndarray  # (20, 3) float32 in right-handed world (X right, Y up, Z forward) meters
-    joints_2d: np.ndarray  # (20, 2) float32 in (640, 480) pixel coordinates
-    states: tuple[str, ...]  # 20 tracking states: VISIBLE / OCCLUDED / PREDICTED / UNSEEN
+    Defaults to `tracking_detail="feet"` (clean stock-SDK-like 20-joint core + 6 expressive foot
+    triangle landmarks = 26 joints, zero visual clutter); `ultradetailed` (34 joints) is opt-in.
+    """
+
+    joints_3d: np.ndarray  # (N, 3) float32 in right-handed world (X right, Y up, Z forward) meters (N=20/26/34)
+    joints_2d: np.ndarray  # (N, 2) float32 in (640, 480) pixel coordinates
+    states: tuple[str, ...]  # N tracking states: VISIBLE / OCCLUDED / PREDICTED / UNSEEN
     active: bool = False
     torso_z: float = 0.0
     infer_ms: float = 0.0
     backend: str = ""
     fps: float = 0.0
     conf: np.ndarray | None = None
+    tracking_detail: str = "feet"
 
     @property
     def visible_count(self) -> int:
@@ -320,9 +331,12 @@ def draw_skeleton_2d_overlay(
     j2 = skeleton.joints_2d
     j3 = skeleton.joints_3d
     st = skeleton.states
+    det = getattr(skeleton, "tracking_detail", "feet")
+    max_j = 20 if det == "basic" else (34 if det == "ultradetailed" else 26)
+    n_draw = min(len(j2), max_j)
 
     pts: list[tuple[int, int] | None] = []
-    for i in range(min(20, len(j2))):
+    for i in range(n_draw):
         if i < len(st) and st[i] == "UNSEEN":
             pts.append(None)
             continue
@@ -776,41 +790,56 @@ def render_point_cloud_view(
                     idx_c = np.clip(((float(z_max) - z_i) * (254.0 / span) + 1.5).astype(np.int32), 1, 255)
                     cols_u32 = _get_depth_lut_u32(cmap)[idx_c]
 
-                # 0.2 mm quantized uint16 stable sort -> O(N) radix-fast far-to-near occlusion!
-                z_key = np.clip(pz_i * 5000.0, 0.0, 65535.0).astype(np.uint16)
-                order = np.argsort(z_key, kind="stable")[::-1]
-                flat_idx = (pv_i * out_w + pu_i)[order]
-                cols_o = cols_u32[order]
-                canvas_u32[flat_idx] = cols_o
-                canvas_u32[flat_idx + 1] = cols_o
-                canvas_u32[flat_idx + out_w] = cols_o
+                # O(N) integer uint16 Z-buffer splat (zero argsort, thread-local scratch, exact nearest-point occlusion!)
+                zbuf = _tls_buf("cloud_zbuf_u16", (out_h * out_w,), np.uint16)
+                zbuf.fill(65535)
+                z_key = np.clip(pz_i * 5000.0, 0.0, 65534.0).astype(np.uint16)
+                flat_idx = pv_i * out_w + pu_i
+                np.minimum.at(zbuf, flat_idx, z_key)
+                win0 = z_key == zbuf[flat_idx]
+                w_idx = flat_idx[win0]
+                w_col = cols_u32[win0]
+                w_zk = z_key[win0]
+                canvas_u32[w_idx] = w_col
+                m_r = w_zk < zbuf[w_idx + 1]
+                canvas_u32[w_idx[m_r] + 1] = w_col[m_r]
+                m_d = w_zk < zbuf[w_idx + out_w]
+                canvas_u32[w_idx[m_d] + out_w] = w_col[m_d]
                 n_pts = int(flat_idx.size)
 
-    # 4) Optional 3D wireframe skeleton orbiting right inside the 3D point cloud!
-    if skeleton is not None and skeleton.active and skeleton.joints_3d.shape == (20, 3):
-        j3 = skeleton.joints_3d.astype(np.float32).copy()
+    # 4) Optional 3D wireframe skeleton orbiting right inside the 3D point cloud (20/26/34 joints)!
+    if skeleton is not None and skeleton.active and skeleton.joints_3d.ndim == 2 and skeleton.joints_3d.shape[1] == 3 and skeleton.joints_3d.shape[0] >= 20:
+        det = getattr(skeleton, "tracking_detail", "feet")
+        max_j = 20 if det == "basic" else (34 if det == "ultradetailed" else 26)
+        n_j = min(int(skeleton.joints_3d.shape[0]), max_j)
+        j3 = skeleton.joints_3d[:n_j].astype(np.float32).copy()
         if mirror:
             j3[:, 0] *= -1.0
         su, sv, sz = project_small(j3)
         st_s = skeleton.states
         valid_j = [
-            (i < len(st_s) and st_s[i] != "UNSEEN" and float(j3[i, 2]) > 0.15 and float(sz[i]) > 0.12)
-            for i in range(20)
+            ((i >= len(st_s) or st_s[i] != "UNSEEN") and float(j3[i, 2]) > 0.15 and float(sz[i]) > 0.12)
+            for i in range(n_j)
         ]
         for a, b in STUDIO_SKELETON_EDGES:
-            if valid_j[a] and valid_j[b]:
+            if a < n_j and b < n_j and valid_j[a] and valid_j[b]:
                 pa = (int(su[a]), int(sv[a]))
                 pb = (int(su[b]), int(sv[b]))
-                occ = (st_s[a] != "VISIBLE" or st_s[b] != "VISIBLE")
-                col = (65, 200, 255) if occ else _joint_state_bgr(b, st_s[b])
-                cv2.line(canvas_bgra, pa, pb, (12, 16, 22, 255), 5, cv2.LINE_AA)
-                cv2.line(canvas_bgra, pa, pb, (*col, 255), 3, cv2.LINE_AA)
-        for i in range(20):
+                sa = st_s[a] if a < len(st_s) else "VISIBLE"
+                sb = st_s[b] if b < len(st_s) else "VISIBLE"
+                occ = (sa != "VISIBLE" or sb != "VISIBLE")
+                col = (65, 200, 255) if occ else _joint_state_bgr(b, sb)
+                cv2.line(canvas_bgra, pa, pb, (12, 16, 22, 255), 5 if b < 20 else 3, cv2.LINE_AA)
+                cv2.line(canvas_bgra, pa, pb, (*col, 255), 3 if b < 20 else 2, cv2.LINE_AA)
+        for i in range(n_j):
             if valid_j[i]:
                 pt = (int(su[i]), int(sv[i]))
-                col = _joint_state_bgr(i, st_s[i])
-                cv2.circle(canvas_bgra, pt, 6, (12, 16, 22, 255), -1, cv2.LINE_AA)
-                cv2.circle(canvas_bgra, pt, 4, (*col, 255), -1, cv2.LINE_AA)
+                si = st_s[i] if i < len(st_s) else "VISIBLE"
+                col = _joint_state_bgr(i, si)
+                r_o = 6 if i < 20 else 4
+                r_i = 4 if i < 20 else 3
+                cv2.circle(canvas_bgra, pt, r_o, (12, 16, 22, 255), -1, cv2.LINE_AA)
+                cv2.circle(canvas_bgra, pt, r_i, (*col, 255), -1, cv2.LINE_AA)
 
     cv2.rectangle(canvas_bgra, (0, out_h - 24), (out_w, out_h), (20, 22, 28, 255), -1)
     footer = f"3D Cloud ({n_pts:,} pts) | drag: orbit  wheel: zoom  2x: reset | yaw {yaw_deg:+.0f} pitch {pitch_deg:+.0f}"
@@ -841,16 +870,18 @@ def export_point_cloud_ply(
     z_max: float = 5.00,
     dcol: int = 0,
     stride: int = 2,
+    binary: bool = False,
 ) -> int:
-    """Export a standard ASCII `.ply` colored 3D point cloud (opens directly in MeshLab, CloudCompare, Blender!)."""
+    """Export a colored `.ply` 3D point cloud (fast ASCII or zero-loop binary little-endian; MeshLab/Blender/CloudCompare)."""
     dh, dw = depth_m.shape[:2]
     st = max(1, int(stride))
     d_sub = np.ascontiguousarray(depth_m[::st, ::st], dtype=np.float32)
     u_ray, v_ray_dn = _get_ir_ray_1d(dh, dw, st, dcol)
     valid = (d_sub >= float(z_min)) & (d_sub <= float(z_max))
     vy, vx = np.nonzero(valid)
+    fmt_tag = "binary_little_endian 1.0" if binary else "ascii 1.0"
     if vy.size == 0:
-        Path(out_path).write_text("ply\nformat ascii 1.0\nelement vertex 0\nend_header\n", encoding="ascii")
+        Path(out_path).write_bytes(f"ply\nformat {fmt_tag}\nelement vertex 0\nend_header\n".encode("ascii"))
         return 0
 
     z = d_sub[vy, vx]
@@ -879,22 +910,33 @@ def export_point_cloud_ply(
     n = int(z.size)
     hdr = (
         "ply\n"
-        "format ascii 1.0\n"
+        f"format {fmt_tag}\n"
         "comment Exported by Kononect Studio (phystools/kononect)\n"
         f"element vertex {n}\n"
         "property float x\nproperty float y\nproperty float z\n"
         "property uchar red\nproperty uchar green\nproperty uchar blue\n"
         "end_header\n"
     )
-    x_l, y_l, z_l = x.tolist(), y.tolist(), z.tolist()
-    r_l, g_l, b_l = r_c.tolist(), g_c.tolist(), b_c.tolist()
-    lines = [
-        f"{x_l[i]:.4f} {y_l[i]:.4f} {z_l[i]:.4f} {r_l[i]} {g_l[i]} {b_l[i]}\n"
-        for i in range(n)
-    ]
-    with open(out_path, "w", encoding="ascii") as fp:
-        fp.write(hdr)
-        fp.writelines(lines)
+    if binary:
+        ply_dt = np.dtype(
+            [("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("red", "u1"), ("green", "u1"), ("blue", "u1")]
+        )
+        verts = np.empty(n, dtype=ply_dt)
+        verts["x"] = x
+        verts["y"] = y
+        verts["z"] = z
+        verts["red"] = r_c
+        verts["green"] = g_c
+        verts["blue"] = b_c
+        with open(out_path, "wb") as fp:
+            fp.write(hdr.encode("ascii"))
+            verts.tofile(fp)
+    else:
+        fmt_row = "%.4f %.4f %.4f %d %d %d\n".__mod__
+        rows = map(fmt_row, zip(x.tolist(), y.tolist(), z.tolist(), r_c.tolist(), g_c.tolist(), b_c.tolist()))
+        with open(out_path, "w", encoding="ascii", newline="\n") as fp:
+            fp.write(hdr)
+            fp.writelines(rows)
     return n
 
 
@@ -1500,11 +1542,36 @@ def _apply_tracker_calibration(tracker: Any, calib_path: str | Path | None, *, m
         return False
 
 
+def _get_studio_log_path() -> Path:
+    """Return a writable persistent log path (`%LOCALAPPDATA%/Kononect/logs/studio_worker.log` or repo `logs/`)."""
+    base = Path(os.environ.get("LOCALAPPDATA", "")) if os.environ.get("LOCALAPPDATA") else (Path(__file__).resolve().parent.parent)
+    log_dir = (base / "Kononect" / "logs") if os.environ.get("LOCALAPPDATA") else (base / "logs")
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return log_dir / "studio_worker.log"
+    except Exception:
+        fallback = Path(__file__).resolve().parent.parent / "logs"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback / "studio_worker.log"
+
+
 def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -> int:
     """Isolated zero-GIL-contention BodyTracker subprocess worker (SharedMemory 0.2ms IPC + live calibration hot-reload)."""
     # Protect JSON protocol on stdout from any stray backend/ORT/Numba prints during init or inference!
     proto_out = sys.stdout.buffer
     sys.stdout = sys.stderr
+
+    # Write native Windows SEH crashes (0xC0000005) & Python tracebacks to a known Studio log file!
+    _log_fh = None
+    try:
+        import faulthandler
+
+        _log_path = _get_studio_log_path()
+        _log_fh = open(_log_path, "a", encoding="utf-8", buffering=1)
+        _log_fh.write(f"\n=== Kononect Studio Skeleton Worker start ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n")
+        faulthandler.enable(file=_log_fh, all_threads=True)
+    except Exception:
+        _log_fh = None
 
     import inspect
     from kononect.tracker import BodyTracker
@@ -1689,6 +1756,17 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
             except Exception:
                 pass
         tracker.close()
+        if _log_fh is not None:
+            try:
+                import faulthandler
+
+                faulthandler.disable()
+            except Exception:
+                pass
+            try:
+                _log_fh.close()
+            except Exception:
+                pass
     return 0
 
 
@@ -1845,7 +1923,12 @@ class _StudioSkeletonRunner:
                 shm = None
                 self._using_shm = False
 
-            cmd = [str(py_exe), "-m", "kononect.studio", "--skeleton-worker"]
+            cmd = [
+                str(py_exe),
+                "-W", "ignore:'kononect.studio' found in sys.modules:RuntimeWarning",
+                "-m", "kononect.studio",
+                "--skeleton-worker",
+            ]
             if shm is not None:
                 cmd.extend(["--skeleton-shm", shm.name])
             if self._init_calib_path is not None:
@@ -1881,12 +1964,22 @@ class _StudioSkeletonRunner:
             stderr_t = threading.Thread(target=_drain_stderr, args=(proc.stderr,), name="SkelWorkerStderr", daemon=True)
             stderr_t.start()
 
+            def _format_worker_exit_err(prefix: str) -> str:
+                rc = proc.poll() if proc is not None else None
+                rc_tag = ""
+                if rc is not None and rc != 0:
+                    rc_u32 = rc & 0xFFFFFFFF
+                    rc_tag = f" [exit 0x{rc_u32:08X}]" if rc_u32 >= 0x80000000 else f" [exit {rc}]"
+                clean_tail = [ln for ln in stderr_tail if "found in sys.modules" not in ln]
+                hint = " | ".join(clean_tail[-2:]) if clean_tail else (f"native crash{rc_tag}" if rc_tag else "worker stopped unexpectedly")
+                log_p = _get_studio_log_path()
+                return f"{prefix}{rc_tag}: {hint} (log: {log_p})"
+
             ready_line = proc.stdout.readline()
             if not ready_line:
                 if stderr_t is not None:
                     stderr_t.join(timeout=0.5)
-                err_hint = " | ".join(stderr_tail[-3:]) if stderr_tail else "process exited during startup"
-                raise RuntimeError(f"Skeleton worker failed to start: {err_hint}")
+                raise RuntimeError(_format_worker_exit_err("Skeleton worker failed to start"))
             info = json.loads(ready_line.decode("utf-8", errors="replace"))
             backend = str(info.get("backend", "sdk"))
             use_bin_out = bool(shm is not None and shm_out_mv is not None and int(info.get("shm_proto", 1)) >= 2)
@@ -1927,8 +2020,7 @@ class _StudioSkeletonRunner:
                         ack_raw = _read_exact(proc.stdout, _SKEL_OUT_ACK_STRUCT.size)
                         if len(ack_raw) < _SKEL_OUT_ACK_STRUCT.size:
                             if not self._stop:
-                                err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped during calib reload"
-                                raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                                raise RuntimeError(_format_worker_exit_err("Skeleton worker exited during calib reload"))
                             break
                         _, _, _, cal_loaded, _, _ = _read_skel_shm_output(
                             shm_out_mv, out_j3, out_conf, out_j2, out_st, backend=backend, fps=fps_ewma
@@ -1939,8 +2031,7 @@ class _StudioSkeletonRunner:
                         ack_line = proc.stdout.readline()
                         if not ack_line:
                             if not self._stop:
-                                err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped during calib reload"
-                                raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                                raise RuntimeError(_format_worker_exit_err("Skeleton worker exited during calib reload"))
                             break
                         ack = json.loads(ack_line.decode("utf-8", errors="replace"))
                         with self._lock:
@@ -2010,8 +2101,7 @@ class _StudioSkeletonRunner:
                     ack_raw = _read_exact(proc.stdout, _SKEL_OUT_ACK_STRUCT.size)
                     if len(ack_raw) < _SKEL_OUT_ACK_STRUCT.size:
                         if not self._stop:
-                            err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped unexpectedly"
-                            raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                            raise RuntimeError(_format_worker_exit_err("Skeleton worker exited"))
                         break
                     t_done = time.perf_counter()
                     if last_done_t > 0.0:
@@ -2036,8 +2126,7 @@ class _StudioSkeletonRunner:
                     res_line = proc.stdout.readline()
                     if not res_line:
                         if not self._stop:
-                            err_hint = " | ".join(stderr_tail[-2:]) if stderr_tail else "worker stopped unexpectedly"
-                            raise RuntimeError(f"Skeleton worker exited: {err_hint}")
+                            raise RuntimeError(_format_worker_exit_err("Skeleton worker exited"))
                         break
                     t_done = time.perf_counter()
                     if last_done_t > 0.0:

@@ -294,7 +294,7 @@ def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
     assert err_mm < 20.0, f"End-to-end MultikonnectTracker error too high: {err_mm:.2f} mm"
     roll = tracker.predict(100.0 + 7 * (1.0 / 60.0) + 0.008)
     assert roll.active and roll.joints_3d.shape == (20, 3)
-    assert kononect.__version__ == "3.8.0"
+    assert kononect.__version__ == "4.0.0"
 
 
 def test_auto_recalibrator_recovers_from_physical_camera_bump(tmp_path: Path) -> None:
@@ -702,8 +702,8 @@ def test_kononect_studio_and_fluent_recorder_core(tmp_path: Path) -> None:
     ppm = bgr_to_tk_ppm(rgb[:16, :16])
     assert ppm.startswith(b"P6 16 16 255\n") and len(ppm) == len(b"P6 16 16 255\n") + 16 * 16 * 3
 
-    # 5) 2D + 3D Studio skeleton overlay rendering
-    assert len(STUDIO_SKELETON_EDGES) == 17
+    # 5) 2D + 3D Studio skeleton overlay rendering (Core-20 + expressive feet/ultra edges)
+    assert len(STUDIO_SKELETON_EDGES) >= 17
     j3_s = np.zeros((20, 3), dtype=np.float32)
     j3_s[:, 2] = 2.0
     j3_s[:, 1] = np.linspace(0.6, -0.8, 20, dtype=np.float32)

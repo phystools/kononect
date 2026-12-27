@@ -30,6 +30,12 @@ from occlusion_tracker_3d import (  # noqa: E402
 )
 from pose_estimator_dml import DirectMLPoseEngine, Pose2DResult  # noqa: E402
 from .gpu_runtime import GpuProfile, detect_gpu_profile
+from .skeleton_schema import (
+    V12_FEET26_ONNX,
+    V12_ULTRA34_ONNX,
+    detail_model_candidates,
+    normalize_tracking_detail,
+)
 
 try:
     import occlusion_tracker_3d as _ot3d
@@ -100,17 +106,49 @@ def resolve_st_model_path(
     st_model: str = "auto",
     model_name: str | None = None,
     models_dir: Path | None = None,
+    tracking_detail: str = "feet",
 ) -> Path | None:
-    """Resolve ST-OccNet ONNX path for `auto`/`v11`/`v10`/`v8`/`v7`/`v6`/`v5` or explicit file path.
+    """Resolve ST-OccNet ONNX path for `auto`/`v12`/`v11`/`v10`/`v8`/`v7`/`v6`/`v5` or explicit file path.
 
-    Preserves `"auto"` default priority (`v8` -> `v10` -> `v7` -> `v6` -> `v5` -> legacy) while
-    explicitly routing `st_model="v11"` to `kinect_st_occnet_v11.onnx` (or latest `v11*.onnx`).
+    Routes `v12` (and `auto` when `v12` ONNX files exist for `feet`/`ultradetailed`) to
+    `kinect_st_occnet_v12_feet26.onnx` or `kinect_st_occnet_v12_ultra34.onnx`, with graceful
+    fallback to Core-20 (`v11` / `auto` priority chain) if `v12` files are not yet present.
     """
     mdir = Path(models_dir) if models_dir is not None else _MODELS_DIR
+    detail_mode = normalize_tracking_detail(tracking_detail)
     spec = (model_name if (model_name is not None and str(model_name).strip() != "") else st_model) or "auto"
     spec_s = str(spec).strip()
     spec_l = spec_s.lower()
+    if spec_l in ("v12", "v12_feet26", "v12_ultra34"):
+        if spec_l == "v12_ultra34":
+            v12_cands: tuple[str, ...] = (V12_ULTRA34_ONNX, V12_FEET26_ONNX)
+        elif spec_l == "v12_feet26":
+            v12_cands = (V12_FEET26_ONNX,)
+        else:
+            v12_cands = detail_model_candidates(detail_mode)
+        for fname in v12_cands:
+            cand = mdir / fname
+            if cand.exists():
+                return cand
+        for fname in (
+            "kinect_st_occnet_v11.onnx",
+            "kinect_st_occnet_v8.onnx",
+            "kinect_st_occnet_v10.onnx",
+            "kinect_st_occnet_v7.onnx",
+            "kinect_st_occnet_v6.onnx",
+            "kinect_st_occnet_v5.onnx",
+            "kinect_st_occnet.onnx",
+        ):
+            cand = mdir / fname
+            if cand.exists():
+                return cand
+        return None
     if spec_l == "auto":
+        if detail_mode != "basic":
+            for fname in detail_model_candidates(detail_mode):
+                cand = mdir / fname
+                if cand.exists():
+                    return cand
         for fname in (
             "kinect_st_occnet_v8.onnx",
             "kinect_st_occnet_v10.onnx",
@@ -156,7 +194,7 @@ def _probe_st_onnx_in_dim(onnx_path: Path, st_model: str = "auto") -> int | None
     except Exception:
         pass
     tag = f"{st_model} {onnx_path.name}".lower()
-    if "v11" in tag or "oof" in tag:
+    if "v12" in tag or "v11" in tag or "oof" in tag:
         return 32
     if "v10" in tag or "biohybrid" in tag:
         return 25
@@ -263,6 +301,7 @@ class BodyTracker:
         st_model: str = "auto",
         zero_lag_stabilizer: bool = False,
         async_vitpose: bool = True,
+        tracking_detail: str = "feet",
     ) -> None:
         self.gpu_profile: GpuProfile = detect_gpu_profile(preferred_backend=gpu, device_id=device_id)
         q = self.gpu_profile.recommended_quality if quality == "auto" else quality
@@ -290,11 +329,12 @@ class BodyTracker:
         self.max_people = int(max_people)
         self.async_vitpose = bool(async_vitpose)
         self.st_model = str(st_model)
+        self.tracking_detail: str = normalize_tracking_detail(tracking_detail)
         self._sil_spec_mask_buf = np.empty((240, 320), dtype=np.uint8)
         eff_st_model_name = st_model_name
         resolved_v11_path: Path | None = None
         if str(st_model).strip().lower() == "v11":
-            resolved_v11_path = resolve_st_model_path("v11", model_name=st_model_name)
+            resolved_v11_path = resolve_st_model_path("v11", model_name=st_model_name, tracking_detail=self.tracking_detail)
             if eff_st_model_name is None and resolved_v11_path is not None:
                 eff_st_model_name = str(resolved_v11_path)
         self.tracker = OcclusionAwareTracker3D(
@@ -310,6 +350,7 @@ class BodyTracker:
             use_silhouette_dark_fallback=use_silhouette_dark_fallback,
             st_model=st_model,
             zero_lag_stabilizer=zero_lag_stabilizer,
+            tracking_detail=self.tracking_detail,
         )
         if resolved_v11_path is not None:
             _maybe_attach_chrono_st_v11(
@@ -332,6 +373,7 @@ class BodyTracker:
                 use_silhouette_dark_fallback=use_silhouette_dark_fallback,
                 st_model=st_model,
                 zero_lag_stabilizer=zero_lag_stabilizer,
+                tracking_detail=self.tracking_detail,
             )
             if self.multi_person
             else None
@@ -347,12 +389,32 @@ class BodyTracker:
                     gpu_backend=self.gpu_profile.backend,
                 )
         self.last_pose: Pose2DResult | None = None
-        self.async_seg = bool(async_seg) and (self.pose_engine.det_sess is not None) and (not self.multi_person)
+        # CRITICAL: Never run async background YOLO11-Seg concurrently on the SAME DirectML GPU device as ViTPose
+        # (e.g. single-GPU NVIDIA `Dml(sm_86)+DML0-Seg(11n)`): concurrent DirectML dispatches on device 0 can
+        # trigger `0xC0000005` Access Violations in DirectML.dll/nvwgf2umx.dll on Frame 2 with zero speedup!
+        _pose_is_dml = getattr(self.pose_engine, "_pose_active_provider", "") == "DmlExecutionProvider"
+        _seg_provs = (
+            self.pose_engine.det_sess.get_providers()
+            if getattr(self.pose_engine, "det_sess", None) is not None
+            else []
+        )
+        _seg_is_dml = bool(_seg_provs and _seg_provs[0] == "DmlExecutionProvider")
+        _same_dml_dev = (
+            _pose_is_dml
+            and _seg_is_dml
+            and int(getattr(self.pose_engine, "seg_device_id", 0)) == int(getattr(self.pose_engine, "device_id", 0))
+        )
+        self.async_seg = (
+            bool(async_seg)
+            and (self.pose_engine.det_sess is not None)
+            and (not self.multi_person)
+            and (not _same_dml_dev)
+        )
         self._seg_stop = threading.Event()
         self._seg_cond = threading.Condition(threading.Lock())
         self._seg_pending: tuple[np.ndarray, np.ndarray | None, int] | None = None
         self._seg_busy = False
-        self._seg_last_submit_t = 0.0
+        self._seg_last_submit_t = time.perf_counter()
         self._seg_frame_ctr = 0
         self._seg_rgb_buf: np.ndarray | None = None
         self._seg_dep_buf: np.ndarray | None = None
@@ -415,10 +477,16 @@ class BodyTracker:
         pm: np.ndarray | None,
         om: np.ndarray | None,
     ) -> dict[str, Any] | None:
-        """Overlapped CPU depth-silhouette IR mask + tight-ROI segmentation + boundary extraction (runs during ViTPose GPU flight!)."""
-        if not _SIL_OVERLAP_READY or pm is None or pm.shape != (120, 160):
-            return None
+        """Overlapped CPU depth-silhouette IR mask + tight-ROI segmentation (runs during ViTPose GPU flight!)."""
         tr = self.tracker
+        if (
+            not _SIL_OVERLAP_READY
+            or pm is None
+            or pm.shape != (120, 160)
+            or (not tr.use_silhouette_refinement)
+            or tr._dark_fallback_active
+        ):
+            return None
         z_ref = tr.torso_z if tr.torso_z > 0.35 else 1.8
         ud, vd = _ot3d._rgb_to_depth_px_njit(
             320.0, 240.0, z_ref, int(dcol), tr.flip_depth_x, depth_m.shape[1],
@@ -464,17 +532,15 @@ class BodyTracker:
             intrinsics=intr,
             floor_plane=prof_fp,
         )
-        sil_pts_u = sil_pts_v = None
-        n_sil_pts = 0
-        if z_body > 0.35 and (rv1 - rv0) >= 16:
-            sil_pts_u, sil_pts_v, n_sil_pts = _sil_mod._collect_boundary_pts_njit(roi_sil, rv0, ru0, 220)
+        # Skip speculative `_collect_boundary_pts_njit` here: boundary points are only needed when
+        # free-space carving is active AND a refined non-ankle joint projects outside `roi_sil`!
         return {
             "du": du, "dv": dv, "z_lo": z_lo, "z_hi": z_hi,
             "has_fl": has_fl, "fl_cut": fl_cut, "cnt": int(cnt),
             "dep_f32": dep_f32, "intr": intr,
             "roi_sil": roi_sil, "roi_dep": roi_dep, "z_body": float(z_body),
             "bounds": (rv0, rv1, ru0, ru1), "intr_s": intr_s, "step_s": int(step_s),
-            "sil_pts_u": sil_pts_u, "sil_pts_v": sil_pts_v, "n_sil_pts": int(n_sil_pts),
+            "sil_pts_u": None, "sil_pts_v": None, "n_sil_pts": 0,
         }
 
     def _finish_silhouette_stage(
@@ -603,13 +669,57 @@ class BodyTracker:
             if states[k] != "VISIBLE":
                 is_occ_arr[k] = 1
 
+        # Lazily collect silhouette boundary points ONLY if carving is active AND a non-ankle joint lies outside roi_sil!
+        enable_carve = bool(getattr(tr, "enable_silhouette_carving", True))
+        sil_pts_u = pre["sil_pts_u"]
+        sil_pts_v = pre["sil_pts_v"]
+        n_sil_pts = int(pre["n_sil_pts"])
+        if enable_carve and sil_pts_u is None:
+            roi_sil = pre["roi_sil"]
+            rh_s, rw_s = roi_sil.shape[0], roi_sil.shape[1]
+            need_boundary = False
+            inv_fx = float(intr_s.fx)
+            inv_fy = float(intr_s.fy)
+            cx_s = float(intr_s.cx)
+            cy_s = float(intr_s.cy)
+            flip_s = bool(intr_s.flip_depth_x)
+            for ri in range(_sil_mod._REFINE_IDXS_ARR.shape[0]):
+                j_r = int(_sil_mod._REFINE_IDXS_ARR[ri])
+                if j_r == 15 or j_r == 16 or j_r >= j_in.shape[0]:
+                    continue
+                pz_r = float(j_in[j_r, 2])
+                if pz_r <= 0.30 or not math.isfinite(pz_r):
+                    continue
+                z_ir = max(0.25, pz_r - tz)
+                u_raw = ((float(j_in[j_r, 0]) - tx) * inv_fx / z_ir + cx_s) - dcol_s
+                ud_r = (float(ws - 1) - u_raw) if flip_s else u_raw
+                vd_r = cy_s - (float(j_in[j_r, 1]) - ty) * inv_fy / z_ir
+                iu_r = int(round(ud_r))
+                iv_r = int(round(vd_r))
+                if 0 <= iu_r < ws and 0 <= iv_r < hs:
+                    ry_r = iv_r - rv0
+                    rx_r = iu_r - ru0
+                    if not (0 <= ry_r < rh_s and 0 <= rx_r < rw_s and roi_sil[ry_r, rx_r] > 0):
+                        need_boundary = True
+                        break
+            if need_boundary:
+                sil_pts_u, sil_pts_v, n_sil_pts = _sil_mod._collect_boundary_pts_njit(roi_sil, rv0, ru0, 220)
+            else:
+                sil_pts_u = np.empty(0, dtype=np.float32)
+                sil_pts_v = np.empty(0, dtype=np.float32)
+                n_sil_pts = 0
+        elif sil_pts_u is None:
+            sil_pts_u = np.empty(0, dtype=np.float32)
+            sil_pts_v = np.empty(0, dtype=np.float32)
+            n_sil_pts = 0
+
         j_out, shifts, z_refined, xy_clamped, fs_carves, max_shift = _sil_mod._refine_joints_loop_njit(
             j_in, c_in, is_occ_arr, r20,
             pre["roi_dep"], pre["roi_sil"], pre["dep_f32"], pre["step_s"], rv0, ru0,
-            pre["sil_pts_u"], pre["sil_pts_v"], pre["n_sil_pts"], z_body_ir,
+            sil_pts_u, sil_pts_v, n_sil_pts, z_body_ir,
             float(intr_s.fx), float(intr_s.fy), float(intr_s.cx), float(intr_s.cy),
             float(tx), float(ty), float(tz), float(dcol_s), bool(intr_s.flip_depth_x),
-            ws, hs, 0.28, True, True,
+            ws, hs, 0.28, enable_carve, True,
             _sil_mod._REFINE_IDXS_ARR,
         )
         rep = _sil_mod.SilhouetteRefinementReport(

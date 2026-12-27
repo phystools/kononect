@@ -45,13 +45,20 @@ from kinect_turbo_capture import (
 )
 try:
     import gpu_autotune as _gpu_autotune
-    from gpu_autotune import AcceleratedORTSession, GpuProfile, create_optimized_ort_session, detect_gpu_profile
+    from gpu_autotune import (
+        AcceleratedORTSession,
+        GpuProfile,
+        create_optimized_ort_session,
+        detect_gpu_profile,
+        get_dml_device_lock,
+    )
 except Exception:
     _gpu_autotune = None  # type: ignore[assignment]
     AcceleratedORTSession = None  # type: ignore[assignment,misc]
     GpuProfile = None  # type: ignore[assignment,misc]
     create_optimized_ort_session = None  # type: ignore[assignment]
     detect_gpu_profile = None  # type: ignore[assignment]
+    get_dml_device_lock = None  # type: ignore[assignment]
 
 
 def _register_session_dml_device(sess: Any, active_provider: str, fallback_device_id: int) -> None:
@@ -984,6 +991,38 @@ def _dark_refine_peak_into_njit(
 
 
 @_maybe_njit
+def _quickselect_f32_njit(buf: np.ndarray, n: int, k: int) -> float:
+    """In-place O(N) 3-way Dutch-National-Flag quickselect returning exact k-th order statistic (zero heap alloc)."""
+    lo = 0
+    hi = n - 1
+    while lo < hi:
+        piv = buf[(lo + hi) >> 1]
+        lt = lo
+        i = lo
+        gt = hi
+        while i <= gt:
+            v = buf[i]
+            if v < piv:
+                buf[i] = buf[lt]
+                buf[lt] = v
+                lt += 1
+                i += 1
+            elif v > piv:
+                buf[i] = buf[gt]
+                buf[gt] = v
+                gt -= 1
+            else:
+                i += 1
+        if k < lt:
+            hi = lt - 1
+        elif k > gt:
+            lo = gt + 1
+        else:
+            return float(piv)
+    return float(buf[k])
+
+
+@_maybe_njit
 def _person_mask_bounds_and_zref_njit(
     person_mask: np.ndarray,
     ds0: np.ndarray,
@@ -1024,13 +1063,19 @@ def _person_mask_bounds_and_zref_njit(
                         pz_u[nu] = d
                         nu += 1
         if nu >= 15:
-            arr = np.sort(pz_u[:nu])
             f_z = 0.45 * float(nu - 1)
             iz_lo = int(f_z)
             iz_hi = iz_lo + 1 if iz_lo + 1 < nu else iz_lo
             g = f_z - float(iz_lo)
-            a32 = np.float32(arr[iz_lo])
-            b32 = np.float32(arr[iz_hi])
+            b32 = np.float32(_quickselect_f32_njit(pz_u, nu, iz_hi))
+            if iz_lo == iz_hi:
+                a32 = b32
+            else:
+                mv = pz_u[0]
+                for ii in range(1, iz_hi):
+                    if pz_u[ii] > mv:
+                        mv = pz_u[ii]
+                a32 = mv
             diff32 = np.float32(b32 - a32)
             if g >= 0.5:
                 z_ref = float(np.float32(b32 - np.float32(diff32 * np.float32(1.0 - g))))
@@ -1047,13 +1092,19 @@ def _person_mask_bounds_and_zref_njit(
                             pz_all[na] = d
                             na += 1
             if na >= 15:
-                arr = np.sort(pz_all[:na])
                 f_z = 0.45 * float(na - 1)
                 iz_lo = int(f_z)
                 iz_hi = iz_lo + 1 if iz_lo + 1 < na else iz_lo
                 g = f_z - float(iz_lo)
-                a32 = np.float32(arr[iz_lo])
-                b32 = np.float32(arr[iz_hi])
+                b32 = np.float32(_quickselect_f32_njit(pz_all, na, iz_hi))
+                if iz_lo == iz_hi:
+                    a32 = b32
+                else:
+                    mv = pz_all[0]
+                    for ii in range(1, iz_hi):
+                        if pz_all[ii] > mv:
+                            mv = pz_all[ii]
+                    a32 = mv
                 diff32 = np.float32(b32 - a32)
                 if g >= 0.5:
                     z_ref = float(np.float32(b32 - np.float32(diff32 * np.float32(1.0 - g))))
@@ -1613,7 +1664,7 @@ class DirectMLPoseEngine:
                     )
                     _register_session_dml_device(self.det_sess, seg_act, self.seg_device_id)
                     if AcceleratedORTSession is not None:
-                        seg_dev = self.seg_device_id if (self.seg_use_gpu and self.seg_device_id is not None) else 0
+                        seg_dev = self.seg_device_id if (self.seg_use_gpu and self.seg_device_id is not None) else self.device_id
                         self._det_accel = AcceleratedORTSession(self.det_sess, seg_act, device_id=seg_dev)
                     short_seg = seg_act.replace("ExecutionProvider", "")
                     if short_seg == "Dml":
@@ -1694,11 +1745,19 @@ class DirectMLPoseEngine:
     def _run_rtm(self, inp: np.ndarray) -> list[np.ndarray]:
         if self._rtm_accel is not None and self._rtm_accel.sess is self.rtm_sess:
             return self._rtm_accel.run_single(inp)
+        if get_dml_device_lock is not None and self._pose_active_provider == "DmlExecutionProvider":
+            with get_dml_device_lock(self.device_id):
+                return self.rtm_sess.run(None, {self.rtm_in: inp})
         return self.rtm_sess.run(None, {self.rtm_in: inp})
 
     def _run_det(self, inp: np.ndarray) -> list[np.ndarray]:
         if self._det_accel is not None and self._det_accel.sess is self.det_sess:
             return self._det_accel.run_single(inp)
+        _det_provs = self.det_sess.get_providers() if self.det_sess is not None else []
+        if get_dml_device_lock is not None and _det_provs and _det_provs[0] == "DmlExecutionProvider":
+            seg_dev = self.seg_device_id if self.seg_device_id is not None else self.device_id
+            with get_dml_device_lock(seg_dev):
+                return self.det_sess.run(None, {self.det_in: inp})
         return self.det_sess.run(None, {self.det_in: inp})
 
     def _fill_det_blob(self, src_bgr: np.ndarray) -> np.ndarray:
@@ -1912,25 +1971,31 @@ class DirectMLPoseEngine:
 
     @staticmethod
     def _nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thr: float = 0.50, max_k: int = 8) -> list[int]:
-        order = np.argsort(-scores)
+        n = int(scores.size)
+        if n == 0 or max_k <= 0:
+            return []
+        if max_k == 1:
+            return [int(np.argmax(scores))]
+        x1 = boxes[:, 0].astype(np.float64, copy=False)
+        y1 = boxes[:, 1].astype(np.float64, copy=False)
+        x2 = boxes[:, 2].astype(np.float64, copy=False)
+        y2 = boxes[:, 3].astype(np.float64, copy=False)
+        areas = np.maximum(1.0, (x2 - x1) * (y2 - y1))
+        order = np.argsort(-scores, kind="stable")
         kept: list[int] = []
-        for idx in order:
-            bx = boxes[idx]
-            a1 = max(1.0, float((bx[2] - bx[0]) * (bx[3] - bx[1])))
-            dup = False
-            for k in kept:
-                kb = boxes[k]
-                ix1, iy1 = max(float(bx[0]), float(kb[0])), max(float(bx[1]), float(kb[1]))
-                ix2, iy2 = min(float(bx[2]), float(kb[2])), min(float(bx[3]), float(kb[3]))
-                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-                a2 = max(1.0, float((kb[2] - kb[0]) * (kb[3] - kb[1])))
-                if inter / (a1 + a2 - inter + 1e-6) > iou_thr:
-                    dup = True
-                    break
-            if not dup:
-                kept.append(int(idx))
-                if len(kept) >= max_k:
-                    break
+        while order.size > 0:
+            idx = int(order[0])
+            kept.append(idx)
+            if len(kept) >= max_k or order.size == 1:
+                break
+            rem = order[1:]
+            ix1 = np.maximum(x1[idx], x1[rem])
+            iy1 = np.maximum(y1[idx], y1[rem])
+            ix2 = np.minimum(x2[idx], x2[rem])
+            iy2 = np.minimum(y2[idx], y2[rem])
+            inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+            iou = inter / (areas[idx] + areas[rem] - inter + 1e-6)
+            order = rem[iou <= iou_thr]
         return kept
 
     def _run_yolo_seg(

@@ -727,6 +727,7 @@ class KinectTurboCapture:
         stream_rgb: bool = True,
         stream_depth: bool = True,
         indicate_modded_led: bool = True,
+        led_watchdog_timeout_s: float = 3.0,
     ) -> None:
         self.pll_mhz = pll_mhz
         self.cpu_div = cpu_div
@@ -740,7 +741,11 @@ class KinectTurboCapture:
         self.stream_rgb = bool(stream_rgb)
         self.stream_depth = bool(stream_depth)
         self.indicate_modded_led = bool(indicate_modded_led)
+        self.led_watchdog_timeout_s = max(0.05, float(led_watchdog_timeout_s))
         self._led_ctrl: Any = None
+        self._led_last_hb_ts: float = -1e9
+        self._led_api_connected: bool = False
+        self._led_frame_seq: int = 0
         self.rgb_compressed = bool(rgb_compressed) and self.stream_rgb and (njit is not None) and (self.rgb_width == 640 and self.rgb_height == 480)
         self.depth_compressed = bool(depth_compressed) and self.stream_depth and (njit is not None)
         self.depth_height = max(140, min(480, int(depth_height)))
@@ -1263,9 +1268,18 @@ class KinectTurboCapture:
             try:
                 from kononect.led import KinectLedController, LedMode
 
-                self._led_ctrl = KinectLedController(device_index=self.device_index)
+                if self._led_ctrl is None:
+                    self._led_ctrl = KinectLedController(device_index=self.device_index)
                 target_led = LedMode.BLINK_YELLOW if self.is_modded_firmware else LedMode.SOLID_GREEN
-                self._led_ctrl.start_mode(target_led, restore_on_stop=LedMode.SOLID_GREEN)
+                if self._led_ctrl.start_mode(target_led, restore_on_stop=LedMode.SOLID_GREEN):
+                    self._led_last_hb_ts = -1e9
+                    self._led_frame_seq = 0
+                    self._led_ctrl.enable_watchdog(
+                        timeout_s=self.led_watchdog_timeout_s,
+                        modded_mode=self.is_modded_firmware,
+                    )
+                else:
+                    self._led_ctrl = None
             except Exception:
                 self._led_ctrl = None
         self.near_mode_supported = bool(self.debug_unlocked and self.stream_depth)
@@ -1432,8 +1446,20 @@ class KinectTurboCapture:
         self._thread = threading.Thread(target=cap_target, name=cap_name, daemon=True)
         self._thread.start()
 
+    def set_led_api_connected(self, connected: bool) -> None:
+        """O(1) lock-free update of API / Amethyst connection status for the Kinect front LED watchdog."""
+        self._led_api_connected = bool(connected)
+        led = self._led_ctrl
+        if led is not None:
+            led.feed_heartbeat(api_connected=self._led_api_connected, frame_seq=self._led_frame_seq)
+
     def _submit_frame_buf(self, ep: int, st: dict, now: float) -> None:
         """Zero-copy handoff of assembled bytearray from USB thread to `_decode_loop` + rolling 30-frame FPS."""
+        led = self._led_ctrl
+        if led is not None and (now - self._led_last_hb_ts) >= 0.25:
+            self._led_last_hb_ts = now
+            self._led_frame_seq += 1
+            led.feed_heartbeat(api_connected=self._led_api_connected, frame_seq=self._led_frame_seq)
         win = st["ts_win"]
         win.append(now)
         if not isinstance(win, deque) and len(win) > 30:
@@ -1454,7 +1480,11 @@ class KinectTurboCapture:
                     self._free_dep_bufs.append(prev[0])
                 nxt = self._free_dep_bufs.pop() if self._free_dep_bufs else bytearray()
             self._decode_cond.notify()
-        nxt.clear()
+        try:
+            nxt.clear()
+        except BufferError:
+            # Defensive fallback if a consumer briefly held a memoryview/frombuffer export on a recycled buffer
+            nxt = bytearray()
         st["cur"] = nxt
 
     def _feed_rb_bytes(
@@ -1913,13 +1943,16 @@ class KinectTurboCapture:
 
             if rgb_job is not None:
                 buf, ts, fps, lost = rgb_job
+                bayer = None
+                raw_view = None
                 try:
                     rw, rh = self.rgb_width, self.rgb_height
                     if rw == 640 and rh == 480:
-                        bayer = None
                         if self.rgb_compressed:
                             if len(buf) >= 60000:
-                                npx_r = decode_bayer8z(np.frombuffer(buf, dtype=np.uint8), self._bayer8z_scratch, 307200)
+                                raw_view = np.frombuffer(buf, dtype=np.uint8)
+                                npx_r = decode_bayer8z(raw_view, self._bayer8z_scratch, 307200)
+                                raw_view = None
                                 if npx_r == 307200:
                                     bayer = self._bayer8z_scratch.reshape(480, 640)
                         elif len(buf) >= 307200:
@@ -1929,6 +1962,7 @@ class KinectTurboCapture:
                             self._rgb_ring_idx = (ri + 1) % self._ring_n
                             bgr = self._rgb_ring[ri]
                             cv2.cvtColor(bayer, self.bayer_code, dst=bgr)
+                            bayer = None
                             with self._lock:
                                 self._rgb_bgr = bgr
                                 self._rgb_ts = ts
@@ -1945,6 +1979,7 @@ class KinectTurboCapture:
                             canvas = self._rgb_ring[ri]
                             x0 = (640 - rw) // 2
                             cv2.cvtColor(bayer, self.bayer_code, dst=canvas[:got_h, x0 : x0 + rw])
+                            bayer = None
                             with self._lock:
                                 self._rgb_bgr = canvas
                                 self._rgb_ts = ts
@@ -1953,6 +1988,10 @@ class KinectTurboCapture:
                                 self._rgb_lost = lost
                                 self._frame_cond.notify_all()
                 finally:
+                    # Release ALL NumPy/PEP-3118 buffer exports BEFORE returning `buf` to `_free_rgb_bufs`!
+                    # Prevents `BufferError: Existing exports of data: object cannot be re-sized` on Model 1414 uncompressed ISO!
+                    bayer = None
+                    raw_view = None
                     if isinstance(buf, bytearray):
                         with self._decode_cond:
                             if len(self._free_rgb_bufs) < 3:
@@ -1960,6 +1999,7 @@ class KinectTurboCapture:
 
             if dep_job is not None:
                 buf, ts, fps, lost = dep_job
+                dep_view = None
                 try:
                     lut = self._active_lut
                     raw11 = None
@@ -1971,7 +2011,9 @@ class KinectTurboCapture:
                             di = self._dep_ring_idx
                             raw11 = self._dep_raw_ring[di]
                             z_m = self._dep_m_ring[di]
-                            n_px = decode_depth16z_lut(np.frombuffer(buf, dtype=np.uint8), lut, self.flip_depth_x, raw11, z_m)
+                            dep_view = np.frombuffer(buf, dtype=np.uint8)
+                            n_px = decode_depth16z_lut(dep_view, lut, self.flip_depth_x, raw11, z_m)
+                            dep_view = None
                             min_px = 307200 if dh_now >= 480 else int(dh_now * 640 * 0.80)
                             if n_px < min_px:
                                 raw11 = None
@@ -1987,13 +2029,15 @@ class KinectTurboCapture:
                             raw11 = self._dep_raw_ring[di]
                             z_m = self._dep_m_ring[di]
                             if _unpack_11bit_lut_njit is not None:
+                                dep_view = np.frombuffer(buf, dtype=np.uint8, count=422400)
                                 _unpack_11bit_lut_njit(
-                                    np.frombuffer(buf, dtype=np.uint8, count=422400),
+                                    dep_view,
                                     lut,
                                     self.flip_depth_x,
                                     raw11,
                                     z_m,
                                 )
+                                dep_view = None
                             else:
                                 if self.flip_depth_x:
                                     unpack_11bit_fast(buf, out=self._unpack_scratch)
@@ -2012,6 +2056,7 @@ class KinectTurboCapture:
                             self._depth_lost = lost
                             self._frame_cond.notify_all()
                 finally:
+                    dep_view = None
                     if isinstance(buf, bytearray):
                         with self._decode_cond:
                             if len(self._free_dep_bufs) < 3:

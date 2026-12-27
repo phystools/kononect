@@ -1,9 +1,21 @@
-"""Cross-model Xbox 360 Kinect (Model 1414 & Model 1473 / K4W) Front LED & Accelerometer Controller.
+"""Cross-model Xbox 360 Kinect (Model 1414 & Model 1473 / K4W) Front LED, Accelerometer, & Watchdog Controller.
 
-Provides hardware status indication — specifically **Flashing Yellow** (`LedMode.BLINK_YELLOW`)
-to indicate Kononect's modified `bulk_3072_v3` firmware state — plus live 3-axis accelerometer
-and tilt readout (`read_accel_and_tilt()`) without disrupting Windows 11 Memory Integrity (HVCI)
-or camera streaming on `VID_045E&PID_02AE`.
+Provides hardware status indication — including semantic Power, Firmware, API Connection, and
+Anti-Zombie Keepalive Watchdog signaling — plus live 3-axis accelerometer and tilt readout
+(`read_accel_and_tilt()`) without disrupting Windows 11 Memory Integrity (HVCI) or camera streaming
+on `VID_045E&PID_02AE`.
+
+Semantic LED status modes:
+  - `LedMode.SOLID_GREEN` (`green`): Stock / healthy idle state.
+  - `LedMode.BLINK_YELLOW` (`blink-yellow`): Kononect modified `bulk_3072_v3` firmware active (no API).
+  - `LedMode.MODDED_API_CONNECTED` (`modded-api-connected`): Yellow + rhythmic Green heartbeat
+    (`260ms Yellow / 140ms Green / 260ms Yellow / 450ms Off`) proving BOTH modded firmware AND
+    active API / Amethyst SHM connection.
+  - `LedMode.NO_12V_POWER` (`no-12v-power`): Fast double-blink Red
+    (`140ms Red / 140ms Off / 140ms Red / 650ms Off`) when 5V Motor/Audio MCU (`02B0`/`02BB`/`02AD`)
+    is present on USB but the 12V camera (`02AE`) is absent.
+  - `LedMode.FAULT_STALLED` (`fault-stalled`): Rapid flashing Red (`150ms Red / 150ms Off`)
+    signaling camera stall, keepalive watchdog timeout, or zombie state.
 
 Hardware protocol notes (verified on real Kinect 1414 and 1473 hardware):
   - **Front LED wiring:** Physically connected to the NUI Motor/Audio MCU, NOT the PS1080 camera
@@ -18,9 +30,10 @@ Hardware protocol notes (verified on real Kinect 1414 and 1473 hardware):
       (`{F9DBE212-F689-4FDF-A75D-532E951FBD0A}`, zero driver swaps, HVCI 100% ON) or via `libusb`
       on Linux/macOS. Bulk OUT `0x01` / IN `0x81` command header `magic=0x06022009`, `cmd=0x10`:
         `1=Off`, `2=BlinkGreen`, `3=SolidGreen`, `4=SolidRed` (other values return `status=1`).
-      Because USB bulk round-trips run at `~360 Hz` (`~2.8 ms/cmd`), `SOLID_YELLOW` and the ON
-      phase of `BLINK_YELLOW` time-division-multiplex `3 (Green)` <-> `4 (Red)` at `~180 Hz` per
-      color (~3x above human critical flicker fusion), producing steady optical yellow/amber!
+      Because USB bulk round-trips run at `~360 Hz` (`~2.8 ms/cmd`), `SOLID_YELLOW` and Yellow
+      phases of `BLINK_YELLOW` / `MODDED_API_CONNECTED` time-division-multiplex `3 (Green)` <->
+      `4 (Red)` at `~180 Hz` per color (~3x above human critical flicker fusion), producing steady
+      optical yellow/amber!
 """
 
 from __future__ import annotations
@@ -30,7 +43,10 @@ import ctypes
 from ctypes import byref, c_size_t, c_ubyte, c_uint16, c_uint32, c_void_p
 from dataclasses import dataclass
 from enum import Enum
+import os
+from pathlib import Path
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -67,6 +83,21 @@ LED_1473_SOLID_RED = 4
 FREENECT_COUNTS_PER_G = 819.0
 GRAVITY_MPS2 = 9.80665
 
+# Amethyst lock-free Windows Named Shared Memory contract (matches `amethyst_bridge.py`)
+DEFAULT_SHM_NAME = "Local\\Kinect1473AmethystV1"
+_AMETHYST_SHM_MAGIC = 0x31454D41  # "AME1" little-endian
+_AMETHYST_SHM_VERSION = 1
+_AMETHYST_SHM_HDR_STRUCT = struct.Struct("<IIQqII")  # magic, version, seq, tick_ms, flags, joint_count
+
+# Windows synchronization & memory-mapping constants
+_WIN_SYNCHRONIZE = 0x00100000
+_WIN_INFINITE = 0xFFFFFFFF
+_WIN_WAIT_OBJECT_0 = 0x00000000
+_WIN_FILE_MAP_READ = 0x0004
+_WIN_ERROR_INVALID_PARAMETER = 87
+_WIN_CREATE_NO_WINDOW = 0x08000000
+_WIN_CREATE_NEW_PROCESS_GROUP = 0x00000200
+
 
 class LedMode(str, Enum):
     OFF = "off"
@@ -76,6 +107,20 @@ class LedMode(str, Enum):
     BLINK_GREEN = "blink-green"
     BLINK_YELLOW = "blink-yellow"
     BLINK_RED_YELLOW = "blink-red-yellow"
+    # Semantic status modes (12V Power / Modded+API Heartbeat / Watchdog Fault)
+    NO_12V_POWER = "no-12v-power"
+    MODDED_API_CONNECTED = "modded-api-connected"
+    FAULT_STALLED = "fault-stalled"
+
+
+_ANIMATED_MODES: frozenset[LedMode] = frozenset(
+    {
+        LedMode.BLINK_YELLOW,
+        LedMode.NO_12V_POWER,
+        LedMode.MODDED_API_CONNECTED,
+        LedMode.FAULT_STALLED,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -88,6 +133,18 @@ class KinectAccelTilt:
     backend: str
 
 
+@dataclass(frozen=True)
+class KinectSystemHealth:
+    """Snapshot of Kinect 12V camera power, modded BULK firmware, MCU presence, and Amethyst SHM liveness."""
+
+    has_12v_camera: bool
+    is_modded_bulk: bool
+    has_audio_motor: bool
+    shm_active: bool
+    shm_age_ms: float | None
+    recommended_mode: LedMode
+
+
 class _LedTransport(Protocol):
     backend_name: str
     supports_native_yellow: bool
@@ -95,6 +152,36 @@ class _LedTransport(Protocol):
     def send_raw_led(self, code: int) -> bool: ...
     def read_accel_and_tilt(self) -> KinectAccelTilt | None: ...
     def close(self) -> None: ...
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", c_uint32),
+        ("Data2", c_uint16),
+        ("Data3", c_uint16),
+        ("Data4", c_ubyte * 8),
+    ]
+
+
+class _SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", c_uint32),
+        ("InterfaceClassGuid", _GUID),
+        ("Flags", c_uint32),
+        ("Reserved", c_size_t),
+    ]
+
+
+def _get_tick_count64() -> int:
+    """Return monotonic millisecond tick matching Windows `GetTickCount64` / C# `Environment.TickCount64`."""
+    if sys.platform == "win32":
+        try:
+            fn = ctypes.windll.kernel32.GetTickCount64
+            fn.restype = ctypes.c_uint64
+            return int(fn())
+        except Exception:
+            pass
+    return int(time.monotonic() * 1000.0)
 
 
 class _WinUsb1473Transport:
@@ -107,22 +194,6 @@ class _WinUsb1473Transport:
         if sys.platform != "win32":
             raise RuntimeError("WinUSB transport is Windows-only.")
         from ctypes import wintypes
-
-        class _GUID(ctypes.Structure):
-            _fields_ = [
-                ("Data1", c_uint32),
-                ("Data2", c_uint16),
-                ("Data3", c_uint16),
-                ("Data4", c_ubyte * 8),
-            ]
-
-        class _SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", c_uint32),
-                ("InterfaceClassGuid", _GUID),
-                ("Flags", c_uint32),
-                ("Reserved", c_size_t),
-            ]
 
         self._setupapi = ctypes.WinDLL("setupapi.dll", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
@@ -369,32 +440,209 @@ class _Libusb1473Transport:
         self._dev = None
 
 
-def detect_modded_kinect_camera(device_index: int = 0) -> bool:
-    """Return True if the attached Kinect camera (`045E:02AE`) exposes Kononect BULK (`bulk_3072_v3`) endpoints."""
+def _probe_camera_usb(device_index: int = 0) -> tuple[bool, bool]:
+    """Return `(has_12v_camera, is_modded_bulk)` for Kinect Camera (`045E:02AE`)."""
     try:
         import usb.core
 
         devs = list(usb.core.find(find_all=True, idVendor=KINECT_VID, idProduct=KINECT_CAMERA_PID))
-        if device_index >= len(devs):
-            return False
-        cfg = devs[device_index].get_active_configuration()
-        for intf in cfg:
-            for ep in intf:
-                if ep.bEndpointAddress in (0x81, 0x82):
-                    # bmAttributes & 3 == 2 -> USB Bulk (bulk_3072_v3); 1 -> Stock Isochronous
-                    if (ep.bmAttributes & 0x03) == 2 and ep.wMaxPacketSize == 512:
-                        return True
+        if device_index < 0 or device_index >= len(devs):
+            return False, False
+        has_12v = True
+        try:
+            cfg = devs[device_index].get_active_configuration()
+            for intf in cfg:
+                for ep in intf:
+                    if ep.bEndpointAddress in (0x81, 0x82):
+                        # bmAttributes & 3 == 2 -> USB Bulk (bulk_3072_v3); 1 -> Stock Isochronous
+                        if (ep.bmAttributes & 0x03) == 2 and ep.wMaxPacketSize == 512:
+                            return has_12v, True
+        except Exception:
+            pass
+        return has_12v, False
+    except Exception:
+        return False, False
+
+
+def _probe_audio_motor_winusb(device_index: int = 0) -> bool:
+    """Non-disruptive SetupAPI check for Kinect 1473 / K4W WinUSB interface (never opens device handle)."""
+    if sys.platform != "win32" or device_index < 0:
         return False
+    try:
+        from ctypes import wintypes
+
+        setupapi = ctypes.WinDLL("setupapi.dll", use_last_error=True)
+        setupapi.SetupDiGetClassDevsW.restype = c_void_p
+        setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.POINTER(_GUID), wintypes.LPCWSTR, wintypes.HWND, c_uint32]
+        setupapi.SetupDiEnumDeviceInterfaces.argtypes = [
+            c_void_p, c_void_p, ctypes.POINTER(_GUID), c_uint32, ctypes.POINTER(_SP_DEVICE_INTERFACE_DATA),
+        ]
+        setupapi.SetupDiDestroyDeviceInfoList.argtypes = [c_void_p]
+
+        d1, d2, d3, d4 = K4W_AUDIO_WINUSB_GUID
+        guid = _GUID(d1, d2, d3, (c_ubyte * 8)(*d4))
+        hdev = setupapi.SetupDiGetClassDevsW(byref(guid), None, None, 0x12)
+        if not hdev or hdev == ctypes.c_void_p(-1).value:
+            return False
+        try:
+            did = _SP_DEVICE_INTERFACE_DATA()
+            did.cbSize = ctypes.sizeof(did)
+            return bool(setupapi.SetupDiEnumDeviceInterfaces(hdev, None, byref(guid), int(device_index), byref(did)))
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(hdev)
     except Exception:
         return False
 
 
-class KinectLedController:
-    """High-level Xbox 360 Kinect 1414 / 1473 front LED & accelerometer controller.
+def _probe_audio_motor_usb(device_index: int = 0) -> bool:
+    """Return True if a Kinect 1414 Motor (`02B0`) or 1473 Audio/Motor (`02BB`/`02AD`/`02C3`) MCU is present."""
+    if device_index < 0:
+        return False
+    if _probe_audio_motor_winusb(device_index):
+        return True
+    try:
+        import usb.core
 
-    Safely runs background flashing yellow (`LedMode.BLINK_YELLOW`) to indicate modified
-    `bulk_3072_v3` firmware state, using native hardware yellow on Model 1414 and high-rate
-    (`~360 Hz`) optical Red+Green PWM color mixing on Model 1473 / K4W.
+        found = list(usb.core.find(find_all=True, idVendor=KINECT_VID, idProduct=KINECT_1414_MOTOR_PID))
+        for pid in KINECT_1473_AUDIO_PIDS:
+            found.extend(usb.core.find(find_all=True, idVendor=KINECT_VID, idProduct=pid))
+        return device_index < len(found)
+    except Exception:
+        return False
+
+
+def _probe_amethyst_shm(
+    shm_name: str = DEFAULT_SHM_NAME,
+    *,
+    stale_ms: float = 2500.0,
+) -> tuple[bool, float | None, bool]:
+    """Lock-free read-only probe of Amethyst Windows Named Shared Memory (`Local\\Kinect1473AmethystV1`).
+
+    Uses `OpenFileMappingW` so querying an absent mapping never creates a stray kernel object.
+    Returns `(shm_active, shm_age_ms, shm_stalled)`:
+      - `shm_active=True`: valid `"AME1"` header with active publishing flags (`seq > 0, flags != 0`)
+        and fresh heartbeat (`age_ms <= stale_ms`).
+      - `shm_stalled=True`: valid `"AME1"` header left with active flags (or crashed mid-seqlock write)
+        whose timestamp has gone stale (`age_ms > stale_ms`) without cleanly closing (`flags=0`).
+    """
+    if not shm_name or sys.platform != "win32":
+        return False, None, False
+    try:
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+        k32.OpenFileMappingW.restype = c_void_p
+        k32.OpenFileMappingW.argtypes = [c_uint32, ctypes.c_int, wintypes.LPCWSTR]
+        k32.MapViewOfFile.restype = c_void_p
+        k32.MapViewOfFile.argtypes = [c_void_p, c_uint32, c_uint32, c_uint32, c_size_t]
+        k32.UnmapViewOfFile.restype = ctypes.c_int
+        k32.UnmapViewOfFile.argtypes = [c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [c_void_p]
+
+        hmap = k32.OpenFileMappingW(_WIN_FILE_MAP_READ, 0, shm_name)
+        if not hmap:
+            return False, None, False
+        view = None
+        try:
+            view = k32.MapViewOfFile(hmap, _WIN_FILE_MAP_READ, 0, 0, 64)
+            if not view:
+                return False, None, False
+
+            coherent: tuple[int, int, int, int, int, int] | None = None
+            for attempt in range(8):
+                seq1 = ctypes.c_uint64.from_address(view + 8).value
+                if seq1 & 1:
+                    if attempt >= 4:
+                        time.sleep(0.0005)
+                    continue
+                raw = ctypes.string_at(view, _AMETHYST_SHM_HDR_STRUCT.size)
+                seq2 = ctypes.c_uint64.from_address(view + 8).value
+                if seq1 == seq2:
+                    coherent = _AMETHYST_SHM_HDR_STRUCT.unpack_from(raw, 0)
+                    break
+
+            now_ms = _get_tick_count64()
+            if coherent is None:
+                # Seqlock stayed odd across retries (either active write or writer crashed mid-commit!)
+                raw = ctypes.string_at(view, _AMETHYST_SHM_HDR_STRUCT.size)
+                magic, ver, _seq, tick_ms, _flags, _jcnt = _AMETHYST_SHM_HDR_STRUCT.unpack_from(raw, 0)
+                if magic != _AMETHYST_SHM_MAGIC or ver != _AMETHYST_SHM_VERSION:
+                    return False, None, False
+                age_ms = max(0.0, float(now_ms - int(tick_ms)))
+                if age_ms > float(stale_ms):
+                    return False, age_ms, True
+                return True, age_ms, False
+
+            magic, ver, seq, tick_ms, flags, _jcnt = coherent
+            if magic != _AMETHYST_SHM_MAGIC or ver != _AMETHYST_SHM_VERSION:
+                return False, None, False
+            age_ms = max(0.0, float(now_ms - int(tick_ms)))
+            if seq == 0 or flags == 0:
+                return False, age_ms, False
+            if age_ms <= float(stale_ms):
+                return True, age_ms, False
+            return False, age_ms, True
+        finally:
+            if view:
+                k32.UnmapViewOfFile(view)
+            k32.CloseHandle(hmap)
+    except Exception:
+        return False, None, False
+
+
+def detect_modded_kinect_camera(device_index: int = 0) -> bool:
+    """Return True if the attached Kinect camera (`045E:02AE`) exposes Kononect BULK (`bulk_3072_v3`) endpoints."""
+    _, is_modded = _probe_camera_usb(device_index)
+    return is_modded
+
+
+def check_power_and_api_status(
+    device_index: int = 0,
+    shm_name: str = DEFAULT_SHM_NAME,
+    *,
+    stale_ms: float = 2500.0,
+) -> KinectSystemHealth:
+    """Inspect Kinect 12V camera power, modded BULK firmware, Motor/Audio MCU, and Amethyst SHM status.
+
+    Returns a `KinectSystemHealth` dataclass with the recommended semantic `LedMode`:
+      - `NO_12V_POWER`: Motor/Audio MCU present on 5V USB, but 12V camera (`02AE`) is absent.
+      - `OFF`: Neither 12V camera nor Motor/Audio MCU detected.
+      - `FAULT_STALLED`: Camera present, but Amethyst SHM publisher stalled/crashed without clean close.
+      - `MODDED_API_CONNECTED`: Modded BULK camera + live Amethyst SHM heartbeat.
+      - `BLINK_YELLOW`: Modded BULK camera, idle / no active Amethyst SHM connection.
+      - `SOLID_GREEN`: Stock non-modded camera healthy.
+    """
+    has_12v, is_modded = _probe_camera_usb(device_index)
+    has_audio_motor = _probe_audio_motor_usb(device_index)
+    shm_active, shm_age_ms, shm_stalled = _probe_amethyst_shm(shm_name, stale_ms=stale_ms)
+
+    if not has_12v:
+        rec = LedMode.NO_12V_POWER if has_audio_motor else LedMode.OFF
+    elif shm_stalled:
+        rec = LedMode.FAULT_STALLED
+    elif is_modded:
+        rec = LedMode.MODDED_API_CONNECTED if shm_active else LedMode.BLINK_YELLOW
+    else:
+        rec = LedMode.SOLID_GREEN
+
+    return KinectSystemHealth(
+        has_12v_camera=has_12v,
+        is_modded_bulk=is_modded,
+        has_audio_motor=has_audio_motor,
+        shm_active=shm_active,
+        shm_age_ms=shm_age_ms,
+        recommended_mode=rec,
+    )
+
+
+class KinectLedController:
+    """High-level Xbox 360 Kinect 1414 / 1473 front LED, accelerometer, & keepalive watchdog controller.
+
+    Safely runs background semantic status patterns — including `BLINK_YELLOW` (modded firmware),
+    `MODDED_API_CONNECTED` (Yellow + rhythmic Green heartbeat), `NO_12V_POWER` (double-blink Red),
+    and `FAULT_STALLED` (rapid flashing Red) — using native hardware yellow on Model 1414 and
+    high-rate (`~360 Hz`) optical Red+Green PWM color mixing on Model 1473 / K4W.
     """
 
     def __init__(
@@ -408,9 +656,23 @@ class KinectLedController:
         self._transport: _LedTransport | None = transport
         self._red_green_ratio = max(1, int(red_green_ratio))
         self._stop_evt = threading.Event()
+        self._wake_evt = threading.Event()
         self._thread: threading.Thread | None = None
         self._mode: LedMode = LedMode.SOLID_GREEN
+        self._active_mode: LedMode = LedMode.SOLID_GREEN
         self._restore_mode: LedMode | None = LedMode.SOLID_GREEN
+        self._on_s: float = 0.45
+        self._off_s: float = 0.45
+
+        # Lock-free O(1) in-process keepalive watchdog state (zero USB I/O on caller thread!)
+        self._watchdog_enabled: bool = False
+        self._watchdog_timeout_s: float = 3.0
+        self._watchdog_modded_mode: bool = True
+        self._watchdog_stalled: bool = False
+        self._last_heartbeat_ts: float = 0.0
+        self._api_connected: bool = False
+        self._last_frame_seq: int | None = None
+        self._heartbeat_count: int = 0
 
     @property
     def backend_name(self) -> str:
@@ -419,6 +681,26 @@ class KinectLedController:
     @property
     def is_open(self) -> bool:
         return self._transport is not None
+
+    @property
+    def current_mode(self) -> LedMode:
+        """Current effective LED mode (reflecting live keepalive watchdog state when enabled)."""
+        return self._resolve_effective_mode() if self._watchdog_enabled else self._active_mode
+
+    @property
+    def is_stalled(self) -> bool:
+        """True if the keepalive watchdog is enabled and heartbeats have timed out."""
+        if not self._watchdog_enabled:
+            return False
+        return (time.monotonic() - self._last_heartbeat_ts) > self._watchdog_timeout_s
+
+    @property
+    def last_frame_seq(self) -> int | None:
+        return self._last_frame_seq
+
+    @property
+    def heartbeat_count(self) -> int:
+        return self._heartbeat_count
 
     def open(self) -> bool:
         if self._transport is not None:
@@ -437,6 +719,75 @@ class KinectLedController:
             except Exception:
                 continue
         return False
+
+    def feed_heartbeat(self, api_connected: bool = False, frame_seq: int | None = None) -> None:
+        """O(1) lock-free keepalive heartbeat update (zero USB I/O or lock contention on caller thread)."""
+        now = time.monotonic()
+        prev_api = self._api_connected
+        was_stalled = self._watchdog_stalled or (
+            self._watchdog_enabled and (now - self._last_heartbeat_ts) > self._watchdog_timeout_s
+        )
+        self._last_heartbeat_ts = now
+        self._api_connected = bool(api_connected)
+        if frame_seq is not None:
+            self._last_frame_seq = int(frame_seq)
+        self._heartbeat_count += 1
+        if was_stalled or (self._api_connected != prev_api):
+            self._wake_evt.set()
+
+    def enable_watchdog(self, timeout_s: float = 3.0, modded_mode: bool = True) -> bool:
+        """Enable automatic keepalive stall detection (`FAULT_STALLED`) and instant recovery on fresh heartbeats."""
+        if not self.open() or self._transport is None:
+            return False
+        self._watchdog_timeout_s = max(0.05, float(timeout_s))
+        self._watchdog_modded_mode = bool(modded_mode)
+        self._last_heartbeat_ts = time.monotonic()
+        self._watchdog_stalled = False
+        self._watchdog_enabled = True
+        self._active_mode = self._resolve_effective_mode()
+
+        if self._thread is None or not self._thread.is_alive():
+            self._stop_evt.clear()
+            self._wake_evt.clear()
+            self._thread = threading.Thread(
+                target=self._worker_loop,
+                name="kononect-led",
+                daemon=True,
+            )
+            self._thread.start()
+        else:
+            self._wake_evt.set()
+        return True
+
+    def disable_watchdog(self) -> None:
+        """Disable keepalive watchdog and return to manually configured `LedMode`."""
+        self._watchdog_enabled = False
+        self._watchdog_stalled = False
+        self._wake_evt.set()
+
+    def _resolve_effective_mode(self) -> LedMode:
+        if not self._watchdog_enabled:
+            return self._mode
+        elapsed = time.monotonic() - self._last_heartbeat_ts
+        if elapsed > self._watchdog_timeout_s:
+            self._watchdog_stalled = True
+            return LedMode.FAULT_STALLED
+        self._watchdog_stalled = False
+        if self._watchdog_modded_mode:
+            return LedMode.MODDED_API_CONNECTED if self._api_connected else LedMode.BLINK_YELLOW
+        return LedMode.SOLID_GREEN
+
+    def _red_code(self) -> int:
+        assert self._transport is not None
+        return LED_1414_RED if self._transport.supports_native_yellow else LED_1473_SOLID_RED
+
+    def _green_code(self) -> int:
+        assert self._transport is not None
+        return LED_1414_GREEN if self._transport.supports_native_yellow else LED_1473_SOLID_GREEN
+
+    def _off_code(self) -> int:
+        assert self._transport is not None
+        return LED_1414_OFF if self._transport.supports_native_yellow else LED_1473_OFF
 
     def _send_static_mode(self, mode: LedMode) -> bool:
         if self._transport is None:
@@ -461,7 +812,24 @@ class KinectLedController:
         code = table_1473.get(mode, LED_1473_SOLID_GREEN)
         return self._transport.send_raw_led(code)
 
-    def _run_pwm_yellow_window(self, duration_s: float) -> bool:
+    def _wait_step(self, duration_s: float, expected_mode: LedMode) -> bool:
+        """Wait `duration_s` while waking immediately on stop, heartbeat recovery, or watchdog timeout."""
+        deadline = time.monotonic() + max(0.005, float(duration_s))
+        while True:
+            if self._stop_evt.is_set():
+                return False
+            if self._resolve_effective_mode() != expected_mode:
+                return False
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return True
+            chunk = min(rem, 0.03) if self._watchdog_enabled else rem
+            if self._wake_evt.wait(timeout=chunk):
+                self._wake_evt.clear()
+                if self._stop_evt.is_set() or self._resolve_effective_mode() != expected_mode:
+                    return False
+
+    def _run_pwm_yellow_window(self, duration_s: float, expected_mode: LedMode | None = None) -> bool:
         """Optically mix Green (3) + Red (4) at ~360 Hz (>3x human flicker fusion) on Model 1473."""
         if self._transport is None:
             return False
@@ -469,55 +837,128 @@ class KinectLedController:
         step = 0
         period = 1 + self._red_green_ratio
         while (not self._stop_evt.is_set()) and (time.perf_counter() < deadline):
+            if expected_mode is not None and self._resolve_effective_mode() != expected_mode:
+                return True
             code = LED_1473_SOLID_GREEN if (step % period == 0) else LED_1473_SOLID_RED
             if not self._transport.send_raw_led(code):
                 return False
             step += 1
         return True
 
-    def _worker_loop(self, mode: LedMode, on_s: float, off_s: float) -> None:
+    def _drive_yellow_phase(self, duration_s: float, expected_mode: LedMode) -> bool:
+        """Drive Yellow for `duration_s` (native yellow on 1414, ~360 Hz R/G PWM on 1473)."""
+        assert self._transport is not None
+        if self._transport.supports_native_yellow:
+            if not self._transport.send_raw_led(LED_1414_YELLOW):
+                return False
+            self._wait_step(duration_s, expected_mode)
+            return True
+        return self._run_pwm_yellow_window(duration_s, expected_mode=expected_mode)
+
+    def _worker_loop(self) -> None:
         if self._transport is None:
             return
-        if mode == LedMode.SOLID_YELLOW and (not self._transport.supports_native_yellow):
-            while not self._stop_evt.is_set():
-                if not self._run_pwm_yellow_window(0.25):
-                    self._stop_evt.wait(0.25)
-            return
+        last_static_mode: LedMode | None = None
+        while not self._stop_evt.is_set():
+            mode = self._resolve_effective_mode()
+            self._active_mode = mode
 
-        if mode == LedMode.BLINK_YELLOW:
-            while not self._stop_evt.is_set():
-                if self._transport.supports_native_yellow:
-                    ok = self._transport.send_raw_led(LED_1414_YELLOW)
-                    if not ok:
-                        self._stop_evt.wait(0.25)
-                        continue
-                    if self._stop_evt.wait(on_s):
-                        break
-                    self._transport.send_raw_led(LED_1414_OFF)
-                    if self._stop_evt.wait(off_s):
-                        break
-                else:
-                    ok = self._run_pwm_yellow_window(on_s)
-                    if self._stop_evt.is_set():
-                        break
-                    if not ok:
-                        self._stop_evt.wait(0.25)
-                        continue
-                    self._transport.send_raw_led(LED_1473_OFF)
-                    if self._stop_evt.wait(off_s):
-                        break
-            return
+            if mode == LedMode.SOLID_YELLOW and (not self._transport.supports_native_yellow):
+                last_static_mode = None
+                if not self._run_pwm_yellow_window(0.25, expected_mode=mode):
+                    self._wait_step(0.25, mode)
+                continue
 
-        if mode == LedMode.BLINK_RED_YELLOW and (not self._transport.supports_native_yellow):
-            while not self._stop_evt.is_set():
-                if not self._run_pwm_yellow_window(on_s):
-                    self._stop_evt.wait(0.25)
+            if mode == LedMode.BLINK_YELLOW:
+                last_static_mode = None
+                if not self._drive_yellow_phase(self._on_s, mode):
+                    self._wait_step(0.25, mode)
                     continue
-                if self._stop_evt.is_set():
-                    break
+                if self._stop_evt.is_set() or self._resolve_effective_mode() != mode:
+                    continue
+                self._transport.send_raw_led(self._off_code())
+                self._wait_step(self._off_s, mode)
+                continue
+
+            if mode == LedMode.BLINK_RED_YELLOW and (not self._transport.supports_native_yellow):
+                last_static_mode = None
+                if not self._run_pwm_yellow_window(self._on_s, expected_mode=mode):
+                    self._wait_step(0.25, mode)
+                    continue
+                if self._stop_evt.is_set() or self._resolve_effective_mode() != mode:
+                    continue
                 self._transport.send_raw_led(LED_1473_SOLID_RED)
-                if self._stop_evt.wait(off_s):
-                    break
+                self._wait_step(self._off_s, mode)
+                continue
+
+            if mode == LedMode.NO_12V_POWER:
+                # Fast double-blink Red: 140ms Red / 140ms Off / 140ms Red / 650ms Off
+                last_static_mode = None
+                red, off = self._red_code(), self._off_code()
+                if not self._transport.send_raw_led(red):
+                    self._wait_step(0.25, mode)
+                    continue
+                if not self._wait_step(0.14, mode):
+                    continue
+                self._transport.send_raw_led(off)
+                if not self._wait_step(0.14, mode):
+                    continue
+                self._transport.send_raw_led(red)
+                if not self._wait_step(0.14, mode):
+                    continue
+                self._transport.send_raw_led(off)
+                self._wait_step(0.65, mode)
+                continue
+
+            if mode == LedMode.MODDED_API_CONNECTED:
+                # Yellow + rhythmic Green heartbeat: 260ms Yellow / 140ms Green / 260ms Yellow / 450ms Off
+                last_static_mode = None
+                if not self._drive_yellow_phase(0.26, mode):
+                    self._wait_step(0.25, mode)
+                    continue
+                if self._stop_evt.is_set() or self._resolve_effective_mode() != mode:
+                    continue
+                if not self._transport.send_raw_led(self._green_code()):
+                    self._wait_step(0.25, mode)
+                    continue
+                if not self._wait_step(0.14, mode):
+                    continue
+                if not self._drive_yellow_phase(0.26, mode):
+                    self._wait_step(0.25, mode)
+                    continue
+                if self._stop_evt.is_set() or self._resolve_effective_mode() != mode:
+                    continue
+                self._transport.send_raw_led(self._off_code())
+                self._wait_step(0.45, mode)
+                continue
+
+            if mode == LedMode.FAULT_STALLED:
+                # Rapid flashing Red: 150ms Red / 150ms Off
+                last_static_mode = None
+                if not self._transport.send_raw_led(self._red_code()):
+                    self._wait_step(0.25, mode)
+                    continue
+                if not self._wait_step(0.15, mode):
+                    continue
+                self._transport.send_raw_led(self._off_code())
+                self._wait_step(0.15, mode)
+                continue
+
+            # Static hardware mode (used while watchdog is active or after live mode transitions)
+            if mode != last_static_mode:
+                if self._send_static_mode(mode):
+                    last_static_mode = mode
+                else:
+                    self._wait_step(0.25, mode)
+                    continue
+            self._wait_step(0.10, mode)
+
+    def _stop_worker_thread(self) -> None:
+        self._stop_evt.set()
+        self._wake_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
 
     def start_mode(
         self,
@@ -527,16 +968,21 @@ class KinectLedController:
         off_s: float = 0.45,
         restore_on_stop: LedMode | None = LedMode.SOLID_GREEN,
     ) -> bool:
-        """Apply an LED mode immediately (spawning a lightweight daemon thread if blinking/PWM is needed)."""
-        self.stop(close_transport=False)
+        """Apply an LED mode immediately (spawning a lightweight daemon thread if blinking/PWM/watchdog is needed)."""
+        self._stop_worker_thread()
         if not self.open() or self._transport is None:
             return False
         self._mode = mode
+        self._active_mode = mode
+        self._on_s = max(0.05, float(on_s))
+        self._off_s = max(0.05, float(off_s))
         self._restore_mode = restore_on_stop
         self._stop_evt.clear()
+        self._wake_evt.clear()
 
         needs_thread = (
-            mode == LedMode.BLINK_YELLOW
+            mode in _ANIMATED_MODES
+            or self._watchdog_enabled
             or (mode == LedMode.SOLID_YELLOW and not self._transport.supports_native_yellow)
             or (mode == LedMode.BLINK_RED_YELLOW and not self._transport.supports_native_yellow)
         )
@@ -545,7 +991,6 @@ class KinectLedController:
 
         self._thread = threading.Thread(
             target=self._worker_loop,
-            args=(mode, max(0.05, float(on_s)), max(0.05, float(off_s))),
             name="kononect-led",
             daemon=True,
         )
@@ -568,10 +1013,10 @@ class KinectLedController:
         return self._transport.read_accel_and_tilt()
 
     def stop(self, *, close_transport: bool = True) -> None:
-        self._stop_evt.set()
-        if self._thread is not None:
-            self._thread.join(timeout=1.5)
-            self._thread = None
+        self._stop_worker_thread()
+        if close_transport:
+            self._watchdog_enabled = False
+            self._watchdog_stalled = False
         if self._transport is not None and self._restore_mode is not None:
             try:
                 if self._restore_mode in (LedMode.OFF, LedMode.SOLID_GREEN, LedMode.SOLID_RED, LedMode.BLINK_GREEN):
@@ -590,15 +1035,203 @@ class KinectLedController:
         self.stop(close_transport=True)
 
 
+def _wait_for_pid_exit(parent_pid: int) -> bool:
+    """Block at 0.00% CPU until `parent_pid` exits (Windows `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject`)."""
+    pid = int(parent_pid)
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        k32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+        k32.OpenProcess.restype = c_void_p
+        k32.OpenProcess.argtypes = [c_uint32, ctypes.c_int, c_uint32]
+        k32.WaitForSingleObject.restype = c_uint32
+        k32.WaitForSingleObject.argtypes = [c_void_p, c_uint32]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [c_void_p]
+
+        handle = k32.OpenProcess(_WIN_SYNCHRONIZE, 0, pid)
+        if not handle:
+            # ERROR_INVALID_PARAMETER (87) -> process already exited before guardian attached
+            return ctypes.get_last_error() == _WIN_ERROR_INVALID_PARAMETER
+        try:
+            rc = k32.WaitForSingleObject(handle, _WIN_INFINITE)
+            return rc == _WIN_WAIT_OBJECT_0
+        finally:
+            k32.CloseHandle(handle)
+
+    # POSIX fallback
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        time.sleep(0.1)
+
+
+def run_crash_guardian(
+    parent_pid: int,
+    device_index: int = 0,
+    *,
+    flash_duration_s: float = 1.5,
+    transport: _LedTransport | None = None,
+) -> int:
+    """Out-of-process anti-zombie crash guardian: wait for `parent_pid` death, flash Red, then cleanly reset LED."""
+    if not _wait_for_pid_exit(parent_pid):
+        return 1
+
+    ctrl = KinectLedController(device_index=device_index, transport=transport)
+    opened = False
+    if transport is not None:
+        opened = ctrl.open()
+    else:
+        # Allow a brief window for OS handle teardown if parent just hard-crashed while holding WinUSB
+        for _ in range(10):
+            if ctrl.open():
+                opened = True
+                break
+            time.sleep(0.05)
+    if not opened:
+        return 1
+
+    has_12v, _ = _probe_camera_usb(device_index)
+    restore_mode = LedMode.SOLID_GREEN if has_12v else LedMode.OFF
+    try:
+        if ctrl.start_mode(LedMode.FAULT_STALLED, restore_on_stop=restore_mode):
+            time.sleep(max(0.05, float(flash_duration_s)))
+    finally:
+        ctrl.stop(close_transport=True)
+    return 0
+
+
+def spawn_crash_guardian(
+    parent_pid: int | None = None,
+    device_index: int = 0,
+    *,
+    flash_duration_s: float = 1.5,
+) -> subprocess.Popen | None:
+    """Spawn a detached 0.00%-CPU crash guardian subprocess monitoring `parent_pid`.
+
+    On a clean application shutdown, terminate the returned `Popen` handle so no crash flash occurs.
+    If the parent hard-crashes (`SIGSEGV` / killed) without calling `stop()`, the guardian wakes within
+    milliseconds, flashes Red (`1.5s`), and resets the Kinect LED cleanly to `SOLID_GREEN` (or `OFF`).
+    """
+    if getattr(sys, "frozen", False):
+        return None
+    pid = os.getpid() if parent_pid is None else int(parent_pid)
+    if pid <= 0:
+        return None
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "kononect.led",
+        "--watch-pid",
+        str(pid),
+        "--device-index",
+        str(int(device_index)),
+        "--crash-flash-s",
+        f"{max(0.05, float(flash_duration_s)):.3f}",
+    ]
+    env = os.environ.copy()
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    existing_pp = env.get("PYTHONPATH", "")
+    pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
+    if repo_root not in pp_parts:
+        env["PYTHONPATH"] = os.pathsep.join([repo_root, *pp_parts]) if pp_parts else repo_root
+
+    kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": env,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = _WIN_CREATE_NO_WINDOW | _WIN_CREATE_NEW_PROCESS_GROUP
+    try:
+        return subprocess.Popen(cmd, **kwargs)  # type: ignore[arg-type]
+    except Exception:
+        return None
+
+
+def run_shm_watch_loop(
+    device_index: int = 0,
+    shm_name: str = DEFAULT_SHM_NAME,
+    *,
+    poll_interval_s: float = 0.25,
+    stale_ms: float = 2500.0,
+    duration_s: float = 0.0,
+    transport: _LedTransport | None = None,
+    stop_event: threading.Event | None = None,
+    verbose: bool = True,
+) -> int:
+    """Standalone lightweight keepalive monitor polling Amethyst SHM every 250 ms and updating the Kinect LED."""
+    ctrl = KinectLedController(device_index=device_index, transport=transport)
+    if not ctrl.open():
+        if verbose:
+            print("[!] Could not open Kinect Motor/Audio LED controller (check USB connection & WinUSB/libusb driver).")
+        return 1
+
+    poll_s = max(0.02, float(poll_interval_s))
+    t_start = time.monotonic()
+    last_mode: LedMode | None = None
+    if verbose:
+        print(
+            f"[*] Watching SHM '{shm_name}' (poll={poll_s * 1000.0:.0f} ms, stale={stale_ms:.0f} ms) "
+            f"via backend={ctrl.backend_name} (Press Ctrl+C to stop)"
+        )
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            health = check_power_and_api_status(device_index, shm_name, stale_ms=stale_ms)
+            target = health.recommended_mode
+            if target == LedMode.OFF and ctrl.is_open and not health.has_12v_camera:
+                # Transport is open on the 5V Motor/Audio MCU while 12V camera is absent
+                target = LedMode.NO_12V_POWER
+            if target != last_mode:
+                restore = LedMode.SOLID_GREEN if health.has_12v_camera else LedMode.OFF
+                ctrl.start_mode(target, restore_on_stop=restore)
+                last_mode = target
+                if verbose:
+                    age_txt = f"{health.shm_age_ms:.0f}ms" if health.shm_age_ms is not None else "n/a"
+                    print(
+                        f"[+] LED -> {target.value} "
+                        f"(12V={health.has_12v_camera} modded={health.is_modded_bulk} "
+                        f"shm_active={health.shm_active} age={age_txt})"
+                    )
+            if duration_s > 0.0 and (time.monotonic() - t_start) >= float(duration_s):
+                break
+            if stop_event is not None:
+                if stop_event.wait(timeout=poll_s):
+                    break
+            else:
+                time.sleep(poll_s)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ctrl.stop(close_transport=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Kononect Xbox 360 Kinect 1414/1473 Front LED & Accelerometer Controller")
+    ap = argparse.ArgumentParser(description="Kononect Xbox 360 Kinect 1414/1473 Front LED, Watchdog & Accelerometer Controller")
     ap.add_argument(
         "--mode",
         choices=[m.value for m in LedMode],
         default=LedMode.BLINK_YELLOW.value,
         help="LED mode to activate (default: blink-yellow for modified-firmware indication).",
     )
-    ap.add_argument("--auto-modded", action="store_true", help="Auto-detect modded bulk_3072_v3 camera -> blink-yellow, else solid green.")
+    ap.add_argument("--auto-modded", action="store_true", help="Auto-detect 12V power, modded bulk_3072_v3 camera, and Amethyst SHM -> semantic LED mode.")
+    ap.add_argument("--status", action="store_true", help="Print Kinect 12V power, firmware, and Amethyst SHM health status and exit.")
+    ap.add_argument("--watch-pid", type=int, default=0, help="Out-of-process anti-zombie crash guardian: wait for PID exit, flash Red, then reset LED.")
+    ap.add_argument("--watch-shm", action="store_true", help="Standalone keepalive monitor polling Amethyst SHM every 250 ms and updating LED automatically.")
+    ap.add_argument("--shm-name", type=str, default=DEFAULT_SHM_NAME, help=f"Windows Named Shared Memory tag (default: {DEFAULT_SHM_NAME}).")
+    ap.add_argument("--poll-ms", type=float, default=250.0, help="Polling interval in ms for --watch-shm (default: 250).")
+    ap.add_argument("--stale-ms", type=float, default=2500.0, help="SHM heartbeat timeout in ms before FAULT_STALLED (default: 2500).")
+    ap.add_argument("--crash-flash-s", type=float, default=1.5, help="Red flash duration in seconds on --watch-pid exit (default: 1.5).")
     ap.add_argument("--duration", type=float, default=0.0, help="Seconds to run before restoring solid green (0 = run until Ctrl+C).")
     ap.add_argument("--on-s", type=float, default=0.45, help="Blink ON phase duration in seconds.")
     ap.add_argument("--off-s", type=float, default=0.45, help="Blink OFF phase duration in seconds.")
@@ -606,11 +1239,42 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--accel", action="store_true", help="Also read and print live Kinect accelerometer & tilt.")
     args = ap.parse_args(argv)
 
+    if args.status:
+        health = check_power_and_api_status(args.device_index, args.shm_name, stale_ms=args.stale_ms)
+        age_txt = f"{health.shm_age_ms:.1f} ms" if health.shm_age_ms is not None else "none"
+        print(
+            f"[*] Kinect Health: 12V_camera={health.has_12v_camera} modded_bulk={health.is_modded_bulk} "
+            f"audio_motor={health.has_audio_motor} shm_active={health.shm_active} "
+            f"shm_age={age_txt} -> recommended={health.recommended_mode.value}"
+        )
+        return 0
+
+    if args.watch_pid > 0:
+        return run_crash_guardian(
+            args.watch_pid,
+            device_index=args.device_index,
+            flash_duration_s=args.crash_flash_s,
+        )
+
+    if args.watch_shm:
+        return run_shm_watch_loop(
+            device_index=args.device_index,
+            shm_name=args.shm_name,
+            poll_interval_s=max(0.05, args.poll_ms / 1000.0),
+            stale_ms=args.stale_ms,
+            duration_s=args.duration,
+        )
+
     mode = LedMode(args.mode)
+    restore_mode = LedMode.SOLID_GREEN
     if args.auto_modded:
-        is_mod = detect_modded_kinect_camera(args.device_index)
-        mode = LedMode.BLINK_YELLOW if is_mod else LedMode.SOLID_GREEN
-        print(f"[*] Kinect camera modded bulk_3072_v3 detected: {is_mod} -> LED mode={mode.value}")
+        health = check_power_and_api_status(args.device_index, args.shm_name, stale_ms=args.stale_ms)
+        mode = health.recommended_mode
+        restore_mode = LedMode.SOLID_GREEN if health.has_12v_camera else LedMode.OFF
+        print(
+            f"[*] Kinect health: 12V={health.has_12v_camera} modded={health.is_modded_bulk} "
+            f"shm_active={health.shm_active} -> LED mode={mode.value}"
+        )
 
     ctrl = KinectLedController(device_index=args.device_index)
     if not ctrl.open():
@@ -627,7 +1291,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"tilt={at.tilt_deg:+.1f} deg"
             )
 
-    if not ctrl.start_mode(mode, on_s=args.on_s, off_s=args.off_s, restore_on_stop=LedMode.SOLID_GREEN):
+    if not ctrl.start_mode(mode, on_s=args.on_s, off_s=args.off_s, restore_on_stop=restore_mode):
         print(f"[!] Failed to set LED mode {mode.value}.")
         ctrl.stop()
         return 1
@@ -636,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.duration > 0:
             time.sleep(args.duration)
-        elif mode in (LedMode.BLINK_YELLOW, LedMode.SOLID_YELLOW, LedMode.BLINK_RED_YELLOW):
+        elif mode in _ANIMATED_MODES or mode in (LedMode.SOLID_YELLOW, LedMode.BLINK_RED_YELLOW):
             while True:
                 time.sleep(0.5)
     except KeyboardInterrupt:

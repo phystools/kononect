@@ -9,7 +9,7 @@ sanity checking, multi-Kinect IR sync, and `kononect-record` community dataset c
 
 from __future__ import annotations
 
-__version__ = "3.8.0"
+__version__ = "4.0.0"
 
 from . import multikonnect
 from .camera import (
@@ -32,8 +32,13 @@ from .kinect_errors import (
 from .led import (
     KinectAccelTilt,
     KinectLedController,
+    KinectSystemHealth,
     LedMode,
+    check_power_and_api_status,
     detect_modded_kinect_camera,
+    run_crash_guardian,
+    run_shm_watch_loop,
+    spawn_crash_guardian,
 )
 try:
     from . import compat
@@ -49,12 +54,28 @@ try:
     )
     from .sinks import AmethystBridge, OSCSkeletonSink, UDPSkeletonSink
     from .tracker import BodyTracker, Pose2DResult, Skeleton3DFrame
+    from .depth_completer import (
+        ChronoDepthCompleter,
+        DepthCompletionResult,
+        register_ir_depth_to_rgb_mm,
+    )
+    from .depth_cloud_fit import (
+        DepthCloudFitReport,
+        fit_skeleton_to_depth_cloud,
+    )
+    from .v13_rgbd_rig import (
+        KononectV13Tracker,
+        V13TrackingResult,
+    )
 except ImportError:  # Lightweight standalone KononectRecorder.exe excludes ONNX/GPU tracker stack
     compat = None  # type: ignore[assignment]
     AcceleratedORTSession = AdapterInfo = GpuProfile = None  # type: ignore[assignment,misc]
     benchmark_gpu = build_ort_providers = create_optimized_ort_session = detect_gpu_profile = enumerate_dxgi_adapters = None  # type: ignore[assignment]
     AmethystBridge = OSCSkeletonSink = UDPSkeletonSink = None  # type: ignore[assignment,misc]
     BodyTracker = Pose2DResult = Skeleton3DFrame = None  # type: ignore[assignment,misc]
+    ChronoDepthCompleter = DepthCompletionResult = register_ir_depth_to_rgb_mm = None  # type: ignore[assignment,misc]
+    DepthCloudFitReport = fit_skeleton_to_depth_cloud = None  # type: ignore[assignment,misc]
+    KononectV13Tracker = V13TrackingResult = None  # type: ignore[assignment,misc]
 from .multikonnect import (
     AutoRecalibrator,
     BiomechanicalSanityChecker,
@@ -88,17 +109,29 @@ from .recorder import (
     run_live_preview,
     verify_dataset_bundle,
 )
-from .studio import (
-    STUDIO_SKELETON_EDGES,
-    StudioSkeletonOverlay,
-    compose_studio_canvas,
-    draw_skeleton_2d_overlay,
-    export_point_cloud_ply,
-    is_fluent_ui_available,
-    pixel_depth_to_world_xyz,
-    render_point_cloud_view,
-    render_rgbd_alignment_overlay,
-)
+_STUDIO_EXPORTS = frozenset({
+    "STUDIO_SKELETON_EDGES",
+    "StudioSkeletonOverlay",
+    "compose_studio_canvas",
+    "draw_skeleton_2d_overlay",
+    "export_point_cloud_ply",
+    "is_fluent_ui_available",
+    "pixel_depth_to_world_xyz",
+    "render_point_cloud_view",
+    "render_rgbd_alignment_overlay",
+})
+
+
+def __getattr__(name: str):
+    # Lazy-load `kononect.studio` exports (PEP 562) so `python -m kononect.studio` never triggers
+    # `<frozen runpy>:128: RuntimeWarning: 'kononect.studio' found in sys.modules`.
+    if name in _STUDIO_EXPORTS:
+        from . import studio as _studio_mod
+
+        val = getattr(_studio_mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 from .vr_augment import (
     HMD_SPECS,
     augment_dataset_bundle_with_vr_hmd,
@@ -145,8 +178,11 @@ __all__ = [
     "CameraHealthStatus",
     "CameraIntrinsics",
     "CameraModality",
+    "ChronoDepthCompleter",
     "DepthBackgroundModel",
     "DepthCameraIntrinsics",
+    "DepthCloudFitReport",
+    "DepthCompletionResult",
     "FloorPlane",
     "FramePacket",
     "GpuProfile",
@@ -163,6 +199,8 @@ __all__ = [
     "KinectNode",
     "KinectNotFoundError",
     "KinectStreamError",
+    "KinectSystemHealth",
+    "KononectV13Tracker",
     "LedMode",
     "LimbIKReport",
     "KononectBundlePlayer",
@@ -186,11 +224,15 @@ __all__ = [
     "TurnaroundProgress",
     "UDPSkeletonSink",
     "UVCCameraNode",
+    "V13TrackingResult",
     "analyze_kinect_ir_overlap",
     "apply_sota_limb_ik_fallback",
     "augment_dataset_bundle_with_vr_hmd",
     "benchmark_gpu",
     "build_ort_providers",
+    "check_power_and_api_status",
+    "fit_skeleton_to_depth_cloud",
+    "register_ir_depth_to_rgb_mm",
     "compose_camera_panel",
     "compose_studio_canvas",
     "create_optimized_ort_session",
@@ -215,10 +257,13 @@ __all__ = [
     "render_point_cloud_view",
     "render_rgbd_alignment_overlay",
     "resolve_bilateral_capsule_collisions",
+    "run_crash_guardian",
     "run_live_preview",
+    "run_shm_watch_loop",
     "solve_2bone_swivel_ik",
     "solve_constrained_fabrik",
     "solve_dls_limb_ik",
+    "spawn_crash_guardian",
     "verify_dataset_bundle",
     "warmup_silhouette_jit",
 ]

@@ -41,6 +41,48 @@ from kinect_turbo_capture import (
     rgb_to_depth_pixel,
 )
 from pose_estimator_dml import Pose2DResult
+from kononect.skeleton_schema import (
+    COCO_WB133_FEET6_IDXS,
+    COCO_WB133_HANDS6_IDXS,
+    KinematicVelocityAndLegFilter,
+    SKELETON_DETAIL_MODES,
+    V12_FEET26_ONNX,
+    V12_ULTRA34_ONNX,
+    ValidReachablePoseGate,
+    WB34_JOINT_NAMES,
+    compute_all_joint_orientations_6dof,
+    depth_ground_feet_and_oof_guard,
+    detail_joint_count,
+    detail_model_candidates,
+    enforce_rigid_foot_sole_triangle,
+    normalize_tracking_detail,
+    solve_oof_biomech_ik_fallback,
+    validate_biomechanical_orientations,
+)
+try:
+    from kononect.depth_bone_math import enhance_skeleton_with_upscaled_depth
+except Exception:
+    enhance_skeleton_with_upscaled_depth = None  # type: ignore[assignment]
+try:
+    from kononect.depth_pose_extractor import (
+        DepthPrimaryA2J26Runner,
+        DepthPrimaryCloudPoseExtractor,
+        compute_person_luma_01,
+        compute_scene_and_person_luma_01,
+    )
+except Exception:
+    DepthPrimaryA2J26Runner = None  # type: ignore[assignment,misc]
+    DepthPrimaryCloudPoseExtractor = None  # type: ignore[assignment,misc]
+    compute_person_luma_01 = None  # type: ignore[assignment]
+    compute_scene_and_person_luma_01 = None  # type: ignore[assignment]
+try:
+    from kononect.depth_completer import ChronoDepthCompleter
+except Exception:
+    ChronoDepthCompleter = None  # type: ignore[assignment,misc]
+try:
+    from kononect.foot_6dof_engine import Foot6DoFEngine
+except Exception:
+    Foot6DoFEngine = None  # type: ignore[assignment,misc]
 try:
     from kononect.ik_solver import apply_sota_limb_ik_fallback, warmup_ik_jit
 except Exception:
@@ -75,10 +117,11 @@ except Exception:
     _ORIG_REFINE_SIL_FN = None
     warmup_silhouette_jit = None  # type: ignore[assignment]
 try:
-    from gpu_autotune import create_optimized_ort_session, detect_gpu_profile
+    from gpu_autotune import create_optimized_ort_session, detect_gpu_profile, get_dml_device_lock
 except Exception:
     create_optimized_ort_session = None  # type: ignore[assignment]
     detect_gpu_profile = None  # type: ignore[assignment]
+    get_dml_device_lock = None  # type: ignore[assignment]
 try:
     import kinect_chrono_gpu as _kcg_mod
     from kinect_chrono_gpu import ChronoSTOccNetV5HIP, is_chrono_cuda_available, is_chrono_rocm_available
@@ -95,7 +138,7 @@ except Exception:
         return False
 
 MODELS_DIR = Path(__file__).resolve().parent / "models"
-_ST_OCCNET_CACHE: dict[tuple[int, bool, str, str, str], tuple[object, str, int, int, int]] = {}
+_ST_OCCNET_CACHE: dict[tuple[int, bool, str, str, str, str], tuple[object, str, int, int, int]] = {}
 
 
 try:
@@ -108,6 +151,10 @@ _USE_NUMBA_ST_RING: bool = _njit is not None
 
 def _maybe_njit(fn):
     return _njit(nogil=True, cache=True)(fn) if _njit is not None else fn
+
+
+def _maybe_njit_noinline(fn):
+    return _njit(nogil=True, cache=True, inline="never")(fn) if _njit is not None else fn
 
 
 _T_IR_X = float(T_IR_TO_RGB[0])
@@ -485,12 +532,49 @@ def _fast_pct(arr: np.ndarray, q: float) -> float:
 def _resolve_st_model_path(
     st_model: str = "auto",
     model_name: str | None = None,
+    tracking_detail: str = "feet",
 ) -> Path | None:
-    """Resolve ST-OccNet ONNX path from `st_model` (`auto`/`v10`/`v8`/`v7`/path) or legacy `model_name`."""
+    """Resolve ST-OccNet ONNX path from `st_model` (`auto`/`v12`/`v11`/`v10`/`v8`/`v7`/path) + `tracking_detail`.
+
+    Automatically prefers `v12` detail-specific models (`kinect_st_occnet_v12_feet26.onnx` /
+    `kinect_st_occnet_v12_ultra34.onnx`) when present on disk for `feet`/`ultradetailed` modes,
+    and falls back gracefully to Core-20 (`v11` or `auto` priority chain) when `v12` is absent.
+    """
+    detail_mode = normalize_tracking_detail(tracking_detail)
     spec = (model_name if (model_name is not None and str(model_name).strip() != "") else st_model) or "auto"
     spec_s = str(spec).strip()
     spec_l = spec_s.lower()
+    if spec_l in ("v12", "v12_feet26", "v12_ultra34"):
+        if spec_l == "v12_ultra34":
+            v12_cands: tuple[str, ...] = (V12_ULTRA34_ONNX, V12_FEET26_ONNX)
+        elif spec_l == "v12_feet26":
+            v12_cands = (V12_FEET26_ONNX,)
+        else:
+            v12_cands = detail_model_candidates(detail_mode)
+        for fname in v12_cands:
+            cand = MODELS_DIR / fname
+            if cand.exists():
+                return cand
+        # Graceful fallback to v11 -> Core-20 auto chain if v12 ONNX is not present yet
+        for fname in (
+            "kinect_st_occnet_v11.onnx",
+            "kinect_st_occnet_v8.onnx",
+            "kinect_st_occnet_v10.onnx",
+            "kinect_st_occnet_v7.onnx",
+            "kinect_st_occnet_v6.onnx",
+            "kinect_st_occnet_v5.onnx",
+            "kinect_st_occnet.onnx",
+        ):
+            cand = MODELS_DIR / fname
+            if cand.exists():
+                return cand
+        return None
     if spec_l == "auto":
+        if detail_mode != "basic":
+            for fname in detail_model_candidates(detail_mode):
+                cand = MODELS_DIR / fname
+                if cand.exists():
+                    return cand
         for fname in (
             "kinect_st_occnet_v8.onnx",
             "kinect_st_occnet_v10.onnx",
@@ -536,7 +620,7 @@ def _peek_onnx_in_dim(path: Path) -> int | None:
     except Exception:
         pass
     name_l = path.name.lower()
-    if "v11" in name_l:
+    if "v12" in name_l or "v11" in name_l:
         return 32
     if "v10" in name_l or "biohybrid" in name_l:
         return 25
@@ -553,11 +637,13 @@ def _get_st_occnet_session(
     model_name: str | None = None,
     gpu_backend: str = "auto",
     st_model: str = "auto",
+    tracking_detail: str = "feet",
 ) -> tuple[object, str, int, int, int] | None:
-    key = (device_id, use_chrono_gpu, model_name or "", gpu_backend, st_model or "auto")
+    detail_mode = normalize_tracking_detail(tracking_detail)
+    key = (device_id, use_chrono_gpu, model_name or "", gpu_backend, st_model or "auto", detail_mode)
     if key in _ST_OCCNET_CACHE:
         return _ST_OCCNET_CACHE[key]
-    p = _resolve_st_model_path(st_model=st_model, model_name=model_name)
+    p = _resolve_st_model_path(st_model=st_model, model_name=model_name, tracking_detail=detail_mode)
     if p is None or not p.exists():
         return None
     prof = (
@@ -656,7 +742,13 @@ def _get_st_occnet_session(
             seq_len = int(inp.shape[1]) if isinstance(inp.shape[1], int) and inp.shape[1] > 0 else 24
             in_dim = int(inp.shape[3]) if len(inp.shape) >= 4 and isinstance(inp.shape[3], int) and inp.shape[3] > 0 else 12
             n_outs = len(sess.get_outputs())
-            sess.run(None, {in_name: np.zeros((1, seq_len, 20, in_dim), dtype=np.float32)})
+            _warmup_feed = {in_name: np.zeros((1, seq_len, 20, in_dim), dtype=np.float32)}
+            _st_provs = sess.get_providers()
+            if get_dml_device_lock is not None and _st_provs and _st_provs[0] == "DmlExecutionProvider":
+                with get_dml_device_lock(device_id):
+                    sess.run(None, _warmup_feed)
+            else:
+                sess.run(None, _warmup_feed)
             _ST_OCCNET_CACHE[key] = (sess, in_name, seq_len, n_outs, in_dim)
             return sess, in_name, seq_len, n_outs, in_dim
         except Exception:
@@ -681,7 +773,13 @@ def _get_st_occnet_session(
             seq_len = int(inp.shape[1]) if isinstance(inp.shape[1], int) and inp.shape[1] > 0 else 24
             in_dim = int(inp.shape[3]) if len(inp.shape) >= 4 and isinstance(inp.shape[3], int) and inp.shape[3] > 0 else 12
             n_outs = len(sess.get_outputs())
-            sess.run(None, {in_name: np.zeros((1, seq_len, 20, in_dim), dtype=np.float32)})
+            _warmup_feed = {in_name: np.zeros((1, seq_len, 20, in_dim), dtype=np.float32)}
+            _st_provs = sess.get_providers()
+            if get_dml_device_lock is not None and _st_provs and _st_provs[0] == "DmlExecutionProvider":
+                with get_dml_device_lock(device_id):
+                    sess.run(None, _warmup_feed)
+            else:
+                sess.run(None, _warmup_feed)
             _ST_OCCNET_CACHE[key] = (sess, in_name, seq_len, n_outs, in_dim)
             return sess, in_name, seq_len, n_outs, in_dim
         except Exception:
@@ -846,6 +944,26 @@ class Skeleton3DFrame:
     z_scale: float = 1.0
     neural_aligned: bool = False
     st_occnet_active: bool = False
+    tracking_detail: str = "feet"
+    feet_3d: np.ndarray | None = None      # (6, 3): l_big_toe, l_small_toe, l_heel, r_big_toe, r_small_toe, r_heel
+    feet_2d: np.ndarray | None = None      # (6, 2)
+    feet_conf: np.ndarray | None = None    # (6,)
+    ultra_3d: np.ndarray | None = None     # (8, 3): l/r palm, hand_tip, thumb_tip, chest, chin
+    ultra_2d: np.ndarray | None = None     # (8, 2)
+    ultra_conf: np.ndarray | None = None   # (8,)
+    joints_quat: np.ndarray | None = None  # (J, 4) right-handed 6-DoF unit quaternions (qx, qy, qz, qw) for ALL joints!
+
+    def to_detail_joints_3d(self, detail: str | None = None) -> np.ndarray:
+        """Assemble `(20, 3)`, `(26, 3)`, or `(34, 3)` joint tensor matching `WB34_JOINT_NAMES`."""
+        mode = normalize_tracking_detail(detail if detail is not None else self.tracking_detail)
+        n_tot = detail_joint_count(mode)
+        out = np.zeros((n_tot, 3), dtype=np.float32)
+        out[:20] = self.joints_3d[:20]
+        if n_tot >= 26 and self.feet_3d is not None:
+            out[20:26] = self.feet_3d[:6]
+        if n_tot >= 34 and self.ultra_3d is not None:
+            out[26:34] = self.ultra_3d[:8]
+        return out
 
 
 class OneEuroAniso:
@@ -1672,14 +1790,29 @@ def _bilateral_guards_njit(
                 kf_jump_px[j] = math.hypot(float(kxy_use[j, 0]) - pu, float(kxy_use[j, 1]) - pv)
 
     if not full_reacquire:
+        # Chain-coupled bilateral swap guard (prevents knees/ankles from flipping independently of hips
+        # and prevents latching sideways/180-deg spins when both shoulders & hips legitimately flip together!)
+        both_core_flip = False
+        if (not side_profile) and kf_uv_ok[5] and kf_uv_ok[6] and kf_uv_ok[11] and kf_uv_ok[12]:
+            sh_d = math.hypot(float(kxy_use[5, 0]) - kf_u[5], float(kxy_use[5, 1]) - kf_v[5]) + math.hypot(float(kxy_use[6, 0]) - kf_u[6], float(kxy_use[6, 1]) - kf_v[6])
+            sh_s = math.hypot(float(kxy_use[5, 0]) - kf_u[6], float(kxy_use[5, 1]) - kf_v[6]) + math.hypot(float(kxy_use[6, 0]) - kf_u[5], float(kxy_use[6, 1]) - kf_v[5])
+            hp_d = math.hypot(float(kxy_use[11, 0]) - kf_u[11], float(kxy_use[11, 1]) - kf_v[11]) + math.hypot(float(kxy_use[12, 0]) - kf_u[12], float(kxy_use[12, 1]) - kf_v[12])
+            hp_s = math.hypot(float(kxy_use[11, 0]) - kf_u[12], float(kxy_use[11, 1]) - kf_v[12]) + math.hypot(float(kxy_use[12, 0]) - kf_u[11], float(kxy_use[12, 1]) - kf_v[11])
+            core_conf_hi = (float(rtm_conf[5]) >= 0.55 and float(rtm_conf[6]) >= 0.55 and float(rtm_conf[11]) >= 0.50 and float(rtm_conf[12]) >= 0.50)
+            if core_conf_hi and (sh_s + 55.0 < sh_d) and (hp_s + 45.0 < hp_d):
+                # High-confidence whole-body facing reversal (real 180-deg spin): do NOT latch backwards!
+                both_core_flip = True
+
         pair_l = (5, 11, 7, 9, 13, 15)
         pair_r = (6, 12, 8, 10, 14, 16)
+        parent_l = (-1, -1, 5, 7, 11, 13)
+        parent_r = (-1, -1, 6, 8, 12, 14)
         for pi in range(6):
             lj = pair_l[pi]
             rj = pair_r[pi]
             cl = float(rtm_conf[lj])
             cr = float(rtm_conf[rj])
-            if kf_uv_ok[lj] and kf_uv_ok[rj]:
+            if (not both_core_flip) and (not side_profile) and kf_uv_ok[lj] and kf_uv_ok[rj]:
                 plx = kf_u[lj]; ply = kf_v[lj]
                 prx = kf_u[rj]; pry = kf_v[rj]
                 if math.hypot(plx - prx, ply - pry) > 36.0:
@@ -1687,8 +1820,18 @@ def _bilateral_guards_njit(
                     rx = float(kxy_use[rj, 0]); ry = float(kxy_use[rj, 1])
                     d_direct = math.hypot(lx - plx, ly - ply) + math.hypot(rx - prx, ry - pry)
                     d_swapped = math.hypot(lx - prx, ly - pry) + math.hypot(rx - plx, ry - ply)
+                    # Parent-child chain consistency: distal limb swaps must ALSO agree with parent anchor!
+                    par_l = parent_l[pi]
+                    par_r = parent_r[pi]
+                    chain_ok = True
+                    if par_l >= 0 and par_r >= 0:
+                        pxl = float(kxy_use[par_l, 0]); pyl = float(kxy_use[par_l, 1])
+                        pxr = float(kxy_use[par_r, 0]); pyr = float(kxy_use[par_r, 1])
+                        p_dir = math.hypot(lx - pxl, ly - pyl) + math.hypot(rx - pxr, ry - pyr)
+                        p_swp = math.hypot(rx - pxl, ry - pyl) + math.hypot(lx - pxr, ly - pyr)
+                        chain_ok = (p_swp <= p_dir + 18.0)
                     swap_hyst = 72.0 if (lj == 5 or lj == 11) else 58.0
-                    if d_swapped + swap_hyst < d_direct and math.hypot(lx - rx, ly - ry) > 28.0:
+                    if chain_ok and d_swapped + swap_hyst < d_direct and math.hypot(lx - rx, ly - ry) > 28.0:
                         kxy_use[lj, 0] = rx; kxy_use[lj, 1] = ry
                         kxy_use[rj, 0] = lx; kxy_use[rj, 1] = ly
                         tmp_f = kcf_use[lj]; kcf_use[lj] = kcf_use[rj]; kcf_use[rj] = tmp_f
@@ -2865,6 +3008,151 @@ def _sample_real_occluder_cues_njit(
 
 
 @_maybe_njit
+def _build_sat_mask_njit(mask: np.ndarray) -> np.ndarray:
+    """Build (H+1, W+1) int32 2D integral image (summed-area table) in a single O(H*W) pass -> O(1) box/halo queries!"""
+    h = mask.shape[0]
+    w = mask.shape[1]
+    sat = np.zeros((h + 1, w + 1), dtype=np.int32)
+    for y in range(h):
+        row_sum = 0
+        y1 = y + 1
+        for x in range(w):
+            if mask[y, x]:
+                row_sum += 1
+            sat[y1, x + 1] = sat[y, x + 1] + row_sum
+    return sat
+
+
+@_maybe_njit
+def _sample_real_occluder_cues_sat_njit(
+    depth_m: np.ndarray,
+    u_rgb: float,
+    v_rgb: float,
+    torso_z: float,
+    pelv_z: float,
+    dcol: int,
+    flip_depth_x: bool,
+    sat_pm: np.ndarray,
+    pm_h: int,
+    pm_w: int,
+    has_pm: bool,
+    om_120: np.ndarray,
+    has_om: bool,
+    om_has_any: bool,
+    sel_buf: np.ndarray,
+    sub_v: np.ndarray,
+    fx_rgb: float,
+    fy_rgb: float,
+    cx_rgb: float,
+    cy_rgb: float,
+    fx_ir: float,
+    fy_ir: float,
+    cx_ir: float,
+    cy_ir: float,
+    tx: float,
+    ty: float,
+    tz: float,
+) -> tuple[float, float, float]:
+    """O(1)-halo SAT-accelerated zero-allocation occluder depth & 3x3 Sobel sampler (bit-exact with core!)."""
+    if math.isnan(pelv_z) or math.isinf(pelv_z) or pelv_z <= 0.45:
+        return 0.0, 0.0, 0.0
+    if math.isnan(u_rgb) or math.isnan(v_rgb) or math.isinf(u_rgb) or math.isinf(v_rgb):
+        return 0.0, 0.0, 0.0
+    h = depth_m.shape[0]
+    w = depth_m.shape[1]
+    z_ref = torso_z if (not math.isnan(torso_z) and torso_z > 0.45) else 0.45
+    ud, vd = _rgb_to_depth_px_njit(
+        u_rgb, v_rgb, z_ref, dcol, flip_depth_x, w,
+        fx_rgb, fy_rgb, cx_rgb, cy_rgb, fx_ir, fy_ir, cx_ir, cy_ir, tx, ty, tz,
+    )
+    iu = int(round(ud))
+    iv = int(round(vd))
+    if iu < 7 or iu >= w - 7 or iv < 7 or iv >= h - 7:
+        return 0.0, 0.0, 0.0
+
+    z_max = pelv_z - 0.14
+    ox_shift = int(round(u_rgb - ud))
+    oy_shift = int(round(v_rgb - vd))
+    require_om = has_pm and has_om and om_has_any
+
+    n_sel = 0
+    for y in range(iv - 7, iv + 8):
+        gy = (y + oy_shift) >> 2
+        if gy < 0:
+            gy = 0
+        elif gy >= pm_h:
+            gy = pm_h - 1
+        hy0 = gy - 1 if gy > 0 else 0
+        hy1 = gy + 2 if gy + 2 <= pm_h else pm_h
+        for x in range(iu - 7, iu + 8):
+            d = float(depth_m[y, x])
+            if 0.28 < d < z_max:
+                if has_pm:
+                    gx_m = (x + ox_shift) >> 2
+                    if gx_m < 0:
+                        gx_m = 0
+                    elif gx_m >= pm_w:
+                        gx_m = pm_w - 1
+                    if require_om and (not om_120[gy, gx_m]):
+                        continue
+                    hx0 = gx_m - 1 if gx_m > 0 else 0
+                    hx1 = gx_m + 2 if gx_m + 2 <= pm_w else pm_w
+                    # Exact O(1) 3x3 person_mask halo check via 2D integral image!
+                    if (sat_pm[hy1, hx1] - sat_pm[hy0, hx1] - sat_pm[hy1, hx0] + sat_pm[hy0, hx0]) > 0:
+                        continue
+                sel_buf[n_sel] = d
+                n_sel += 1
+
+    if n_sel < 28:
+        return 0.0, 0.0, 0.0
+    s_d = 0.0
+    for i in range(n_sel):
+        s_d += float(sel_buf[i])
+    m_d = s_d / float(n_sel)
+    v_d = 0.0
+    for i in range(n_sel):
+        df = float(sel_buf[i]) - m_d
+        v_d += df * df
+    if (v_d / float(n_sel)) >= 0.0064:
+        return 0.0, 0.0, 0.0
+    z_occ = _percentile_f32_njit(sel_buf, n_sel, 0.25)
+
+    n_sub = 0
+    for y in range(iv - 3, iv + 4):
+        for x in range(iu - 3, iu + 4):
+            d = float(depth_m[y, x])
+            if 0.25 < d < 10.0:
+                sub_v[n_sub] = d
+                n_sub += 1
+    if n_sub < 12:
+        return z_occ, 0.0, 0.0
+    med = _percentile_f32_njit(sub_v, n_sub, 0.50)
+
+    def _at(yy: int, xx: int) -> float:
+        dv = float(depth_m[yy, xx])
+        return dv if (0.25 < dv < 10.0) else med
+
+    p_tl = _at(iv - 1, iu - 1)
+    p_tm = _at(iv - 1, iu)
+    p_tr = _at(iv - 1, iu + 1)
+    p_ml = _at(iv, iu - 1)
+    p_mr = _at(iv, iu + 1)
+    p_bl = _at(iv + 1, iu - 1)
+    p_bm = _at(iv + 1, iu)
+    p_br = _at(iv + 1, iu + 1)
+    gx_raw = (p_tr + 2.0 * p_mr + p_br) - (p_tl + 2.0 * p_ml + p_bl)
+    gy_raw = (p_bl + 2.0 * p_bm + p_br) - (p_tl + 2.0 * p_tm + p_tr)
+    mag = math.hypot(gx_raw, gy_raw)
+    if mag > 0.08:
+        gx = _clamp_f(-gx_raw / (mag + 0.15), -1.0, 1.0)
+        gy = _clamp_f(gy_raw / (mag + 0.15), -1.0, 1.0)
+    else:
+        gx = 0.0
+        gy = 0.0
+    return z_occ, gx, gy
+
+
+@_maybe_njit
 def _sample_all_occluder_cues_njit(
     depth_m: np.ndarray,
     has_depth: bool,
@@ -2888,13 +3176,16 @@ def _sample_all_occluder_cues_njit(
     cur_fg_st: np.ndarray,
     cur_so_st: np.ndarray,
 ) -> None:
-    """Single-dispatch 20-joint hardened non-person occluder depth+Sobel cue sampler + >=3 coherent-plane spatial gate."""
+    """Single-dispatch 20-joint SAT-accelerated occluder depth+Sobel sampler + O(N) quickselect spatial gate."""
+    any_want = False
     for j in range(NUM_JOINTS):
         cur_scalar_slab[4, j] = np.float32(0.0)
         cur_scalar_slab[5, j] = np.float32(0.0)
         cur_scalar_slab[6, j] = np.float32(0.0)
         cur_fg_st[j] = fg_occ_flag[j]
         cur_so_st[j] = self_occ_flag[j]
+        if cur_fg_st[j] or ((states_code[j] == 0) and (has_pm or full_blackout)):
+            any_want = True
 
     if not has_depth:
         for j in range(NUM_JOINTS):
@@ -2904,7 +3195,11 @@ def _sample_all_occluder_cues_njit(
                     cur_so_st[j] = True
         return
 
-    # Check ONCE per frame whether occluder_mask has any nonzero pixels (enforces strict om corroboration!)
+    # Fast zero-work exit on clean unoccluded frames (avoids scanning 120x160 om_120 or building SAT!)
+    if not any_want:
+        return
+
+    # Compute om_has_any & person_mask 2D integral image ONCE per frame (O(1) 3x3 halo queries per pixel!)
     om_has_any = False
     if has_om:
         oh = om_120.shape[0]
@@ -2916,6 +3211,12 @@ def _sample_all_occluder_cues_njit(
                     break
             if om_has_any:
                 break
+
+    pm_h = pm_120.shape[0]
+    pm_w = pm_120.shape[1]
+    sat_pm = _build_sat_mask_njit(pm_120) if has_pm else np.zeros((2, 2), dtype=np.int32)
+    sel_buf = np.empty(225, dtype=np.float32)
+    sub_v = np.empty(49, dtype=np.float32)
 
     hit_j = np.empty(NUM_JOINTS, dtype=np.int32)
     hit_z = np.empty(NUM_JOINTS, dtype=np.float32)
@@ -2936,9 +3237,10 @@ def _sample_all_occluder_cues_njit(
         else:
             cur_fg_st[j] = False
             continue
-        zo, gx, gy = _sample_real_occluder_cues_core_njit(
+        zo, gx, gy = _sample_real_occluder_cues_sat_njit(
             depth_m, u_r, v_r, torso_z, pelv_z, dcol, flip_depth_x,
-            pm_120, has_pm, om_120, has_om, om_has_any,
+            sat_pm, pm_h, pm_w, has_pm, om_120, has_om, om_has_any,
+            sel_buf, sub_v,
             FX_RGB, FY_RGB, CX_RGB, CY_RGB, FX_IR, FY_IR, CX_IR, CY_IR, _T_IR_X, _T_IR_Y, _T_IR_Z,
         )
         if zo > 0.28:
@@ -2973,17 +3275,16 @@ def _sample_all_occluder_cues_njit(
                 z_sort = np.empty(n_hits, dtype=np.float32)
                 for idx in range(n_hits):
                     z_sort[idx] = hit_z[idx]
-                for i in range(1, n_hits):
-                    key = z_sort[i]
-                    k = i - 1
-                    while k >= 0 and z_sort[k] > key:
-                        z_sort[k + 1] = z_sort[k]
-                        k -= 1
-                    z_sort[k + 1] = key
+                hi_k = n_hits >> 1
                 if (n_hits & 1) == 1:
-                    z_med = float(z_sort[n_hits >> 1])
+                    z_med = _quickselect_f32_njit(z_sort, n_hits, hi_k)
                 else:
-                    z_med = 0.5 * (float(z_sort[(n_hits >> 1) - 1]) + float(z_sort[n_hits >> 1]))
+                    hi_v = _quickselect_f32_njit(z_sort, n_hits, hi_k)
+                    lo_v = z_sort[0]
+                    for ii in range(1, hi_k):
+                        if z_sort[ii] > lo_v:
+                            lo_v = z_sort[ii]
+                    z_med = 0.5 * (float(lo_v) + float(hi_v))
                 n_in = 0
                 s_in = np.float32(0.0)
                 for idx in range(n_hits):
@@ -5723,7 +6024,7 @@ def _sil_refine_all_in_one_njit(
     return 2, z_refined, xy_clamped, fs_carves, max_shift
 
 
-@_maybe_njit
+@_maybe_njit_noinline
 def _bio_project_c1_core_njit(
     pts_in: np.ndarray,
     st_ema: np.ndarray,
@@ -5791,14 +6092,133 @@ def _bio_project_c1_core_njit(
                 out[wr, 1] = float(out[sh, 1]) + vy * sc
                 out[wr, 2] = float(out[sh, 2]) + vz * sc
 
-    # 3. Smooth C1 forward-only sagittal knee-hinge clamp with hip-width & flipped-facing sanity guards
+    # 2B. Rigid anatomical pelvis width + physiological trunk-twist cap (+-65 deg) so hips never collapse or invert!
+    if kf_init[11] and kf_init[12] and kf_init[17] and kf_init[18]:
+        tux_p = float(out[17, 0]) - float(out[18, 0])
+        tuy_p = float(out[17, 1]) - float(out[18, 1])
+        tuz_p = float(out[17, 2]) - float(out[18, 2])
+        lt_p = _clamp_f(math.sqrt(tux_p * tux_p + tuy_p * tuy_p + tuz_p * tuz_p), 0.34, 0.70)
+        hrx0 = float(out[12, 0]) - float(out[11, 0])
+        hrz0 = float(out[12, 2]) - float(out[11, 2])
+        hp_w_xz = math.hypot(hrx0, hrz0)
+        w_min_hp = 0.28 * lt_p
+        w_max_hp = 0.62 * lt_p
+        pelv_cx = 0.5 * (float(out[11, 0]) + float(out[12, 0]))
+        pelv_cz = 0.5 * (float(out[11, 2]) + float(out[12, 2]))
+        has_sh_p = kf_init[5] and kf_init[6]
+        shx0 = (float(out[6, 0]) - float(out[5, 0])) if has_sh_p else 0.0
+        shz0 = (float(out[6, 2]) - float(out[5, 2])) if has_sh_p else 0.0
+        sh_w_xz = math.hypot(shx0, shz0) if has_sh_p else 0.0
+        if sh_w_xz > 0.10:
+            sux = shx0 / sh_w_xz
+            suz = shz0 / sh_w_xz
+            w_hdir = _smoothstep_f(0.03, 0.10, hp_w_xz)
+            if hp_w_xz > 1e-5:
+                hux_r = hrx0 / hp_w_xz
+                huz_r = hrz0 / hp_w_xz
+            else:
+                hux_r = sux
+                huz_r = suz
+            hux = w_hdir * hux_r + (1.0 - w_hdir) * sux
+            huz = w_hdir * huz_r + (1.0 - w_hdir) * suz
+            hn_u = math.hypot(hux, huz)
+            if hn_u > 1e-5:
+                hux /= hn_u
+                huz /= hn_u
+            else:
+                hux, huz = sux, suz
+            cos_tw = hux * sux + huz * suz
+            sin_tw = sux * huz - suz * hux
+            need_hp_fix = (cos_tw < 0.42) or (hp_w_xz < w_min_hp) or (hp_w_xz > w_max_hp)
+            if need_hp_fix:
+                if cos_tw < -0.25 and hp_w_xz < 0.09:
+                    hux, huz = sux, suz
+                elif cos_tw < 0.42:
+                    # Cap torso-vs-pelvis XZ twist cleanly at +-65 deg (cos=0.4226, sin=0.9063)
+                    s_cap = 0.9063 if sin_tw >= 0.0 else -0.9063
+                    c_cap = 0.4226
+                    hux = c_cap * sux - s_cap * suz
+                    huz = s_cap * sux + c_cap * suz
+                w_use = _clamp_f(hp_w_xz, w_min_hp, w_max_hp)
+                hw = 0.5 * w_use
+                out[11, 0] = pelv_cx - hw * hux
+                out[11, 2] = pelv_cz - hw * huz
+                out[12, 0] = pelv_cx + hw * hux
+                out[12, 2] = pelv_cz + hw * huz
+                out[18, 0] = 0.5 * (float(out[11, 0]) + float(out[12, 0]))
+                out[18, 2] = 0.5 * (float(out[11, 2]) + float(out[12, 2]))
+        elif hp_w_xz > 0.10 and has_sh_p:
+            # Shoulders collapsed/narrowed while hips are clean -> restore shoulder min width & align within +-65 deg of hips!
+            hux = hrx0 / hp_w_xz
+            huz = hrz0 / hp_w_xz
+            sh_cx = 0.5 * (float(out[5, 0]) + float(out[6, 0]))
+            sh_cz = 0.5 * (float(out[5, 2]) + float(out[6, 2]))
+            w_min_sh = 0.34 * lt_p
+            w_sdir = _smoothstep_f(0.03, 0.10, sh_w_xz)
+            if sh_w_xz > 1e-5:
+                sux_r = shx0 / sh_w_xz
+                suz_r = shz0 / sh_w_xz
+            else:
+                sux_r = hux
+                suz_r = huz
+            sux = w_sdir * sux_r + (1.0 - w_sdir) * hux
+            suz = w_sdir * suz_r + (1.0 - w_sdir) * huz
+            sn_u = math.hypot(sux, suz)
+            if sn_u > 1e-5:
+                sux /= sn_u
+                suz /= sn_u
+            else:
+                sux, suz = hux, huz
+            cos_tw = sux * hux + suz * huz
+            sin_tw = hux * suz - huz * sux
+            if cos_tw < -0.25 and sh_w_xz < 0.09:
+                sux, suz = hux, huz
+            elif cos_tw < 0.42:
+                s_cap = 0.9063 if sin_tw >= 0.0 else -0.9063
+                c_cap = 0.4226
+                sux = c_cap * hux - s_cap * huz
+                suz = s_cap * hux + c_cap * huz
+            sw = 0.5 * (sh_w_xz if sh_w_xz > w_min_sh else w_min_sh)
+            out[5, 0] = sh_cx - sw * sux
+            out[5, 2] = sh_cz - sw * suz
+            out[6, 0] = sh_cx + sw * sux
+            out[6, 2] = sh_cz + sw * suz
+            out[17, 0] = 0.5 * (float(out[5, 0]) + float(out[6, 0]))
+            out[17, 2] = 0.5 * (float(out[5, 2]) + float(out[6, 2]))
+            if hp_w_xz < w_min_hp or hp_w_xz > w_max_hp:
+                w_use = _clamp_f(hp_w_xz, w_min_hp, w_max_hp)
+                hw = 0.5 * w_use
+                out[11, 0] = pelv_cx - hw * hux
+                out[11, 2] = pelv_cz - hw * huz
+                out[12, 0] = pelv_cx + hw * hux
+                out[12, 2] = pelv_cz + hw * huz
+        elif hp_w_xz > 1e-4 and (hp_w_xz < w_min_hp or hp_w_xz > w_max_hp):
+            w_use = _clamp_f(hp_w_xz, w_min_hp, w_max_hp)
+            hw = 0.5 * w_use
+            hux = hrx0 / hp_w_xz
+            huz = hrz0 / hp_w_xz
+            out[11, 0] = pelv_cx - hw * hux
+            out[11, 2] = pelv_cz - hw * huz
+            out[12, 0] = pelv_cx + hw * hux
+            out[12, 2] = pelv_cz + hw * huz
+
+    # 3. Smooth C1 forward-only sagittal knee-hinge clamp (waist-fold-safe p_up + consensus e_r + non-blowup projection!)
     if kf_init[17] and kf_init[18] and kf_init[11] and kf_init[12]:
         tux = float(out[17, 0]) - float(out[18, 0])
         tuy = float(out[17, 1]) - float(out[18, 1])
         tuz = float(out[17, 2]) - float(out[18, 2])
         tn = math.sqrt(tux * tux + tuy * tuy + tuz * tuz) + 1e-6
         tux /= tn; tuy /= tn; tuz /= tn
-        wg = _smoothstep_f(0.25, 0.60, tuy)
+        avg_leg_down = 0.0
+        if kf_init[13] and kf_init[14]:
+            vlx = float(out[13, 0]) - float(out[11, 0]); vly = float(out[13, 1]) - float(out[11, 1]); vlz = float(out[13, 2]) - float(out[11, 2])
+            vrx = float(out[14, 0]) - float(out[12, 0]); vry = float(out[14, 1]) - float(out[12, 1]); vrz = float(out[14, 2]) - float(out[12, 2])
+            nl0 = math.sqrt(vlx * vlx + vly * vly + vlz * vlz)
+            nr0 = math.sqrt(vrx * vrx + vry * vry + vrz * vrz)
+            if nl0 > 0.10 and nr0 > 0.10:
+                avg_leg_down = -0.5 * (vly / nl0 + vry / nr0)
+        up_ref = tuy if tuy >= avg_leg_down else avg_leg_down
+        wg = _smoothstep_f(0.25, 0.60, up_ref)
         omw = 1.0 - wg
         pux = omw * tux
         puy = wg + omw * tuy
@@ -5813,9 +6233,21 @@ def _bio_project_c1_core_njit(
         ery = hry - d_hp * puy
         erz = hrz - d_hp * puz
         ern = math.sqrt(erx * erx + ery * ery + erz * erz)
-        w_hip = _smoothstep_f(0.02, 0.06, ern)
+        w_hip = _smoothstep_f(0.04, 0.10, ern)
         if w_hip > 1e-3 and ern > 1e-5:
             erx /= ern; ery /= ern; erz /= ern
+            if kf_init[5] and kf_init[6]:
+                srx = float(out[6, 0]) - float(out[5, 0]); sry = float(out[6, 1]) - float(out[5, 1]); srz = float(out[6, 2]) - float(out[5, 2])
+                d_sp = srx * pux + sry * puy + srz * puz
+                esx = srx - d_sp * pux; esy = sry - d_sp * puy; esz = srz - d_sp * puz
+                esn = math.sqrt(esx * esx + esy * esy + esz * esz)
+                if esn > 0.09:
+                    esx /= esn; esy /= esn; esz /= esn
+                    if erx * esx + ery * esy + erz * esz > 0.25:
+                        mx = 0.65 * erx + 0.35 * esx; my = 0.65 * ery + 0.35 * esy; mz = 0.65 * erz + 0.35 * esz
+                        mn = math.sqrt(mx * mx + my * my + mz * mz)
+                        if mn > 1e-5:
+                            erx = mx / mn; ery = my / mn; erz = mz / mn
             efx = ery * puz - erz * puy
             efy = erz * pux - erx * puz
             efz = erx * puy - ery * pux
@@ -5844,28 +6276,64 @@ def _bio_project_c1_core_njit(
                         d_su = vsx * utx + vsy * uty + vsz * utz
                         spx = vsx - d_su * utx; spy = vsy - d_su * uty; spz = vsz - d_su * utz
                         fwd_proj = spx * efx + spy * efy + spz * efz
-                        if fwd_proj > -0.004:
-                            # Taper smoothly to 0 above 0.24-0.34m (flipped-ef normal bent knee -> zero 600mm snap!)
-                            w_sane = 1.0 - _smoothstep_f(0.24, 0.34, fwd_proj)
-                            excess = (fwd_proj + 0.004) * w_sane
-                            if excess > kh_ex_cap:
-                                excess = kh_ex_cap
+                        if fwd_proj > -0.002:
+                            excess = fwd_proj + 0.002
                             d_fu = efx * utx + efy * uty + efz * utz
                             fpx = efx - d_fu * utx; fpy = efy - d_fu * uty; fpz = efz - d_fu * utz
                             efn2 = fpx * fpx + fpy * fpy + fpz * fpz
-                            w_ef = _smoothstep_f(0.08, 0.22, efn2)
+                            w_ef = _smoothstep_f(0.06, 0.18, efn2)
                             if w_ef > 1e-3 and excess > 1e-5:
-                                denom = efn2 if efn2 > 0.08 else 0.08
-                                coef = w_leg * w_ef * excess / denom
-                                fx_v = vsx - coef * fpx
-                                fy_v = vsy - coef * fpy
-                                fz_v = vsz - coef * fpz
-                                nf = math.sqrt(fx_v * fx_v + fy_v * fy_v + fz_v * fz_v)
-                                if nf > 1e-4:
-                                    sc = n_sh / nf
-                                    out[an, 0] = float(out[kn, 0]) + fx_v * sc
-                                    out[an, 1] = float(out[kn, 1]) + fy_v * sc
-                                    out[an, 2] = float(out[kn, 2]) + fz_v * sc
+                                # Gentle knee-forward split (capped at 0.10m so straightening never folds a standing leg!)
+                                kn_shift = 0.45 * w_leg * w_ef * excess
+                                if kn_shift > 0.10:
+                                    kn_shift = 0.10
+                                kn_nx = float(out[kn, 0]) + kn_shift * efx
+                                kn_ny = float(out[kn, 1]) + kn_shift * efy
+                                kn_nz = float(out[kn, 2]) + kn_shift * efz
+                                ktx = kn_nx - float(out[hp, 0])
+                                kty = kn_ny - float(out[hp, 1])
+                                ktz = kn_nz - float(out[hp, 2])
+                                kn_d = math.sqrt(ktx * ktx + kty * kty + ktz * ktz)
+                                if kn_d > 1e-4:
+                                    ksc = n_th / kn_d
+                                    out[kn, 0] = float(out[hp, 0]) + ktx * ksc
+                                    out[kn, 1] = float(out[hp, 1]) + kty * ksc
+                                    out[kn, 2] = float(out[hp, 2]) + ktz * ksc
+                                # Remove small remaining residual cleanly along unit orthogonal u_efp2 (zero 1/efn^2 blow-up!)
+                                vtx2 = float(out[kn, 0]) - float(out[hp, 0])
+                                vty2 = float(out[kn, 1]) - float(out[hp, 1])
+                                vtz2 = float(out[kn, 2]) - float(out[hp, 2])
+                                n_th2 = math.sqrt(vtx2 * vtx2 + vty2 * vty2 + vtz2 * vtz2)
+                                vsx2 = float(out[an, 0]) - float(out[kn, 0])
+                                vsy2 = float(out[an, 1]) - float(out[kn, 1])
+                                vsz2 = float(out[an, 2]) - float(out[kn, 2])
+                                n_sh2 = math.sqrt(vsx2 * vsx2 + vsy2 * vsy2 + vsz2 * vsz2)
+                                if n_th2 > 0.08 and n_sh2 > 0.08:
+                                    utx2 = vtx2 / n_th2; uty2 = vty2 / n_th2; utz2 = vtz2 / n_th2
+                                    d_su2 = vsx2 * utx2 + vsy2 * uty2 + vsz2 * utz2
+                                    spx2 = vsx2 - d_su2 * utx2; spy2 = vsy2 - d_su2 * uty2; spz2 = vsz2 - d_su2 * utz2
+                                    fp2 = spx2 * efx + spy2 * efy + spz2 * efz
+                                    if fp2 > 0.0:
+                                        d_fu2 = efx * utx2 + efy * uty2 + efz * utz2
+                                        fp2x = efx - d_fu2 * utx2; fp2y = efy - d_fu2 * uty2; fp2z = efz - d_fu2 * utz2
+                                        efn_2 = math.sqrt(fp2x * fp2x + fp2y * fp2y + fp2z * fp2z)
+                                        if efn_2 > 0.28:
+                                            ux2 = fp2x / efn_2; uy2 = fp2y / efn_2; uz2 = fp2z / efn_2
+                                            fwd_p2 = spx2 * ux2 + spy2 * uy2 + spz2 * uz2
+                                            if fwd_p2 > 0.0:
+                                                ex2 = fwd_p2 + 0.004
+                                                if ex2 > kh_ex_cap:
+                                                    ex2 = kh_ex_cap
+                                                coef = w_leg * ex2
+                                                fx_v = vsx2 - coef * ux2
+                                                fy_v = vsy2 - coef * uy2
+                                                fz_v = vsz2 - coef * uz2
+                                                nf = math.sqrt(fx_v * fx_v + fy_v * fy_v + fz_v * fz_v)
+                                                if nf > 1e-4:
+                                                    sc = n_sh / nf
+                                                    out[an, 0] = float(out[kn, 0]) + fx_v * sc
+                                                    out[an, 1] = float(out[kn, 1]) + fy_v * sc
+                                                    out[an, 2] = float(out[kn, 2]) + fz_v * sc
 
 
 @_maybe_njit
@@ -6054,9 +6522,13 @@ def _predict_120hz_core_v11_njit(
             st_cur_f64 = states_code.astype(np.float64)
             _bio_project_c1_core_njit(raw_3d, st_cur_f64, kf_init, bone_lengths, bone_p, bone_c, raw_bio, 1.0, False)
             raw_3d = raw_bio
-        dt_c = _clamp_f(dt_zls, 0.004, 0.08)
+        dt_c = _clamp_f(dt_zls, 0.004, 0.15)
         inv_dt = 1.0 / dt_c
         dt_ratio = dt_c * 30.0
+        dt_scale = dt_ratio if dt_ratio > 0.50 else 0.50
+        dt_scale_sp = dt_scale if dt_scale < 1.60 else 1.60
+        dp_sp_thr = 0.22 * dt_scale_sp
+        dr_sp_thr = 0.18 * dt_scale_sp
         a_st = 1.0 - math.exp(-dt_c / 0.10)
         tau_v = 1.0 / (6.283185307179586 * 8.0)
         a_v = 1.0 / (1.0 + tau_v * inv_dt)
@@ -6095,18 +6567,43 @@ def _predict_120hz_core_v11_njit(
                 px = zls_x[j, 0]; py = zls_x[j, 1]; pz = zls_x[j, 2]
                 prx = zls_prev_raw[j, 0]; pry = zls_prev_raw[j, 1]; prz = zls_prev_raw[j, 2]
 
-                # 1. Smooth C1 single-frame unconfirmed jump guard
+                # 1. Smooth C1 dt-scaled single-frame unconfirmed jump guard (disabled during occlusion re-acquisition!)
                 ptx, pty, ptz = rx, ry, rz
                 dvx = ptx - px; dvy = pty - py; dvz = ptz - pz
                 dp = math.sqrt(dvx * dvx + dvy * dvy + dvz * dvz)
                 drx = ptx - prx; dry = pty - pry; drz = ptz - prz
                 dr = math.sqrt(drx * drx + dry * dry + drz * drz)
-                if dp > 0.22 and dr > 0.18:
-                    w_sp = _smoothstep_f(0.18, 0.36, dr)
-                    sc_j = (1.0 - w_sp) + w_sp * (0.22 / (dp if dp > 1e-5 else 1e-5)) * 0.65
+                # Only treat a jump as a 1-frame spike if previously cleanly visible (NOT recovering from occlusion!)
+                w_prev_vis_sp = _smoothstep_f(0.85, 1.65, st_e)
+                if dp > dp_sp_thr and dr > dr_sp_thr and w_prev_vis_sp > 0.05:
+                    w_sp = _smoothstep_f(dr_sp_thr, 2.0 * dr_sp_thr, dr) * w_prev_vis_sp
+                    sc_j = (1.0 - w_sp) + w_sp * (dp_sp_thr / (dp if dp > 1e-5 else 1e-5)) * 0.65
                     ptx = px + dvx * sc_j
                     pty = py + dvy * sc_j
                     ptz = pz + dvz * sc_j
+                # Confirmed-pose or post-occlusion unsnap cue: open gain cleanly instead of lagging behind!
+                w_reacq = _smoothstep_f(1.5, 2.0, st_f) * (1.0 - _smoothstep_f(0.9, 1.7, st_e))
+                w_unsnap = _smoothstep_f(0.14, 0.34, dp) * max(1.0 - _smoothstep_f(0.10 * dt_scale_sp, 0.24 * dt_scale_sp, dr), w_reacq)
+                # Knee-relative single-frame ankle glitch guard (catches 40-55 cm ankle teleports when knee barely moved!)
+                if j == 15 or j == 16:
+                    kn_j = 13 if j == 15 else 14
+                    if kf_init[kn_j] and flt_init[kn_j]:
+                        k_cur_x = float(raw_3d[kn_j, 0]); k_cur_y = float(raw_3d[kn_j, 1]); k_cur_z = float(raw_3d[kn_j, 2])
+                        psx = px - zls_x[kn_j, 0]; psy = py - zls_x[kn_j, 1]; psz = pz - zls_x[kn_j, 2]
+                        csx = ptx - k_cur_x; csy = pty - k_cur_y; csz = ptz - k_cur_z
+                        prsx = prx - zls_prev_raw[kn_j, 0]; prsy = pry - zls_prev_raw[kn_j, 1]; prsz = prz - zls_prev_raw[kn_j, 2]
+                        drx_r = csx - psx; dry_r = csy - psy; drz_r = csz - psz
+                        dp_rel = math.sqrt(drx_r * drx_r + dry_r * dry_r + drz_r * drz_r)
+                        dr_rel = math.sqrt((csx - prsx) ** 2 + (csy - prsy) ** 2 + (csz - prsz) ** 2)
+                        ar_dp_thr = 0.20 * dt_scale_sp
+                        ar_dr_thr = 0.16 * dt_scale_sp
+                        if dp_rel > ar_dp_thr and dr_rel > ar_dr_thr:
+                            w_ar = _smoothstep_f(ar_dr_thr, 2.0 * ar_dr_thr, dr_rel)
+                            sc_ar = (1.0 - w_ar) + w_ar * (ar_dp_thr / (dp_rel if dp_rel > 1e-5 else 1e-5)) * 0.65
+                            ptx = k_cur_x + psx + drx_r * sc_ar
+                            pty = k_cur_y + psy + dry_r * sc_ar
+                            ptz = k_cur_z + psz + drz_r * sc_ar
+                            w_unsnap *= (1.0 - 0.85 * w_ar)
 
                 v_obs_x = (ptx - prx) * inv_dt
                 v_obs_y = (pty - pry) * inv_dt
@@ -6199,9 +6696,19 @@ def _predict_120hz_core_v11_njit(
                 act_z = _smoothstep_f(0.045, 0.135, in_z * (0.30 + 0.70 * dir_z) + 0.024 * (-vez if vez < 0.0 else vez))
 
                 st_sc = 0.50 + 0.50 * (0.5 * w_vis + 0.5 * w_vis_i)
+                # Couple bilateral shoulder & hip turn responsiveness so shoulders never outrun hips by 180 deg!
+                if j == 5 or j == 6:
+                    st_sh_pair = max(float(states_code[5]), float(states_code[6]))
+                    st_sc = max(st_sc, 0.50 + 0.50 * _smoothstep_f(0.5, 2.0, st_sh_pair))
+                elif j == 11 or j == 12:
+                    st_hp_pair = max(float(states_code[11]), float(states_code[12]))
+                    st_sh_pair = max(float(states_code[5]), float(states_code[6]))
+                    st_sc = max(st_sc, 0.50 + 0.50 * max(_smoothstep_f(0.5, 2.0, st_hp_pair), 0.85 * _smoothstep_f(0.5, 2.0, st_sh_pair)))
                 leg_sc = 0.85 if (13 <= j <= 16) else 1.0
-                a_xy_30 = _clamp_f((0.15 + (0.86 - 0.15) * act_xy) * st_sc * (0.72 + 0.28 * conf_xy) * leg_sc, 0.03, 0.88)
-                a_z_30 = _clamp_f((0.085 + (0.34 - 0.085) * act_z) * st_sc * (0.70 + 0.30 * conf_z) * leg_sc, 0.02, 0.62)
+                a_xy_norm = _clamp_f((0.15 + (0.86 - 0.15) * act_xy) * st_sc * (0.72 + 0.28 * conf_xy) * leg_sc, 0.03, 0.88)
+                a_z_norm = _clamp_f((0.085 + (0.34 - 0.085) * act_z) * st_sc * (0.70 + 0.30 * conf_z) * leg_sc, 0.02, 0.62)
+                a_xy_30 = a_xy_norm + (0.88 - a_xy_norm) * w_unsnap
+                a_z_30 = a_z_norm + (0.58 - a_z_norm) * w_unsnap
 
                 if (j == 15 or j == 16) and has_floor and (not is_occ):
                     h_fl = abs(pty - floor_y)
@@ -6216,8 +6723,8 @@ def _predict_120hz_core_v11_njit(
                     a_xy_30 *= sc_ct
                     a_z_30 *= sc_ct
 
-                a_xy = 1.0 - ((1.0 - a_xy_30) ** dt_ratio)
-                a_z = 1.0 - ((1.0 - a_z_30) ** dt_ratio)
+                a_xy = _clamp_f(1.0 - ((1.0 - a_xy_30) ** dt_ratio), 0.03, 0.90)
+                a_z = _clamp_f(1.0 - ((1.0 - a_z_30) ** dt_ratio), 0.02, 0.68)
 
                 nx = ppx + a_xy * inx
                 ny = ppy + a_xy * iny
@@ -6547,6 +7054,13 @@ class OcclusionAwareTracker3D:
         flip_depth_x: bool = True,
         st_model: str = "auto",
         zero_lag_stabilizer: bool = False,
+        tracking_detail: str = "feet",
+        use_depth_upscaler: bool = True,
+        depth_upscaler_tier: str = "auto",
+        use_depth_bone_math: bool = True,
+        use_depth_primary: bool = True,
+        depth_primary_onnx: str | Path | None = None,
+        foot6dof_roi_onnx: str | Path | None = None,
     ) -> None:
         self.auto_near_mode = auto_near_mode
         self.use_st_occnet = use_st_occnet
@@ -6556,7 +7070,62 @@ class OcclusionAwareTracker3D:
         self.smart_st_gate = smart_st_gate
         self.flip_depth_x: bool = bool(flip_depth_x)
         self.st_model: str = str(st_model)
+        self.tracking_detail: str = normalize_tracking_detail(tracking_detail)
         self.zero_lag_stabilizer: bool = bool(zero_lag_stabilizer)
+        self.use_depth_upscaler: bool = bool(use_depth_upscaler)
+        self.depth_upscaler_tier: str = str(depth_upscaler_tier)
+        self.use_depth_bone_math: bool = bool(use_depth_bone_math)
+        self.use_depth_primary: bool = bool(use_depth_primary)
+        _be_low = str(gpu_backend).lower()
+        _hip_on_dev = False
+        try:
+            from gpu_autotune import is_chrono_hip_active_on as _hip_chk
+
+            _hip_on_dev = bool(_hip_chk(device_id))
+        except Exception:
+            pass
+        _aux_ort_providers = (
+            ["CPUExecutionProvider"]
+            if (
+                _be_low in ("cpu", "chrono_rocm", "rocm", "hip", "amd", "igpu", "amd_igpu")
+                or _hip_on_dev
+                or (not use_chrono_gpu and not use_st_occnet)
+            )
+            else None
+        )
+        self._depth_completer: Any = (
+            ChronoDepthCompleter(tier=self.depth_upscaler_tier, providers=_aux_ort_providers)
+            if (self.use_depth_upscaler and ChronoDepthCompleter is not None)
+            else None
+        )
+        self._depth_primary_runner: Any = (
+            DepthPrimaryA2J26Runner(onnx_path=depth_primary_onnx, providers=_aux_ort_providers)
+            if (self.use_depth_primary and DepthPrimaryA2J26Runner is not None)
+            else None
+        )
+        self._depth_cloud_extractor: Any = (
+            DepthPrimaryCloudPoseExtractor()
+            if (self.use_depth_primary and DepthPrimaryCloudPoseExtractor is not None)
+            else None
+        )
+        self._foot_6dof_engine: Any = (
+            Foot6DoFEngine(roi_onnx=foot6dof_roi_onnx, providers=_aux_ort_providers)
+            if (self.use_depth_primary and Foot6DoFEngine is not None)
+            else None
+        )
+        self._last_foot6dof_report: Any = None
+        self._last_upscaled_depth_m: np.ndarray | None = None
+        self._last_upscaled_fg_mask: np.ndarray | None = None
+        self._last_rgb_bgr: np.ndarray | None = None
+        self._last_depth_neural_pts: np.ndarray | None = None
+        self._last_depth_neural_conf: np.ndarray | None = None
+        self._last_v15_foot_fwd_lr: np.ndarray | None = None
+        self._last_v15_foot_up_lr: np.ndarray | None = None
+        self._last_person_luma: float = 0.50
+        self._last_bg_luma: float = 0.50
+        self._last_depth_bone_report: Any = None
+        self._last_depth_pose_report: Any = None
+        self._prev_oof_ik_pts: np.ndarray | None = None
         self._st_cooldown = 0
         self._st_infer_calls = 0
         self._st_skipped_calls = 0
@@ -6568,6 +7137,7 @@ class OcclusionAwareTracker3D:
                 model_name=st_model_name,
                 gpu_backend=gpu_backend,
                 st_model=st_model,
+                tracking_detail=self.tracking_detail,
             )
             if use_st_occnet
             else None
@@ -6761,6 +7331,14 @@ class OcclusionAwareTracker3D:
         self._extra_conf = np.zeros(6, dtype=np.float32)
         self._extra_filters = [OneEuroAniso(xy_min=7.5, xy_beta=2.4, z_min=3.5, z_beta=0.4) for _ in range(6)]
         self._has_extra: bool = False
+        self._feet_3d = np.zeros((6, 3), dtype=np.float32)
+        self._feet_conf = np.zeros(6, dtype=np.float32)
+        self._feet_filters = [OneEuroAniso(xy_min=7.5, xy_beta=2.4, z_min=3.5, z_beta=0.4) for _ in range(6)]
+        self._has_feet: bool = False
+        self._ultra_3d = np.zeros((8, 3), dtype=np.float32)
+        self._ultra_conf = np.zeros(8, dtype=np.float32)
+        self._ultra_filters = [OneEuroAniso(xy_min=8.0, xy_beta=2.6, z_min=3.5, z_beta=0.4) for _ in range(8)]
+        self._has_ultra: bool = False
 
         # 360-degree Volumetric Silhouette Calibration, Refinement & Pitch-Dark Depth-Only Fallback
         self.use_silhouette_refinement: bool = bool(use_silhouette_refinement)
@@ -7394,7 +7972,12 @@ class OcclusionAwareTracker3D:
                 if feed is None or in_name not in feed or feed[in_name] is not self._st_feat:
                     feed = {in_name: self._st_feat}
                     self._st_feed_dict = feed
-                outs = sess.run(None, feed)  # type: ignore[attr-defined]
+                _st_provs = sess.get_providers() if hasattr(sess, "get_providers") else []
+                if get_dml_device_lock is not None and _st_provs and _st_provs[0] == "DmlExecutionProvider":
+                    with get_dml_device_lock(int(getattr(self, "device_id", 0))):
+                        outs = sess.run(None, feed)  # type: ignore[attr-defined]
+                else:
+                    outs = sess.run(None, feed)  # type: ignore[attr-defined]
         except Exception as e:
             print(f"[!] ST-OccNet inference faulted ({e}); disabling ST-OccNet safely -> pure 3D Kalman/IK.", flush=True)
             self._st_sess_info = None
@@ -7560,6 +8143,73 @@ class OcclusionAwareTracker3D:
                     self._has_extra = True
                 else:
                     self._extra_conf[k] = 0.0
+
+            # Populate expressive 6-landmark feet (20..25) for `feet` / `ultradetailed` modes
+            if self.tracking_detail != "basic":
+                feet_pars = (15, 15, 15, 16, 16, 16)
+                for k, wb_idx in enumerate(COCO_WB133_FEET6_IDXS):
+                    par_j = feet_pars[k]
+                    c_wb = float(pose.wholebody_conf[wb_idx]) if wb_idx < pose.wholebody_conf.size else 0.0
+                    self._feet_conf[k] = c_wb
+                    if c_wb >= 0.30 and self.kfs[par_j].initialized and self.states[par_j] != "OCCLUDED":
+                        u, v = float(pose.wholebody_xy[wb_idx, 0]), float(pose.wholebody_xy[wb_idx, 1])
+                        dz_local = float(pose.wholebody_z_rel[wb_idx] - pose.wholebody_z_rel[par_j]) * self.z_scale
+                        z_ext = float(np.clip(float(self.kfs[par_j].pos[2]) + np.clip(dz_local, -0.25, 0.25), 0.30, 5.2))
+                        p_ext = rgb_pixel_to_3d(u, v, z_ext)
+                        vec = p_ext - self.kfs[par_j].pos
+                        dist = float(np.linalg.norm(vec))
+                        if dist > 0.28 and dist > 1e-4:
+                            p_ext = self.kfs[par_j].pos + vec * (0.28 / dist)
+                        self._feet_3d[k] = p_ext
+                        self._has_feet = True
+                    else:
+                        self._feet_conf[k] = 0.0
+                if self._has_feet and self.kfs[17].initialized and self.kfs[18].initialized:
+                    p26 = np.zeros((26, 3), dtype=np.float32)
+                    c26 = np.zeros((26,), dtype=np.float32)
+                    v26 = np.zeros((26,), dtype=np.float32)
+                    for j_i in range(20):
+                        if self.kfs[j_i].initialized:
+                            p26[j_i] = self.kfs[j_i].pos.astype(np.float32)
+                            c26[j_i] = float(self.conf[j_i])
+                            v26[j_i] = 1.0 if self.states[j_i] == "VISIBLE" else (0.5 if self.states[j_i] == "UNCERTAIN" else 0.0)
+                    p26[20:26] = self._feet_3d
+                    c26[20:26] = self._feet_conf
+                    v26[20:26] = np.where(self._feet_conf >= 0.30, 1.0, 0.0).astype(np.float32)
+                    prev_p26 = getattr(self, "_prev_feet_guard_pts", None)
+                    p26_g, c26_g, _, _ = depth_ground_feet_and_oof_guard(
+                        p26,
+                        c26,
+                        v26,
+                        depth_m,
+                        floor_y=self.floor_y,
+                        prev_pts=prev_p26,
+                        cy_ir=float(CY_IR),
+                    )
+                    self._feet_3d[:] = p26_g[20:26]
+                    self._feet_conf[:] = c26_g[20:26]
+                    self._prev_feet_guard_pts = p26_g.copy()
+
+            # Populate ultra-detailed 6 hand landmarks (26..31) for `ultradetailed` mode
+            if self.tracking_detail == "ultradetailed":
+                hand_pars = (9, 9, 9, 10, 10, 10)
+                for k, wb_idx in enumerate(COCO_WB133_HANDS6_IDXS):
+                    par_j = hand_pars[k]
+                    c_wb = float(pose.wholebody_conf[wb_idx]) if wb_idx < pose.wholebody_conf.size else 0.0
+                    self._ultra_conf[k] = c_wb
+                    if c_wb >= 0.30 and self.kfs[par_j].initialized and self.states[par_j] != "OCCLUDED":
+                        u, v = float(pose.wholebody_xy[wb_idx, 0]), float(pose.wholebody_xy[wb_idx, 1])
+                        dz_local = float(pose.wholebody_z_rel[wb_idx] - pose.wholebody_z_rel[par_j]) * self.z_scale
+                        z_ext = float(np.clip(float(self.kfs[par_j].pos[2]) + np.clip(dz_local, -0.22, 0.22), 0.30, 5.2))
+                        p_ext = rgb_pixel_to_3d(u, v, z_ext)
+                        vec = p_ext - self.kfs[par_j].pos
+                        dist = float(np.linalg.norm(vec))
+                        if dist > 0.24 and dist > 1e-4:
+                            p_ext = self.kfs[par_j].pos + vec * (0.24 / dist)
+                        self._ultra_3d[k] = p_ext
+                        self._has_ultra = True
+                    else:
+                        self._ultra_conf[k] = 0.0
 
     def _sample_foreground_depth(
         self,
@@ -8195,6 +8845,85 @@ class OcclusionAwareTracker3D:
             return True
         return False
 
+    def _apply_depth_primary_dark_fallback(self, ts: float) -> bool:
+        """Pure-Depth 26-joint neural + 3D U6 cloud takeover when RGB fails in darkness or heavy backlight."""
+        dn_pts = self._last_depth_neural_pts
+        dn_cf = self._last_depth_neural_conf
+        if dn_pts is None or dn_pts.shape[0] < 20:
+            return False
+        pts_use = dn_pts.copy()
+        cf_use = dn_cf.copy() if dn_cf is not None else np.full((pts_use.shape[0],), 0.78, dtype=np.float32)
+        if (
+            self._depth_cloud_extractor is not None
+            and self._last_upscaled_depth_m is not None
+            and self._last_upscaled_fg_mask is not None
+        ):
+            lt_est = float(np.clip(np.linalg.norm(pts_use[17] - pts_use[18]), 0.34, 0.70))
+            fy_est = (
+                float(self.floor_y)
+                if self.floor_y is not None
+                else float(min(pts_use[15, 1], pts_use[16, 1]) - 0.06)
+            )
+            pts_use, cf_use, _, self._last_depth_pose_report = self._depth_cloud_extractor.extract_and_fuse(
+                None,
+                None,
+                None,
+                self._last_upscaled_depth_m,
+                self._last_upscaled_fg_mask,
+                bone_lengths_19=self.bone_lengths,
+                lt=lt_est,
+                floor_y=fy_est,
+                depth_neural_pts=pts_use,
+                depth_neural_conf=cf_use,
+                luma_person=self._last_person_luma,
+                luma_bg=self._last_bg_luma,
+            )
+        if 0.35 <= float(pts_use[18, 2]) <= 5.0:
+            tz = float(pts_use[18, 2])
+            self.torso_z = tz if not self.active else (0.70 * self.torso_z + 0.30 * tz)
+        if self.floor_y is None and pts_use.shape[0] >= 26:
+            fy_c = float(min(pts_use[20, 1], pts_use[22, 1], pts_use[23, 1], pts_use[25, 1]))
+            if -1.85 <= fy_c <= -0.35:
+                self.floor_y = fy_c
+        fused = 0
+        for j in range(NUM_JOINTS):
+            cj = float(cf_use[j])
+            pz = float(pts_use[j, 2])
+            if cj >= 0.25 and 0.35 <= pz <= 5.0:
+                px, py = float(pts_use[j, 0]), float(pts_use[j, 1])
+                if not bool(self._kf_init[j]):
+                    _kf_init_one_njit(
+                        self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_psign, self._kf_init,
+                        j, px, py, pz, 0.06,
+                    )
+                    self._flt_init[j] = False
+                    self._flt_dx[j, 0] = self._flt_dx[j, 1] = self._flt_dx[j, 2] = 0.0
+                else:
+                    std_xy = 0.038 if j in (0, 5, 6, 11, 12, 17, 18, 19) else 0.052
+                    std_z = 0.045 if j in (0, 5, 6, 11, 12, 17, 18, 19) else 0.060
+                    _kf_update_one_njit(
+                        self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_psign, self._kf_init,
+                        j, px, py, pz, std_xy, std_xy, std_z, 0.45, False,
+                    )
+                self._states_code[j] = 1
+                self.conf[j] = max(float(self.conf[j]) * 0.4, cj * 0.85)
+                self.last_obs_ts[j] = ts
+                fused += 1
+        if pts_use.shape[0] >= 26 and self.tracking_detail != "basic":
+            self._feet_3d[:] = pts_use[20:26]
+            self._feet_conf[:] = np.clip(cf_use[20:26], 0.40, 0.95)
+            self._has_feet = True
+        if fused >= 8:
+            self._sync_states_from_codes()
+            self.active = True
+            self.last_meas_ts = ts
+            self._dark_fallback_active = True
+            self._sil_delta.fill(0.0)
+            self._sil_delta_active = False
+            self._apply_occlusion_kinematics(ts, peek_feet_3d=None)
+            return True
+        return False
+
     def _apply_silhouette_refinement(self, pose: Pose2DResult, depth_m: np.ndarray, dcol: int) -> None:
         """Physics-safe volumetric depth-core & free-space-carving post-stage (fused tight-ROI ~0.12 ms CPU!)."""
         if refine_joints_with_silhouette_volume is None or DepthCameraIntrinsics is None:
@@ -8361,10 +9090,79 @@ class OcclusionAwareTracker3D:
         depth_m: np.ndarray | None,
         dcol: int,
         ts: float,
+        *,
+        rgb_bgr: np.ndarray | None = None,
+        upscaled_depth_m: np.ndarray | None = None,
+        upscaled_fg_mask: np.ndarray | None = None,
+        depth_neural_pts: np.ndarray | None = None,
+        depth_neural_conf: np.ndarray | None = None,
     ) -> None:
         """Fuse Global-Attention Pose + Semantic Masks + Online 3D BG Depth + KinectST-OccNet into 3D state."""
         if depth_m is not None and not depth_m.flags.c_contiguous:
             depth_m = np.ascontiguousarray(depth_m)
+        if rgb_bgr is not None:
+            self._last_rgb_bgr = rgb_bgr
+
+        # Optional trained depth upscaler (KinectPromptDA-Nano U6 / ChronoLogic RB-SOR) + Depth-Primary v14 cache
+        if upscaled_depth_m is not None:
+            self._last_upscaled_depth_m = np.ascontiguousarray(upscaled_depth_m, dtype=np.float32)
+            self._last_upscaled_fg_mask = (
+                np.ascontiguousarray(upscaled_fg_mask, dtype=np.float32) if upscaled_fg_mask is not None else None
+            )
+        elif self._depth_completer is not None and depth_m is not None:
+            try:
+                _dc_res = self._depth_completer.complete(depth_m, rgb_bgr, is_meters=True, compute_normals=False)
+                self._last_upscaled_depth_m = _dc_res.depth_m
+                self._last_upscaled_fg_mask = _dc_res.fg_mask
+                depth_m = _dc_res.depth_m
+            except Exception:
+                self._last_upscaled_depth_m = None
+                self._last_upscaled_fg_mask = None
+
+        if compute_scene_and_person_luma_01 is not None and rgb_bgr is not None:
+            self._last_person_luma, self._last_bg_luma = compute_scene_and_person_luma_01(
+                rgb_bgr, self._last_upscaled_fg_mask,
+            )
+        elif rgb_bgr is None and depth_neural_pts is not None:
+            self._last_person_luma = 0.0
+            self._last_bg_luma = 0.0
+
+        if depth_neural_pts is not None:
+            self._last_depth_neural_pts = np.ascontiguousarray(depth_neural_pts, dtype=np.float32)
+            self._last_depth_neural_conf = (
+                np.ascontiguousarray(depth_neural_conf, dtype=np.float32)
+                if depth_neural_conf is not None
+                else np.full((self._last_depth_neural_pts.shape[0],), 0.78, dtype=np.float32)
+            )
+        elif (
+            self._depth_primary_runner is not None
+            and self._depth_primary_runner.available
+            and self._last_upscaled_depth_m is not None
+            and self._last_upscaled_fg_mask is not None
+        ):
+            try:
+                _prev_feed = (
+                    self._prev_oof_ik_pts
+                    if (self._prev_oof_ik_pts is not None and self._prev_oof_ik_pts.shape[0] >= 26)
+                    else None
+                )
+                _dn_p, _dn_c, _ = self._depth_primary_runner.infer(
+                    self._last_upscaled_depth_m,
+                    self._last_upscaled_fg_mask,
+                    prev_pts26_override=_prev_feed,
+                    rgb_bgr=self._last_rgb_bgr,
+                    luma_person=self._last_person_luma,
+                    luma_bg=self._last_bg_luma,
+                )
+                self._last_depth_neural_pts = _dn_p
+                self._last_depth_neural_conf = _dn_c
+                self._last_v15_foot_fwd_lr = getattr(self._depth_primary_runner, "last_foot_fwd_lr", None)
+                self._last_v15_foot_up_lr = getattr(self._depth_primary_runner, "last_foot_up_lr", None)
+            except Exception:
+                self._last_depth_neural_pts = None
+                self._last_depth_neural_conf = None
+                self._last_v15_foot_fwd_lr = None
+                self._last_v15_foot_up_lr = None
 
         do_kf_pred = False
         dt_kf = 0.0
@@ -8376,7 +9174,8 @@ class OcclusionAwareTracker3D:
             self.last_step_ts = ts
 
         self._dark_fallback_active = False
-        if pose.bbox_xyxy is None or pose.person_score < 0.15:
+        _is_dark_room = (self._last_person_luma <= 0.068) and (self._last_bg_luma <= 0.12)
+        if pose.bbox_xyxy is None or pose.person_score < 0.15 or (_is_dark_room and self._last_depth_neural_pts is not None):
             if do_kf_pred:
                 _kf_predict_all_njit(
                     self._kf_x, self._kf_p00, self._kf_p01, self._kf_p11, self._kf_init,
@@ -8387,7 +9186,7 @@ class OcclusionAwareTracker3D:
             self._out_of_frame_bot[:] = False
             self._cur_ray_u.fill(0.0)
             self._cur_ray_v.fill(0.0)
-            self._cur_luma.fill(0.50)
+            self._cur_luma.fill(float(self._last_person_luma))
             self._cur_vratio.fill(0.0)
             self._states_code.fill(0)
             self._prev_states_code.fill(0)
@@ -8396,6 +9195,9 @@ class OcclusionAwareTracker3D:
             self.neural_aligned = False
             self._sil_delta.fill(0.0)
             self._sil_delta_active = False
+            if self.use_depth_primary and self._apply_depth_primary_dark_fallback(ts):
+                self._prev_states_code[:] = self._states_code
+                return
             if self.use_silhouette_dark_fallback and depth_m is not None:
                 if self._apply_silhouette_dark_fallback(depth_m, dcol, ts):
                     self._prev_states_code[:] = self._states_code
@@ -8760,6 +9562,233 @@ class OcclusionAwareTracker3D:
                     extra_3d[k] = sm_e
                     extra_2d[k] = project_3d_to_rgb(sm_e)
 
+        feet_3d = None
+        feet_2d = None
+        feet_conf = None
+        if self.tracking_detail != "basic" and self._has_feet:
+            feet_3d = np.zeros((6, 3), dtype=np.float32)
+            feet_2d = np.zeros((6, 2), dtype=np.float32)
+            feet_conf = self._feet_conf.copy()
+            for k in range(6):
+                if feet_conf[k] >= 0.30:
+                    sm_f = self._feet_filters[k].filter(self._feet_3d[k], dt, occluded=False)
+                    feet_3d[k] = sm_f
+                    feet_2d[k] = project_3d_to_rgb(sm_f)
+            if self.active and float(joints_3d[17, 2]) > 0.25 and float(joints_3d[18, 2]) > 0.25:
+                p26_f = np.zeros((26, 3), dtype=np.float32)
+                p26_f[:20] = joints_3d
+                p26_f[20:26] = feet_3d
+                # Simple-math geometric depth-based bone refinement + analytical 2-bone OOF IK fallback
+                oof_m26 = np.zeros((26,), dtype=np.bool_)
+                oof_m26[:20] = self._out_of_frame_bot[:20]
+                for _kj in (7, 8, 9, 10, 13, 14, 15, 16):
+                    if float(p26_f[_kj, 2]) > 0.25:
+                        _u2, _v2 = project_3d_to_rgb(p26_f[_kj])
+                        if _u2 < 4.0 or _u2 > 635.0 or _v2 < 4.0 or _v2 > 475.0:
+                            oof_m26[_kj] = True
+                if oof_m26[15]:
+                    oof_m26[20:23] = True
+                if oof_m26[16]:
+                    oof_m26[23:26] = True
+                if (
+                    self.use_depth_primary
+                    and self._depth_cloud_extractor is not None
+                    and self._last_upscaled_depth_m is not None
+                    and self._last_upscaled_fg_mask is not None
+                    and (now - self.last_meas_ts) <= 0.15
+                ):
+                    cf26_dp = np.zeros((26,), dtype=np.float32)
+                    cf26_dp[:20] = self.conf[:20]
+                    cf26_dp[20:26] = feet_conf[:6]
+                    vis26_dp = np.where(cf26_dp >= 0.25, 1.0, 0.0).astype(np.float32)
+                    lt_dp = float(np.clip(np.linalg.norm(p26_f[17] - p26_f[18]), 0.34, 0.70))
+                    fy_dp = float(self.floor_y) if self.floor_y is not None else float(min(p26_f[15, 1], p26_f[16, 1]) - 0.06)
+                    p26_f, _, _, self._last_depth_pose_report = self._depth_cloud_extractor.extract_and_fuse(
+                        p26_f,
+                        cf26_dp,
+                        vis26_dp,
+                        self._last_upscaled_depth_m,
+                        self._last_upscaled_fg_mask,
+                        bone_lengths_19=self.bone_lengths,
+                        lt=lt_dp,
+                        floor_y=fy_dp,
+                        depth_neural_pts=self._last_depth_neural_pts,
+                        depth_neural_conf=self._last_depth_neural_conf,
+                        luma_person=self._last_person_luma,
+                        luma_bg=self._last_bg_luma,
+                    )
+                if (
+                    self.use_depth_bone_math
+                    and enhance_skeleton_with_upscaled_depth is not None
+                    and self._last_upscaled_depth_m is not None
+                    and (now - self.last_meas_ts) <= 0.15
+                ):
+                    cf26 = np.zeros((26,), dtype=np.float32)
+                    cf26[:20] = self.conf[:20]
+                    cf26[20:26] = feet_conf[:6]
+                    p26_f, _, self._last_depth_bone_report = enhance_skeleton_with_upscaled_depth(
+                        p26_f,
+                        cf26,
+                        self._last_upscaled_depth_m,
+                        self.bone_lengths,
+                        fg_mask=self._last_upscaled_fg_mask,
+                        oof_mask=oof_m26,
+                        blend_scale=0.35,
+                        max_step_m=0.045,
+                    )
+                if bool(np.any(oof_m26)) and not (
+                    self.use_depth_primary
+                    and self._depth_cloud_extractor is not None
+                    and self._last_upscaled_depth_m is not None
+                    and self._last_upscaled_fg_mask is not None
+                ):
+                    p26_f = solve_oof_biomech_ik_fallback(
+                        p26_f,
+                        oof_m26,
+                        bone_lengths_19=self.bone_lengths,
+                        floor_y=self.floor_y,
+                        prev_pts=self._prev_oof_ik_pts,
+                    )
+                if not hasattr(self, "_valid_pose_gate"):
+                    self._valid_pose_gate = ValidReachablePoseGate(max_coast_hold_s=0.45, minimal_mode=bool(getattr(self, "_st_in_dim", 0) == 32))
+                obs_ok = (now - self.last_meas_ts) <= 0.35 and (float(np.mean(self.conf[:20])) >= 0.20)
+                seat_p = float(self.last_contact_probs[4]) if (hasattr(self, "last_contact_probs") and self.last_contact_probs is not None and len(self.last_contact_probs) >= 5) else 0.0
+                p26_f, self._last_vel_leg_telemetry = self._valid_pose_gate.step_validate_and_update(
+                    p26_f, dt, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
+                )
+                joints_3d[:] = p26_f[:20]
+                if (
+                    self._foot_6dof_engine is not None
+                    and self._last_upscaled_depth_m is not None
+                    and self._last_upscaled_fg_mask is not None
+                    and (now - self.last_meas_ts) <= 0.18
+                ):
+                    _lt_ft = float(np.linalg.norm(p26_f[17] - p26_f[18]))
+                    if not (0.28 <= _lt_ft <= 0.78):
+                        _lt_ft = 0.50
+                    _obs_p26 = np.zeros((26, 3), dtype=np.float32)
+                    _obs_c26 = np.zeros((26,), dtype=np.float32)
+                    _obs_p26[:20] = joints_3d
+                    _obs_c26[:20] = self.conf[:20]
+                    _obs_p26[20:26] = self._feet_3d[:6]
+                    _obs_c26[20:26] = self._feet_conf[:6]
+                    p26_f, self._last_foot6dof_report = self._foot_6dof_engine.refine_feet_and_ankles(
+                        p26_f,
+                        self._last_upscaled_depth_m,
+                        self._last_upscaled_fg_mask,
+                        bone_lengths_19=self.bone_lengths,
+                        lt=_lt_ft,
+                        floor_y=self.floor_y,
+                        obs_rgb_pts=_obs_p26,
+                        obs_rgb_conf=_obs_c26,
+                        rgb_bgr=self._last_rgb_bgr,
+                        luma_person=self._last_person_luma,
+                        luma_bg=self._last_bg_luma,
+                        allow_ankle_snap=False,
+                        v15_foot_fwd_lr=self._last_v15_foot_fwd_lr,
+                        v15_foot_up_lr=self._last_v15_foot_up_lr,
+                    )
+                    joints_3d[:] = p26_f[:20]
+                else:
+                    p26_f, self._prev_foot_fwd_l, self._prev_foot_fwd_r = enforce_rigid_foot_sole_triangle(
+                        p26_f,
+                        floor_y=self.floor_y,
+                        prev_fwd_l=getattr(self, "_prev_foot_fwd_l", None),
+                        prev_fwd_r=getattr(self, "_prev_foot_fwd_r", None),
+                    )
+                self._prev_oof_ik_pts = p26_f.copy()
+                feet_3d[:] = p26_f[20:26]
+                for k in range(20):
+                    if float(joints_3d[k, 2]) > 0.20:
+                        joints_2d[k] = project_3d_to_rgb(joints_3d[k])
+                for k in range(6):
+                    if feet_conf[k] >= 0.30:
+                        feet_2d[k] = project_3d_to_rgb(feet_3d[k])
+        elif self.active and float(joints_3d[17, 2]) > 0.25 and float(joints_3d[18, 2]) > 0.25:
+            oof_m20 = self._out_of_frame_bot[:20].copy()
+            for _kj in (7, 8, 9, 10, 13, 14, 15, 16):
+                if float(joints_3d[_kj, 2]) > 0.25:
+                    _u2, _v2 = project_3d_to_rgb(joints_3d[_kj])
+                    if _u2 < 4.0 or _u2 > 635.0 or _v2 < 4.0 or _v2 > 475.0:
+                        oof_m20[_kj] = True
+            j20_in = joints_3d
+            if (
+                self.use_depth_bone_math
+                and enhance_skeleton_with_upscaled_depth is not None
+                and self._last_upscaled_depth_m is not None
+                and (now - self.last_meas_ts) <= 0.15
+            ):
+                j20_in, _, self._last_depth_bone_report = enhance_skeleton_with_upscaled_depth(
+                    j20_in,
+                    self.conf[:20],
+                    self._last_upscaled_depth_m,
+                    self.bone_lengths,
+                    fg_mask=self._last_upscaled_fg_mask,
+                    oof_mask=oof_m20,
+                    blend_scale=0.35,
+                    max_step_m=0.045,
+                )
+            if bool(np.any(oof_m20)):
+                j20_in = solve_oof_biomech_ik_fallback(
+                    j20_in,
+                    oof_m20,
+                    bone_lengths_19=self.bone_lengths,
+                    floor_y=self.floor_y,
+                    prev_pts=(self._prev_oof_ik_pts[:20] if self._prev_oof_ik_pts is not None else None),
+                )
+            if not hasattr(self, "_valid_pose_gate"):
+                self._valid_pose_gate = ValidReachablePoseGate(max_coast_hold_s=0.45, minimal_mode=bool(getattr(self, "_st_in_dim", 0) == 32))
+            obs_ok = (now - self.last_meas_ts) <= 0.35 and (float(np.mean(self.conf[:20])) >= 0.20)
+            seat_p = float(self.last_contact_probs[4]) if (hasattr(self, "last_contact_probs") and self.last_contact_probs is not None and len(self.last_contact_probs) >= 5) else 0.0
+            j20_f, self._last_vel_leg_telemetry = self._valid_pose_gate.step_validate_and_update(
+                j20_in, dt, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
+            )
+            joints_3d[:] = j20_f
+            self._prev_oof_ik_pts = j20_f.copy()
+            for k in range(20):
+                if float(joints_3d[k, 2]) > 0.20:
+                    joints_2d[k] = project_3d_to_rgb(joints_3d[k])
+
+        ultra_3d = None
+        ultra_2d = None
+        ultra_conf = None
+        if self.tracking_detail == "ultradetailed" and (self._has_ultra or self.active):
+            ultra_3d = np.zeros((8, 3), dtype=np.float32)
+            ultra_2d = np.zeros((8, 2), dtype=np.float32)
+            ultra_conf = self._ultra_conf.copy()
+            for k in range(6):
+                if ultra_conf[k] >= 0.30:
+                    sm_u = self._ultra_filters[k].filter(self._ultra_3d[k], dt, occluded=False)
+                    ultra_3d[k] = sm_u
+                    ultra_2d[k] = project_3d_to_rgb(sm_u)
+            # Chest (32) = midpoint(neck, spine); Chin (33) = anatomical inferior offset from nose toward neck
+            if self.active and float(joints_3d[17, 2]) > 0.25 and float(joints_3d[19, 2]) > 0.25:
+                p_chest = 0.5 * (joints_3d[17] + joints_3d[19])
+                ultra_3d[6] = p_chest
+                ultra_2d[6] = project_3d_to_rgb(p_chest)
+                ultra_conf[6] = float(min(self.conf[17], self.conf[19]))
+            if self.active and float(joints_3d[0, 2]) > 0.25 and float(joints_3d[17, 2]) > 0.25:
+                p_chin = 0.65 * joints_3d[0] + 0.35 * joints_3d[17]
+                ultra_3d[7] = p_chin
+                ultra_2d[7] = project_3d_to_rgb(p_chin)
+                ultra_conf[7] = float(self.conf[0])
+
+        # Full-skeleton 6-DoF joint orientations (qx, qy, qz, qw) for ALL active joints (20/26/34) with SLERP continuity
+        n_q = 34 if ultra_3d is not None else (26 if feet_3d is not None else 20)
+        pts_q = np.zeros((n_q, 3), dtype=np.float32)
+        pts_q[:20] = joints_3d
+        if n_q >= 26 and feet_3d is not None:
+            pts_q[20:26] = feet_3d[:6]
+        if n_q >= 34 and ultra_3d is not None:
+            pts_q[26:34] = ultra_3d[:8]
+        prev_q = getattr(self, "_prev_joints_quat", None)
+        if prev_q is not None and prev_q.shape[0] != n_q:
+            prev_q = None
+        joints_quat = compute_all_joint_orientations_6dof(
+            pts_q, prev_quats=prev_q, slerp_alpha=0.55 if self.active else 1.0,
+        )
+        self._prev_joints_quat = joints_quat if self.active else None
+
         return Skeleton3DFrame(
             timestamp=now,
             joints_3d=joints_3d,
@@ -8779,6 +9808,14 @@ class OcclusionAwareTracker3D:
             z_scale=self.z_scale,
             neural_aligned=self.neural_aligned,
             st_occnet_active=self._st_valid,
+            tracking_detail=self.tracking_detail,
+            feet_3d=feet_3d,
+            feet_2d=feet_2d,
+            feet_conf=feet_conf,
+            ultra_3d=ultra_3d,
+            ultra_2d=ultra_2d,
+            ultra_conf=ultra_conf,
+            joints_quat=joints_quat,
         )
 
     def get_predicted_coco17_2d(self) -> np.ndarray | None:
@@ -8804,6 +9841,7 @@ class MultiPersonTracker3D:
         flip_depth_x: bool = True,
         st_model: str = "auto",
         zero_lag_stabilizer: bool = False,
+        tracking_detail: str = "feet",
     ) -> None:
         self.max_people = max(1, int(max_people))
         self.auto_near_mode = auto_near_mode
@@ -8816,6 +9854,7 @@ class MultiPersonTracker3D:
         self.use_silhouette_dark_fallback = bool(use_silhouette_dark_fallback)
         self.flip_depth_x: bool = bool(flip_depth_x)
         self.st_model: str = str(st_model)
+        self.tracking_detail: str = normalize_tracking_detail(tracking_detail)
         self.zero_lag_stabilizer: bool = bool(zero_lag_stabilizer)
         self.tracks: dict[int, OcclusionAwareTracker3D] = {}
         self._last_boxes: dict[int, np.ndarray] = {}
@@ -8909,6 +9948,7 @@ class MultiPersonTracker3D:
                     flip_depth_x=self.flip_depth_x,
                     st_model=self.st_model,
                     zero_lag_stabilizer=self.zero_lag_stabilizer,
+                    tracking_detail=self.tracking_detail,
                 )
                 trk.ingest_measurement(pose, depth_m, dcol, ts)
                 self.tracks[tid] = trk

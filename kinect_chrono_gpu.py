@@ -3504,7 +3504,10 @@ def get_chrono_dropin_shim(lib_path: str | Path | None = None) -> Any | None:
     `chrono_dropin_shim` library are available, or `None` cleanly when absent (zero hard dep).
     """
     try:
-        from chrono_engine import ChronoDropInShim
+        try:
+            from chronologic_engine import ChronoDropInShim
+        except Exception:
+            from chrono_engine import ChronoDropInShim
 
         return ChronoDropInShim(lib_path=lib_path)
     except Exception:
@@ -3531,7 +3534,10 @@ def translate_ptx_to_rdna2_hsaco(
 ) -> bytes | None:
     """Optional zero-SDK NVIDIA PTX -> AMD RDNA2 binary `.hsaco` compiler via `ChronoEngine v0.1.1+`."""
     try:
-        from chrono_engine.isa.ptx_to_rdna2 import translate_ptx_to_rdna2_hsaco as _ce_ptx2rdna2
+        try:
+            from chronologic_engine.isa.ptx_to_rdna2 import translate_ptx_to_rdna2_hsaco as _ce_ptx2rdna2
+        except Exception:
+            from chrono_engine.isa.ptx_to_rdna2 import translate_ptx_to_rdna2_hsaco as _ce_ptx2rdna2
 
         return bytes(_ce_ptx2rdna2(ptx_source, arch=arch, block_size=int(block_size)))
     except Exception:
@@ -3561,6 +3567,25 @@ class _HipRuntime:
                 raise RuntimeError(msg)
             sys.stderr.write(msg + "\n")
         self.hip = None
+        self._chrono_shim = None
+        self.using_chrono_dropin_shim = False
+        # Prefer ChronoEngine v0.1.3+ lock-free CUDA/ROCm drop-in shim when available (4.25 us/launch, WDDM-safe!)
+        if os.environ.get("KONONECT_DISABLE_CHRONO_SHIM") != "1":
+            try:
+                try:
+                    from chronologic_engine.dropin import ChronoDropInShim, default_shim_lib_path
+                except Exception:
+                    from chrono_engine.dropin import ChronoDropInShim, default_shim_lib_path
+
+                if default_shim_lib_path().exists():
+                    shim = ChronoDropInShim()
+                    if hasattr(shim.cdll, "hipInit") and hasattr(shim.cdll, "hipModuleLaunchKernel"):
+                        # Keep direct amdhip64_6 for device properties/events if shim lacks hipEventQuery
+                        self._chrono_shim = shim
+                        self.using_chrono_dropin_shim = True
+            except Exception:
+                self._chrono_shim = None
+                self.using_chrono_dropin_shim = False
         for c in _discover_amdhip_candidates():
             try:
                 self.hip = ctypes.WinDLL(c) if sys.platform == "win32" else ctypes.CDLL(c)
@@ -3894,6 +3919,24 @@ class _CudaRuntime:
         self._timer_acquired = False
         self.sync_mode = "fast"
         self.cu = None
+        self._chrono_shim = None
+        self.using_chrono_dropin_shim = False
+        # Prefer ChronoEngine v0.1.3+ lock-free CUDA/ROCm drop-in shim when available (cu* C-ABI, 4.25 us/launch!)
+        if os.environ.get("KONONECT_DISABLE_CHRONO_SHIM") != "1":
+            try:
+                try:
+                    from chronologic_engine.dropin import ChronoDropInShim, default_shim_lib_path
+                except Exception:
+                    from chrono_engine.dropin import ChronoDropInShim, default_shim_lib_path
+
+                if default_shim_lib_path().exists():
+                    shim = ChronoDropInShim()
+                    if hasattr(shim.cdll, "cuInit") and hasattr(shim.cdll, "cuLaunchKernel"):
+                        self._chrono_shim = shim
+                        self.using_chrono_dropin_shim = True
+            except Exception:
+                self._chrono_shim = None
+                self.using_chrono_dropin_shim = False
         cands = ["nvcuda.dll"] if sys.platform == "win32" else ["libcuda.so.1", "libcuda.so"]
         for c in cands:
             try:

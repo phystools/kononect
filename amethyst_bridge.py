@@ -18,44 +18,79 @@ from typing import Any
 import numpy as np
 
 from occlusion_tracker_3d import Skeleton3DFrame
+from kononect.skeleton_schema import (
+    CODE_TO_DETAIL_MODE,
+    DETAIL_MODE_CODES,
+    compute_foot_quaternion_6dof,
+    compute_hand_quaternion_6dof,
+    detail_joint_count,
+    normalize_tracking_detail,
+)
 
 DEFAULT_SHM_NAME = "Local\\Kinect1473AmethystV1"
-SHM_MAGIC = 0x31454D41  # "AME1" little-endian
+SHM_MAGIC = 0x31454D41      # "AME1" little-endian (V1 base contract)
 SHM_VERSION = 1
+SHM_EXT_MAGIC = 0x32454D41  # "AME2" little-endian (V2 backward-compatible extension inside reserved[8])
+SHM_EXT_VERSION = 2
 SHM_MAP_SIZE = 4096
 
-# C-ABI Binary Layout (Pack=4, naturally 8-byte aligned header & joints):
+# C-ABI Binary Layout (Pack=4, naturally 8-byte aligned header & joints, all within 4096 B page):
 #   Header (64 bytes): <IIQqIIffffff8s
 #     0..4   uint32 magic (0x31454D41 = "AME1")
-#     4..8   uint32 version (1)
+#     4..8   uint32 version (1 — preserved for 100% V1 reader compatibility!)
 #     8..16  uint64 seq (seqlock: odd = writing, even = committed)
 #     16..24 int64  tick_ms (Windows GetTickCount64 / C# Environment.TickCount64)
-#     24..28 uint32 flags (bit0=skeleton_tracked, bit1=near_mode, bit2=st_occnet, bit3=has_vel)
-#     28..32 uint32 joint_count (20)
+#     24..28 uint32 flags (bit0=tracked, bit1=near_mode, bit2=st_occnet, bit3=has_vel,
+#                          bit4=has_v2_ext, bit5=has_6dof_feet)
+#     28..32 uint32 joint_count (20 — V1 core joint count at offset 64..1184)
 #     32..36 float  rgb_fps
 #     36..40 float  depth_fps
 #     40..44 float  pose_hz
 #     44..48 float  out_hz
 #     48..52 float  torso_z
 #     52..56 float  gpu_ms
-#     56..64 byte[8] reserved
-#   Joint[20] (20 x 56 = 1120 bytes, total payload = 1184 bytes): <ii12f
-#     0..4   int32  role (Amethyst.Plugins.Contract.TrackedJointType)
-#     4..8   int32  state (0=NotTracked, 1=Inferred, 2=Tracked)
-#     8..20  float3 position (x, y, z) meters in Kinect SDK 1.8 Skeleton Space
-#     20..36 float4 orientation (x, y, z, w) unit quaternion
-#     36..48 float3 velocity (vx, vy, vz) m/s
-#     48..52 float  confidence [0..1]
-#     52..56 float  reserved (0.0)
+#     56..64 byte[8] reserved / V2 extension descriptor (<BBHI):
+#              uint8  ext_version (2 when V2 active, 0 for V1-only `basic`)
+#              uint8  detail_code (0=basic, 1=feet, 2=ultradetailed)
+#              uint16 total_joint_count (20, 26, or 34)
+#              uint32 ext_magic (0x32454D41 = "AME2")
+#   Joint[0..19]  (offset   64..1184, 20 x 56 = 1120 bytes): exact V1 Amethyst joints (byte-identical!)
+#   Joint[20..25] (offset 1184..1520,  6 x 56 =  336 bytes): V2 expressive feet (L/R BigToe, SmallToe, Heel)
+#   Joint[26..33] (offset 1520..1968,  8 x 56 =  448 bytes): V2 ultra-detailed (L/R Palm, HandTip, ThumbTip, Chest, Chin)
+#   Total V2 UltraDetailed payload = 1968 bytes (fits cleanly inside SHM_MAP_SIZE = 4096 bytes!).
 HEADER_STRUCT = struct.Struct("<IIQqIIffffff8s")
+EXT_DESC_STRUCT = struct.Struct("<BBHI")
 SEQ_STRUCT = struct.Struct("<Q")
 JOINT_STRUCT = struct.Struct("<ii12f")
 HEADER_SIZE = HEADER_STRUCT.size  # 64
 JOINT_SIZE = JOINT_STRUCT.size    # 56
 NUM_AMETHYST_JOINTS = 20
-PAYLOAD_SIZE = HEADER_SIZE + NUM_AMETHYST_JOINTS * JOINT_SIZE  # 1184
+NUM_V2_FEET_JOINTS = 26
+NUM_V2_ULTRA_JOINTS = 34
+MAX_V2_JOINTS = 34
+PAYLOAD_SIZE = HEADER_SIZE + NUM_AMETHYST_JOINTS * JOINT_SIZE       # 1184 (V1)
+V2_FEET_PAYLOAD_SIZE = HEADER_SIZE + NUM_V2_FEET_JOINTS * JOINT_SIZE  # 1520
+V2_MAX_PAYLOAD_SIZE = HEADER_SIZE + MAX_V2_JOINTS * JOINT_SIZE        # 1968 <= 4096
 _ZERO8 = b"\x00" * 8
-_JOINT_OFFSETS: tuple[int, ...] = tuple(HEADER_SIZE + i * JOINT_SIZE for i in range(NUM_AMETHYST_JOINTS))
+_JOINT_OFFSETS: tuple[int, ...] = tuple(HEADER_SIZE + i * JOINT_SIZE for i in range(MAX_V2_JOINTS))
+
+# Non-colliding V2 extended joint role IDs (100..113) appended after the 20 standard Amethyst TrackedJointType roles
+V2_EXT_JOINT_ROLES: tuple[int, ...] = (
+    100,  # 20: LeftBigToe
+    101,  # 21: LeftSmallToe
+    102,  # 22: LeftHeel
+    103,  # 23: RightBigToe
+    104,  # 24: RightSmallToe
+    105,  # 25: RightHeel
+    106,  # 26: LeftPalm
+    107,  # 27: LeftHandTip
+    108,  # 28: LeftThumbTip
+    109,  # 29: RightPalm
+    110,  # 30: RightHandTip
+    111,  # 31: RightThumbTip
+    112,  # 32: Chest
+    113,  # 33: Chin
+)
 
 # Exact 20 TrackedJointType roles in plugin_Kinect360 order (from Amethyst.Plugins.Contract/Enums.cs)
 AMETHYST_JOINT_ROLES: tuple[int, ...] = (
@@ -218,23 +253,29 @@ def _slerp_adaptive_unit(
     q1: tuple[float, float, float, float],
     t_state: int,
     hz_scale: float,
+    dt_ratio_120: float = 1.0,
 ) -> tuple[float, float, float, float]:
-    """Single-acos shortest-arc adaptive angular-velocity SLERP (eliminates redundant dot + acos per joint)."""
+    """Rate-invariant dt-scaled shortest-arc adaptive angular-velocity SLERP (10 Hz - 240 Hz)."""
     x0, y0, z0, w0 = q0
     x1, y1, z1, w1 = q1
     dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
     if dot < 0.0:
         x1, y1, z1, w1 = -x1, -y1, -z1, -w1
         dot = -dot
+    theta = math.acos(1.0 if dot > 1.0 else dot)
+    if t_state == 2:
+        t_spd = (2.0 * theta) * hz_scale
+        if t_spd > 1.0:
+            t_spd = 1.0
+        t_120 = 0.22 + 0.54 * (t_spd * t_spd * (3.0 - 2.0 * t_spd))
+    else:
+        t_120 = 0.14
+    t = 1.0 - ((1.0 - t_120) ** dt_ratio_120)
+    if t > 0.96:
+        t = 0.96
+    elif t < 0.04:
+        t = 0.04
     if dot > 0.9995:
-        if t_state == 2:
-            theta = math.acos(1.0 if dot > 1.0 else dot)
-            t_spd = (2.0 * theta) * hz_scale
-            if t_spd > 1.0:
-                t_spd = 1.0
-            t = 0.22 + 0.50 * (t_spd * t_spd * (3.0 - 2.0 * t_spd))
-        else:
-            t = 0.14
         om = 1.0 - t
         rx = om * x0 + t * x1
         ry = om * y0 + t * y1
@@ -243,14 +284,6 @@ def _slerp_adaptive_unit(
         n = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
         inv = 1.0 / (n if n > 1e-6 else 1.0)
         return rx * inv, ry * inv, rz * inv, rw * inv
-    theta = math.acos(1.0 if dot > 1.0 else dot)
-    if t_state == 2:
-        t_spd = (2.0 * theta) * hz_scale
-        if t_spd > 1.0:
-            t_spd = 1.0
-        t = 0.22 + 0.50 * (t_spd * t_spd * (3.0 - 2.0 * t_spd))
-    else:
-        t = 0.14
     inv_sin = 1.0 / math.sin(theta)
     s0 = math.sin((1.0 - t) * theta) * inv_sin
     s1 = math.sin(t * theta) * inv_sin
@@ -301,8 +334,15 @@ def _limb_back_hint(
         by_p -= d_y * yy
         bz_p -= d_y * yz
     px, py, pz, pn = _norm3(bx_p, by_p, bz_p)
-    if pn < 1e-4 or (px * b_back_x + py * b_back_y + pz * b_back_z) < -0.15:
+    if pn < 1e-4:
         return b_back_x, b_back_y, b_back_z
+    # Smooth C1 alignment taper (zero step discontinuity / 180-deg twist flip on crossed or side-kicked legs!)
+    align_dot = px * b_back_x + py * b_back_y + pz * b_back_z
+    t_al = (align_dot - (-0.25)) / 0.55
+    if t_al <= 0.0:
+        return b_back_x, b_back_y, b_back_z
+    if t_al < 1.0:
+        w_b *= t_al * t_al * (3.0 - 2.0 * t_al)
     om_w = 1.0 - w_b
     hx, hy, hz, hn = _norm3(
         om_w * b_back_x + w_b * px,
@@ -315,26 +355,41 @@ def _limb_back_hint(
 class AmethystSharedMemoryBridge:
     """Zero-allocation lock-free Windows Shared Memory publisher for Amethyst `plugin_Kinect1473Turbo`."""
 
-    def __init__(self, shm_name: str = DEFAULT_SHM_NAME) -> None:
+    def __init__(self, shm_name: str = DEFAULT_SHM_NAME, tracking_detail: str = "feet") -> None:
         self.shm_name = shm_name
+        self.tracking_detail: str = normalize_tracking_detail(tracking_detail)
+        self._total_joints: int = detail_joint_count(self.tracking_detail)
+        self._payload_size: int = HEADER_SIZE + self._total_joints * JOINT_SIZE
         self._mm: mmap.mmap | None = mmap.mmap(-1, SHM_MAP_SIZE, tagname=shm_name, access=mmap.ACCESS_WRITE)
-        self._buf = bytearray(PAYLOAD_SIZE)
+        self._buf = bytearray(V2_MAX_PAYLOAD_SIZE)
         self._buf_mv = memoryview(self._buf)
         self._mv_hdr0 = self._buf_mv[0:8]
-        self._mv_body = self._buf_mv[16:PAYLOAD_SIZE]
+        self._mv_body = self._buf_mv[16 : self._payload_size]
         self._mm_mv: memoryview | None = memoryview(self._mm)
         self._seq = 0
-        self._prev_quats: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 1.0)] * NUM_AMETHYST_JOINTS
+        self._prev_quats: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 1.0)] * MAX_V2_JOINTS
         self._quats_init = False
+        self._prev_sh_r: tuple[float, float, float] = (1.0, 0.0, 0.0)
+        self._prev_hp_r: tuple[float, float, float] = (1.0, 0.0, 0.0)
         self._closed = False
+        ext_desc = (
+            EXT_DESC_STRUCT.pack(
+                SHM_EXT_VERSION,
+                DETAIL_MODE_CODES[self.tracking_detail],
+                self._total_joints,
+                SHM_EXT_MAGIC,
+            )
+            if self._total_joints > NUM_AMETHYST_JOINTS
+            else _ZERO8
+        )
         # Write clean initial header (seq=0, skeleton_tracked=0)
         HEADER_STRUCT.pack_into(
             self._buf, 0,
             SHM_MAGIC, SHM_VERSION, 0, int(_get_tick_count64()),
             0, NUM_AMETHYST_JOINTS,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, _ZERO8,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ext_desc,
         )
-        self._mm_mv[:PAYLOAD_SIZE] = self._buf_mv
+        self._mm_mv[: self._payload_size] = self._buf_mv[: self._payload_size]
 
     @staticmethod
     def _state_to_amethyst(st: str, occ_t: float, active: bool) -> int:
@@ -392,12 +447,24 @@ class AmethystSharedMemoryBridge:
 
         # Core body anatomical axes in Kinect SDK 1.8 right-handed space:
         # Upright person facing Kinect -> right=(+1,0,0), up=(0,+1,0), back=(0,0,+1) -> Identity quat (0,0,0,1)!
+        # Sideways-safe persistence: when standing sideways narrows shoulders/hips < 8 cm, carry forward
+        # the previous valid lateral axis instead of hard-snapping to (+1, 0, 0) (camera-facing)!
+        if not active:
+            self._prev_sh_r = (1.0, 0.0, 0.0)
+            self._prev_hp_r = (1.0, 0.0, 0.0)
         sh_rx, sh_ry, sh_rz, sh_rn = _norm3(p_rsh[0] - p_lsh[0], p_rsh[1] - p_lsh[1], p_rsh[2] - p_lsh[2])
         if sh_rn < 0.08:
-            sh_rx, sh_ry, sh_rz = 1.0, 0.0, 0.0
+            sh_rx, sh_ry, sh_rz = self._prev_sh_r
+        else:
+            self._prev_sh_r = (sh_rx, sh_ry, sh_rz)
         hp_rx, hp_ry, hp_rz, hp_rn = _norm3(p_rhp[0] - p_lhp[0], p_rhp[1] - p_lhp[1], p_rhp[2] - p_lhp[2])
         if hp_rn < 0.06:
-            hp_rx, hp_ry, hp_rz = sh_rx, sh_ry, sh_rz
+            hp_rx, hp_ry, hp_rz = self._prev_hp_r if sh_rn < 0.08 else (sh_rx, sh_ry, sh_rz)
+        else:
+            # Guard against 180-deg pelvis-vs-shoulder twist flips in retargeting
+            if (hp_rx * sh_rx + hp_ry * sh_ry + hp_rz * sh_rz) < -0.45:
+                hp_rx, hp_ry, hp_rz = -hp_rx, -hp_ry, -hp_rz
+            self._prev_hp_r = (hp_rx, hp_ry, hp_rz)
 
         up_x, up_y, up_z, up_n = _norm3(p_nck[0] - p_plv[0], p_nck[1] - p_plv[1], p_nck[2] - p_plv[2])
         if up_n < 0.12:
@@ -445,33 +512,149 @@ class AmethystSharedMemoryBridge:
             ex3_l = None
             exc_l = None
 
-        if exc_l is not None and exc_l[4] >= 0.30:
+        ft3 = getattr(skel, "feet_3d", None) if self.tracking_detail != "basic" else None
+        ftc = getattr(skel, "feet_conf", None) if self.tracking_detail != "basic" else None
+        if ft3 is not None and ftc is not None:
+            ft3_l = ft3.tolist()
+            ftc_l = ftc.tolist()
+        else:
+            ft3_l = None
+            ftc_l = None
+
+        ul3 = getattr(skel, "ultra_3d", None) if self.tracking_detail == "ultradetailed" else None
+        ulc = getattr(skel, "ultra_conf", None) if self.tracking_detail == "ultradetailed" else None
+        if ul3 is not None and ulc is not None:
+            ul3_l = ul3.tolist()
+            ulc_l = ulc.tolist()
+        else:
+            ul3_l = None
+            ulc_l = None
+
+        # Expressive 3-point foot triangles in Kinect SDK 1.8 space (-X, +Y, +Z)
+        has_l_bt = ftc_l is not None and ftc_l[0] >= 0.30
+        has_l_st = ftc_l is not None and ftc_l[1] >= 0.30
+        has_l_hl = ftc_l is not None and ftc_l[2] >= 0.30
+        has_r_bt = ftc_l is not None and ftc_l[3] >= 0.30
+        has_r_st = ftc_l is not None and ftc_l[4] >= 0.30
+        has_r_hl = ftc_l is not None and ftc_l[5] >= 0.30
+
+        if has_l_bt:
+            f0 = ft3_l[0]  # type: ignore[index]
+            p_l_bt = (-f0[0], f0[1], f0[2])
+        elif exc_l is not None and exc_l[0] >= 0.30:
+            e0 = ex3_l[0]  # type: ignore[index]
+            p_l_bt = (-e0[0], e0[1], e0[2])
+            has_l_bt = True
+        else:
+            p_l_bt = (p_lan[0] + 0.14 * f_fwd_x + 0.02 * hp_rx, p_lan[1] - 0.03, p_lan[2] + 0.14 * f_fwd_z + 0.02 * hp_rz)
+
+        if has_l_st:
+            f1 = ft3_l[1]  # type: ignore[index]
+            p_l_st = (-f1[0], f1[1], f1[2])
+        else:
+            p_l_st = (p_l_bt[0] - 0.06 * hp_rx, p_l_bt[1], p_l_bt[2] - 0.06 * hp_rz)
+
+        if has_l_hl:
+            f2 = ft3_l[2]  # type: ignore[index]
+            p_l_hl = (-f2[0], f2[1], f2[2])
+        elif exc_l is not None and exc_l[1] >= 0.30:
+            e1 = ex3_l[1]  # type: ignore[index]
+            p_l_hl = (-e1[0], e1[1], e1[2])
+            has_l_hl = True
+        else:
+            p_l_hl = (p_lan[0] + 0.04 * b_back_x, p_lan[1] - 0.04, p_lan[2] + 0.04 * b_back_z)
+
+        if has_r_bt:
+            f3 = ft3_l[3]  # type: ignore[index]
+            p_r_bt = (-f3[0], f3[1], f3[2])
+        elif exc_l is not None and exc_l[2] >= 0.30:
+            e2 = ex3_l[2]  # type: ignore[index]
+            p_r_bt = (-e2[0], e2[1], e2[2])
+            has_r_bt = True
+        else:
+            p_r_bt = (p_ran[0] + 0.14 * f_fwd_x - 0.02 * hp_rx, p_ran[1] - 0.03, p_ran[2] + 0.14 * f_fwd_z - 0.02 * hp_rz)
+
+        if has_r_st:
+            f4 = ft3_l[4]  # type: ignore[index]
+            p_r_st = (-f4[0], f4[1], f4[2])
+        else:
+            p_r_st = (p_r_bt[0] + 0.06 * hp_rx, p_r_bt[1], p_r_bt[2] + 0.06 * hp_rz)
+
+        if has_r_hl:
+            f5 = ft3_l[5]  # type: ignore[index]
+            p_r_hl = (-f5[0], f5[1], f5[2])
+        elif exc_l is not None and exc_l[3] >= 0.30:
+            e3 = ex3_l[3]  # type: ignore[index]
+            p_r_hl = (-e3[0], e3[1], e3[2])
+            has_r_hl = True
+        else:
+            p_r_hl = (p_ran[0] + 0.04 * b_back_x, p_ran[1] - 0.04, p_ran[2] + 0.04 * b_back_z)
+
+        # Ultra-detailed hand landmarks (palm, hand_tip, thumb_tip) + chest/chin in Kinect SDK 1.8 space
+        has_l_palm = ulc_l is not None and ulc_l[0] >= 0.30
+        has_l_htip = ulc_l is not None and ulc_l[1] >= 0.30
+        has_l_thmb = ulc_l is not None and ulc_l[2] >= 0.30
+        has_r_palm = ulc_l is not None and ulc_l[3] >= 0.30
+        has_r_htip = ulc_l is not None and ulc_l[4] >= 0.30
+        has_r_thmb = ulc_l is not None and ulc_l[5] >= 0.30
+
+        dx_lw, dy_lw, dz_lw, dn_lw = _norm3(p_lwr[0] - p_lel[0], p_lwr[1] - p_lel[1], p_lwr[2] - p_lel[2])
+        if has_l_htip:
+            u1 = ul3_l[1]  # type: ignore[index]
+            p_lhand = (-u1[0], u1[1], u1[2])
+        elif exc_l is not None and exc_l[4] >= 0.30:
             e4 = ex3_l[4]  # type: ignore[index]
             p_lhand = (-e4[0], e4[1], e4[2])
         else:
-            dx, dy, dz, dn = _norm3(p_lwr[0] - p_lel[0], p_lwr[1] - p_lel[1], p_lwr[2] - p_lel[2])
-            p_lhand = (p_lwr[0] + 0.08 * dx, p_lwr[1] + 0.08 * dy, p_lwr[2] + 0.08 * dz) if dn > 0.05 else p_lwr
+            p_lhand = (p_lwr[0] + 0.08 * dx_lw, p_lwr[1] + 0.08 * dy_lw, p_lwr[2] + 0.08 * dz_lw) if dn_lw > 0.05 else p_lwr
 
-        if exc_l is not None and exc_l[5] >= 0.30:
+        if has_l_palm:
+            u0 = ul3_l[0]  # type: ignore[index]
+            p_l_palm = (-u0[0], u0[1], u0[2])
+        else:
+            p_l_palm = (0.5 * (p_lwr[0] + p_lhand[0]), 0.5 * (p_lwr[1] + p_lhand[1]), 0.5 * (p_lwr[2] + p_lhand[2]))
+        if has_l_thmb:
+            u2 = ul3_l[2]  # type: ignore[index]
+            p_l_thmb = (-u2[0], u2[1], u2[2])
+        else:
+            p_l_thmb = p_l_palm
+
+        dx_rw, dy_rw, dz_rw, dn_rw = _norm3(p_rwr[0] - p_rel[0], p_rwr[1] - p_rel[1], p_rwr[2] - p_rel[2])
+        if has_r_htip:
+            u4 = ul3_l[4]  # type: ignore[index]
+            p_rhand = (-u4[0], u4[1], u4[2])
+        elif exc_l is not None and exc_l[5] >= 0.30:
             e5 = ex3_l[5]  # type: ignore[index]
             p_rhand = (-e5[0], e5[1], e5[2])
         else:
-            dx, dy, dz, dn = _norm3(p_rwr[0] - p_rel[0], p_rwr[1] - p_rel[1], p_rwr[2] - p_rel[2])
-            p_rhand = (p_rwr[0] + 0.08 * dx, p_rwr[1] + 0.08 * dy, p_rwr[2] + 0.08 * dz) if dn > 0.05 else p_rwr
+            p_rhand = (p_rwr[0] + 0.08 * dx_rw, p_rwr[1] + 0.08 * dy_rw, p_rwr[2] + 0.08 * dz_rw) if dn_rw > 0.05 else p_rwr
 
-        has_ltoe = exc_l is not None and exc_l[0] >= 0.30
-        if has_ltoe:
-            e0 = ex3_l[0]  # type: ignore[index]
-            p_ltoe = (-e0[0], e0[1], e0[2])
+        if has_r_palm:
+            u3 = ul3_l[3]  # type: ignore[index]
+            p_r_palm = (-u3[0], u3[1], u3[2])
         else:
-            p_ltoe = (p_lan[0] + 0.14 * f_fwd_x, p_lan[1] - 0.03, p_lan[2] + 0.14 * f_fwd_z)
+            p_r_palm = (0.5 * (p_rwr[0] + p_rhand[0]), 0.5 * (p_rwr[1] + p_rhand[1]), 0.5 * (p_rwr[2] + p_rhand[2]))
+        if has_r_thmb:
+            u5 = ul3_l[5]  # type: ignore[index]
+            p_r_thmb = (-u5[0], u5[1], u5[2])
+        else:
+            p_r_thmb = p_r_palm
 
-        has_rtoe = exc_l is not None and exc_l[2] >= 0.30
-        if has_rtoe:
-            e2 = ex3_l[2]  # type: ignore[index]
-            p_rtoe = (-e2[0], e2[1], e2[2])
+        if ulc_l is not None and ulc_l[6] >= 0.20:
+            u6 = ul3_l[6]  # type: ignore[index]
+            p_chest = (-u6[0], u6[1], u6[2])
         else:
-            p_rtoe = (p_ran[0] + 0.14 * f_fwd_x, p_ran[1] - 0.03, p_ran[2] + 0.14 * f_fwd_z)
+            p_chest = (0.5 * (p_nck[0] + p_spn[0]), 0.5 * (p_nck[1] + p_spn[1]), 0.5 * (p_nck[2] + p_spn[2]))
+        if ulc_l is not None and ulc_l[7] >= 0.20:
+            u7 = ul3_l[7]  # type: ignore[index]
+            p_chin = (-u7[0], u7[1], u7[2])
+        else:
+            p_chin = (0.65 * p_nose[0] + 0.35 * p_nck[0], 0.65 * p_nose[1] + 0.35 * p_nck[1], 0.65 * p_nose[2] + 0.35 * p_nck[2])
+
+        has_ltoe = has_l_bt
+        p_ltoe = p_l_bt if has_l_bt else (p_lan[0] + 0.14 * f_fwd_x, p_lan[1] - 0.03, p_lan[2] + 0.14 * f_fwd_z)
+        has_rtoe = has_r_bt
+        p_rtoe = p_r_bt if has_r_bt else (p_ran[0] + 0.14 * f_fwd_x, p_ran[1] - 0.03, p_ran[2] + 0.14 * f_fwd_z)
 
         # Compute 6-DOF Anatomical Bone Quaternions (right-handed Kinect SDK 1.8 convention):
         # Upright facing Kinect -> Waist/Spine/Chest/Head/Feet = Identity (0, 0, 0, 1)!
@@ -525,7 +708,13 @@ class AmethystSharedMemoryBridge:
         )
         q_lsh = _basis_from_y_and_z_hint(p_lel[0] - p_lsh[0], p_lel[1] - p_lsh[1], p_lel[2] - p_lsh[2], la_bk0, la_bk1, la_bk2)
         q_lel = _basis_from_y_and_z_hint(la_yx, la_yy, la_yz, la_bk0, la_bk1, la_bk2)
-        q_lwr = _basis_from_y_and_z_hint(p_lhand[0] - p_lwr[0], p_lhand[1] - p_lwr[1], p_lhand[2] - p_lwr[2], la_bk0, la_bk1, la_bk2)
+        if has_l_thmb and (has_l_htip or has_l_palm):
+            q_lwr = compute_hand_quaternion_6dof(
+                p_lwr, p_l_palm if has_l_palm else None, p_lhand if has_l_htip else None, p_l_thmb,
+                is_left=True, back_hint=(la_bk0, la_bk1, la_bk2),
+            )
+        else:
+            q_lwr = _basis_from_y_and_z_hint(p_lhand[0] - p_lwr[0], p_lhand[1] - p_lwr[1], p_lhand[2] - p_lwr[2], la_bk0, la_bk1, la_bk2)
 
         ra_yx, ra_yy, ra_yz = p_rwr[0] - p_rel[0], p_rwr[1] - p_rel[1], p_rwr[2] - p_rel[2]
         ra_bk0, ra_bk1, ra_bk2 = _limb_back_hint(
@@ -533,22 +722,39 @@ class AmethystSharedMemoryBridge:
         )
         q_rsh = _basis_from_y_and_z_hint(p_rel[0] - p_rsh[0], p_rel[1] - p_rsh[1], p_rel[2] - p_rsh[2], ra_bk0, ra_bk1, ra_bk2)
         q_rel = _basis_from_y_and_z_hint(ra_yx, ra_yy, ra_yz, ra_bk0, ra_bk1, ra_bk2)
-        q_rwr = _basis_from_y_and_z_hint(p_rhand[0] - p_rwr[0], p_rhand[1] - p_rwr[1], p_rhand[2] - p_rwr[2], ra_bk0, ra_bk1, ra_bk2)
+        if has_r_thmb and (has_r_htip or has_r_palm):
+            q_rwr = compute_hand_quaternion_6dof(
+                p_rwr, p_r_palm if has_r_palm else None, p_rhand if has_r_htip else None, p_r_thmb,
+                is_left=False, back_hint=(ra_bk0, ra_bk1, ra_bk2),
+            )
+        else:
+            q_rwr = _basis_from_y_and_z_hint(p_rhand[0] - p_rwr[0], p_rhand[1] - p_rwr[1], p_rhand[2] - p_rwr[2], ra_bk0, ra_bk1, ra_bk2)
 
-        # Legs & Feet: upright facing Kinect -> shin up (ankle->knee) = +Y, +Z C1-blended to true 3-point knee bend plane!
+        # Legs & Feet: true 3-point analytical 6-DoF foot quaternions when foot triangle is available!
         ll_yx, ll_yy, ll_yz = p_lkn[0] - p_lan[0], p_lkn[1] - p_lan[1], p_lkn[2] - p_lan[2]
         ll_bk0, ll_bk1, ll_bk2 = _limb_back_hint(
             p_lhp, p_lkn, p_lan, ll_yx, ll_yy, ll_yz, b_back_x, b_back_y, b_back_z, 1.0, 0.16, 0.42
         )
         q_lhp = _basis_from_y_and_z_hint(p_lhp[0] - p_lkn[0], p_lhp[1] - p_lkn[1], p_lhp[2] - p_lkn[2], ll_bk0, ll_bk1, ll_bk2)
         q_lkn = _basis_from_y_and_z_hint(ll_yx, ll_yy, ll_yz, ll_bk0, ll_bk1, ll_bk2)
-        if has_ltoe:
+        has_6dof_lfoot = (has_l_bt and has_l_st and has_l_hl) or (has_l_bt and has_l_hl)
+        if has_6dof_lfoot:
+            q_lft = compute_foot_quaternion_6dof(
+                p_lan,
+                p_l_hl if has_l_hl else None,
+                p_l_bt if has_l_bt else None,
+                p_l_st if has_l_st else None,
+                is_left=True,
+                up_hint=(ll_yx, ll_yy, ll_yz),
+                leg_fwd_hint=(-ll_bk0, -ll_bk1, -ll_bk2),
+            )
+        elif has_ltoe:
             lf_bx, lf_by, lf_bz, lfn = _norm3(p_lan[0] - p_ltoe[0], p_lan[1] - p_ltoe[1], p_lan[2] - p_ltoe[2])
             if lfn < 0.04:
                 lf_bx, lf_by, lf_bz = ll_bk0, ll_bk1, ll_bk2
+            q_lft = _basis_from_y_and_z_hint(ll_yx, ll_yy, ll_yz, lf_bx, lf_by, lf_bz)
         else:
-            lf_bx, lf_by, lf_bz = ll_bk0, ll_bk1, ll_bk2
-        q_lft = _basis_from_y_and_z_hint(ll_yx, ll_yy, ll_yz, lf_bx, lf_by, lf_bz)
+            q_lft = _basis_from_y_and_z_hint(ll_yx, ll_yy, ll_yz, ll_bk0, ll_bk1, ll_bk2)
 
         rl_yx, rl_yy, rl_yz = p_rkn[0] - p_ran[0], p_rkn[1] - p_ran[1], p_rkn[2] - p_ran[2]
         rl_bk0, rl_bk1, rl_bk2 = _limb_back_hint(
@@ -556,13 +762,24 @@ class AmethystSharedMemoryBridge:
         )
         q_rhp = _basis_from_y_and_z_hint(p_rhp[0] - p_rkn[0], p_rhp[1] - p_rkn[1], p_rhp[2] - p_rkn[2], rl_bk0, rl_bk1, rl_bk2)
         q_rkn = _basis_from_y_and_z_hint(rl_yx, rl_yy, rl_yz, rl_bk0, rl_bk1, rl_bk2)
-        if has_rtoe:
+        has_6dof_rfoot = (has_r_bt and has_r_st and has_r_hl) or (has_r_bt and has_r_hl)
+        if has_6dof_rfoot:
+            q_rft = compute_foot_quaternion_6dof(
+                p_ran,
+                p_r_hl if has_r_hl else None,
+                p_r_bt if has_r_bt else None,
+                p_r_st if has_r_st else None,
+                is_left=False,
+                up_hint=(rl_yx, rl_yy, rl_yz),
+                leg_fwd_hint=(-rl_bk0, -rl_bk1, -rl_bk2),
+            )
+        elif has_rtoe:
             rf_bx, rf_by, rf_bz, rfn = _norm3(p_ran[0] - p_rtoe[0], p_ran[1] - p_rtoe[1], p_ran[2] - p_rtoe[2])
             if rfn < 0.04:
                 rf_bx, rf_by, rf_bz = rl_bk0, rl_bk1, rl_bk2
+            q_rft = _basis_from_y_and_z_hint(rl_yx, rl_yy, rl_yz, rf_bx, rf_by, rf_bz)
         else:
-            rf_bx, rf_by, rf_bz = rl_bk0, rl_bk1, rl_bk2
-        q_rft = _basis_from_y_and_z_hint(rl_yx, rl_yy, rl_yz, rf_bx, rf_by, rf_bz)
+            q_rft = _basis_from_y_and_z_hint(rl_yx, rl_yy, rl_yz, rl_bk0, rl_bk1, rl_bk2)
 
         # Assemble exact 20 Amethyst joints matching AMETHYST_JOINT_ROLES order:
         # (src_idx_for_state_vel_conf, pos, quat)
@@ -589,11 +806,15 @@ class AmethystSharedMemoryBridge:
             (16, p_rtoe,  q_rft),    # 19: JointFootTipRight
         )
 
-        # Pack joints into pre-allocated bytearray with 120 Hz single-acos shortest-arc SLERP smoothing
+        # Pack joints into pre-allocated bytearray with rate-invariant dt-scaled shortest-arc SLERP smoothing
         buf = self._buf
         prev_qs = self._prev_quats
         do_slerp = self._quats_init and active
-        hz_scale = (out_hz if out_hz > 60.0 else 60.0) * (1.0 / 3.2)
+        eff_hz = out_hz if out_hz >= 5.0 else 30.0
+        if eff_hz > 240.0:
+            eff_hz = 240.0
+        hz_scale = eff_hz * (1.0 / 3.2)
+        dt_ratio_120 = 120.0 / eff_hz
         pack_joint = JOINT_STRUCT.pack_into
         roles = AMETHYST_JOINT_ROLES
         offsets = _JOINT_OFFSETS
@@ -610,7 +831,7 @@ class AmethystSharedMemoryBridge:
                 else:
                     t_state = 1 if joc_l[src_j] < 1.8 else 0
             if do_slerp:
-                q = slerp_fn(prev_qs[i], q_raw, t_state, hz_scale)
+                q = slerp_fn(prev_qs[i], q_raw, t_state, hz_scale, dt_ratio_120)
             else:
                 q = q_raw
             prev_qs[i] = q
@@ -625,26 +846,90 @@ class AmethystSharedMemoryBridge:
                 jc_l[src_j],
                 0.0,
             )
+        # Pack optional V2 extended joints (20..25 feet, 26..33 ultra-detailed) right after offset 1184!
+        n_total = self._total_joints
+        if n_total > NUM_AMETHYST_JOINTS:
+            v2_entries: list[tuple[int, tuple[float, float, float], tuple[float, float, float, float], float]] = [
+                (15, p_l_bt, q_lft, float(ftc_l[0]) if has_l_bt and ftc_l is not None else (float(exc_l[0]) if has_l_bt and exc_l is not None else 0.0)),
+                (15, p_l_st, q_lft, float(ftc_l[1]) if has_l_st and ftc_l is not None else 0.0),
+                (15, p_l_hl, q_lft, float(ftc_l[2]) if has_l_hl and ftc_l is not None else (float(exc_l[1]) if has_l_hl and exc_l is not None else 0.0)),
+                (16, p_r_bt, q_rft, float(ftc_l[3]) if has_r_bt and ftc_l is not None else (float(exc_l[2]) if has_r_bt and exc_l is not None else 0.0)),
+                (16, p_r_st, q_rft, float(ftc_l[4]) if has_r_st and ftc_l is not None else 0.0),
+                (16, p_r_hl, q_rft, float(ftc_l[5]) if has_r_hl and ftc_l is not None else (float(exc_l[3]) if has_r_hl and exc_l is not None else 0.0)),
+            ]
+            if n_total >= NUM_V2_ULTRA_JOINTS:
+                v2_entries.extend([
+                    (9,  p_l_palm, q_lwr, float(ulc_l[0]) if has_l_palm and ulc_l is not None else 0.0),
+                    (9,  p_lhand,  q_lwr, float(ulc_l[1]) if has_l_htip and ulc_l is not None else 0.0),
+                    (9,  p_l_thmb, q_lwr, float(ulc_l[2]) if has_l_thmb and ulc_l is not None else 0.0),
+                    (10, p_r_palm, q_rwr, float(ulc_l[3]) if has_r_palm and ulc_l is not None else 0.0),
+                    (10, p_rhand,  q_rwr, float(ulc_l[4]) if has_r_htip and ulc_l is not None else 0.0),
+                    (10, p_r_thmb, q_rwr, float(ulc_l[5]) if has_r_thmb and ulc_l is not None else 0.0),
+                    (19, p_chest,  q_chest, float(ulc_l[6]) if (ulc_l is not None and ulc_l[6] >= 0.20) else float(min(jc_l[17], jc_l[19]))),
+                    (0,  p_chin,   q_head,  float(ulc_l[7]) if (ulc_l is not None and ulc_l[7] >= 0.20) else float(jc_l[0])),
+                ])
+            for k_ext, (src_j, pos, q_raw, ext_c) in enumerate(v2_entries):
+                gi = NUM_AMETHYST_JOINTS + k_ext
+                if not active:
+                    t_state = 0
+                elif ext_c >= 0.30:
+                    t_state = 2
+                else:
+                    st_j = jst[src_j]
+                    t_state = 1 if (st_j == "VISIBLE" or st_j == "RAY_SOLVED" or joc_l[src_j] < 1.8) else 0
+                q = slerp_fn(prev_qs[gi], q_raw, t_state, hz_scale, dt_ratio_120) if do_slerp else q_raw
+                prev_qs[gi] = q
+                vv = jv_l[src_j]
+                pack_joint(
+                    buf, offsets[gi],
+                    V2_EXT_JOINT_ROLES[k_ext],
+                    t_state,
+                    pos[0], pos[1], pos[2],
+                    q[0], q[1], q[2], q[3],
+                    -vv[0], vv[1], vv[2],
+                    ext_c,
+                    0.0,
+                )
+
         if active:
             self._quats_init = True
 
-        flags = (1 if active else 0) | (2 if near_mode else 0) | (4 if skel.st_occnet_active else 0) | 8
+        has_v2 = n_total > NUM_AMETHYST_JOINTS
+        has_6dof_feet = bool(has_6dof_lfoot or has_6dof_rfoot)
+        flags = (
+            (1 if active else 0)
+            | (2 if near_mode else 0)
+            | (4 if skel.st_occnet_active else 0)
+            | 8
+            | (16 if has_v2 else 0)
+            | (32 if has_6dof_feet else 0)
+        )
+        ext_desc = (
+            EXT_DESC_STRUCT.pack(
+                SHM_EXT_VERSION,
+                DETAIL_MODE_CODES[self.tracking_detail],
+                n_total,
+                SHM_EXT_MAGIC,
+            )
+            if has_v2
+            else _ZERO8
+        )
         tick_ms = int(_get_tick_count64())
 
         # Lock-free seqlock commit (zero-allocation memoryview blit!):
         # 1) Write ODD seq to notify readers a write is in progress
         seq_odd = self._seq + 1
         SEQ_STRUCT.pack_into(mm, 8, seq_odd)
-        # 2) Pack header fields + blit payload[16:1184] atomically
+        # 2) Pack header fields + blit payload[16:payload_size] atomically
         HEADER_STRUCT.pack_into(
             buf, 0,
             SHM_MAGIC, SHM_VERSION, seq_odd, tick_ms,
             flags, NUM_AMETHYST_JOINTS,
             float(rgb_fps), float(depth_fps), float(pose_hz), float(out_hz),
-            float(skel.torso_z), float(gpu_ms), _ZERO8,
+            float(skel.torso_z), float(gpu_ms), ext_desc,
         )
         mm_mv[0:8] = self._mv_hdr0
-        mm_mv[16:PAYLOAD_SIZE] = self._mv_body
+        mm_mv[16 : self._payload_size] = self._mv_body
         # 3) Write EVEN seq to commit coherent snapshot!
         seq_even = seq_odd + 1
         self._seq = seq_even
@@ -685,18 +970,18 @@ class AmethystSharedMemoryBridge:
 
 
 def read_amethyst_shm_snapshot(shm_name: str = DEFAULT_SHM_NAME) -> dict[str, Any] | None:
-    """Lock-free seqlock reader helper (used by self-tests & diagnostics to verify live C# plugin contract)."""
+    """Lock-free seqlock reader helper (supports both V1 20-joint & V2 26/34-joint snapshots inside 4096 B page)."""
     mm = mmap.mmap(-1, SHM_MAP_SIZE, tagname=shm_name, access=mmap.ACCESS_READ)
     try:
         for _ in range(8):
             seq1 = SEQ_STRUCT.unpack_from(mm, 8)[0]
             if seq1 & 1:
                 continue
-            raw = bytes(mm[:PAYLOAD_SIZE])
+            raw = bytes(mm[:V2_MAX_PAYLOAD_SIZE])
             seq2 = SEQ_STRUCT.unpack_from(mm, 8)[0]
             if seq1 != seq2:
                 continue
-            magic, ver, seq, tick_ms, flags, jcnt, rgb_fps, dep_fps, pose_hz, out_hz, torso_z, gpu_ms, _ = HEADER_STRUCT.unpack_from(raw, 0)
+            magic, ver, seq, tick_ms, flags, jcnt, rgb_fps, dep_fps, pose_hz, out_hz, torso_z, gpu_ms, ext_bytes = HEADER_STRUCT.unpack_from(raw, 0)
             if magic != SHM_MAGIC or ver != SHM_VERSION:
                 return None
             joints = []
@@ -710,6 +995,21 @@ def read_amethyst_shm_snapshot(shm_name: str = DEFAULT_SHM_NAME) -> dict[str, An
                     "vel": (vals[9], vals[10], vals[11]),
                     "conf": vals[12],
                 })
+            ext_ver, detail_code, tot_jcnt, ext_magic = EXT_DESC_STRUCT.unpack_from(ext_bytes, 0)
+            has_v2 = (ext_magic == SHM_EXT_MAGIC and ext_ver >= SHM_EXT_VERSION and tot_jcnt > NUM_AMETHYST_JOINTS)
+            extended_joints = []
+            if has_v2:
+                n_read = min(int(tot_jcnt), MAX_V2_JOINTS)
+                for i in range(NUM_AMETHYST_JOINTS, n_read):
+                    vals = JOINT_STRUCT.unpack_from(raw, HEADER_SIZE + i * JOINT_SIZE)
+                    extended_joints.append({
+                        "role": vals[0],
+                        "state": vals[1],
+                        "pos": (vals[2], vals[3], vals[4]),
+                        "quat": (vals[5], vals[6], vals[7], vals[8]),
+                        "vel": (vals[9], vals[10], vals[11]),
+                        "conf": vals[12],
+                    })
             return {
                 "seq": seq,
                 "tick_ms": tick_ms,
@@ -717,6 +1017,11 @@ def read_amethyst_shm_snapshot(shm_name: str = DEFAULT_SHM_NAME) -> dict[str, An
                 "skeleton_tracked": bool(flags & 1),
                 "near_mode": bool(flags & 2),
                 "st_occnet": bool(flags & 4),
+                "has_v2_ext": has_v2,
+                "has_6dof_feet": bool(flags & 32),
+                "ext_version": int(ext_ver) if has_v2 else 1,
+                "tracking_detail": CODE_TO_DETAIL_MODE.get(int(detail_code), "basic") if has_v2 else "basic",
+                "total_joint_count": int(tot_jcnt) if has_v2 else len(joints),
                 "rgb_fps": rgb_fps,
                 "depth_fps": dep_fps,
                 "pose_hz": pose_hz,
@@ -724,6 +1029,8 @@ def read_amethyst_shm_snapshot(shm_name: str = DEFAULT_SHM_NAME) -> dict[str, An
                 "torso_z": torso_z,
                 "gpu_ms": gpu_ms,
                 "joints": joints,
+                "extended_joints": extended_joints,
+                "all_joints": joints + extended_joints,
             }
         return None
     finally:

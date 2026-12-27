@@ -1,6 +1,6 @@
 ---
 title: Python SDK & CLI Reference
-description: Complete API reference for phystools-kononect v3.8.0 Python classes, opt-in 32-ch KinectBioHybrid-OOF v11, CUDA/ROCm-SDK-less kononect.chrono_e2e compute, 360° depth-silhouette calibration, Chrono GPU/iGPU & training engines, Multikonnect multi-camera APIs, and CLI entry points.
+description: Complete API reference for phystools-kononect v4.0.0 Python classes, 26-joint depth-primary + 6-DoF foot tracking, GravityFloor & HybrIK-X FK One-Euro, Lean 4 formal verification gatekeeper, ChronoLogic v0.2.0 / ChronoBLAS compute, Multikonnect multi-camera APIs, and CLI entry points.
 ---
 
 ## Python Package (`import kononect`)
@@ -153,11 +153,11 @@ Installed automatically via `pip install -e .`:
 | Command | Purpose | Common Flags |
 |---|---|---|
 | **`kononect-track`** | Single-Kinect 120 Hz 3D tracker, viewer, or headless Amethyst daemon | `--amethyst`, `--quality auto\|balanced\|mocap\|eco`, `--hw-profile extreme\|worldrecord\|max\|ultra\|roi120\|turbo260\|turbo300\|safe`, `--dynamic-roi`, `--gpu auto\|igpu\|chrono_cuda\|chrono_rocm`, `--multi-skeleton` |
-| **`kononect-multikonnect`** | **Multikonnect v3.8** heterogeneous multi-Kinect + PS3 Eye 120 Hz tracker (O(1) `@njit` `12/16/22/25/32-ch` ring + 5th `contact_out` + depth-assisted async seg) | `--list`, `--cam kinect:0:rgbd:ultra`, `--cam ps3eye:0:640x480@50`, `--calibration multikonnect_rig.json`, `--viewer`, `--amethyst`, `--no-auto-recalibrate`, `--osc host:port`, `--udp host:port` |
+| **`kononect-multikonnect`** | **Multikonnect v4.0** heterogeneous multi-Kinect + PS3 Eye 120 Hz tracker (O(1) `@njit` `12/16/22/25/32-ch` ring + 5th `contact_out` + depth-assisted async seg) | `--list`, `--cam kinect:0:rgbd:ultra`, `--cam ps3eye:0:640x480@50`, `--calibration multikonnect_rig.json`, `--viewer`, `--amethyst`, `--no-auto-recalibrate`, `--osc host:port`, `--udp host:port` |
 | **`kononect-calibrate`** | Multi-camera interactive visual calibration (`multikonnect_rig.json`) | `--list`, `--cam ...`, `--mode person\|wand\|checkerboard`, `--samples 180`, `--out multikonnect_rig.json` |
 | **`kononect-studio`** | Windows 11 Fluent UI `60 Hz` zero-copy SHM (`shm_proto=2`) + `BGR888` SDK previewer, `360° Calibrate` wizard & Model `1414` `ultra_near` (`0.28 m` auto `z_min`) | `--connect`, `--open <clip.zip>`, `--body-calibration <body_calibration.json>` *(worker)*, `--list`, `--smoke-test` |
 | **`kononect-record`** | True headless **`120.0 Hz`** dataset recorder, live previewer, `.zip` player & Fluent UI | `--fps 120`, `--duration 60`, `--privacy blur-face\|none\|depth-and-pose`, **`--blur-mode during\|after`**, **`--preview-fps 0\|6`**, **`--preview-rec`**, `--no-gui`, `--gui`, `--guided`, `--preview`, `--play <clip.zip>`, `--verify <clip.zip>`, `--list` |
-| **`download_models.py`** | One-click SHA-256 verified ONNX model downloader (`v8` default, `v10.3` & `v11` opt-in) | `--preset balanced\|mocap\|all\|st_occnet_v10\|st_occnet_v11`, **`--v11`**, **`--v10`**, **`--all`**, `--models-dir models`, `--force` |
+| **`download_models.py`** | One-click SHA-256 verified ONNX model downloader (v4.0 `v16.2` + `Foot6DoF v3` + `PromptDA-Nano` + `v12` Feet-26, opt-in `v17` / `v11` / `v10.3`) | `--preset balanced\|mocap\|v4_core\|v17\|all\|st_occnet_v10\|st_occnet_v11`, **`--v17`**, **`--v11`**, **`--v10`**, **`--all`**, `--models-dir models`, `--force` |
 | **`scripts/capture_stock_sdk18_compare.py`** | Synchronized real Microsoft Kinect SDK v1.8 (`Kinect10.dll`) RGB + 16-bit Depth + `NuiSkeleton` capture tool *(Windows + stock `KinectSensor` driver)* | `--duration 45`, `--out <dir>`, `--privacy blur-face\|none`, `--blur-mode after\|during`, `--seated`, `--near`, `--no-smooth`, `--preview`, `--self-test` |
 | **`kononect-bench`** | Live GPU/iGPU silicon & codec roofline benchmark | `--gpu auto\|igpu\|chrono_cuda`, `--iters 80`, `--live-kinect`, `--profile extreme` |
 | **`kononect-flash`** | Brick-proof Bank B `bulk_3072_v3` flasher (`1414` + `1473`) & stock rollback | `--install`, `--restore <backup.bin>`, `--device-index 0` |

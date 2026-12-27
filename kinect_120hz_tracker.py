@@ -21,11 +21,13 @@ Controls in live viewer:
 
 from __future__ import annotations
 
+from collections import deque
 import argparse
 import ctypes
 import json
 import math
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -35,12 +37,17 @@ import cv2
 import numpy as np
 
 from kinect_turbo_capture import (
+    CX_RGB,
+    CY_RGB,
+    FX_RGB,
+    FY_RGB,
     RANGE_PRESETS,
     FramePacket,
     KinectTurboCapture,
     RangeMode,
     rgb_to_depth_pixel,
 )
+from kononect.skeleton_schema import SKELETON_DETAIL_MODES, normalize_tracking_detail
 from occlusion_tracker_3d import (
     BONES,
     JOINT_NAMES,
@@ -148,9 +155,23 @@ def render_3d_panel(skel: Skeleton3DFrame, width: int = 360, height: int = 480) 
         cv2.circle(panel, fp, 4 if st != "OCCLUDED" else 5, col, -1 if st != "OCCLUDED" else 1, cv2.LINE_AA)
         cv2.circle(panel, tp, 3, col, -1, cv2.LINE_AA)
 
-    # Render SOTA Whole-Body feet (toes/heels) & hands + learned WHAM floor plane in 3D front view!
-    if skel.extra_3d is not None and skel.extra_conf is not None:
-        for k, par_j in enumerate(WHOLEBODY_EXT_PARENTS):
+    # Render clean expressive foot triangles (default `feet` mode) & optional ultra-detailed extremities in 3D front view!
+    if skel.tracking_detail != "basic" and skel.feet_3d is not None and skel.feet_conf is not None:
+        for par_j, off in ((15, 0), (16, 3)):
+            if skel.states[par_j] == "OCCLUDED":
+                continue
+            fp_a = to_front(pts[par_j])
+            for k in (off, off + 1, off + 2):
+                if skel.feet_conf[k] >= 0.30:
+                    fp_k = to_front(skel.feet_3d[k])
+                    cv2.line(panel, fp_a, fp_k, (220, 255, 160), 1, cv2.LINE_AA)
+                    cv2.circle(panel, fp_k, 2, (230, 255, 180), -1, cv2.LINE_AA)
+            if skel.feet_conf[off] >= 0.30 and skel.feet_conf[off + 1] >= 0.30:
+                cv2.line(panel, to_front(skel.feet_3d[off]), to_front(skel.feet_3d[off + 1]), (220, 255, 160), 1, cv2.LINE_AA)
+    elif skel.tracking_detail != "basic" and skel.extra_3d is not None and skel.extra_conf is not None:
+        max_ext = 6 if skel.tracking_detail == "ultradetailed" else 4
+        for k in range(max_ext):
+            par_j = WHOLEBODY_EXT_PARENTS[k]
             if skel.extra_conf[k] >= 0.30 and skel.states[par_j] != "OCCLUDED":
                 fp0 = to_front(pts[par_j])
                 fp1 = to_front(skel.extra_3d[k])
@@ -252,9 +273,25 @@ def render_hud(
             else:
                 cv2.circle(rgb, (px, py), 4, (60, 255, 100), -1, cv2.LINE_AA)
 
-        # Draw whole-body feet (toes/heels) & hands from RTMW3D 133-keypoint head!
-        if skel.extra_2d is not None and skel.extra_conf is not None:
-            for k, par_j in enumerate(WHOLEBODY_EXT_PARENTS):
+        # Draw clean expressive foot triangles (default `feet`) & optional ultra-detailed extremities!
+        if skel.tracking_detail != "basic" and skel.feet_2d is not None and skel.feet_conf is not None:
+            for par_j, off in ((15, 0), (16, 3)):
+                if skel.states[par_j] == "OCCLUDED":
+                    continue
+                p0 = (int(round(pts2[par_j, 0])), int(round(pts2[par_j, 1])))
+                for k in (off, off + 1, off + 2):
+                    if skel.feet_conf[k] >= 0.30:
+                        pk = (int(round(skel.feet_2d[k, 0])), int(round(skel.feet_2d[k, 1])))
+                        cv2.line(rgb, p0, pk, (200, 255, 160), 1, cv2.LINE_AA)
+                        cv2.circle(rgb, pk, 3, (220, 255, 180), -1, cv2.LINE_AA)
+                if skel.feet_conf[off] >= 0.30 and skel.feet_conf[off + 1] >= 0.30:
+                    p_bt = (int(round(skel.feet_2d[off, 0])), int(round(skel.feet_2d[off, 1])))
+                    p_st = (int(round(skel.feet_2d[off + 1, 0])), int(round(skel.feet_2d[off + 1, 1])))
+                    cv2.line(rgb, p_bt, p_st, (200, 255, 160), 1, cv2.LINE_AA)
+        elif skel.tracking_detail != "basic" and skel.extra_2d is not None and skel.extra_conf is not None:
+            max_ext = 6 if skel.tracking_detail == "ultradetailed" else 4
+            for k in range(max_ext):
+                par_j = WHOLEBODY_EXT_PARENTS[k]
                 if skel.extra_conf[k] >= 0.30 and skel.states[par_j] != "OCCLUDED":
                     p0 = (int(round(pts2[par_j, 0])), int(round(pts2[par_j, 1])))
                     p1 = (int(round(skel.extra_2d[k, 0])), int(round(skel.extra_2d[k, 1])))
@@ -314,6 +351,143 @@ def render_hud(
     return np.hstack([rgb, dep_vis, panel3d])
 
 
+class LockFreeSkeletonBuffer:
+    """Double-buffered atomic-reference snapshot publisher & zero-stall 120 Hz damped kinematic rollout.
+
+    Keeps `_swap_lock` hold time strictly `< 0.1 ms` (pointer swap only, never across GPU/IK/USB calls!),
+    allowing the 120 Hz tick thread to extrapolate continuously even during long pose/ST-OccNet frames.
+    """
+
+    def __init__(self, initial_skel: Skeleton3DFrame) -> None:
+        self._swap_lock = threading.Lock()
+        self._pub_skel: Skeleton3DFrame = initial_skel
+        self._pub_multi: dict[int, Skeleton3DFrame] = {}
+        self._pub_pose: Pose2DResult | None = None
+        self._out_skel: Skeleton3DFrame = initial_skel
+        self._out_multi: dict[int, Skeleton3DFrame] = {}
+        self._publish_count: int = 0
+        self._max_lock_hold_ms: float = 0.0
+        # Double-buffered preallocated rollout arrays owned exclusively by the 120 Hz tick thread
+        self._roll_pos = (np.zeros((NUM_JOINTS, 3), dtype=np.float32), np.zeros((NUM_JOINTS, 3), dtype=np.float32))
+        self._roll_vel = (np.zeros((NUM_JOINTS, 3), dtype=np.float32), np.zeros((NUM_JOINTS, 3), dtype=np.float32))
+        self._roll_2d = (np.zeros((NUM_JOINTS, 2), dtype=np.float32), np.zeros((NUM_JOINTS, 2), dtype=np.float32))
+        self._roll_occ = (np.zeros(NUM_JOINTS, dtype=np.float32), np.zeros(NUM_JOINTS, dtype=np.float32))
+        self._roll_slot: int = 0
+
+    def publish(
+        self,
+        skel: Skeleton3DFrame,
+        pose: Pose2DResult | None = None,
+        multi_skels: dict[int, Skeleton3DFrame] | None = None,
+    ) -> None:
+        """Atomically publish a freshly ingested snapshot (lock held ONLY for reference swap < 0.01 ms)."""
+        t0 = time.perf_counter()
+        with self._swap_lock:
+            self._pub_skel = skel
+            if pose is not None:
+                self._pub_pose = pose
+            if multi_skels is not None:
+                self._pub_multi = multi_skels
+            self._publish_count += 1
+        hold_ms = (time.perf_counter() - t0) * 1000.0
+        if hold_ms > self._max_lock_hold_ms:
+            self._max_lock_hold_ms = hold_ms
+
+    @staticmethod
+    def _rollout_frame_into(
+        base: Skeleton3DFrame,
+        tick_t: float,
+        pos_dst: np.ndarray,
+        vel_dst: np.ndarray,
+        p2d_dst: np.ndarray,
+        occ_dst: np.ndarray,
+    ) -> Skeleton3DFrame:
+        dt = tick_t - float(base.timestamp)
+        if dt <= 1e-6 or (not base.active):
+            return base
+        if dt > 0.05:
+            dt = 0.05
+        # Critically damped exponential velocity integration (zero overshoot over 8.33 ms..50 ms gaps!)
+        tau = 0.045
+        decay = math.exp(-dt / tau)
+        dt_eff = float(tau * (1.0 - decay))
+        np.multiply(base.joints_vel, dt_eff, out=pos_dst)
+        np.add(base.joints_3d, pos_dst, out=pos_dst)
+        if base.floor_y is not None:
+            fl = float(base.floor_y)
+            np.maximum(pos_dst[:, 1], fl, out=pos_dst[:, 1])
+        np.multiply(base.joints_vel, float(decay), out=vel_dst)
+        z_safe = np.maximum(pos_dst[:, 2], 0.25)
+        p2d_dst[:, 0] = FX_RGB * (pos_dst[:, 0] / z_safe) + CX_RGB
+        p2d_dst[:, 1] = CY_RGB - FY_RGB * (pos_dst[:, 1] / z_safe)
+        np.add(base.occluded_time, float(dt), out=occ_dst)
+        for j, st in enumerate(base.states):
+            if st != "OCCLUDED":
+                occ_dst[j] = base.occluded_time[j]
+        return Skeleton3DFrame(
+            timestamp=tick_t,
+            joints_3d=pos_dst,
+            joints_vel=vel_dst,
+            joints_2d=p2d_dst,
+            confidence=base.confidence,
+            states=base.states,
+            occluded_time=occ_dst,
+            uncertainty_m=base.uncertainty_m,
+            torso_z=base.torso_z,
+            recommended_range=base.recommended_range,
+            active=base.active,
+            extra_3d=base.extra_3d,
+            extra_2d=base.extra_2d,
+            extra_conf=base.extra_conf,
+            floor_y=base.floor_y,
+            z_scale=base.z_scale,
+            neural_aligned=base.neural_aligned,
+            st_occnet_active=base.st_occnet_active,
+            tracking_detail=base.tracking_detail,
+            feet_3d=base.feet_3d,
+            feet_2d=base.feet_2d,
+            feet_conf=base.feet_conf,
+            ultra_3d=base.ultra_3d,
+            ultra_2d=base.ultra_2d,
+            ultra_conf=base.ultra_conf,
+        )
+
+    def rollout_at(self, tick_t: float) -> tuple[Skeleton3DFrame, dict[int, Skeleton3DFrame]]:
+        """Lock-free 120 Hz damped rollout into the inactive double-buffer slot."""
+        base = self._pub_skel
+        multi_base = self._pub_multi
+        slot = self._roll_slot ^ 1
+        self._roll_slot = slot
+        skel_out = self._rollout_frame_into(
+            base,
+            tick_t,
+            self._roll_pos[slot],
+            self._roll_vel[slot],
+            self._roll_2d[slot],
+            self._roll_occ[slot],
+        )
+        if multi_base:
+            multi_out = {
+                tid: self._rollout_frame_into(
+                    msk,
+                    tick_t,
+                    np.empty_like(msk.joints_3d),
+                    np.empty_like(msk.joints_vel),
+                    np.empty_like(msk.joints_2d),
+                    np.empty_like(msk.occluded_time),
+                )
+                for tid, msk in multi_base.items()
+            }
+        else:
+            multi_out = {}
+        self._out_skel = skel_out
+        self._out_multi = multi_out
+        return skel_out, multi_out
+
+    def latest_snapshot(self) -> tuple[Skeleton3DFrame, Pose2DResult | None, dict[int, Skeleton3DFrame]]:
+        return self._out_skel, self._pub_pose, self._out_multi
+
+
 class Kinect120HzSystem:
     """Orchestrates USB Bulk capture, RX 6800S DirectML inference, 120 Hz 3D tracker, and UDP stream."""
 
@@ -342,6 +516,8 @@ class Kinect120HzSystem:
         min_gpu_gap_ms: float = 0.0,
         adaptive_hz: bool = False,
         idle_pose_hz: float = 30.0,
+        tracking_detail: str = "feet",
+        amethyst_mode: bool = False,
     ) -> None:
         # Eliminate OpenCV 16-thread active spin-wait barriers on tiny 640x480 Bayer/morph ops (-40% capture CPU!)
         try:
@@ -351,10 +527,14 @@ class Kinect120HzSystem:
         self.range_policy = "AUTO" if auto_near else range_mode.upper()
         self.auto_near = auto_near
         self.target_hz = target_hz
-        self.udp_port = int(udp_port)
+        self.tracking_detail: str = normalize_tracking_detail(tracking_detail)
+        self.amethyst_mode: bool = bool(amethyst_mode)
+        self.udp_port = 0 if (self.amethyst_mode and int(udp_port) <= 0) else int(udp_port)
         self.udp_addr = ("127.0.0.1", self.udp_port)
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if self.udp_port > 0 else None
-        self.amethyst_bridge = AmethystSharedMemoryBridge(shm_name) if shm_name else None
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if (self.udp_port > 0 and not self.amethyst_mode) else None
+        self.amethyst_bridge = (
+            AmethystSharedMemoryBridge(shm_name, tracking_detail=self.tracking_detail) if shm_name else None
+        )
         self.async_seg = async_seg and (not multi_skeleton) and (seg_model.lower() != "off")
         self.multi_skeleton = multi_skeleton
         self.max_people = max_people
@@ -409,34 +589,64 @@ class Kinect120HzSystem:
             gpu_sync_mode=gpu_sync_mode,
             gpu_backend=gpu_backend,
         )
+        # Never run async YOLO11-Seg concurrently on the SAME DirectML GPU adapter as ViTPose
+        # (prevents native 0xC0000005 Access Violations on single-GPU NVIDIA/AMD DirectML setups).
+        _pose_is_dml = getattr(self.pose_engine, "_pose_active_provider", "") == "DmlExecutionProvider"
+        _seg_provs = (
+            self.pose_engine.det_sess.get_providers()
+            if getattr(self.pose_engine, "det_sess", None) is not None
+            else []
+        )
+        _seg_is_dml = bool(_seg_provs and _seg_provs[0] == "DmlExecutionProvider")
+        if (
+            self.async_seg
+            and _pose_is_dml
+            and _seg_is_dml
+            and int(getattr(self.pose_engine, "seg_device_id", device_id)) == int(getattr(self.pose_engine, "device_id", device_id))
+        ):
+            self.async_seg = False
         self.tracker = OcclusionAwareTracker3D(
             auto_near_mode=auto_near,
             device_id=device_id,
             use_chrono_gpu=use_chrono_gpu,
             smart_st_gate=smart_st_gate,
+            tracking_detail=self.tracking_detail,
         )
         self.multi_tracker = (
-            MultiPersonTracker3D(max_people=max_people, auto_near_mode=auto_near, device_id=device_id, use_chrono_gpu=use_chrono_gpu)
+            MultiPersonTracker3D(
+                max_people=max_people,
+                auto_near_mode=auto_near,
+                device_id=device_id,
+                use_chrono_gpu=use_chrono_gpu,
+                tracking_detail=self.tracking_detail,
+            )
             if multi_skeleton else None
         )
 
         self._stop = threading.Event()
+        self._seg_wake = threading.Event()
+        self._pose_wake = threading.Event()
         self._state_lock = threading.Lock()
+        init_skel = self.tracker.predict_at_120hz(time.perf_counter())
+        self._skel_buf = LockFreeSkeletonBuffer(init_skel)
         self._latest_pose: Pose2DResult | None = None
-        self._latest_skel: Skeleton3DFrame = self.tracker.predict_at_120hz(time.perf_counter())
+        self._latest_skel: Skeleton3DFrame = init_skel
         self._latest_multi_skels: dict[int, Skeleton3DFrame] = {}
 
         self.synthetic_occlusion = False
         self._occ_box: tuple[int, int, int, int] | None = None
 
         self._gpu_ms_ema = 10.0
-        self._gpu_ms_hist: list[float] = []
-        self._pose_ts: list[float] = []
-        self._sensor_ts: list[float] = []
+        self._gpu_ms_hist: deque[float] = deque(maxlen=400)
+        self._pose_ts: deque[float] = deque(maxlen=60)
+        self._sensor_ts: deque[float] = deque(maxlen=120)
         self._depth_fast_updates = 0
-        self._out_ts: list[float] = []
-        self._out_dt_ms: list[float] = []
+        self._out_ts: deque[float] = deque(maxlen=120)
+        self._out_dt_ms: deque[float] = deque(maxlen=600)
         self._udp_packets = 0
+        self._cached_out_hz: float = float(target_hz)
+        self._cached_pose_hz: float = 0.0
+        self._stats_tick_ctr: int = 0
 
         self._seg_thread: threading.Thread | None = None
         self._pose_thread: threading.Thread | None = None
@@ -445,9 +655,9 @@ class Kinect120HzSystem:
     def _compute_occlusion_box(self, now: float) -> tuple[int, int, int, int] | None:
         if not self.synthetic_occlusion:
             return None
-        # Place occluder directly across the tracked person's right arm & right torso half!
-        with self._state_lock:
-            bbox = self._latest_pose.bbox_xyxy if self._latest_pose is not None else None
+        # Atomic reference read (zero lock wait!)
+        latest_pose = self._latest_pose
+        bbox = latest_pose.bbox_xyxy if latest_pose is not None else None
         if bbox is not None:
             x1, y1, x2, y2 = bbox
             cx = 0.5 * (x1 + x2)
@@ -461,7 +671,7 @@ class Kinect120HzSystem:
         return (x, 80, x + 160, 460)
 
     def _seg_worker(self) -> None:
-        """Adaptive low-overhead YOLO11-Seg thread (2.2-5.2 Hz on idle iGPU or 1.8-3.1 Hz on CPU)."""
+        """Adaptive low-overhead YOLO11-Seg thread (event-driven wake, zero busy-sleep)."""
         last_rgb_seq = 0
         last_seg_t = 0.0
         lbl = self.pose_engine.seg_backend_label
@@ -473,16 +683,18 @@ class Kinect120HzSystem:
             now_s = time.perf_counter()
             want_fast = (self.pose_engine._last_bbox is None) or (self._occ_body_cnt > 0) or (self._max_body_vel > 0.22)
             seg_period = fast_period if want_fast else idle_period
-            if pkt.rgb_bgr is None or pkt.rgb_seq == last_rgb_seq or (now_s - last_seg_t < seg_period):
-                time.sleep(0.015)
+            rem = seg_period - (now_s - last_seg_t)
+            if pkt.rgb_bgr is None or pkt.rgb_seq == last_rgb_seq or rem > 0.0:
+                self._seg_wake.wait(timeout=min(0.05, max(0.008, rem if rem > 0.0 else 0.015)))
+                self._seg_wake.clear()
                 continue
             last_rgb_seq = pkt.rgb_seq
             last_seg_t = now_s
             try:
                 self.pose_engine.update_seg_async(pkt.rgb_bgr, depth_m=pkt.depth_m, dcol=pkt.dcol)
             except Exception as e:
-                print(f"[!] AsyncSeg error ({e}); sleeping 50ms", flush=True)
-                time.sleep(0.05)
+                print(f"[!] AsyncSeg error ({e}); backing off 50ms", flush=True)
+                self._stop.wait(timeout=0.05)
 
     def _pose_worker(self) -> None:
         last_rgb_seq = 0
@@ -527,20 +739,25 @@ class Kinect120HzSystem:
                     last_depth_seq = pkt.depth_seq
                     # Exact physical mid-exposure hardware timestamp (~8.7 ms prior to USB EOF at 57.3 FPS!)
                     t_dep_phys = pkt.depth_ts - (0.5 / max(pkt.depth_fps, 30.0))
-                    with self._state_lock:
-                        om = self._latest_pose.occluder_mask if self._latest_pose is not None else None
-                        did_upd = self.tracker.ingest_depth_fast(pkt.depth_m, pkt.dcol, t_dep_phys, occluder_mask=om)
+                    # Pose worker is the sole owner of self.tracker -> ZERO lock held during ingest_depth_fast!
+                    latest_p = self._latest_pose
+                    om = latest_p.occluder_mask if latest_p is not None else None
+                    did_upd = self.tracker.ingest_depth_fast(pkt.depth_m, pkt.dcol, t_dep_phys, occluder_mask=om)
                     if did_upd:
+                        t_pub = time.perf_counter()
+                        skel_snap = self.tracker.predict_at_120hz(t_pub)
+                        self._skel_buf.publish(skel_snap)
                         self._depth_fast_updates += 1
-                        self._sensor_ts.append(time.perf_counter())
-                        if len(self._sensor_ts) > 120:
-                            del self._sensor_ts[:-120]
+                        self._sensor_ts.append(t_pub)
                     continue
-                time.sleep(0.002)
+                self._pose_wake.wait(timeout=0.002)
+                self._pose_wake.clear()
                 continue
             last_rgb_seq = pkt.rgb_seq
             last_depth_seq = pkt.depth_seq
             last_gpu_start = t_now
+            if self.async_seg:
+                self._seg_wake.set()
 
             # Exact physical mid-exposure hardware timestamp (~8.1 ms prior to USB EOF at 61-65 FPS!)
             # so 120 Hz critically-damped Kalman naturally eliminates exposure+USB readout latency!
@@ -558,18 +775,24 @@ class Kinect120HzSystem:
                     dep_in = dep_in.copy()
                     dep_in[oy1:oy2, ox1:ox2] = 0.0
 
+            pending_range_mode: RangeMode | None = None
+            pending_roi_h: int | None = None
             try:
                 if self.multi_tracker is not None:
                     t0 = time.perf_counter()
                     dets = self.pose_engine.infer_multi(rgb_in, depth_m=dep_in, dcol=pkt.dcol, max_people=self.max_people)
                     infer_ms = (time.perf_counter() - t0) * 1000.0
-                    with self._state_lock:
-                        id_poses = self.multi_tracker.ingest_multi(dets, dep_in, pkt.dcol, now)
-                        self._latest_pose = next(iter(id_poses.values()), None)
+                    # Pose worker exclusively owns multi_tracker -> ZERO coarse lock during ingest!
+                    id_poses = self.multi_tracker.ingest_multi(dets, dep_in, pkt.dcol, now)
+                    t_pub = time.perf_counter()
+                    m_skels = self.multi_tracker.predict_all_at_120hz(t_pub)
+                    first_pose = next(iter(id_poses.values()), None)
+                    first_skel = next(iter(m_skels.values()), self._latest_skel)
+                    self._latest_pose = first_pose
+                    self._skel_buf.publish(first_skel, pose=first_pose, multi_skels=m_skels)
                 else:
-                    with self._state_lock:
-                        pred_2d = self.tracker.get_predicted_coco17_2d()
-                        tz_cur = self.tracker.torso_z
+                    pred_2d = self.tracker.get_predicted_coco17_2d()
+                    tz_cur = self.tracker.torso_z
 
                     # When async seg thread is active (CPU-Seg by default), NEVER call det_sess from pose thread!
                     pose = self.pose_engine.infer(
@@ -577,93 +800,90 @@ class Kinect120HzSystem:
                     )
                     infer_ms = pose.infer_ms
 
-                    with self._state_lock:
-                        self.tracker.ingest_measurement(pose, dep_in, pkt.dcol, now)
-                        self._latest_pose = pose
-                        # Update lightweight motion/occlusion signals for adaptive pose & seg cadence
-                        occ_n = 0
-                        max_v = 0.0
-                        for j_m in range(5, 17):
-                            if self.tracker.states[j_m] != "VISIBLE":
-                                occ_n += 1
-                            kv = self.tracker.kfs[j_m].v
-                            vn = math.sqrt(float(kv[0]) * float(kv[0]) + float(kv[1]) * float(kv[1]) + float(kv[2]) * float(kv[2]))
-                            if vn > max_v:
-                                max_v = vn
-                        self._occ_body_cnt = occ_n
-                        self._max_body_vel = max_v
-                        if occ_n < 10:
-                            self._last_body_vis_ts = time.perf_counter()
-                        if self.tracker.active and ((0 < occ_n < 10) or max_v >= 0.055):
-                            self._motion_wake_until = time.perf_counter() + 0.30
-                        if self.auto_near and self.tracker.current_range != self.cap.range_mode:
-                            self.cap.set_range_mode(self.tracker.current_range)
-                        # Hysteretic Zero-Blind-Spot Dynamic Hardware Depth ROI (~17 ms hot-switch!):
-                        # Full 640x480 RGB8Z sees the entire room on every frame; Depth ROI tightens to
-                        # {360, 280, 200} rows (~70..118 FPS depth -> 140..190 Hz combined!) when the tracked
-                        # person's vertical extent stays stably above the tier boundary for >0.75s, and snaps
-                        # IMMEDIATELY back to 480 rows in ~17ms if any joint/bbox approaches within 36px!
-                        if self.dynamic_roi:
-                            now_roi = time.perf_counter()
-                            want_h = 480
-                            if self.tracker.active and pose.bbox_xyxy is not None:
-                                y_bot = float(pose.bbox_xyxy[3])
-                                vis_ys = pose.kpts_xy[pose.kpts_conf >= 0.25, 1]
-                                if vis_ys.size > 0:
-                                    y_bot = max(y_bot, float(vis_ys.max()) + 16.0)
-                                # Convert RGB y_bot -> conservative Depth y_bot (+44 px safety margin)
-                                y_need = y_bot + 44.0
-                                if y_need <= 200.0:
-                                    want_h = 200
-                                elif y_need <= 280.0:
-                                    want_h = 280
-                                elif y_need <= 360.0:
-                                    want_h = 360
-                                else:
-                                    want_h = 480
-                            cur_h = self._dyn_roi_cur_h
-                            if want_h > cur_h:
-                                # Expand IMMEDIATELY (zero blind spot!)
-                                self._dyn_roi_cur_h = want_h
+                    # Pose worker exclusively owns self.tracker -> ZERO lock held across ingest/ST-OccNet/IK!
+                    self.tracker.ingest_measurement(pose, dep_in, pkt.dcol, now)
+                    t_pub = time.perf_counter()
+                    skel_snap = self.tracker.predict_at_120hz(t_pub)
+                    self._latest_pose = pose
+                    self._skel_buf.publish(skel_snap, pose=pose)
+
+                    # Update lightweight motion/occlusion signals for adaptive pose & seg cadence
+                    occ_n = 0
+                    max_v = 0.0
+                    for j_m in range(5, 17):
+                        if self.tracker.states[j_m] != "VISIBLE":
+                            occ_n += 1
+                        kv = self.tracker.kfs[j_m].v
+                        vn = math.sqrt(float(kv[0]) * float(kv[0]) + float(kv[1]) * float(kv[1]) + float(kv[2]) * float(kv[2]))
+                        if vn > max_v:
+                            max_v = vn
+                    self._occ_body_cnt = occ_n
+                    self._max_body_vel = max_v
+                    if occ_n < 10:
+                        self._last_body_vis_ts = t_pub
+                    if self.tracker.active and ((0 < occ_n < 10) or max_v >= 0.055):
+                        self._motion_wake_until = t_pub + 0.30
+                    if self.auto_near and self.tracker.current_range != self.cap.range_mode:
+                        pending_range_mode = self.tracker.current_range
+                    # Hysteretic Zero-Blind-Spot Dynamic Hardware Depth ROI (USB transfer deferred OUTSIDE locks!)
+                    if self.dynamic_roi:
+                        now_roi = t_pub
+                        want_h = 480
+                        if self.tracker.active and pose.bbox_xyxy is not None:
+                            y_bot = float(pose.bbox_xyxy[3])
+                            vis_ys = pose.kpts_xy[pose.kpts_conf >= 0.25, 1]
+                            if vis_ys.size > 0:
+                                y_bot = max(y_bot, float(vis_ys.max()) + 16.0)
+                            y_need = y_bot + 44.0
+                            if y_need <= 200.0:
+                                want_h = 200
+                            elif y_need <= 280.0:
+                                want_h = 280
+                            elif y_need <= 360.0:
+                                want_h = 360
+                            else:
+                                want_h = 480
+                        cur_h = self._dyn_roi_cur_h
+                        if want_h > cur_h:
+                            self._dyn_roi_cur_h = want_h
+                            self._dyn_roi_cand_h = want_h
+                            self._dyn_roi_last_switch = now_roi
+                            self._dyn_roi_switches += 1
+                            pending_roi_h = want_h
+                        elif want_h < cur_h:
+                            if want_h != self._dyn_roi_cand_h:
                                 self._dyn_roi_cand_h = want_h
+                                self._dyn_roi_cand_since = now_roi
+                            elif (now_roi - self._dyn_roi_cand_since) >= 0.75 and (now_roi - self._dyn_roi_last_switch) >= 1.0:
+                                self._dyn_roi_cur_h = want_h
                                 self._dyn_roi_last_switch = now_roi
                                 self._dyn_roi_switches += 1
-                                self.cap.set_depth_roi_height(want_h)
-                            elif want_h < cur_h:
-                                # Tighten only after 0.75s stable hysteresis + 1.0s cooldown (zero thrashing!)
-                                if want_h != self._dyn_roi_cand_h:
-                                    self._dyn_roi_cand_h = want_h
-                                    self._dyn_roi_cand_since = now_roi
-                                elif (now_roi - self._dyn_roi_cand_since) >= 0.75 and (now_roi - self._dyn_roi_last_switch) >= 1.0:
-                                    self._dyn_roi_cur_h = want_h
-                                    self._dyn_roi_last_switch = now_roi
-                                    self._dyn_roi_switches += 1
-                                    self.cap.set_depth_roi_height(want_h)
-                            else:
-                                self._dyn_roi_cand_h = cur_h
+                                pending_roi_h = want_h
+                        else:
+                            self._dyn_roi_cand_h = cur_h
             except Exception as e:
                 print(f"[!] Pose worker GPU error ({e}); backing off 250ms to protect WDDM driver!", flush=True)
                 last_gpu_end = time.perf_counter()
-                time.sleep(0.25)
+                self._stop.wait(timeout=0.25)
                 continue
+
+            # Execute USB control transfers COMPLETELY OUTSIDE any tracker/snapshot lock!
+            if pending_range_mode is not None:
+                self.cap.set_range_mode(pending_range_mode)
+            if pending_roi_h is not None:
+                self.cap.set_depth_roi_height(pending_roi_h)
 
             t_done = time.perf_counter()
             last_gpu_end = t_done
             self._gpu_ms_ema = 0.85 * self._gpu_ms_ema + 0.15 * infer_ms
             self._gpu_ms_hist.append(infer_ms)
-            if len(self._gpu_ms_hist) > 400:
-                del self._gpu_ms_hist[:-400]
             self._pose_ts.append(t_done)
-            if len(self._pose_ts) > 60:
-                del self._pose_ts[:-60]
             self._sensor_ts.append(t_done)
-            if len(self._sensor_ts) > 120:
-                del self._sensor_ts[:-120]
             if self.min_gpu_gap_s > 0.0:
-                time.sleep(self.min_gpu_gap_s)
+                self._stop.wait(timeout=self.min_gpu_gap_s)
 
     def _tick_120hz_worker(self) -> None:
-        # Request 1 ms Windows kernel timer resolution so time.sleep() releases the GIL with zero spin-wait!
+        # Request 1 ms Windows kernel timer resolution so Event.wait() releases the GIL with zero spin-wait!
         try:
             ctypes.windll.winmm.timeBeginPeriod(1)
         except Exception:
@@ -676,44 +896,53 @@ class Kinect120HzSystem:
                 now = time.perf_counter()
                 sleep_s = next_t - now
                 if sleep_s > 0.0005:
-                    time.sleep(sleep_s)
+                    if self._stop.wait(timeout=sleep_s):
+                        break
                 tick_t = time.perf_counter()
                 next_t += period
                 if tick_t - next_t > 0.05:
                     next_t = tick_t + period
 
-                with self._state_lock:
-                    if self.multi_tracker is not None:
-                        m_skels = self.multi_tracker.predict_all_at_120hz(tick_t)
-                        self._latest_multi_skels = m_skels
-                        skel = next(iter(m_skels.values()), self._latest_skel)
-                        self._latest_skel = skel
-                    else:
-                        skel = self.tracker.predict_at_120hz(tick_t)
-                        self._latest_skel = skel
+                # Zero-stall lock-free 120 Hz double-buffered rollout (NEVER blocks on pose/GPU/USB!)
+                skel, m_skels = self._skel_buf.rollout_at(tick_t)
+                self._latest_skel = skel
+                if self.multi_tracker is not None:
+                    self._latest_multi_skels = m_skels
+
+                # Throttle rate calculations to ~10 Hz (every 12 ticks) instead of scanning on every 120 Hz tick!
+                self._stats_tick_ctr += 1
+                if self._stats_tick_ctr >= 12:
+                    self._stats_tick_ctr = 0
+                    ots = self._out_ts
+                    if len(ots) >= 2:
+                        dt_o = ots[-1] - ots[0]
+                        if dt_o > 0.0:
+                            self._cached_out_hz = (len(ots) - 1) / dt_o
+                    pts = self._pose_ts
+                    if len(pts) >= 2:
+                        dt_p = pts[-1] - pts[0]
+                        if dt_p > 0.0:
+                            self._cached_pose_hz = (len(pts) - 1) / dt_p
 
                 # Publish 120 Hz 6-DOF binary snapshot to Amethyst Shared Memory (<40 us, zero JSON/GC!)
                 if self.amethyst_bridge is not None:
-                    ots = self._out_ts
-                    out_hz_now = (len(ots) - 1) / (ots[-1] - ots[0]) if len(ots) >= 2 and ots[-1] > ots[0] else self.target_hz
-                    pts = self._pose_ts
-                    pose_hz_now = (len(pts) - 1) / (pts[-1] - pts[0]) if len(pts) >= 2 and pts[-1] > pts[0] else 0.0
                     self.amethyst_bridge.publish(
                         skel,
                         rgb_fps=self.cap._rgb_fps,
                         depth_fps=self.cap._depth_fps,
-                        pose_hz=pose_hz_now,
-                        out_hz=out_hz_now,
+                        pose_hz=self._cached_pose_hz,
+                        out_hz=self._cached_out_hz,
                         gpu_ms=self._gpu_ms_ema,
                         near_mode=(self.cap.range_mode != "normal"),
                     )
 
-                # Emit compact UDP JSON packet at 120 Hz (skipped when --udp-port 0 / --amethyst for zero overhead!)
-                if skel.active and self.sock is not None:
+                # Emit compact UDP JSON packet at 120 Hz ONLY when UDP is explicitly active (gated off in --amethyst / port<=0!)
+                if skel.active and (self.sock is not None) and (not self.amethyst_mode) and self.udp_port > 0:
                     payload = {
                         "ts": round(skel.timestamp, 5),
-                        "hz": round(self.get_stats()["out_hz"], 1),
+                        "hz": round(self._cached_out_hz, 1),
                         "range": self.cap.range_mode,
+                        "detail": self.tracking_detail,
                         "torso_z": round(skel.torso_z, 3),
                         "joints": {
                             JOINT_NAMES[j]: [
@@ -764,11 +993,7 @@ class Kinect120HzSystem:
                 dt_ms = (tick_t - prev_t) * 1000.0
                 prev_t = tick_t
                 self._out_dt_ms.append(dt_ms)
-                if len(self._out_dt_ms) > 600:
-                    del self._out_dt_ms[:-600]
                 self._out_ts.append(tick_t)
-                if len(self._out_ts) > 120:
-                    del self._out_ts[:-120]
         finally:
             try:
                 ctypes.windll.winmm.timeEndPeriod(1)
@@ -776,12 +1001,21 @@ class Kinect120HzSystem:
                 pass
 
     def get_stats(self) -> dict[str, Any]:
-        pts = self._pose_ts
-        pose_hz = (len(pts) - 1) / (pts[-1] - pts[0]) if len(pts) >= 2 and pts[-1] > pts[0] else 0.0
-        sts = self._sensor_ts
-        sensor_hz = (len(sts) - 1) / (sts[-1] - sts[0]) if len(sts) >= 2 and sts[-1] > sts[0] else pose_hz
-        ots = self._out_ts
-        out_hz = (len(ots) - 1) / (ots[-1] - ots[0]) if len(ots) >= 2 and ots[-1] > ots[0] else 0.0
+        try:
+            pts = self._pose_ts
+            pose_hz = (len(pts) - 1) / (pts[-1] - pts[0]) if len(pts) >= 2 and pts[-1] > pts[0] else 0.0
+        except IndexError:
+            pose_hz = 0.0
+        try:
+            sts = self._sensor_ts
+            sensor_hz = (len(sts) - 1) / (sts[-1] - sts[0]) if len(sts) >= 2 and sts[-1] > sts[0] else pose_hz
+        except IndexError:
+            sensor_hz = pose_hz
+        try:
+            ots = self._out_ts
+            out_hz = (len(ots) - 1) / (ots[-1] - ots[0]) if len(ots) >= 2 and ots[-1] > ots[0] else 0.0
+        except IndexError:
+            out_hz = 0.0
         return {
             "gpu_ms": self._gpu_ms_ema,
             "pose_hz": pose_hz,
@@ -791,6 +1025,7 @@ class Kinect120HzSystem:
             "udp_pkts": float(self._udp_packets),
             "backend": self.pose_engine.backend_label,
             "st_backend": self.tracker.st_backend_label,
+            "detail": self.tracking_detail,
         }
 
     def cycle_range_mode(self) -> None:
@@ -819,6 +1054,8 @@ class Kinect120HzSystem:
 
     def stop(self) -> None:
         self._stop.set()
+        self._seg_wake.set()
+        self._pose_wake.set()
         if self._seg_thread:
             self._seg_thread.join(timeout=2.0)
         if self._pose_thread:
@@ -834,9 +1071,7 @@ class Kinect120HzSystem:
 
     def get_snapshot(self) -> tuple[FramePacket, Skeleton3DFrame, Pose2DResult | None, dict[str, Any]]:
         pkt = self.cap.get_latest()
-        with self._state_lock:
-            skel = self._latest_skel
-            pose = self._latest_pose
+        skel, pose, _ = self._skel_buf.latest_snapshot()
         return pkt, skel, pose, self.get_stats()
 
 
@@ -961,8 +1196,8 @@ def run_headless(sys_obj: Kinect120HzSystem) -> None:
     )
     last_log = 0.0
     try:
-        while True:
-            time.sleep(0.25)
+        while not sys_obj._stop.is_set():
+            sys_obj._stop.wait(timeout=0.25)
             now = time.perf_counter()
             if now - last_log >= 5.0:
                 last_log = now
@@ -980,9 +1215,10 @@ def run_headless(sys_obj: Kinect120HzSystem) -> None:
         print("\n[*] Stopping Kinect 1473 Amethyst Daemon cleanly (ramping PLL -> 240 MHz)...", flush=True)
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--amethyst", action="store_true", help="Ultra-low-overhead Amethyst VR preset (headless + adaptive motion-wake pose + iGPU YOLO-Seg + 120Hz lock-free SHM + zero JSON)")
+    ap.add_argument("--detail", choices=SKELETON_DETAIL_MODES, default="feet", help="Skeleton detail tier: basic (20-joint core), feet (26-joint 6-DoF feet, default), ultradetailed (34-joint feet+hands+chest+chin)")
     ap.add_argument("--quality", choices=("auto", "balanced", "mocap", "eco"), default=None, help="Compute/accuracy preset: auto (GPU-profile tuned), balanced (vitpose-plus-small 3.4ms + y11n-seg + adaptive-hz), mocap (vitpose-plus-base + y11s-seg), eco (<=40Hz cap)")
     ap.add_argument("--gpu", choices=("auto", "chrono_rocm", "tensorrt", "cuda", "rocm", "directml", "openvino", "coreml", "cpu"), default="auto", help="GPU acceleration backend (default: auto-detect NVIDIA TensorRT/CUDA, AMD Chrono-ROCm/DML, Intel OpenVINO/DML, Apple CoreML, or CPU)")
     ap.add_argument("--dynamic-roi", action="store_true", help="Enable live 17ms auto-tracking hardware Depth ROI (480->360->280->200 rows -> up to ~190 Hz combined with full 640x480 RGB8Z!)")
@@ -1011,6 +1247,11 @@ def main() -> int:
     ap.add_argument("--max-people", type=int, default=3, help="Max simultaneous people in --multi-skeleton mode")
     ap.add_argument("--benchmark", type=float, default=0.0, help="Run headless benchmark for N seconds instead of opening GUI")
     ap.add_argument("--save-snapshots", action="store_true")
+    return ap
+
+
+def main() -> int:
+    ap = build_arg_parser()
     args = ap.parse_args()
 
     # Resolve --quality / --amethyst compute-optimal defaults without overriding explicit user flags:
@@ -1078,6 +1319,8 @@ def main() -> int:
         max_pose_hz=max_pose_hz,
         min_gpu_gap_ms=args.min_gpu_gap_ms,
         adaptive_hz=adaptive_hz,
+        tracking_detail=args.detail,
+        amethyst_mode=bool(args.amethyst),
     )
     from kononect.kinect_errors import KinectError
 

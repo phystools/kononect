@@ -291,7 +291,16 @@ class _FaceBlurrer:
             y1 = min(out.shape[0], y + bh + pad)
             if x1 > x0 and y1 > y0:
                 roi = out[y0:y1, x0:x1]
-                cv2.GaussianBlur(roi, (51, 51), 0, dst=roi)
+                rh, rw = roi.shape[:2]
+                if rh >= 16 and rw >= 16:
+                    # 4x AREA downsample destroys high-freq facial detail irreversibly; 13x13 blur @ 1/4 scale == ~52x52 full-res!
+                    sw = max(4, rw >> 2)
+                    sh = max(4, rh >> 2)
+                    tiny = cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_AREA)
+                    cv2.GaussianBlur(tiny, (13, 13), 0, dst=tiny)
+                    cv2.resize(tiny, (rw, rh), dst=roi, interpolation=cv2.INTER_LINEAR)
+                else:
+                    cv2.GaussianBlur(roi, (13, 13), 0, dst=roi)
         return out
 
 
@@ -411,8 +420,8 @@ class KononectDatasetRecorder:
         self.frames_encoded = 0
         self.frames_dropped = 0
         self.t_start: float | None = None
-        self._skews_ms: list[float] = []
-        self._written_files: list[str] = ["frames.jsonl"]
+        self._skews_ms: deque[float] = deque(maxlen=4096)
+        self._written_files: set[str] = {"frames.jsonl"}
         self._closed = False
 
         # Async writer pipeline state + observable backpressure telemetry
@@ -433,7 +442,7 @@ class KononectDatasetRecorder:
 
         if calibration is not None:
             calibration.save(self.out_dir / "multikonnect_rig.json")
-            self._written_files.append("multikonnect_rig.json")
+            self._written_files.add("multikonnect_rig.json")
 
         if self._async_write:
             self._writer_thread = threading.Thread(
@@ -475,9 +484,10 @@ class KononectDatasetRecorder:
         return self._dep_executor
 
     def _register_written_file(self, fname: str) -> None:
+        if fname in self._written_files:
+            return
         with self._meta_lock:
-            if fname not in self._written_files:
-                self._written_files.append(fname)
+            self._written_files.add(fname)
 
     def _ensure_rgb_executor(self, cid: str) -> ThreadPoolExecutor:
         ex = self._rgb_executors.get(cid)
@@ -519,8 +529,7 @@ class KononectDatasetRecorder:
                 self._rgb_writers[cid] = vw
                 if raw_tmp_path is not None:
                     self._pending_post_blur[cid] = (raw_tmp_path, self.out_dir / final_fname)
-                if final_fname not in self._written_files:
-                    self._written_files.append(final_fname)
+                self._written_files.add(final_fname)
         vw.write(rgb)
 
     def _rgb_pool_job(self, cid: str, slot_key: tuple[Any, ...], rgb_slot: np.ndarray, obs_ts: float) -> None:
@@ -659,7 +668,7 @@ class KononectDatasetRecorder:
                         dh, dw = obs.depth_m.shape[:2]
                         fname = f"{cid}_depth.kdepz"
                         self._dep_writers[cid] = KdepzWriter(self.out_dir / fname, width=dw, height=dh)
-                        self._written_files.append(fname)
+                        self._written_files.add(fname)
                     comp_b = self._dep_writers[cid].write_frame(obs.depth_m)
                     entry["has_depth"] = True
                     entry["depth_bytes"] = comp_b
@@ -886,7 +895,7 @@ class KononectDatasetRecorder:
 
         checksums = {
             fname: _sha256_file(self.out_dir / fname)
-            for fname in sorted(set(self._written_files))
+            for fname in sorted(self._written_files)
             if (self.out_dir / fname).exists()
         }
         manifest = {
@@ -1127,6 +1136,7 @@ class KononectBundlePlayer:
         self._tmp_dir = tempfile.TemporaryDirectory(prefix="kononect_play_")
         self._tmp_path = Path(self._tmp_dir.name)
         self._caps: dict[str, cv2.VideoCapture] = {}
+        self._last_read_fi: dict[str, int] = {}
         self._depth_frames: dict[str, list[bytes]] = {}
         self._depth_dims: dict[str, tuple[int, int]] = {}
 
@@ -1184,10 +1194,15 @@ class KononectBundlePlayer:
             rgb = None
             cap = self._caps.get(cid)
             if cap is not None:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+                last_fi = self._last_read_fi.get(cid, -1)
+                if fi != last_fi + 1:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
                 ok, fr = cap.read()
                 if ok and fr is not None:
                     rgb = fr
+                    self._last_read_fi[cid] = fi
+                else:
+                    self._last_read_fi.pop(cid, None)
             dep_m = None
             chunks = self._depth_frames.get(cid)
             if chunks is not None and fi < len(chunks):

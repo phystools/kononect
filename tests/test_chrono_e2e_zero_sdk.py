@@ -61,7 +61,12 @@ def test_numpy_reference_math_and_gap_audit() -> None:
     assert float(pk[3, 2]) == pytest.approx(6.0)
 
     assert isinstance(ce2e.CHRONO_ENGINE_V013_GAP_AUDIT, (list, tuple, dict))
-    assert len(ce2e.CHRONO_ENGINE_V013_GAP_AUDIT) >= 10
+    assert len(ce2e.CHRONO_ENGINE_V013_GAP_AUDIT) >= 12
+    resolved = [g for g in ce2e.CHRONO_ENGINE_V013_GAP_AUDIT if "RESOLVED" in g.get("priority", "")]
+    assert len(resolved) >= 8
+    assert hasattr(ce2e, "ChronoZeroSdkStreamingStep")
+    assert hasattr(ce2e.ChronoZeroSdkRuntime, "launch_linear_scan_stateful")
+    assert hasattr(ce2e.ChronoZeroSdkRuntime, "launch_wave32_gemv")
 
 
 def test_clean_room_ptx_to_rdna2_zero_spills_if_chrono_engine_installed() -> None:

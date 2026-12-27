@@ -3,8 +3,15 @@ __pycache__/
 *.pyc
 *.pyo
 models/*.onnx
+models/**/*.onnx
 models/*.pt
+models/**/*.pt
+models/**/*.pth
+models/**/*.ckpt
+models/**/*.npz
+models/**/*_report.json
 models/.cache/
+proofs/lean4/.lake/
 models/chrono_hsaco_cache/
 models/chrono_ptx_cache/
 models/chrono_hip_train_cache/

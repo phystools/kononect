@@ -38,6 +38,7 @@ import re
 import struct
 import subprocess
 import sys
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -50,16 +51,20 @@ except Exception:
     ort = None  # type: ignore[assignment]
 
 try:
-    import chrono_engine as _ce  # optional: pip install phystools-kononect[chrono]
+    import chronologic_engine as _ce  # optional: pip install chronologic-engine
 except Exception:
-    _ce = None  # type: ignore[assignment]
+    try:
+        import chrono_engine as _ce  # backwards-compat shim
+    except Exception:
+        _ce = None  # type: ignore[assignment]
 
 
 def _get_chrono_engine() -> Any | None:
-    """Return optional `chrono_engine` module when installed and not disabled in `sys.modules`."""
-    if "chrono_engine" in sys.modules:
-        mod = sys.modules["chrono_engine"]
-        return mod if mod is not None else None
+    """Return optional `chronologic_engine` (or compat `chrono_engine`) module when installed."""
+    for mod_name in ("chronologic_engine", "chrono_engine"):
+        if mod_name in sys.modules:
+            mod = sys.modules[mod_name]
+            return mod if mod is not None else None
     return _ce
 
 
@@ -1635,6 +1640,25 @@ def create_optimized_ort_session(
     return sess, active
 
 
+_DML_LOCKS_GUARD = threading.Lock()
+_DML_DEVICE_LOCKS: dict[int, threading.RLock] = {}
+
+
+def get_dml_device_lock(device_id: int = 0) -> threading.RLock:
+    """Return a process-wide re-entrant mutex serializing concurrent DirectML `session.run()` calls on the same GPU adapter.
+
+    Prevents native `0xC0000005` Access Violations inside `DirectML.dll` / `nvwgf2umx.dll` when multiple
+    sessions (e.g. ViTPose + YOLO11n-Seg on `DML0`) execute from different Python threads on NVIDIA/AMD GPUs.
+    """
+    dev = int(device_id)
+    with _DML_LOCKS_GUARD:
+        lk = _DML_DEVICE_LOCKS.get(dev)
+        if lk is None:
+            lk = threading.RLock()
+            _DML_DEVICE_LOCKS[dev] = lk
+        return lk
+
+
 class AcceleratedORTSession:
     """Zero-reallocation persistent GPU IO-Binding wrapper over `ort.InferenceSession` (CUDA/TRT/ROCm/DML/OpenVINO/CoreML/CPU)."""
 
@@ -1642,6 +1666,9 @@ class AcceleratedORTSession:
         self.sess = sess
         self.active_provider = active_provider
         self.device_id = int(device_id)
+        self._dml_lock: threading.RLock | None = (
+            get_dml_device_lock(self.device_id) if active_provider == "DmlExecutionProvider" else None
+        )
         inputs = sess.get_inputs()
         self.in_name = inputs[0].name
         self.in_names = [i.name for i in inputs]
@@ -1685,12 +1712,18 @@ class AcceleratedORTSession:
                 self._dev_in_val = None
                 self._dev_in_sig = None
                 self._outputs_bound = False
+        if self._dml_lock is not None:
+            with self._dml_lock:
+                return self.sess.run(None, {self.in_name: x})
         return self.sess.run(None, {self.in_name: x})
 
     def run(self, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
         """General multi-input inference helper (uses persistent GPU IO-Binding when single-input)."""
         if len(feed) == 1 and self.in_name in feed:
             return self.run_single(feed[self.in_name])
+        if self._dml_lock is not None:
+            with self._dml_lock:
+                return self.sess.run(None, feed)
         return self.sess.run(None, feed)
 
 
@@ -2161,12 +2194,17 @@ def inspect_windows_gpu_env(device_id: int = 0) -> dict[str, Any]:
     ce = _get_chrono_engine()
     if ce is not None:
         try:
-            from chrono_engine import win_env_tune as _wet
+            try:
+                from chronologic_engine import win_env_tune as _wet
+                src_name = "chronologic_engine"
+            except Exception:
+                from chrono_engine import win_env_tune as _wet
+                src_name = "chrono_engine"
 
             insp = _wet.inspect_windows_gpu_env()
             out = insp.to_dict()
             out["directml_safety"] = check_wddm_directml_safety(device_id=dev_i)
-            out["source"] = "chrono_engine"
+            out["source"] = src_name
             return out
         except Exception:
             pass
@@ -2528,6 +2566,11 @@ def diagnose_gpu_environment(
         "chrono_engine": {
             "available": is_chrono_engine_available(),
             "version": prof.chrono_engine_version,
+            "dropin_shim_available": bool(
+                is_chrono_engine_available()
+                and hasattr(_get_chrono_engine(), "ChronoDropInShim")
+                and getattr(_get_chrono_engine(), "default_shim_lib_path", lambda: Path(""))().exists()
+            ),
             "native_profile": ce_prof,
         },
         "wddm_directml_safety": wddm_safety,
