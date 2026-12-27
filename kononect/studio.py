@@ -4383,9 +4383,17 @@ def main() -> int:
         return 0
 
     if not is_fluent_ui_available():
+        try:
+            from .autoinstall import ensure_dependencies as _ensure_studio_deps
+
+            _ensure_studio_deps(("core", "studio"))
+        except Exception:
+            pass
+    if not is_fluent_ui_available():
         print(
             "[!] Kononect Studio requires Fluent UI (`PySide6` + `PySide6-Fluent-Widgets`).\n"
-            "    Install with:  pip install PySide6 PySide6-Fluent-Widgets\n"
+            "    Auto-install with:  python install_deps.py\n"
+            "    Or manually with:   pip install PySide6 PySide6-Fluent-Widgets\n"
             "    Or download the zero-install standalone `KononectStudio-Windows-x64.exe` from GitHub Releases!",
             file=sys.stderr,
         )

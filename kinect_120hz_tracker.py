@@ -33,8 +33,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-import cv2
-import numpy as np
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    from kononect.autoinstall import ensure_dependencies as _ensure_kononect_deps
+
+    _ensure_kononect_deps(("core", "ort"))
+    import cv2
+    import numpy as np
 
 from kinect_turbo_capture import (
     CX_RGB,

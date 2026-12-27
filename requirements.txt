@@ -1,7 +1,12 @@
+# Cross-platform Kononect core runtime requirements.
+# For automatic GPU-aware ONNX Runtime (CUDA / DirectML / OpenVINO / CoreML) + Studio UI
+# + optional ChronoLogic Engine + verified v4.0 models, run:
+#   python install_deps.py --models balanced
 numpy>=1.26.0
 opencv-python>=4.9.0
 onnx>=1.16.0
-onnxruntime-directml>=1.19.0
+onnxruntime-directml>=1.19.0; sys_platform == "win32"
+onnxruntime>=1.19.0; sys_platform != "win32"
 numba>=0.59.0
 Pillow>=10.0.0
 pyusb>=1.2.1

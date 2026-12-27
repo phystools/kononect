@@ -1,6 +1,10 @@
 ﻿param(
-    [ValidateSet("balanced", "mocap", "all")]
+    [ValidateSet("balanced", "mocap", "v4_core", "all")]
     [string]$Preset = "balanced",
+    [ValidateSet("auto", "cuda", "directml", "openvino", "cpu")]
+    [string]$Gpu = "auto",
+    [switch]$Headless,
+    [switch]$Dev,
     [switch]$SkipModels,
     [switch]$SkipFirmware,
     [switch]$SkipPlugin,
@@ -87,26 +91,35 @@ function Find-Python {
 
 $PyCmd = Find-Python
 if ($null -eq $PyCmd) {
-    Write-Host "[!] Python 3.10 - 3.12 was not found on PATH." -ForegroundColor Red
-    Write-Host "    Install Python 3.12 cleanly via winget and re-run install.bat:" -ForegroundColor Yellow
-    Write-Host "      winget install -e --id Python.Python.3.12" -ForegroundColor White
-    exit 1
+    Write-Host "[!] Python 3.10 - 3.13 not found on PATH -> auto-installing Python 3.12 via winget..." -ForegroundColor Yellow
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        & winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
+        # Refresh PATH from Machine + User registry so Python is immediately usable in this shell
+        $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+        $PyCmd = Find-Python
+    }
+    if ($null -eq $PyCmd) {
+        Write-Host "[!] Automatic Python install did not expose python on PATH yet." -ForegroundColor Red
+        Write-Host "    Please restart this terminal (or install Python 3.12 from https://www.python.org/downloads/) and re-run install.bat." -ForegroundColor Yellow
+        exit 1
+    }
 }
 Write-Host "[1/5] Using Python ($($PyCmd -join ' '))" -ForegroundColor Green
 
-# 2. Create virtual environment & install runtime dependencies
+# 2. Create virtual environment & auto-install hardware-aware runtime + Studio dependencies
 if (-not (Test-Path $VenvPy)) {
     Write-Host "[2/5] Creating isolated Python virtual environment (.venv)..." -ForegroundColor Cyan
     if ($PyCmd[1]) { & $PyCmd[0] $PyCmd[1] -m venv $VenvDir } else { & $PyCmd[0] -m venv $VenvDir }
     if ($LASTEXITCODE -ne 0) { throw "Failed to create .venv" }
 } else {
-    Write-Host "[2/5] Existing .venv detected -> upgrading dependencies..." -ForegroundColor Green
+    Write-Host "[2/5] Existing .venv detected -> verifying & upgrading dependencies..." -ForegroundColor Green
 }
 
-& $VenvPy -m pip install --upgrade pip --quiet
-& $VenvPy -m pip install -r (Join-Path $Root "requirements.txt")
-if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
-& $VenvPy -m pip install -e $Root --no-deps --quiet
+$autoArgs = @((Join-Path $Root "install_deps.py"), "--gpu", $Gpu, "--models", "none")
+if ($Headless) { $autoArgs += "--headless" }
+if ($Dev) { $autoArgs += "--dev" }
+& $VenvPy @autoArgs
+if ($LASTEXITCODE -ne 0) { throw "Kononect dependency auto-installer failed (exit $LASTEXITCODE)" }
 $GpuProbe = Get-KononectPhysicalGpus
 if ($GpuProbe.Names.Count -gt 0) {
     Write-Host ("  [Physical GPU]    " + ($GpuProbe.Names -join " + ")) -ForegroundColor Green
@@ -114,7 +127,7 @@ if ($GpuProbe.Names.Count -gt 0) {
         Write-Host ("  [Physical GPU]    Ignored $($GpuProbe.IgnoredCount) virtual/software display adapter(s)") -ForegroundColor DarkGray
     }
     if ($GpuProbe.HasNvidia) {
-        Write-Host "  [NVIDIA Hint]     Physical NVIDIA GPU detected -> DirectML targets its DXGI index (virtual displays skipped); optional CUDA/TensorRT wheel also supported." -ForegroundColor DarkCyan
+        Write-Host "  [NVIDIA Hint]     Physical NVIDIA GPU detected -> virtual displays skipped; CUDA 12/cuDNN 9 auto-uses onnxruntime-gpu, otherwise DirectML." -ForegroundColor DarkCyan
     }
 }
 & $VenvPy -c "import kononect; print('  [GPU Auto-Detect]', kononect.detect_gpu_profile().summary())"
@@ -218,6 +231,7 @@ if (-not $SkipPlugin) {
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
 Write-Host "  KONONECT INSTALLATION COMPLETE!" -ForegroundColor Green
+Write-Host "  - Double-click launch_studio.bat    -> Kononect Studio (2x2 Quad View, 3D Cloud & Skeleton)" -ForegroundColor White
 Write-Host "  - Double-click launch_amethyst.bat  -> Ultra-low-overhead 120 Hz VR FBT daemon" -ForegroundColor White
 Write-Host "  - Double-click launch_viewer.bat    -> Live 120 Hz 2D+3D Mocap Visualizer" -ForegroundColor White
 Write-Host "  - Double-click grab_firmware.bat    -> Dump unsupported Kinect models for GitHub support" -ForegroundColor White

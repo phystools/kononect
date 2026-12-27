@@ -70,7 +70,18 @@ Kononect's `kononect.detect_gpu_profile()` automatically probes live GPU silicon
 
 ## Generalizable Python SDK Quickstart (`phystools-kononect`)
 
-Install the SDK cleanly in editable or package mode:
+### One-Click Auto-Installer (All Dependencies + GPU Auto-Detection + v4.0 Models)
+```bash
+# Windows (auto-installs Python 3.12 + VC++ Redist if missing, .venv, GPU ORT, Studio UI, & v4.0 models):
+install.bat
+# Linux / macOS:
+./install.sh
+# Cross-platform Python CLI (anywhere Python 3.10-3.13 is already installed):
+python install_deps.py --models balanced
+# Useful flags: --gpu auto|cuda|directml|openvino|coreml|cpu  --headless  --dev  --train  --dry-run  --check
+```
+
+Or install manually with `pip`:
 
 ```bash
 pip install -e .
