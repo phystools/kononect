@@ -11,14 +11,24 @@ Usage:
 
 from __future__ import annotations
 
-import sys
+import importlib.util
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from kononect.autoinstall import main
+# Load kononect/autoinstall.py directly without executing kononect/__init__.py so
+# `install_deps.py` stays 100% Python-stdlib-only on brand-new venvs before cv2/numpy exist.
+_AUTOINSTALL_PATH = ROOT / "kononect" / "autoinstall.py"
+_SPEC = importlib.util.spec_from_file_location("kononect_autoinstall_bootstrap", _AUTOINSTALL_PATH)
+if _SPEC is None or _SPEC.loader is None:
+    raise RuntimeError(f"Could not load Kononect auto-installer at {_AUTOINSTALL_PATH}")
+_MOD = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = _MOD
+_SPEC.loader.exec_module(_MOD)
+main = _MOD.main
 
 if __name__ == "__main__":
     raise SystemExit(main())

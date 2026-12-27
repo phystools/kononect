@@ -549,12 +549,17 @@ def execute_install_plan(
 
     # 6. Optional best-effort packages (e.g. phystools-chronologic-engine)
     for opt_pkg in plan.optional_packages:
-        print(f"[*] Attempting optional accelerator install: {opt_pkg}", flush=True)
-        rc_opt = _run_pip(py, ["install", *up_flags, "--quiet", opt_pkg], check=False)
+        print(f"[*] Checking optional accelerator: {opt_pkg}", flush=True)
+        rc_opt = subprocess.run(
+            [py, "-m", "pip", "install", *up_flags, "--quiet", opt_pkg],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
         if rc_opt == 0:
             print(f"  [+] Installed optional accelerator: {opt_pkg}", flush=True)
         else:
-            print(f"  [*] Optional package {opt_pkg} skipped (not required for DirectML/CUDA/CPU).", flush=True)
+            print(f"  [*] Optional package {opt_pkg} not on PyPI / skipped (DirectML/CUDA/CPU already ready).", flush=True)
 
     # 7. Editable install of Kononect package + CLI entrypoints
     if plan.editable_install and (root / "pyproject.toml").is_file():

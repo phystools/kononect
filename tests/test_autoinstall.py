@@ -125,3 +125,46 @@ def test_cli_dry_run_and_install_sh_pure_lf() -> None:
     sh_bytes = (REPO_ROOT / "install.sh").read_bytes()
     assert b"\r\n" not in sh_bytes, "install.sh must use pure LF line endings!"
     assert sh_bytes.startswith(b"#!/usr/bin/env bash\n")
+
+
+def test_bare_stdlib_environment_without_cv2_or_numpy() -> None:
+    """Regression test: installers MUST work on a brand-new bare venv with zero 3rd-party packages!"""
+    probe = (
+        "import sys\n"
+        "BLOCKED = {'cv2', 'numpy', 'numba', 'onnx', 'onnxruntime', 'PIL', 'usb', "
+        "'libusb_package', 'scipy', 'tqdm', 'PySide6', 'qfluentwidgets'}\n"
+        "class _Blocker:\n"
+        "    def find_spec(self, name, path, target=None):\n"
+        "        if name.split('.')[0] in BLOCKED:\n"
+        "            raise ModuleNotFoundError(f'No module named {name!r}', name=name)\n"
+        "sys.meta_path.insert(0, _Blocker())\n"
+        "import kononect\n"
+        "from kononect.autoinstall import main, ensure_dependencies, plan_dependencies\n"
+        "rc1 = main(['--dry-run'])\n"
+        "assert rc1 == 0, f'autoinstall main failed: {rc1}'\n"
+        "import runpy\n"
+        "sys.argv = ['install_deps.py', '--dry-run']\n"
+        "try:\n"
+        "    runpy.run_path('install_deps.py', run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    assert exc.code in (0, None), f'install_deps.py failed: {exc.code}'\n"
+        "print('BARE_STDLIB_AUTOINSTALL_OK')\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "BARE_STDLIB_AUTOINSTALL_OK" in res.stdout
+
+
+def test_kononect_all_lazy_exports_resolve() -> None:
+    """Every public symbol in kononect.__all__ must resolve cleanly through PEP 562 __getattr__."""
+    import kononect
+
+    for sym in kononect.__all__:
+        val = getattr(kononect, sym)
+        assert val is not None, f"kononect.{sym} unexpectedly resolved to None!"

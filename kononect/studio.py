@@ -28,8 +28,15 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-import cv2
-import numpy as np
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    from .autoinstall import ensure_dependencies as _ensure_studio_core_deps
+
+    _ensure_studio_core_deps(("core", "studio"))
+    import cv2
+    import numpy as np
 
 from kinect_turbo_capture import CX_IR, CX_RGB, CY_IR, CY_RGB, FX_IR, FX_RGB, FY_IR, FY_RGB, T_IR_TO_RGB, project_3d_to_rgb
 from .kinect_errors import KinectError
