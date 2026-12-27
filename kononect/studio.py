@@ -3223,6 +3223,9 @@ def launch_fluent_studio(
                 "    Expand-Archive -Path $zip -DestinationPath $tmp -Force; "
                 "    Copy-Item -Path (Join-Path $tmp 'kononect-main\\*') -Destination $Dir -Recurse -Force; "
                 "  } "
+                "} elseif ((Test-Path (Join-Path $Dir '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) { "
+                "  Write-Host '[0/5] Updating existing Kononect checkout via git pull --ff-only...'; "
+                "  try { git -C $Dir pull --ff-only } catch { Write-Host '[*] git pull skipped; continuing with local files.' } "
                 "}; "
                 f"& (Join-Path $Dir 'install.ps1') {flag_str}"
             )

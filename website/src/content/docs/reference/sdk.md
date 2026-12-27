@@ -1,6 +1,6 @@
 ---
 title: Python SDK & CLI Reference
-description: Complete API reference for phystools-kononect v4.0.0 Python classes, 26-joint depth-primary + 6-DoF foot tracking, GravityFloor & HybrIK-X FK One-Euro, Lean 4 formal verification gatekeeper, ChronoLogic v0.2.0 / ChronoBLAS compute, Multikonnect multi-camera APIs, and CLI entry points.
+description: Complete API reference for phystools-kononect v4.0.1 Python classes, cross-platform dependency autoinstaller, 26-joint depth-primary + 6-DoF foot tracking, GravityFloor & HybrIK-X FK One-Euro, Lean 4 formal verification gatekeeper, ChronoLogic v0.2.0 / ChronoBLAS compute, Multikonnect multi-camera APIs, and CLI entry points.
 ---
 
 ## Python Package (`import kononect`)
