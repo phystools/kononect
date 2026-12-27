@@ -62,6 +62,20 @@ def main() -> int:
         "PySide6.QtSvgWidgets",
         "--hidden-import",
         "PySide6.QtXml",
+        "--hidden-import",
+        "kononect.autoinstall",
+        "--hidden-import",
+        "kononect.camera",
+        "--hidden-import",
+        "kononect.led",
+        "--hidden-import",
+        "kononect.kinect_errors",
+        "--hidden-import",
+        "kononect.ik_solver",
+        "--hidden-import",
+        "kononect.silhouette_skeleton",
+        "--hidden-import",
+        "kononect.vr_augment",
     ]
     if haar_xml.exists():
         cmd.extend(["--add-data", f"{haar_xml}{sep}cv2/data"])
