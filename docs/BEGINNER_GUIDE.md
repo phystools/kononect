@@ -46,10 +46,13 @@ Every fresh frame flows through a 4-stage pipeline:
 
 ## 3. Step-by-Step Setup (Windows 10 / 11 + Amethyst VR)
 
-### Step 1: Bind WinUSB Driver (One Time)
-1. Plug your Xbox 360 Kinect (`Model 1473`) into a USB 2.0 or USB 3.0 port (with its external 12 V power adapter plugged in).
+### Step 1: Bind WinUSB Driver (One Time — Keeps Kinect Microphone Working!)
+1. Plug your Xbox 360 Kinect (`Model 1414` or `1473`) into a USB 2.0 or USB 3.0 port (with its external 12 V power adapter plugged in).
 2. Download and run [Zadig](https://zadig.akeo.ie/).
-3. Click **Options → List All Devices**, select **`Xbox NUI Camera`** (`VID 045E`, `PID 02AE`), choose **`WinUSB`**, and click **Replace Driver**.
+3. Click **Options → List All Devices**, select **ONLY `Xbox NUI Camera`** (`VID 045E`, `PID 02AE`), choose **`WinUSB`**, and click **Replace Driver**.
+4. **Keep the Kinect 4-Microphone Array Working:**
+   - **Do NOT replace `Kinect USB Audio` (`PID 02BB` / `MI_02`)** — leave it on Windows's built-in `usbaudio` driver so `Microphone Array (Kinect USB Audio)` works natively in Windows, Discord, VRChat, and OBS at the same time as `129 Hz` Kononect tracking!
+   - If you already have Microsoft Kinect Runtime v1.8 installed, leave `Xbox Kinect Audio` (`PID 02AD`) untouched so it auto-boots; if you do **not** have the Microsoft Kinect SDK (or if `PID 02AD` was bound to WinUSB/libusbK), run **`kononect-mic --fetch --boot`** (or `python -m kononect.audio_mic --fetch --boot`) once to cache official `audios.bin` locally — Kononect will then automatically boot the microphone array in volatile RAM (`~46 ms`, zero flash writes) on every launch!
 
 ### Step 2: Run the One-Click Installer
 Clone or download `phystools/kononect` and double-click **`install.bat`** (or run `.\install.ps1` in PowerShell):

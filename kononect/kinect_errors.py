@@ -138,9 +138,9 @@ def _is_linux() -> bool:
 def _zadig_winusb_steps() -> tuple[str, ...]:
     return (
         "Download & open Zadig (https://zadig.akeo.ie/).",
-        "Click Options -> List All Devices, then select 'Xbox NUI Camera' (VID 045E, PID 02AE) — NOT 'Xbox NUI Motor'.",
+        "Click Options -> List All Devices, then select ONLY 'Xbox NUI Camera' (VID 045E, PID 02AE) — leave 'Kinect USB Audio' (PID_02BB MI_02) on Windows's built-in usbaudio driver so the Kinect microphone keeps working!",
         "Choose 'WinUSB' (recommended over libusbK for Windows 11 stability) and click 'Replace Driver' / 'Install Driver'.",
-        "Unplug and replug the Kinect USB cable once if Windows still holds the old driver, then retry.",
+        "Unplug and replug the Kinect USB cable once if Windows still holds the old driver, then retry (run `kononect-mic --fetch --boot` to also enable the microphone without the Microsoft Kinect SDK).",
     )
 
 

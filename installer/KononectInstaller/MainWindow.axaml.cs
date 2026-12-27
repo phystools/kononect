@@ -182,15 +182,18 @@ public partial class MainWindow : Window
         if (!OperatingSystem.IsWindows()) return "Check via libusb";
         var raw = RunQuickCapture(
             "powershell.exe",
-            "-NoProfile -Command \"$d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VID_045E&PID_02(AE|B0|BF)' }; ($d | ForEach-Object { $_.InstanceId + '|' + $_.Service }) -join ';'\"");
+            "-NoProfile -Command \"$d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VID_045E&PID_02(AE|B0|BF|BB|C3|AD|BE)' }; ($d | ForEach-Object { $_.InstanceId + '|' + $_.Service }) -join ';'\"");
         if (string.IsNullOrWhiteSpace(raw))
             return "Not connected (plug in 12V + USB)";
         bool hasCam = raw.Contains("PID_02AE", StringComparison.OrdinalIgnoreCase) || raw.Contains("PID_02BF", StringComparison.OrdinalIgnoreCase);
         bool hasMotor = raw.Contains("PID_02B0", StringComparison.OrdinalIgnoreCase);
+        bool hasMicReady = raw.Contains("PID_02BB", StringComparison.OrdinalIgnoreCase) || raw.Contains("PID_02C3", StringComparison.OrdinalIgnoreCase);
+        bool hasMicBoot = raw.Contains("PID_02AD", StringComparison.OrdinalIgnoreCase) || raw.Contains("PID_02BE", StringComparison.OrdinalIgnoreCase);
+        string micTag = hasMicReady ? " + Mic READY" : (hasMicBoot ? " + Mic auto-boot" : "");
         if (!hasCam && hasMotor)
             return "Motor only! Plug in 12V wall brick";
         bool hasWinUsb = raw.Contains("WinUSB", StringComparison.OrdinalIgnoreCase) || raw.Contains("libusb", StringComparison.OrdinalIgnoreCase);
-        return hasWinUsb ? "Camera READY (WinUSB)" : "Camera seen (bind WinUSB in Zadig)";
+        return hasWinUsb ? $"Camera READY (WinUSB{micTag})" : $"Camera seen (bind WinUSB to Camera only in Zadig{micTag})";
     }
 
     private static string ProbePythonAndGit()

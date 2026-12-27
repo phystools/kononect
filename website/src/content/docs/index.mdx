@@ -96,7 +96,9 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
   </TabItem>
   <TabItem label="Windows One-Click VR (Amethyst)">
     ```powershell
-    # 1. Bind WinUSB to "Xbox NUI Camera" via Zadig (https://zadig.akeo.ie/)
+    # 1. Bind WinUSB ONLY to "Xbox NUI Camera" (PID 02AE) via Zadig (https://zadig.akeo.ie/)
+    #    Leave "Kinect USB Audio" (PID 02BB MI_02) on Windows usbaudio so the Kinect mic stays active!
+    #    (Optional zero-SDK mic boot: `kononect-mic --fetch --boot`)
     # 2. Clone & run one-click installer (venv + FP16 models + Bank B flash + Amethyst plugin):
     git clone https://github.com/phystools/kononect.git
     cd kononect

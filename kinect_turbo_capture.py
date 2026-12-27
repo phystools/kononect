@@ -728,6 +728,7 @@ class KinectTurboCapture:
         stream_depth: bool = True,
         indicate_modded_led: bool = True,
         led_watchdog_timeout_s: float = 3.0,
+        enable_microphone: bool = True,
     ) -> None:
         self.pll_mhz = pll_mhz
         self.cpu_div = cpu_div
@@ -742,6 +743,8 @@ class KinectTurboCapture:
         self.stream_depth = bool(stream_depth)
         self.indicate_modded_led = bool(indicate_modded_led)
         self.led_watchdog_timeout_s = max(0.05, float(led_watchdog_timeout_s))
+        self.enable_microphone = bool(enable_microphone)
+        self.mic_status: Any = None
         self._led_ctrl: Any = None
         self._led_last_hb_ts: float = -1e9
         self._led_api_connected: bool = False
@@ -1264,6 +1267,17 @@ class KinectTurboCapture:
         # Optical Near / Ultra Near Mode only requires DEBUG_PARAMS (I2C unlock) + Depth stream — NOT PLL overclocking!
         self.stock_mode = (self.transport == "iso") or (not self.debug_unlocked) or (self.pll_mhz <= 240)
         self.is_modded_firmware = bool(self.transport == "bulk" or self.debug_unlocked)
+        if self.enable_microphone:
+            try:
+                from kononect.audio_mic import ensure_kinect_microphone_ready
+
+                self.mic_status = ensure_kinect_microphone_ready(
+                    device_index=self.device_index,
+                    auto_fetch=False,
+                    verbose=False,
+                )
+            except Exception:
+                self.mic_status = None
         if self.indicate_modded_led:
             try:
                 from kononect.led import KinectLedController, LedMode

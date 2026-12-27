@@ -20,11 +20,18 @@ __version__ = "4.1.0"
 # Maps export_name -> (relative_submodule, attribute_name_or_None_for_module)
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     # Submodules
+    "audio_mic": ("audio_mic", None),
     "autoinstall": ("autoinstall", None),
     "compat": ("compat", None),
     "multikonnect": ("multikonnect", None),
     "precompile": ("precompile", None),
     "precompile_runtime": ("precompile", "precompile_runtime"),
+    # audio_mic
+    "KinectMicStatus": ("audio_mic", "KinectMicStatus"),
+    "ensure_kinect_microphone_ready": ("audio_mic", "ensure_kinect_microphone_ready"),
+    "fetch_uac_firmware": ("audio_mic", "fetch_uac_firmware"),
+    "find_uac_firmware": ("audio_mic", "find_uac_firmware"),
+    "probe_kinect_microphone": ("audio_mic", "probe_kinect_microphone"),
     # camera
     "HARDWARE_PROFILES": ("camera", "HARDWARE_PROFILES"),
     "FramePacket": ("camera", "FramePacket"),
@@ -211,6 +218,7 @@ __all__ = [
     "KinectError",
     "KinectIOError",
     "KinectLedController",
+    "KinectMicStatus",
     "KinectNode",
     "KinectNotFoundError",
     "KinectStreamError",
@@ -257,9 +265,12 @@ __all__ = [
     "detect_modded_kinect_camera",
     "discover_all_cameras",
     "draw_skeleton_2d_overlay",
+    "ensure_kinect_microphone_ready",
     "enumerate_dxgi_adapters",
     "estimate_skeleton_from_depth_silhouette",
     "export_point_cloud_ply",
+    "fetch_uac_firmware",
+    "find_uac_firmware",
     "is_fluent_ui_available",
     "list_kinect_devices",
     "list_ps3_eye_devices",
@@ -268,6 +279,7 @@ __all__ = [
     "pixel_depth_to_world_xyz",
     "precompile_runtime",
     "preview_dataset_bundle",
+    "probe_kinect_microphone",
     "refine_joints_with_silhouette_volume",
     "render_depth_colormap",
     "render_point_cloud_view",

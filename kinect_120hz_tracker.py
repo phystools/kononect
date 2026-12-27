@@ -579,6 +579,7 @@ class Kinect120HzSystem:
         tracking_detail: str = "feet",
         amethyst_mode: bool = False,
         user_height_m: float | None = None,
+        enable_microphone: bool = True,
     ) -> None:
         # Eliminate OpenCV 16-thread active spin-wait barriers on tiny 640x480 Bayer/morph ops (-40% capture CPU!)
         try:
@@ -639,6 +640,7 @@ class Kinect120HzSystem:
             self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=13, hblank=0, vblank=4, rgb_frame_lines=196, rgb_width=320, rgb_height=180, rgb_compressed=False, depth_compressed=True, depth_height=160, range_mode=range_mode)
         else:  # "ultra": conservative 504 MHz zero-loss Bayer8Z (60.9 FPS) + Depth16Z (56.0 FPS) = 116.9 Hz full-VGA!
             self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=5, ir_div=6, rgb_div=14, hblank=0, vblank=4, rgb_frame_lines=500, rgb_compressed=True, depth_compressed=True, range_mode=range_mode)
+        self.cap.enable_microphone = bool(enable_microphone)
         self.pose_engine = DirectMLPoseEngine(
             device_id=device_id,
             detect_interval=6,
@@ -1646,6 +1648,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--backbone", choices=("vitpose-plus-base", "vitpose-plus-small", "vitpose-plus-large", "vitpose-base", "vitpose-small", "rtmw3d-l", "rtmw3d-x", "rtmpose-m"), default=None, help="SOTA pose backbone (default: vitpose-plus-small in --amethyst, vitpose-plus-base otherwise)")
     ap.add_argument("--no-async-seg", action="store_true", help="Disable asynchronous YOLO-Seg offloading")
     ap.add_argument("--no-chrono-gpu", action="store_true", help="Disable Chrono native RDNA2 ROCm/HIP Graph engine (use DirectML fallback)")
+    ap.add_argument("--no-mic-boot", action="store_true", help="Skip automatic Kinect UAC microphone array RAM boot on startup")
     ap.add_argument("--hw-profile", choices=("ultra", "max", "extreme", "worldrecord", "roi120", "turbo260", "turbo300", "safe"), default=None, help="Kinect hardware profile: max (588MHz 66+55=121.4Hz zero-loss Bayer8Z+Depth16Z, default in --amethyst), extreme (588MHz 71.1+55.7=126.8Hz), worldrecord (600MHz 72.5+56.7=129.2Hz), ultra (504MHz 116.9Hz), roi120, turbo260, turbo300, safe")
     ap.add_argument("--max-pose-hz", type=float, default=0.0, help="Optional GPU pose cadence cap in Hz (default 0.0 = uncapped full camera rate; set e.g. 45 to cap VR dGPU budget)")
     ap.add_argument("--min-gpu-gap-ms", type=float, default=0.0, help="Optional inter-launch GPU yield gap in ms (default 0.0)")
@@ -1777,6 +1780,7 @@ def main() -> int:
         tracking_detail=args.detail,
         amethyst_mode=bool(args.amethyst),
         user_height_m=args.user_height_m,
+        enable_microphone=not bool(args.no_mic_boot),
     )
     print(
         f"[+] Precompilation complete ({time.perf_counter() - _t_precompile_start:.2f}s) — launching Kononect tracker now!",
