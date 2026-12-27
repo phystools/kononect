@@ -1509,11 +1509,15 @@ class DirectMLPoseEngine:
         gpu_sync_mode: str = "fast",
         gpu_backend: str = "auto",
     ) -> None:
-        self.gpu_profile = (
-            detect_gpu_profile(preferred_backend=gpu_backend, device_id=device_id)
-            if detect_gpu_profile is not None
-            else None
-        )
+        if detect_gpu_profile is not None:
+            try:
+                self.gpu_profile = detect_gpu_profile(
+                    preferred_backend=gpu_backend, device_id=device_id, allow_chrono=use_chrono_gpu
+                )
+            except TypeError:
+                self.gpu_profile = detect_gpu_profile(preferred_backend=gpu_backend, device_id=device_id)
+        else:
+            self.gpu_profile = None
         self.device_id = device_id if self.gpu_profile is None else (device_id if device_id != 0 else self.gpu_profile.device_id)
         if seg_device_id is None:
             self.seg_device_id = (
@@ -1526,7 +1530,7 @@ class DirectMLPoseEngine:
         self.detect_interval = detect_interval
         self.backbone: BackboneType = backbone
         prof_be = self.gpu_profile.backend if self.gpu_profile is not None else ""
-        want_cuda = (gpu_backend == "chrono_cuda") or (prof_be == "chrono_cuda")
+        want_cuda = (gpu_backend in ("chrono_cuda", "nvidia")) or (prof_be == "chrono_cuda")
         want_rocm = (
             (prof_be == "chrono_rocm")
             or (gpu_backend in ("chrono_rocm", "rocm", "hip", "amd", "igpu", "amd_igpu"))
@@ -1536,9 +1540,6 @@ class DirectMLPoseEngine:
         self.seg_use_gpu = seg_use_gpu
         self.seg_model = seg_model.lower()
         self.gpu_faulted = False
-
-        if self.use_chrono_gpu and want_rocm:
-            set_chrono_sync_mode(gpu_sync_mode, device_id=self.device_id)
 
         if self.seg_model == "off":
             seg_path = None
@@ -1608,6 +1609,7 @@ class DirectMLPoseEngine:
             if want_cuda and is_chrono_cuda_available(self.device_id):
                 try:
                     self._chrono_vit = ChronoViTPoseHIP(rtm_path, device_id=self.device_id, backend="cuda")
+                    set_chrono_sync_mode(gpu_sync_mode, device_id=self.device_id)
                     self._pose_active_provider = f"ChronoCUDA({self._chrono_vit.rt.arch})"
                 except Exception as e:
                     print(f"[!] Chrono CUDA ViTPose init failed ({e}); falling back to auto-detected ORT provider.", flush=True)
@@ -1615,6 +1617,7 @@ class DirectMLPoseEngine:
             elif want_rocm and is_chrono_rocm_available(self.device_id):
                 try:
                     self._chrono_vit = ChronoViTPoseHIP(rtm_path, device_id=self.device_id)
+                    set_chrono_sync_mode(gpu_sync_mode, device_id=self.device_id)
                     self._pose_active_provider = f"ChronoROCm({self._chrono_vit.rt.arch})"
                 except Exception as e:
                     print(f"[!] Chrono ROCm ViTPose init failed ({e}); falling back to auto-detected ORT provider.", flush=True)
@@ -1648,7 +1651,11 @@ class DirectMLPoseEngine:
         self.det_in_w = 640
         if seg_path is None:
             self.seg_backend_label = "NoSeg"
-        elif self._chrono_vit is not None and not self.seg_use_gpu:
+        elif (not self.seg_use_gpu) and (
+            self._chrono_vit is not None or self._pose_active_provider == "DmlExecutionProvider"
+        ):
+            # Single-GPU DirectML & Chrono-ROCm without secondary iGPU: run async YOLO11-Seg on low-thread CPU
+            # (~20 ms at 2-3 Hz asynchronously, 0% DML0 lock contention so ViTPose never stalls every 6 frames!)
             so_cpu = ort.SessionOptions()
             so_cpu.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             so_cpu.intra_op_num_threads = seg_threads if seg_threads > 0 else (2 if "11n" in seg_path.name.lower() else 4)
@@ -2813,7 +2820,8 @@ class DirectMLPoseEngine:
             return results
 
         # Multi-vendor ORT fallback: batch dynamically via AcceleratedORTSession IO-Binding + fused DARK-Pose @njit!
-        if self.rtm_sess is not None and n_views >= 2:
+        # DirectML pins batch=1 via free_dimension_override for 5.2x metacommand fusion -> loop B=1 cleanly!
+        if self.rtm_sess is not None and n_views >= 2 and self._pose_active_provider != "DmlExecutionProvider":
             in_shape = self.rtm_sess.get_inputs()[0].shape
             dyn_batch = (len(in_shape) >= 4) and (not isinstance(in_shape[0], int) or in_shape[0] <= 0)
             if dyn_batch:

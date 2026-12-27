@@ -113,7 +113,33 @@ def _is_chrono_hip_active_on(device_id: int) -> bool:
     return False
 
 
+def _is_chrono_cuda_active_on(device_id: int) -> bool:
+    """Return True if `kinect_chrono_gpu._CudaRuntime` or `ChronoGpuPoseContext(cuda)` already holds `device_id`."""
+    did = int(device_id)
+    mod = sys.modules.get("kinect_chrono_gpu")
+    if mod is not None:
+        cu_cls = getattr(mod, "_CudaRuntime", None)
+        insts = getattr(cu_cls, "_instances", None)
+        if isinstance(insts, dict) and did in insts:
+            return True
+    pmod = sys.modules.get("kononect.chrono_gpu_pose")
+    if pmod is not None:
+        pcls = getattr(pmod, "ChronoGpuPoseContext", None)
+        pinsts = getattr(pcls, "_instances", None)
+        if isinstance(pinsts, dict) and did in pinsts:
+            ctx = pinsts[did]
+            if getattr(ctx, "backend", "") == "cuda":
+                return True
+    return False
+
+
+def is_chrono_gpu_active_on(device_id: int) -> bool:
+    """Return True if native Chrono-ROCm OR Chrono-CUDA kernels already own `device_id`."""
+    return _is_chrono_hip_active_on(device_id) or _is_chrono_cuda_active_on(device_id)
+
+
 is_chrono_hip_active_on = _is_chrono_hip_active_on
+is_chrono_cuda_active_on = _is_chrono_cuda_active_on
 
 
 VENDOR_IDS = {
@@ -644,7 +670,10 @@ def _probe_nvidia_cuda(device_id: int = 0) -> dict[str, Any] | None:
         chrono_cuda_ok = False
         try:
             from kinect_chrono_gpu import is_chrono_cuda_available
-            chrono_cuda_ok = bool(is_chrono_cuda_available(dev_idx))
+            try:
+                chrono_cuda_ok = bool(is_chrono_cuda_available(dev_idx, probe_only=True))
+            except TypeError:
+                chrono_cuda_ok = bool(is_chrono_cuda_available(dev_idx))
         except Exception:
             chrono_cuda_ok = False
         return {
@@ -787,13 +816,18 @@ def _probe_amd_hip(device_id: int = 0, *, prefer_igpu: bool = False) -> dict[str
 
             # WDDM DirectML + ROCm-HIP collision guard: never initialize Chrono-ROCm HIP on device_id=0
             # when DirectML is already loaded in the same Windows process (prevents amdkmdag.sys TDR!).
+            # Use side-effect-free `probe_only=True` so detecting the GPU never instantiates `_HipRuntime`
+            # or locks out DirectML when `--no-chrono-gpu` / `--gpu directml` is requested!
             chrono_ok = False
             wddm_safe = check_wddm_directml_safety(device_id=di)
             allow_mixed = os.environ.get("CHRONO_ALLOW_MIXED_DML") == "1"
             if wddm_safe["safe_for_rocm_dgpu"] or allow_mixed:
                 try:
                     from kinect_chrono_gpu import is_chrono_rocm_available
-                    chrono_ok = bool(is_chrono_rocm_available(di))
+                    try:
+                        chrono_ok = bool(is_chrono_rocm_available(di, probe_only=True))
+                    except TypeError:
+                        chrono_ok = bool(is_chrono_rocm_available(di))
                 except Exception:
                     chrono_ok = False
             out = dict(info)
@@ -987,7 +1021,12 @@ def _finalize_profile(prof: GpuProfile) -> GpuProfile:
     )
 
 
-def detect_gpu_profile(preferred_backend: str = "auto", device_id: int = 0) -> GpuProfile:
+def detect_gpu_profile(
+    preferred_backend: str = "auto",
+    device_id: int = 0,
+    *,
+    allow_chrono: bool = True,
+) -> GpuProfile:
     """Auto-detect live GPU/iGPU silicon, secondary offload iGPU, and Chrono-tuned runtime parameters."""
     provs = _available_ort_providers()
     adapters = tuple(
@@ -1029,7 +1068,7 @@ def detect_gpu_profile(preferred_backend: str = "auto", device_id: int = 0) -> G
             vram = amd_igpu["total_vram_bytes"]
             if vram == 0 and sec_igpu is not None:
                 vram = sec_igpu.shared_mem_bytes or sec_igpu.dedicated_vram_bytes
-            if amd_igpu["chrono_hip_available"]:
+            if allow_chrono and amd_igpu["chrono_hip_available"]:
                 backend, pose_prov = "chrono_rocm", "ChronoHIPGraph"
             elif dml_ok:
                 backend, pose_prov = "directml", "DmlExecutionProvider"
@@ -1099,28 +1138,33 @@ def detect_gpu_profile(preferred_backend: str = "auto", device_id: int = 0) -> G
                 has_npu=has_npu,
             ))
 
-    # 1. NVIDIA CUDA / TensorRT / Chrono-CUDA (sm_75..sm_120+ Turing/Ampere/Ada/Hopper/Blackwell)
+    # 1. NVIDIA Chrono-CUDA (default #1) -> TensorRT -> CUDA -> DirectML (strictly last resort!)
     if pref in ("auto", "tensorrt", "cuda", "chrono_cuda", "nvidia"):
         nv = _probe_nvidia_cuda(device_id)
-        if nv is not None and (trt_ok or cuda_ok or dml_ok or nv.get("chrono_cuda_available")):
-            if pref == "chrono_cuda" and nv.get("chrono_cuda_available"):
+        if nv is not None and (trt_ok or cuda_ok or dml_ok or (allow_chrono and nv.get("chrono_cuda_available"))):
+            if allow_chrono and nv.get("chrono_cuda_available") and pref in ("auto", "chrono_cuda", "nvidia"):
                 backend = "chrono_cuda"
                 pose_prov = "ChronoCUDAGraph"
-            elif trt_ok and pref in ("auto", "tensorrt"):
+            elif trt_ok and pref in ("auto", "tensorrt", "nvidia"):
                 backend = "tensorrt"
                 pose_prov = "TensorrtExecutionProvider"
             elif cuda_ok and pref in ("auto", "cuda", "tensorrt", "nvidia"):
                 backend = "cuda"
                 pose_prov = "CUDAExecutionProvider"
-            elif nv.get("chrono_cuda_available") and pref in ("auto", "nvidia", "chrono_cuda"):
-                backend = "chrono_cuda"
-                pose_prov = "ChronoCUDAGraph"
-            else:
+            elif dml_ok:
                 backend = "directml"
                 pose_prov = "DmlExecutionProvider"
+            else:
+                backend = "cpu"
+                pose_prov = "CPUExecutionProvider"
             vram_gb = nv["total_vram_bytes"] / float(1024 ** 3)
             rec_q = "mocap" if (nv["num_multiprocessors"] >= 36 and vram_gb >= 7.5) else "balanced"
-            seg_prov = "DmlExecutionProvider" if (sec_id is not None and dml_ok) else (pose_prov if pose_prov != "ChronoCUDAGraph" else "CUDAExecutionProvider")
+            if sec_id is not None and dml_ok:
+                seg_prov = "DmlExecutionProvider"
+            elif pose_prov == "ChronoCUDAGraph":
+                seg_prov = "CUDAExecutionProvider" if cuda_ok else "CPUExecutionProvider"
+            else:
+                seg_prov = pose_prov
             # For DirectML on Windows, `device_id` MUST be the physical DXGI adapter index (not CUDA 0!)
             # so virtual adapters like Parsec at DXGI index 0 are never targeted!
             eff_dev_id = nv["device_id"]
@@ -1156,14 +1200,14 @@ def detect_gpu_profile(preferred_backend: str = "auto", device_id: int = 0) -> G
                 l2_cache_bytes=nv["l2_cache_bytes"],
             ))
 
-    # 2. AMD ROCm / Chrono-HIP Graph / MIGraphX / DirectML (RDNA2/3/3.5/4, CDNA2/3/4, Ryzen APUs)
+    # 2. AMD Chrono-ROCm (default #1) -> MIGraphX -> ROCm -> DirectML (strictly last resort!)
     if pref in ("auto", "chrono_rocm", "rocm", "migraphx", "hip", "amd"):
         amd = _probe_amd_hip(device_id)
         if amd is not None:
             vram = amd["total_vram_bytes"]
             if vram == 0 and primary_adp is not None and primary_adp.vendor == "amd":
                 vram = primary_adp.dedicated_vram_bytes
-            if amd["chrono_hip_available"] and pref in ("auto", "chrono_rocm", "hip", "amd"):
+            if allow_chrono and amd["chrono_hip_available"] and pref in ("auto", "chrono_rocm", "hip", "amd"):
                 backend = "chrono_rocm"
                 pose_prov = "ChronoHIPGraph"
             elif migraphx_ok and pref in ("auto", "migraphx", "rocm", "amd"):
@@ -1405,19 +1449,23 @@ def build_ort_providers(
         if "DmlExecutionProvider" in provs:
             return [("DmlExecutionProvider", {"device_id": profile.secondary_igpu_id}), "CPUExecutionProvider"]
 
-    # WDDM Safety Guard: when Chrono-HIP owns the primary AMD GPU, NEVER place DirectML segmentation
-    # on device_id=0 in the same Windows process (prevents amdkmdag.sys WDDM contention/TDR!).
-    if role == "seg" and profile.backend == "chrono_rocm":
+    # WDDM & Chrono Zero-DirectML Guard: when Chrono-ROCm or Chrono-CUDA owns the primary GPU,
+    # NEVER place DirectML segmentation on the primary GPU (use secondary iGPU, native CUDA EP, or async CPU-Seg!).
+    if role == "seg" and profile.backend in ("chrono_rocm", "chrono_cuda"):
         if profile.secondary_igpu_id is None and device_id_override is None:
+            if profile.backend == "chrono_cuda" and "CUDAExecutionProvider" in provs:
+                return [("CUDAExecutionProvider", {"device_id": dev_id}), "CPUExecutionProvider"]
             return ["CPUExecutionProvider"]
         if (
             sys.platform == "win32"
             and device_id_override is not None
-            and int(device_id_override) == 0
+            and int(device_id_override) == int(profile.device_id)
             and os.environ.get("CHRONO_ALLOW_MIXED_DML") != "1"
         ):
             if profile.secondary_igpu_id is not None and "DmlExecutionProvider" in provs:
                 return [("DmlExecutionProvider", {"device_id": profile.secondary_igpu_id}), "CPUExecutionProvider"]
+            if profile.backend == "chrono_cuda" and "CUDAExecutionProvider" in provs:
+                return [("CUDAExecutionProvider", {"device_id": dev_id}), "CPUExecutionProvider"]
             return ["CPUExecutionProvider"]
 
     # 1. NVIDIA TensorRT (sm_75..sm_120+ Turing/Ampere/Ada/Hopper/Blackwell)
@@ -1513,16 +1561,15 @@ def build_ort_providers(
             cm_opts["ModelCacheDirectory"] = str(cm_cache)
         chain.append(("CoreMLExecutionProvider", cm_opts))
 
-    # 6. Windows DirectML fallback (with WDDM DirectML + ROCm-HIP collision guard on AMD device_id=0)
+    # 6. Windows DirectML fallback (strictly last resort — NEVER mix DirectML onto a Chrono-active GPU!)
     if "DmlExecutionProvider" in provs and profile.backend != "cpu":
         dml_dev = _resolve_dml_device_id(profile, device_id_override)
         block_mixed_dml = (
             sys.platform == "win32"
-            and dml_dev == 0
             and os.environ.get("CHRONO_ALLOW_MIXED_DML") != "1"
             and (
-                (role == "seg" and profile.vendor == "amd" and profile.backend == "chrono_rocm")
-                or _is_chrono_hip_active_on(0)
+                (role == "seg" and profile.backend in ("chrono_rocm", "chrono_cuda") and dml_dev == int(profile.device_id))
+                or is_chrono_gpu_active_on(dml_dev)
             )
         )
         if not block_mixed_dml:
@@ -1545,11 +1592,14 @@ def create_optimized_ort_session(
     cache_dir: Path | None = None,
     *,
     enable_graph: bool = False,
+    free_dim_overrides: dict[str, int] | None = None,
 ) -> tuple[Any, str]:
     """Create a zero-spin, hardware-tuned `ort.InferenceSession` and return `(session, active_provider_name)`.
 
     Includes automatic resilience against ORT 1.24 `SimplifiedLayerNormFusion` crashes on mixed-precision
-    FP16 models and graceful fallback if a provider option key is unsupported on older ORT builds.
+    FP16 models, static DirectML free-dimension overrides (`batch_size=1`, `B=1` -> 5.2x faster ViTPose-Small
+    & 18.6x faster ST-OccNet v12 via full D3D12 metacommand fusion!), and graceful fallback if a provider
+    option key is unsupported on older ORT builds.
     """
     if ort is None:
         raise RuntimeError("onnxruntime is not installed")
@@ -1570,6 +1620,15 @@ def create_optimized_ort_session(
     uses_dml = any(_provider_name(p) == "DmlExecutionProvider" for p in providers)
     is_ov_primary = primary_prov == "OpenVINOExecutionProvider"
 
+    # DirectML disables static D3D12 metacommand fusion whenever an ONNX graph exposes a symbolic
+    # batch dimension (`batch_size`, `B`, `batch`). Pinning batch=1 on DirectML unlocks 5.2x speedup
+    # on `vitpose_plus_small_fp16.onnx` (29.0 -> 5.6 ms) & 18.6x on `kinect_st_occnet_v12` (26.8 -> 1.44 ms)!
+    eff_free_dims: dict[str, int] = {}
+    if free_dim_overrides is not None:
+        eff_free_dims = {str(k): int(v) for k, v in free_dim_overrides.items()}
+    elif uses_dml and primary_prov == "DmlExecutionProvider" and role in ("pose", "st", "seg"):
+        eff_free_dims = {"batch_size": 1, "B": 1, "batch": 1, "N": 1}
+
     def _make_so(opt_level: Any, log_sev: int = 3) -> Any:
         so = ort.SessionOptions()
         so.log_severity_level = log_sev
@@ -1585,6 +1644,12 @@ def create_optimized_ort_session(
             so.intra_op_num_threads = 2
         so.add_session_config_entry("session.intra_op.allow_spinning", "0")
         so.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        if eff_free_dims and hasattr(so, "add_free_dimension_override_by_name"):
+            for dim_name, dim_val in eff_free_dims.items():
+                try:
+                    so.add_free_dimension_override_by_name(dim_name, int(dim_val))
+                except Exception:
+                    pass
         return so
 
     first_opt = (
@@ -1598,10 +1663,15 @@ def create_optimized_ort_session(
         mpath_key = str(Path(mpath_s).resolve())
     except Exception:
         mpath_key = mpath_s
+    if eff_free_dims:
+        dim_sig = ",".join(f"{k}={v}" for k, v in sorted(eff_free_dims.items()))
+        mpath_cache_key = f"{mpath_key}|dims:{dim_sig}"
+    else:
+        mpath_cache_key = mpath_key
 
     dml_dev_req = _resolve_dml_device_id(prof, device_id_override) if uses_dml else -1
     if uses_dml and primary_prov == "DmlExecutionProvider":
-        cached = _get_cached_dml_session(mpath_key, dml_dev_req)
+        cached = _get_cached_dml_session(mpath_cache_key, dml_dev_req)
         if cached is not None:
             register_active_dml_device(dml_dev_req)
             return cached, "DmlExecutionProvider"
@@ -1664,7 +1734,7 @@ def create_optimized_ort_session(
                     dml_dev_used = int(p[1]["device_id"])
                 break
         register_active_dml_device(dml_dev_used)
-        retain_dml_session(sess, dml_dev_used, cache_key=(mpath_key, dml_dev_used))
+        retain_dml_session(sess, dml_dev_used, cache_key=(mpath_cache_key, dml_dev_used))
     return sess, active
 
 

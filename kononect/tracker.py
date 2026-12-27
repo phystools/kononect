@@ -310,9 +310,13 @@ class BodyTracker:
         sm = seg_model if seg_model is not None else ("s" if q == "mocap" else "n")
         sync = gpu_sync_mode if gpu_sync_mode is not None else self.gpu_profile.recommended_sync_mode
         use_chrono = self.gpu_profile.backend in ("chrono_rocm", "chrono_cuda") or gpu in (
-            "chrono_rocm", "rocm", "hip", "amd", "igpu", "amd_igpu", "chrono_cuda",
+            "chrono_rocm", "rocm", "hip", "amd", "igpu", "amd_igpu", "chrono_cuda", "nvidia",
         )
-        seg_use_gpu = self.gpu_profile.secondary_igpu_id is not None or self.gpu_profile.backend in ("tensorrt", "cuda", "coreml")
+        seg_use_gpu = (
+            self.gpu_profile.secondary_igpu_id is not None
+            or self.gpu_profile.backend in ("tensorrt", "cuda", "coreml")
+            or (self.gpu_profile.backend == "chrono_cuda" and "CUDAExecutionProvider" in self.gpu_profile.available_ort_providers)
+        )
 
         self.pose_engine = DirectMLPoseEngine(
             device_id=self.gpu_profile.device_id,
@@ -351,6 +355,7 @@ class BodyTracker:
             st_model=st_model,
             zero_lag_stabilizer=zero_lag_stabilizer,
             tracking_detail=self.tracking_detail,
+            depth_upscaler_tier=("auto" if use_chrono else "fast240"),
         )
         if resolved_v11_path is not None:
             _maybe_attach_chrono_st_v11(

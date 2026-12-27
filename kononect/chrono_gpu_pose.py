@@ -31,6 +31,7 @@ from kinect_chrono_gpu import (
     HSACO_CACHE_DIR,
     _discover_hiprtc_candidates,
     _discover_nvrtc_candidates,
+    _load_rtc_dll,
 )
 
 try:
@@ -799,7 +800,7 @@ def _compile_pose_kernels(backend: str, arch_name: str) -> bytes:
         rtc = None
         for cand in _discover_hiprtc_candidates():
             try:
-                rtc = ctypes.CDLL(cand)
+                rtc = _load_rtc_dll(cand, win_dll=True)
                 break
             except Exception:
                 continue
@@ -840,7 +841,7 @@ def _compile_pose_kernels(backend: str, arch_name: str) -> bytes:
         rtc = None
         for cand in _discover_nvrtc_candidates():
             try:
-                rtc = ctypes.CDLL(cand)
+                rtc = _load_rtc_dll(cand, win_dll=False)
                 break
             except Exception:
                 continue
@@ -857,26 +858,36 @@ def _compile_pose_kernels(backend: str, arch_name: str) -> bytes:
         rtc.nvrtcGetPTX.argtypes = [c_void_p, ctypes.c_char_p]
         rtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(c_void_p)]
 
-        prog = c_void_p(0)
-        rc = rtc.nvrtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_pose_aux.cu", 0, None, None)
-        if rc != 0:
-            raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
-        opts = [f"--gpu-architecture={arch_clean.replace('sm_', 'compute_')}".encode("utf-8"), b"--use_fast_math"]
-        arr_o = (ctypes.c_char_p * len(opts))(*opts)
-        rc = rtc.nvrtcCompileProgram(prog, len(opts), arr_o)
-        if rc != 0:
+        arch_try = [arch_clean.replace("sm_", "compute_")]
+        for fb in ("compute_90", "compute_89", "compute_80", "compute_75", "compute_61"):
+            if fb not in arch_try:
+                arch_try.append(fb)
+        code = b""
+        last_err = ""
+        for comp_arch in arch_try:
+            prog = c_void_p(0)
+            rc = rtc.nvrtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_pose_aux.cu", 0, None, None)
+            if rc != 0:
+                raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
+            opts = [f"--gpu-architecture={comp_arch}".encode("utf-8"), b"--use_fast_math"]
+            arr_o = (ctypes.c_char_p * len(opts))(*opts)
+            rc = rtc.nvrtcCompileProgram(prog, len(opts), arr_o)
+            if rc == 0:
+                psz = ctypes.c_size_t(0)
+                rtc.nvrtcGetPTXSize(prog, ctypes.byref(psz))
+                pbuf = ctypes.create_string_buffer(int(psz.value))
+                rtc.nvrtcGetPTX(prog, pbuf)
+                rtc.nvrtcDestroyProgram(ctypes.byref(prog))
+                code = pbuf.raw
+                break
             lsz = ctypes.c_size_t(0)
             rtc.nvrtcGetProgramLogSize(prog, ctypes.byref(lsz))
             lbuf = ctypes.create_string_buffer(max(1, int(lsz.value)))
             rtc.nvrtcGetProgramLog(prog, lbuf)
+            last_err = lbuf.value.decode("utf-8", "replace")
             rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-            raise RuntimeError(f"nvrtc compile failed ({rc}):\n{lbuf.value.decode('utf-8', 'replace')}")
-        psz = ctypes.c_size_t(0)
-        rtc.nvrtcGetPTXSize(prog, ctypes.byref(psz))
-        pbuf = ctypes.create_string_buffer(int(psz.value))
-        rtc.nvrtcGetPTX(prog, pbuf)
-        rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-        code = pbuf.raw
+        if not code:
+            raise RuntimeError(f"nvrtc compile failed for {arch_clean}:\n{last_err}")
 
     try:
         cache_p.write_bytes(code)

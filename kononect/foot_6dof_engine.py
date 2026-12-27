@@ -191,6 +191,7 @@ class Foot6DoFROIRunner:
         *,
         providers: list[str] | None = None,
         device_id: int = 0,
+        use_chrono_gpu: bool = True,
         fx_640: float = 529.2151,
         fy_640: float = 525.5639,
         cx_640: float = 328.9427,
@@ -230,7 +231,7 @@ class Foot6DoFROIRunner:
                 and len(providers) == 1
                 and (providers[0] if isinstance(providers[0], str) else providers[0][0]) == "CPUExecutionProvider"
             )
-            if (not _force_cpu) and ("roi_v2" in self.onnx_path.name or "roi_v3" in self.onnx_path.name):
+            if bool(use_chrono_gpu) and (not _force_cpu) and ("roi_v2" in self.onnx_path.name or "roi_v3" in self.onnx_path.name):
                 try:
                     from kononect.chrono_gpu_pose import ChronoFoot6DoFEngine, chrono_gpu_pose_available
                     if chrono_gpu_pose_available(self.device_id):
@@ -249,17 +250,17 @@ class Foot6DoFROIRunner:
                     self._chrono_engine = None
         if self.onnx_path.is_file() and self._chrono_engine is None:
             avail = ort.get_available_providers()
-            _hip0_active = False
+            _chrono_active = False
             _get_dml_lock = None
             _retain_dml = None
             try:
                 from gpu_autotune import (
                     get_dml_device_lock as _gdl,
-                    is_chrono_hip_active_on as _hip_chk,
+                    is_chrono_gpu_active_on as _cgpu_chk,
                     retain_dml_session as _ret_dml,
                 )
 
-                _hip0_active = bool(_hip_chk(self.device_id))
+                _chrono_active = bool(_cgpu_chk(self.device_id))
                 _get_dml_lock = _gdl
                 _retain_dml = _ret_dml
             except Exception:
@@ -268,7 +269,7 @@ class Foot6DoFROIRunner:
                 cand: list[Any] = []
                 if "CUDAExecutionProvider" in avail:
                     cand.append("CUDAExecutionProvider")
-                if (not _hip0_active) and ("DmlExecutionProvider" in avail):
+                if (not _chrono_active) and ("DmlExecutionProvider" in avail):
                     cand.append(("DmlExecutionProvider", {"device_id": self.device_id}))
                 cand.append("CPUExecutionProvider")
             else:
@@ -458,6 +459,7 @@ class Foot6DoFEngine:
         *,
         providers: list[str] | None = None,
         device_id: int = 0,
+        use_chrono_gpu: bool = True,
         fx_640: float = 529.2151,
         fy_640: float = 525.5639,
         cx_640: float = 328.9427,
@@ -472,7 +474,8 @@ class Foot6DoFEngine:
             np.arange(240, dtype=np.float32),
         )
         self.roi_runner = Foot6DoFROIRunner(
-            onnx_path=roi_onnx, providers=providers, device_id=device_id, fx_640=fx_640, fy_640=fy_640, cx_640=cx_640, cy_640=cy_640
+            onnx_path=roi_onnx, providers=providers, device_id=device_id, use_chrono_gpu=use_chrono_gpu,
+            fx_640=fx_640, fy_640=fy_640, cx_640=cx_640, cy_640=cy_640,
         )
         self.reset()
 

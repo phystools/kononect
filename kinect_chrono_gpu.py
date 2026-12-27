@@ -80,6 +80,35 @@ def _discover_amdhip_candidates() -> list[str]:
     return ["libamdhip64.so.6", "libamdhip64.so", "/opt/rocm/lib/libamdhip64.so"]
 
 
+_DLL_DIR_HANDLES: list[Any] = []
+_PRELOADED_RTC_BUILTINS: list[Any] = []
+
+
+def _load_rtc_dll(path: str, *, win_dll: bool = False) -> ctypes.CDLL:
+    """Load an NVRTC/HIPRTC compiler library cleanly, ensuring sibling builtins DLLs resolve on Windows."""
+    p = Path(path)
+    if sys.platform == "win32" and p.is_file():
+        parent_s = str(p.parent)
+        cur_path = os.environ.get("PATH", "")
+        if parent_s.lower() not in cur_path.lower():
+            os.environ["PATH"] = parent_s + os.pathsep + cur_path
+        if hasattr(os, "add_dll_directory"):
+            try:
+                _DLL_DIR_HANDLES.append(os.add_dll_directory(parent_s))
+            except Exception:
+                pass
+        # Pre-load sibling nvrtc-builtins / hiprtc-builtins so Win32 LoadLibraryA inside nvrtc/hiprtc always resolves!
+        for pat in ("nvrtc-builtins*.dll", "hiprtc-builtins*.dll"):
+            for bp in sorted(p.parent.glob(pat)):
+                try:
+                    _PRELOADED_RTC_BUILTINS.append(ctypes.CDLL(str(bp)))
+                except OSError:
+                    pass
+    if win_dll and sys.platform == "win32":
+        return ctypes.WinDLL(path)
+    return ctypes.CDLL(path)
+
+
 def _discover_nvrtc_candidates() -> list[str]:
     """Dynamically locate `nvrtc` across Windows/Linux CUDA toolkits & Python site-packages."""
     cands: list[str] = []
@@ -87,25 +116,35 @@ def _discover_nvrtc_candidates() -> list[str]:
         for root in [os.environ.get("CUDA_PATH", ""), os.environ.get("CUDA_HOME", "")]:
             if root:
                 cands.extend(sorted(glob.glob(str(Path(root) / "bin" / "nvrtc64_*.dll")), reverse=True))
-        sp_dirs = list(site.getsitepackages()) + [site.getusersitepackages()]
+        sp_dirs = list(site.getsitepackages()) + [
+            site.getusersitepackages(),
+            str(Path(sys.base_prefix) / "Lib" / "site-packages"),
+            str(Path(sys.base_exec_prefix) / "Lib" / "site-packages"),
+        ]
         for sp in sp_dirs:
             if sp:
                 cands.extend(sorted(glob.glob(str(Path(sp) / "nvidia" / "cuda_nvrtc" / "bin" / "nvrtc64_*.dll")), reverse=True))
+                cands.extend(sorted(glob.glob(str(Path(sp) / "torch" / "lib" / "nvrtc64_*.dll")), reverse=True))
         cands.extend(sorted(glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\bin\nvrtc64_*.dll"), reverse=True))
         cands.extend(["nvrtc64_130_0.dll", "nvrtc64_120_0.dll", "nvrtc64_112_0.dll", "nvrtc.dll"])
     else:
         for root in [os.environ.get("CUDA_HOME", ""), os.environ.get("CUDA_PATH", ""), "/usr/local/cuda"]:
             if root:
                 cands.extend(sorted(glob.glob(str(Path(root) / "lib64" / "libnvrtc.so*"))))
-        sp_dirs = list(site.getsitepackages()) + [site.getusersitepackages()]
+        sp_dirs = list(site.getsitepackages()) + [
+            site.getusersitepackages(),
+            str(Path(sys.base_prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"),
+        ]
         for sp in sp_dirs:
             if sp:
                 cands.extend(sorted(glob.glob(str(Path(sp) / "nvidia" / "cuda_nvrtc" / "lib" / "libnvrtc.so*"))))
+                cands.extend(sorted(glob.glob(str(Path(sp) / "torch" / "lib" / "libnvrtc.so*"))))
         cands.extend(["libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so"])
     seen: set[str] = set()
     out: list[str] = []
     for c in cands:
-        if "builtins" in Path(c).name.lower():
+        nm = Path(c).name.lower()
+        if "builtins" in nm or ".alt." in nm:
             continue
         if c not in seen:
             seen.add(c)
@@ -3780,7 +3819,7 @@ class _HipRuntime:
             for c in _discover_hiprtc_candidates():
                 if Path(c).exists() or not os.path.isabs(c):
                     try:
-                        rtc = ctypes.WinDLL(c) if sys.platform == "win32" else ctypes.CDLL(c)
+                        rtc = _load_rtc_dll(c, win_dll=True)
                         break
                     except OSError:
                         continue
@@ -4107,7 +4146,7 @@ class _CudaRuntime:
             for c in _discover_nvrtc_candidates():
                 if Path(c).exists() or not os.path.isabs(c):
                     try:
-                        rtc = ctypes.CDLL(c)
+                        rtc = _load_rtc_dll(c, win_dll=False)
                         break
                     except OSError:
                         continue
@@ -4121,9 +4160,9 @@ class _CudaRuntime:
             rtc.nvrtcGetPTX.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
             rtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
 
-            # Try native compute_XX first; gracefully fall back to compute_90/compute_80 PTX if NVRTC is older than GPU (e.g. Blackwell)!
+            # Try native compute_XX first; gracefully fall back to compute_90..compute_61 PTX if NVRTC is older than GPU (e.g. Blackwell)!
             arch_try = [f"compute_{self.cc_major}{self.cc_minor}"]
-            for fb in ("compute_90", "compute_89", "compute_80", "compute_75"):
+            for fb in ("compute_90", "compute_89", "compute_80", "compute_75", "compute_61"):
                 if fb not in arch_try:
                     arch_try.append(fb)
             raw = b""
@@ -4251,7 +4290,86 @@ def _get_chrono_runtime(device_id: int = 0, backend: str = "rocm") -> _HipRuntim
     return _HipRuntime.get(device_id)
 
 
-def is_chrono_rocm_available(device_id: int = 0) -> bool:
+def probe_chrono_rocm_ready(device_id: int = 0) -> bool:
+    """Side-effect-free readiness probe for AMD Chrono-ROCm HIP (never initializes `_HipRuntime` or locks out DirectML!)."""
+    if int(device_id) in _HipRuntime._instances:
+        return True
+    try:
+        cands = (
+            [r"C:\Windows\System32\amdhip64_6.dll", "amdhip64_6.dll", "amdhip64.dll"]
+            if sys.platform == "win32"
+            else ["libamdhip64.so.6", "libamdhip64.so", "/opt/rocm/lib/libamdhip64.so"]
+        )
+        hip = None
+        for c in cands:
+            try:
+                hip = ctypes.WinDLL(c) if sys.platform == "win32" else ctypes.CDLL(c)
+                break
+            except OSError:
+                continue
+        if hip is None:
+            return False
+        hip.hipInit.argtypes = [ctypes.c_uint]
+        hip.hipGetDeviceCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        if hip.hipInit(0) != 0:
+            return False
+        cnt = ctypes.c_int(0)
+        if hip.hipGetDeviceCount(ctypes.byref(cnt)) != 0 or cnt.value <= int(device_id):
+            return False
+        # Verify either a precompiled HSACO cache or loadable hiprtc compiler library exists
+        if HSACO_CACHE_DIR.is_dir() and any(HSACO_CACHE_DIR.glob("*.hsaco")):
+            return True
+        for c_rtc in _discover_hiprtc_candidates():
+            if Path(c_rtc).exists() or not os.path.isabs(c_rtc):
+                try:
+                    _load_rtc_dll(c_rtc, win_dll=True)
+                    return True
+                except OSError:
+                    continue
+        return False
+    except Exception:
+        return False
+
+
+def probe_chrono_cuda_ready(device_id: int = 0) -> bool:
+    """Side-effect-free readiness probe for NVIDIA Chrono-CUDA (never retains a CUDA context or compiles PTX!)."""
+    if int(device_id) in _CudaRuntime._instances:
+        return True
+    try:
+        cands = ["nvcuda.dll"] if sys.platform == "win32" else ["libcuda.so.1", "libcuda.so"]
+        cu = None
+        for c in cands:
+            try:
+                cu = ctypes.CDLL(c)
+                break
+            except OSError:
+                continue
+        if cu is None:
+            return False
+        cu.cuInit.argtypes = [ctypes.c_uint]
+        cu.cuDeviceGetCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        if cu.cuInit(0) != 0:
+            return False
+        cnt = ctypes.c_int(0)
+        if cu.cuDeviceGetCount(ctypes.byref(cnt)) != 0 or cnt.value <= int(device_id):
+            return False
+        if HSACO_CACHE_DIR.is_dir() and any(HSACO_CACHE_DIR.glob("kinect_chrono_sm_*.ptx")):
+            return True
+        for c_rtc in _discover_nvrtc_candidates():
+            if Path(c_rtc).exists() or not os.path.isabs(c_rtc):
+                try:
+                    _load_rtc_dll(c_rtc, win_dll=False)
+                    return True
+                except OSError:
+                    continue
+        return False
+    except Exception:
+        return False
+
+
+def is_chrono_rocm_available(device_id: int = 0, *, probe_only: bool = False) -> bool:
+    if probe_only:
+        return probe_chrono_rocm_ready(device_id)
     try:
         _HipRuntime.get(device_id)
         return True
@@ -4259,7 +4377,9 @@ def is_chrono_rocm_available(device_id: int = 0) -> bool:
         return False
 
 
-def is_chrono_cuda_available(device_id: int = 0) -> bool:
+def is_chrono_cuda_available(device_id: int = 0, *, probe_only: bool = False) -> bool:
+    if probe_only:
+        return probe_chrono_cuda_ready(device_id)
     try:
         _CudaRuntime.get(device_id)
         return True
@@ -4267,8 +4387,10 @@ def is_chrono_cuda_available(device_id: int = 0) -> bool:
         return False
 
 
-def is_chrono_gpu_available(device_id: int = 0) -> bool:
-    return is_chrono_rocm_available(device_id) or is_chrono_cuda_available(device_id)
+def is_chrono_gpu_available(device_id: int = 0, *, probe_only: bool = False) -> bool:
+    return is_chrono_rocm_available(device_id, probe_only=probe_only) or is_chrono_cuda_available(
+        device_id, probe_only=probe_only
+    )
 
 
 def set_chrono_sync_mode(mode: str = "fast", device_id: int = 0) -> None:

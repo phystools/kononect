@@ -67,13 +67,12 @@ def precompile_runtime(
             if hasattr(_ot, "OcclusionAwareTracker3D") and hasattr(_ot.OcclusionAwareTracker3D, "_warmup_jit_once"):
                 # Warm all @njit kernels into disk .nbc/.nbi cache without opening any camera or heavy ONNX session
                 _ot.OcclusionAwareTracker3D(
+                    use_st_occnet=False,
                     use_chrono_gpu=False,
                     use_depth_primary=False,
                     use_depth_upscaler=False,
-                    use_foot_6dof=False,
                     use_silhouette_refinement=False,
                     use_silhouette_dark_fallback=False,
-                    load_st_model=False,
                 )
         except Exception:
             pass
@@ -91,6 +90,13 @@ def precompile_runtime(
             _dm = np.full((240, 320), 2.0, dtype=np.float32)
             _fg = np.ones((240, 320), dtype=np.float32)
             lift_rgb_proposals_simple_depth_pose(_p, _c, _dm, _fg, z_pelv_ref=2.0)
+        except Exception:
+            pass
+        try:
+            import numpy as np
+            from kononect.depth_completer import FastCpuDepthFrontend240
+            _fe = FastCpuDepthFrontend240()
+            _fe.run(np.full((240, 320), 2.0, dtype=np.float32), fg_prior=np.ones((120, 160), dtype=np.bool_))
         except Exception:
             pass
 

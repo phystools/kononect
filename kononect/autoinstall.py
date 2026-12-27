@@ -60,8 +60,10 @@ DEV_DEPS: tuple[tuple[str, str], ...] = (
 )
 
 CHRONO_OPTIONAL_DEPS: tuple[tuple[str, str], ...] = (
-    ("chronologic_engine", "phystools-chronologic-engine>=0.2.0"),
+    ("chronologic_engine", "chronologic-engine @ https://github.com/phystools/ChronoLogicEngine/archive/refs/heads/main.zip"),
 )
+
+NVIDIA_CHRONO_NVRTC_DEP: tuple[str, str] = ("nvidia.cuda_nvrtc", "nvidia-cuda-nvrtc-cu12>=12.0")
 
 ALL_ORT_DISTS: tuple[str, ...] = (
     "onnxruntime",
@@ -331,15 +333,21 @@ def select_ort_package(
     if hw.os_name == "windows":
         if hw.gpu_vendor == "nvidia":
             if hw.has_cuda12_runtime:
-                notes.append("NVIDIA GPU + CUDA 12/cuDNN 9 detected -> selecting onnxruntime-gpu (DirectML fallback).")
+                notes.append(
+                    "NVIDIA GPU + CUDA 12/cuDNN 9 detected -> defaults to native Chrono-CUDA kernels + onnxruntime-gpu "
+                    "(DirectML strictly last-resort fallback)."
+                )
                 return "onnxruntime-gpu>=1.19.0", "onnxruntime-directml>=1.19.0", tuple(notes)
             notes.append(
-                "NVIDIA GPU detected without local CUDA 12/cuDNN 9 DLLs -> selecting zero-setup onnxruntime-directml "
-                "(re-run with `--gpu cuda` after installing CUDA 12 + cuDNN 9 for extra speed)."
+                "NVIDIA GPU detected -> auto-installing nvidia-cuda-nvrtc-cu12 for default zero-overhead Chrono-CUDA "
+                "kernels (DirectML wheel installed strictly for secondary-iGPU offload / last-resort fallback)."
             )
             return "onnxruntime-directml>=1.19.0", "onnxruntime>=1.19.0", tuple(notes)
         if hw.gpu_vendor == "amd":
-            notes.append("AMD GPU detected on Windows -> selecting onnxruntime-directml + optional ChronoLogic Engine.")
+            notes.append(
+                "AMD GPU detected on Windows -> defaults to native Chrono-ROCm HIP kernels "
+                "(DirectML wheel installed strictly for secondary-iGPU offload / last-resort fallback)."
+            )
             return "onnxruntime-directml>=1.19.0", "onnxruntime>=1.19.0", tuple(notes)
         if hw.gpu_vendor == "intel":
             notes.append("Intel GPU detected on Windows -> selecting onnxruntime-directml (pass `--gpu openvino` for OpenVINO).")
@@ -422,6 +430,8 @@ def plan_dependencies(
         req.append("torch>=2.3.0")
 
     opt: list[str] = []
+    if include_chrono and profile.gpu_vendor == "nvidia" and profile.os_name in ("windows", "linux"):
+        opt.append(NVIDIA_CHRONO_NVRTC_DEP[1])
     if include_chrono and profile.gpu_vendor in ("amd", "nvidia"):
         opt.extend(spec for _, spec in CHRONO_OPTIONAL_DEPS)
 
@@ -587,6 +597,57 @@ def execute_install_plan(
     return 0
 
 
+def _ensure_nvidia_chrono_nvrtc() -> None:
+    """Fast (<1 ms) check on NVIDIA hosts: ensure `nvrtc` is available so default Chrono-CUDA kernels run without DirectML."""
+    if os.environ.get("KONONECT_NO_AUTOINSTALL", "").strip() in ("1", "true", "yes"):
+        return
+    has_nv = False
+    if os.name == "nt":
+        try:
+            ctypes.CDLL("nvcuda.dll")
+            has_nv = True
+        except OSError:
+            has_nv = False
+    elif sys.platform.startswith("linux"):
+        has_nv = Path("/dev/nvidia0").exists()
+    if not has_nv:
+        return
+    try:
+        if importlib.util.find_spec("nvidia.cuda_nvrtc") is not None:
+            return
+    except Exception:
+        pass
+    try:
+        from kinect_chrono_gpu import _discover_nvrtc_candidates
+        if any(Path(c).is_file() for c in _discover_nvrtc_candidates()):
+            return
+    except Exception:
+        pass
+    # Already have a system CUDA toolkit NVRTC?
+    if os.name == "nt":
+        for dll in ("nvrtc64_130_0.dll", "nvrtc64_120_0.dll", "nvrtc64_112_0.dll", "nvrtc.dll"):
+            try:
+                ctypes.CDLL(dll)
+                return
+            except OSError:
+                continue
+    else:
+        for so in ("libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"):
+            try:
+                ctypes.CDLL(so)
+                return
+            except OSError:
+                continue
+    print("[*] NVIDIA GPU detected without NVRTC -> auto-installing nvidia-cuda-nvrtc-cu12 for default Chrono-CUDA kernels...", flush=True)
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--quiet", NVIDIA_CHRONO_NVRTC_DEP[1]],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+
+
 def ensure_dependencies(
     groups: Sequence[str] = ("core", "ort"),
     *,
@@ -601,13 +662,18 @@ def ensure_dependencies(
     """
     if getattr(sys, "frozen", False):
         return True
+    grp_set = {g.strip().lower() for g in groups}
     missing = find_missing_modules(groups)
     if not missing:
+        if auto_install and ("ort" in grp_set):
+            try:
+                _ensure_nvidia_chrono_nvrtc()
+            except Exception:
+                pass
         return True
     if (not auto_install) or os.environ.get("KONONECT_NO_AUTOINSTALL", "").strip() in ("1", "true", "yes"):
         return False
 
-    grp_set = {g.strip().lower() for g in groups}
     print(f"[*] Kononect detected missing dependencies ({', '.join(missing)}) -> auto-installing...", flush=True)
     plan = plan_dependencies(
         gpu=gpu,

@@ -133,6 +133,10 @@ with kononect.BodyTracker(quality="balanced", gpu="auto") as tracker:
 
 ## 6. Troubleshooting & Safe Recovery
 
+- **Diagnostic Logs (for bug reports / latency troubleshooting):**
+  - **Amethyst Daemon (`launch_amethyst.bat`):** `%LOCALAPPDATA%\Kononect\logs\amethyst_tracker.log` (GPU/backend diagnostics, periodic FPS/ms/E2E latency telemetry, and crash stack traces).
+  - **Kononect Studio (`KononectStudio-Windows-x64.exe`):** `%LOCALAPPDATA%\Kononect\logs\studio_worker.log`.
+  - **Amethyst App Logs:** `%LOCALAPPDATA%\Amethyst\Logs\` (if you see extra smoothness lag inside VR, check Amethyst's **Tracking Filters / Low-Pass Smoothing** slider).
 - **Kinect won't open via libusb:** Confirm `Xbox NUI Camera` is bound to `WinUSB` in Zadig and no other app (Xbox SDK, Amethyst Kinect-360 stock plugin, or another `kononect-track` instance) holds the device.
 - **Want to revert to stock Microsoft firmware:** Run `kononect-flash --restore firmware_backups\kinect_1473_stock_bankB_crcC155_*.bin`.
 - **Unsupported Kinect (`1414` / `1517`):** Run `grab_firmware.bat` (100% read-only) and open an issue with the generated redacted `.zip` bundle.

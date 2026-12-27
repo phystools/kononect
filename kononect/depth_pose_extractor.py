@@ -491,6 +491,7 @@ class DepthPrimaryA2J26Runner:
         *,
         providers: list[str] | None = None,
         device_id: int = 0,
+        use_chrono_gpu: bool = True,
         use_gru_memory: bool = True,
         fx_640: float = 529.2151,
         fy_640: float = 525.5639,
@@ -569,7 +570,7 @@ class DepthPrimaryA2J26Runner:
                 and len(providers) == 1
                 and (providers[0] if isinstance(providers[0], str) else providers[0][0]) == "CPUExecutionProvider"
             )
-            if (not _force_cpu) and ("v20_omnibody_v3" in self.onnx_path.name):
+            if bool(use_chrono_gpu) and (not _force_cpu) and ("v20_omnibody_v3" in self.onnx_path.name):
                 try:
                     from kononect.chrono_gpu_pose import chrono_gpu_pose_available
                     if chrono_gpu_pose_available(self.device_id):
@@ -593,17 +594,17 @@ class DepthPrimaryA2J26Runner:
                     self._chrono_v20 = None
         if self.onnx_path.is_file() and self._chrono_v20 is None:
             avail = ort.get_available_providers()
-            _hip0_active = False
+            _chrono_active = False
             _get_dml_lock = None
             _retain_dml = None
             try:
                 from gpu_autotune import (
                     get_dml_device_lock as _gdl,
-                    is_chrono_hip_active_on as _hip_chk,
+                    is_chrono_gpu_active_on as _cgpu_chk,
                     retain_dml_session as _ret_dml,
                 )
 
-                _hip0_active = bool(_hip_chk(self.device_id))
+                _chrono_active = bool(_cgpu_chk(self.device_id))
                 _get_dml_lock = _gdl
                 _retain_dml = _ret_dml
             except Exception:
@@ -612,7 +613,7 @@ class DepthPrimaryA2J26Runner:
                 cand: list[Any] = []
                 if "CUDAExecutionProvider" in avail:
                     cand.append("CUDAExecutionProvider")
-                if (not _hip0_active) and ("DmlExecutionProvider" in avail):
+                if (not _chrono_active) and ("DmlExecutionProvider" in avail):
                     cand.append(("DmlExecutionProvider", {"device_id": self.device_id}))
                 cand.append("CPUExecutionProvider")
             else:

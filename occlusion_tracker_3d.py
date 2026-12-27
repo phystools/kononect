@@ -76,9 +76,10 @@ except Exception:
     compute_person_luma_01 = None  # type: ignore[assignment]
     compute_scene_and_person_luma_01 = None  # type: ignore[assignment]
 try:
-    from kononect.depth_completer import ChronoDepthCompleter
+    from kononect.depth_completer import ChronoDepthCompleter, FastCpuDepthFrontend240
 except Exception:
     ChronoDepthCompleter = None  # type: ignore[assignment,misc]
+    FastCpuDepthFrontend240 = None  # type: ignore[assignment,misc]
 try:
     from kononect.foot_6dof_engine import Foot6DoFEngine
 except Exception:
@@ -694,11 +695,13 @@ def _get_st_occnet_session(
             return None
         p = fb_p
         _, probed_n_joints, probed_in_dim = _peek_onnx_input_shape(p)
-    prof = (
-        detect_gpu_profile(preferred_backend=gpu_backend, device_id=device_id)
-        if detect_gpu_profile is not None
-        else None
-    )
+    if detect_gpu_profile is not None:
+        try:
+            prof = detect_gpu_profile(preferred_backend=gpu_backend, device_id=device_id, allow_chrono=use_chrono_gpu)
+        except TypeError:
+            prof = detect_gpu_profile(preferred_backend=gpu_backend, device_id=device_id)
+    else:
+        prof = None
     prof_be = prof.backend if prof is not None else ""
     want_cuda = (
         (gpu_backend in ("chrono_cuda", "cuda", "nvidia"))
@@ -779,10 +782,14 @@ def _get_st_occnet_session(
             except Exception as e:
                 print(f"[!] Chrono ROCm ST-OccNet ({p.name}) init failed ({e}); falling back to CPU.", flush=True)
     # Auto-detected modern GPU ORT session (TensorRT / CUDA Graph / ROCm / OpenVINO / CoreML / DirectML / CPU).
-    # Note: on Windows AMD with Chrono-HIP active, keep fallback on CPU so DirectML never collides with HIP on amdkmdag.sys.
+    # Keep fallback off DirectML whenever Chrono-ROCm or Chrono-CUDA owns the primary GPU!
     if create_optimized_ort_session is not None and prof is not None:
         try:
-            role = "cpu" if (use_chrono_gpu and prof_be == "chrono_rocm") else "pose"
+            _avoid_dml_on_chrono = use_chrono_gpu and (
+                prof_be == "chrono_rocm"
+                or (prof_be == "chrono_cuda" and "CUDAExecutionProvider" not in prof.available_ort_providers)
+            )
+            role = "cpu" if _avoid_dml_on_chrono else "pose"
             sess, _ = create_optimized_ort_session(p, profile=prof, role=role, device_id_override=device_id, cache_dir=MODELS_DIR / "trt_cache")
             _st_provs = sess.get_providers()
             if retain_dml_session is not None and _st_provs and _st_provs[0] == "DmlExecutionProvider":
@@ -820,6 +827,12 @@ def _get_st_occnet_session(
             so.add_session_config_entry("session.intra_op.allow_spinning", "0")
             so.add_session_config_entry("session.inter_op.allow_spinning", "0")
             _uses_dml_fb = any((pr[0] if isinstance(pr, (tuple, list)) else pr) == "DmlExecutionProvider" for pr in provs)
+            if _uses_dml_fb and hasattr(so, "add_free_dimension_override_by_name"):
+                for _dn in ("B", "batch_size", "batch"):
+                    try:
+                        so.add_free_dimension_override_by_name(_dn, 1)
+                    except Exception:
+                        pass
             if _uses_dml_fb:
                 sess = ort.InferenceSession(str(p), sess_options=so, providers=provs, disabled_optimizers=["SimplifiedLayerNormFusion"])
             else:
@@ -7123,6 +7136,7 @@ class OcclusionAwareTracker3D:
         depth_primary_onnx: str | Path | None = None,
         foot6dof_roi_onnx: str | Path | None = None,
         user_height_m: float | None = None,
+        aux_neural_device_id: int | None = None,
     ) -> None:
         self.auto_near_mode = auto_near_mode
         self.user_height_m: float | None = float(user_height_m) if (user_height_m is not None and 1.05 <= float(user_height_m) <= 2.35) else None
@@ -7155,13 +7169,18 @@ class OcclusionAwareTracker3D:
             if (_be_low == "cpu" or (not use_chrono_gpu and not use_st_occnet))
             else None
         )
+        _nd_dev_id = int(aux_neural_device_id) if aux_neural_device_id is not None else int(device_id)
         self._depth_primary_runner: Any = (
-            DepthPrimaryA2J26Runner(onnx_path=depth_primary_onnx, providers=_pose_providers, device_id=device_id)
+            DepthPrimaryA2J26Runner(
+                onnx_path=depth_primary_onnx, providers=_pose_providers, device_id=_nd_dev_id, use_chrono_gpu=use_chrono_gpu,
+            )
             if (self.use_depth_primary and DepthPrimaryA2J26Runner is not None)
             else None
         )
         self._foot_6dof_engine: Any = (
-            Foot6DoFEngine(roi_onnx=foot6dof_roi_onnx, providers=_pose_providers, device_id=device_id)
+            Foot6DoFEngine(
+                roi_onnx=foot6dof_roi_onnx, providers=_pose_providers, device_id=_nd_dev_id, use_chrono_gpu=use_chrono_gpu,
+            )
             if (self.use_depth_primary and Foot6DoFEngine is not None)
             else None
         )
@@ -7213,9 +7232,24 @@ class OcclusionAwareTracker3D:
                 _aux_ort_providers = [("DmlExecutionProvider", {"device_id": _aux_dev_id}), "CPUExecutionProvider"]
             else:
                 _aux_ort_providers = ["CPUExecutionProvider"]
+        self._fast_depth_fe: Any = (
+            FastCpuDepthFrontend240()
+            if (
+                self.use_depth_upscaler
+                and self._gpu_depth_ctx is None
+                and self.depth_upscaler_tier == "fast240"
+                and FastCpuDepthFrontend240 is not None
+            )
+            else None
+        )
         self._depth_completer: Any = (
             ChronoDepthCompleter(tier=self.depth_upscaler_tier, providers=_aux_ort_providers, device_id=_aux_dev_id)
-            if (self.use_depth_upscaler and ChronoDepthCompleter is not None and self._gpu_depth_ctx is None)
+            if (
+                self.use_depth_upscaler
+                and ChronoDepthCompleter is not None
+                and self._gpu_depth_ctx is None
+                and self._fast_depth_fe is None
+            )
             else None
         )
         self._meas_seq: int = 0
@@ -9394,14 +9428,14 @@ class OcclusionAwareTracker3D:
         _skip_v20_hi_hz = (
             upscaled_depth_m is None
             and depth_neural_pts is None
-            and self._gpu_depth_ctx is not None
+            and (self._gpu_depth_ctx is not None or self._fast_depth_fe is not None)
             and _has_lit_vit
             and self._last_depth_neural_pts is not None
             and self._last_foot6dof_rel_6 is not None
             and (ts - self._last_v20_ts) < 0.030
         )
 
-        # Optional trained depth upscaler (100% GPU-resident ChronoGpuDepthFrontend ~0.55 ms, or PromptDA-Nano fallback)
+        # Optional trained depth upscaler (100% GPU-resident ChronoGpuDepthFrontend ~0.55 ms, ~1 ms fast240 CPU, or PromptDA-Nano)
         if upscaled_depth_m is not None:
             self._last_upscaled_depth_m = np.ascontiguousarray(upscaled_depth_m, dtype=np.float32)
             self._last_upscaled_fg_mask = (
@@ -9427,6 +9461,25 @@ class OcclusionAwareTracker3D:
                 _dm240, _fg240 = self._gpu_depth_ctx.run_gpu_depth_frontend(
                     depth_m, rgb_bgr, fg_prior=_fg_pr, copy_out=False,
                 )
+                self._last_upscaled_depth_m = _dm240
+                self._last_upscaled_fg_mask = _fg240
+            except Exception:
+                self._last_upscaled_depth_m = None
+                self._last_upscaled_fg_mask = None
+        elif self._fast_depth_fe is not None and depth_m is not None:
+            try:
+                _fg_pr_cpu: np.ndarray | None = None
+                if pose is not None and getattr(pose, "person_mask", None) is not None:
+                    _pm_raw = pose.person_mask
+                    if _pm_raw.shape == (120, 160) and _pm_raw.dtype in (np.bool_, np.uint8):
+                        _fg_pr_cpu = _pm_raw
+                    elif _pm_raw.dtype == np.uint8:
+                        _fg_pr_cpu = (_pm_raw > 0).astype(np.float32)
+                    elif _pm_raw.dtype == np.bool_:
+                        _fg_pr_cpu = _pm_raw.astype(np.float32)
+                    else:
+                        _fg_pr_cpu = np.ascontiguousarray(_pm_raw, dtype=np.float32)
+                _dm240, _fg240 = self._fast_depth_fe.run(depth_m, fg_prior=_fg_pr_cpu, copy_out=False)
                 self._last_upscaled_depth_m = _dm240
                 self._last_upscaled_fg_mask = _fg240
             except Exception:

@@ -1568,17 +1568,33 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
     proto_out = sys.stdout.buffer
     sys.stdout = sys.stderr
 
-    # Write native Windows SEH crashes (0xC0000005) & Python tracebacks to a known Studio log file!
+    # Write native Windows SEH crashes (0xC0000005), startup GPU/backend summary & periodic FPS telemetry to Studio log!
     _log_fh = None
     try:
         import faulthandler
 
         _log_path = _get_studio_log_path()
+        try:
+            if _log_path.is_file() and _log_path.stat().st_size > 2 * 1024 * 1024:
+                _prev = _log_path.with_name(_log_path.name + ".1")
+                if _prev.exists():
+                    _prev.unlink()
+                _log_path.replace(_prev)
+        except Exception:
+            pass
         _log_fh = open(_log_path, "a", encoding="utf-8", buffering=1)
         _log_fh.write(f"\n=== Kononect Studio Skeleton Worker start ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n")
         faulthandler.enable(file=_log_fh, all_threads=True)
     except Exception:
         _log_fh = None
+
+    def _wlog(msg: str) -> None:
+        if _log_fh is not None:
+            try:
+                _log_fh.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+                _log_fh.flush()
+            except Exception:
+                pass
 
     import inspect
     try:
@@ -1615,8 +1631,15 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
         calib_loaded = False
 
     backend = f"{tracker.gpu_profile.backend}"
+    _wlog(
+        f"Ready: GPU={tracker.gpu_profile.summary()} | pose={tracker.pose_engine.backend_label} | "
+        f"st={tracker.tracker.st_backend_label} | async_seg={tracker.async_seg} | calib={calib_loaded}"
+    )
     proto_out.write((json.dumps({"ready": True, "backend": backend, "calib_loaded": calib_loaded, "shm_proto": 2}) + "\n").encode("utf-8"))
     proto_out.flush()
+    _stat_t0 = time.perf_counter()
+    _stat_n = 0
+    _stat_ms_sum = 0.0
     stdin_b = sys.stdin.buffer
     shm = None
     shm_rgb = None
@@ -1689,6 +1712,15 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
                 t0 = time.perf_counter()
                 skel = tracker.process_rgbd(rgb_in, depth_m=dep_in, dcol=int(dcol))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
+                _stat_n += 1
+                _stat_ms_sum += dt_ms
+                _now_st = time.perf_counter()
+                if _now_st - _stat_t0 >= 5.0 and _stat_n > 0:
+                    _fps = _stat_n / max(_now_st - _stat_t0, 1e-3)
+                    _wlog(f"[Studio SHM] fps={_fps:.1f} mean_ms={_stat_ms_sum/_stat_n:.2f} tracked={skel.active} z={skel.torso_z:.2f}m")
+                    _stat_t0 = _now_st
+                    _stat_n = 0
+                    _stat_ms_sum = 0.0
                 ov = _skeleton_frame_to_overlay(skel, dt_ms, backend, unmirror_x=unmirror_in)
                 out_seq += 1
                 _write_skel_shm_output(

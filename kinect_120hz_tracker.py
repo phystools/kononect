@@ -668,6 +668,17 @@ class Kinect120HzSystem:
             and int(getattr(self.pose_engine, "seg_device_id", device_id)) == int(getattr(self.pose_engine, "device_id", device_id))
         ):
             self.async_seg = False
+        # On dual-GPU DirectML setups (dGPU + idle secondary iGPU), offload async v20.3 + Foot6DoF-ROI-v3
+        # onto the secondary iGPU (`seg_device_id != device_id`) -> 0.00 ms DML0 lock contention with ViTPose!
+        _aux_nd_dev_id: int | None = None
+        if (
+            not use_chrono_gpu
+            and _pose_is_dml
+            and getattr(self.pose_engine, "gpu_profile", None) is not None
+            and self.pose_engine.gpu_profile.secondary_igpu_id is not None
+            and int(self.pose_engine.gpu_profile.secondary_igpu_id) != int(self.pose_engine.device_id)
+        ):
+            _aux_nd_dev_id = int(self.pose_engine.gpu_profile.secondary_igpu_id)
         self.tracker = OcclusionAwareTracker3D(
             auto_near_mode=auto_near,
             device_id=device_id,
@@ -676,6 +687,8 @@ class Kinect120HzSystem:
             smart_st_gate=smart_st_gate,
             tracking_detail=self.tracking_detail,
             user_height_m=user_height_m,
+            depth_upscaler_tier=("auto" if use_chrono_gpu else "fast240"),
+            aux_neural_device_id=_aux_nd_dev_id,
         )
         self.multi_tracker = (
             MultiPersonTracker3D(
@@ -702,7 +715,10 @@ class Kinect120HzSystem:
         self._occ_box: tuple[int, int, int, int] | None = None
 
         self._gpu_ms_ema = 10.0
+        self._ingest_ms_ema = 2.0
+        self._e2e_ms_ema = 16.0
         self._gpu_ms_hist: deque[float] = deque(maxlen=400)
+        self._e2e_ms_hist: deque[float] = deque(maxlen=400)
         self._pose_ts: deque[float] = deque(maxlen=60)
         self._sensor_ts: deque[float] = deque(maxlen=120)
         self._depth_fast_updates = 0
@@ -718,45 +734,66 @@ class Kinect120HzSystem:
         self._tick_thread: threading.Thread | None = None
         self._nd_thread: threading.Thread | None = None
 
-        # Decoupled Asynchronous 30 Hz Neural Depth Refiner (GPU DepthFE + v20.3 OmniBody + Foot6DoF-ROI-v3):
-        # Keeps the primary RGB+Depth _pose_worker loop at ~5-6 ms so live tracking sustains full 120-129 Hz
-        # physical Kinect sensor fusion (71-72.5 Hz RGB + 55-56.7 Hz AsyncDepth) while still continuously
-        # anchoring OOF limbs, kicks, sprawls, 0-lux dark rooms, and 6-DoF feet in parallel!
+        # Decoupled Asynchronous Neural Depth Refiner (GPU DepthFE or ~1 ms FastCpuDepthFrontend240 +
+        # v20.3 OmniBody + Foot6DoF-ROI-v3):
+        # Active on ALL GPU backends (Chrono-ROCm/CUDA, DirectML, CUDA, TensorRT, OpenVINO, CoreML, CPU!)
+        # so the primary RGB+Depth _pose_worker loop stays at ~5-7 ms (60-72 Hz RGB + 55-57 Hz AsyncDepth =
+        # ~115-129 Hz real-time hardware sensor fusion!) while continuously anchoring OOF limbs, kicks,
+        # sprawls, 0-lux dark rooms, and 6-DoF feet in parallel without blocking ViTPose!
         self._nd_wake = threading.Event()
         self._nd_req: tuple[Any, ...] | None = None
         self._nd_res: tuple[Any, ...] | None = None
         self._nd_res_seq: int = 0
         self._nd_runs: int = 0
         self._nd_ms_ema: float = 0.0
+        self._nd_enabled: bool = False
+        self._nd_shares_dml: bool = False
         self._nd_ctx = None
+        self._nd_fast_fe = None
         self._nd_v20 = None
         self._nd_foot6dof = None
         self._nd_cloud_ext = None
         if (
             self.multi_tracker is None
-            and getattr(self.tracker, "_gpu_depth_ctx", None) is not None
             and getattr(self.tracker, "_depth_primary_runner", None) is not None
             and getattr(self.tracker._depth_primary_runner, "available", False)
         ):
-            self._nd_ctx = self.tracker._gpu_depth_ctx
-            self._nd_v20 = self.tracker._depth_primary_runner
-            self._nd_foot6dof = getattr(self.tracker, "_foot_6dof_engine", None)
-            self._nd_cloud_ext = getattr(self.tracker, "_depth_cloud_extractor", None)
-            # Detach heavy synchronous neural refiners from primary _pose_worker hot path!
-            self.tracker._gpu_depth_ctx = None
-            self.tracker._depth_primary_runner = None
-            self.tracker._foot_6dof_engine = None
-            self.tracker._depth_completer = None
-            # Gate redundant ST-OccNet GPU sync (-1.99 ms/frame) when async v20.3 is active & <5 body joints hidden
-            _orig_run_st = self.tracker._run_st_occnet
-            def _gated_run_st(*st_a: Any, **st_kw: Any) -> None:
-                if (
-                    self.synthetic_occlusion
-                    or (not self.tracker.active)
-                    or int(np.count_nonzero(self.tracker._states_code[5:17] == 0)) >= 5
-                ):
-                    _orig_run_st(*st_a, **st_kw)
-            self.tracker._run_st_occnet = _gated_run_st  # type: ignore[method-assign]
+            self._nd_ctx = getattr(self.tracker, "_gpu_depth_ctx", None)
+            if self._nd_ctx is None:
+                self._nd_fast_fe = getattr(self.tracker, "_fast_depth_fe", None)
+                if self._nd_fast_fe is None:
+                    try:
+                        from kononect.depth_completer import FastCpuDepthFrontend240
+                        self._nd_fast_fe = FastCpuDepthFrontend240()
+                    except Exception:
+                        self._nd_fast_fe = None
+            if self._nd_ctx is not None or self._nd_fast_fe is not None:
+                self._nd_enabled = True
+                self._nd_v20 = self.tracker._depth_primary_runner
+                self._nd_foot6dof = getattr(self.tracker, "_foot_6dof_engine", None)
+                self._nd_cloud_ext = getattr(self.tracker, "_depth_cloud_extractor", None)
+                v20_prov = str(getattr(self._nd_v20, "provider_name", ""))
+                self._nd_shares_dml = bool(
+                    _pose_is_dml
+                    and (v20_prov == "DmlExecutionProvider")
+                    and (int(getattr(self._nd_v20, "device_id", device_id)) == int(getattr(self.pose_engine, "device_id", device_id)))
+                )
+                # Detach heavy synchronous neural refiners from primary _pose_worker hot path!
+                self.tracker._gpu_depth_ctx = None
+                self.tracker._fast_depth_fe = None
+                self.tracker._depth_primary_runner = None
+                self.tracker._foot_6dof_engine = None
+                self.tracker._depth_completer = None
+                # Gate redundant ST-OccNet GPU sync when async v20.3 is active & <5 body joints hidden
+                _orig_run_st = self.tracker._run_st_occnet
+                def _gated_run_st(*st_a: Any, **st_kw: Any) -> None:
+                    if (
+                        self.synthetic_occlusion
+                        or (not self.tracker.active)
+                        or int(np.count_nonzero(self.tracker._states_code[5:17] == 0)) >= 5
+                    ):
+                        _orig_run_st(*st_a, **st_kw)
+                self.tracker._run_st_occnet = _gated_run_st  # type: ignore[method-assign]
 
     def _compute_occlusion_box(self, now: float) -> tuple[int, int, int, int] | None:
         if not self.synthetic_occlusion:
@@ -816,8 +853,20 @@ class Kinect120HzSystem:
                 self._nd_wake.clear()
                 continue
             dep_m, rgb_b, pm_120, pose_snap, obs_p26, obs_c26, bl19, floor_y, luma_p, luma_b, user_h, ts_req = req
-            is_dark = (luma_p <= 0.068 and luma_b <= 0.12) or (pose_snap is None) or (pose_snap.bbox_xyxy is None)
-            min_per = 0.0 if is_dark else 0.055
+            truly_dark = (luma_p <= 0.068 and luma_b <= 0.12)
+            missing_pose = (pose_snap is None) or (pose_snap.bbox_xyxy is None)
+            is_dark = truly_dark or missing_pose
+            # Only run uncapped (`min_per = 0.0`) in genuinely dark 0-lux rooms where ViTPose cannot see.
+            # In lit rooms (including empty-room/missing-pose frames), pace background neural depth so it
+            # never starves ViTPose on a shared single-GPU DirectML adapter (`0.16s` shared / `0.055s` dedicated)!
+            if truly_dark:
+                min_per = 0.0
+            elif missing_pose:
+                min_per = 0.16
+            elif self._nd_shares_dml:
+                min_per = 0.16
+            else:
+                min_per = 0.055
             rem = min_per - (now_s - last_run_t)
             if rem > 0.001:
                 self._nd_wake.wait(timeout=min(0.02, rem))
@@ -825,12 +874,15 @@ class Kinect120HzSystem:
                 continue
             self._nd_req = None
             last_run_t = time.perf_counter()
-            if dep_m is None or self._nd_ctx is None or self._nd_v20 is None:
+            if dep_m is None or self._nd_v20 is None or (self._nd_ctx is None and self._nd_fast_fe is None):
                 continue
             t0 = time.perf_counter()
             try:
                 fg_pr = pm_120 if (pm_120 is not None and pm_120.shape == (120, 160) and pm_120.dtype in (np.bool_, np.uint8)) else None
-                dm240, fg240 = self._nd_ctx.run_gpu_depth_frontend(dep_m, rgb_b, fg_prior=fg_pr, copy_out=False)
+                if self._nd_ctx is not None:
+                    dm240, fg240 = self._nd_ctx.run_gpu_depth_frontend(dep_m, rgb_b, fg_prior=fg_pr, copy_out=False)
+                else:
+                    dm240, fg240 = self._nd_fast_fe.run(dep_m, fg_prior=fg_pr, copy_out=False)
                 h_u, l_lg = None, None
                 try:
                     from kononect.gravity_floor import (
@@ -1152,9 +1204,9 @@ class Kinect120HzSystem:
                     nd_pts: np.ndarray | None = None
                     nd_cf: np.ndarray | None = None
                     nd_rel6: np.ndarray | None = None
-                    if self._nd_ctx is not None:
+                    if self._nd_enabled:
                         nd_res = self._nd_res
-                        if nd_res is not None and (time.perf_counter() - float(nd_res[7])) <= 0.35:
+                        if nd_res is not None and (time.perf_counter() - float(nd_res[7])) <= 0.45:
                             nd_pts = nd_res[0]
                             nd_cf = nd_res[1]
                             nd_rel6 = nd_res[2]
@@ -1167,6 +1219,7 @@ class Kinect120HzSystem:
                                 self.tracker._last_foot6dof_rel_6 = nd_rel6
 
                     # Pose worker exclusively owns self.tracker -> ZERO lock held across ingest/ST-OccNet/IK!
+                    t_ing0 = time.perf_counter()
                     self.tracker.ingest_measurement(
                         pose, dep_in, pkt.dcol, now, rgb_bgr=rgb_in,
                         depth_neural_pts=nd_pts, depth_neural_conf=nd_cf,
@@ -1179,11 +1232,16 @@ class Kinect120HzSystem:
                             self.tracker._has_feet = True
                     t_pub = time.perf_counter()
                     skel_snap = self.tracker.predict_at_120hz(t_pub)
+                    ing_ms = (time.perf_counter() - t_ing0) * 1000.0
+                    self._ingest_ms_ema = 0.85 * self._ingest_ms_ema + 0.15 * ing_ms
+                    e2e_ms = max(0.0, (time.perf_counter() - pkt.rgb_ts) * 1000.0 + (500.0 / max(pkt.rgb_fps, 30.0)))
+                    self._e2e_ms_ema = 0.85 * self._e2e_ms_ema + 0.15 * e2e_ms
+                    self._e2e_ms_hist.append(e2e_ms)
                     self._latest_pose = pose
                     self._skel_buf.publish(skel_snap, pose=pose)
 
-                    # Dispatch non-blocking snapshot to async ~30 Hz v20.3 + Foot6DoF GPU worker
-                    if self._nd_ctx is not None and dep_in is not None:
+                    # Dispatch non-blocking snapshot to async v20.3 + Foot6DoF worker
+                    if self._nd_enabled and dep_in is not None:
                         obs_p26 = None
                         obs_c26 = None
                         if skel_snap.active:
@@ -1421,6 +1479,10 @@ class Kinect120HzSystem:
             out_hz = 0.0
         return {
             "gpu_ms": self._gpu_ms_ema,
+            "ingest_ms": self._ingest_ms_ema,
+            "nd_ms": self._nd_ms_ema,
+            "nd_runs": float(self._nd_runs),
+            "e2e_ms": self._e2e_ms_ema,
             "pose_hz": pose_hz,
             "sensor_hz": sensor_hz,
             "depth_fast_cnt": float(self._depth_fast_updates),
@@ -1452,7 +1514,7 @@ class Kinect120HzSystem:
         if self.async_seg:
             self._seg_thread = threading.Thread(target=self._seg_worker, name=f"Async-{self.pose_engine.seg_backend_label}", daemon=True)
             self._seg_thread.start()
-        if self._nd_ctx is not None:
+        if self._nd_enabled:
             self._nd_thread = threading.Thread(target=self._neural_depth_worker, name="Async-v20-Foot6DoF", daemon=True)
             self._nd_thread.start()
         self._pose_thread = threading.Thread(target=self._pose_worker, name="RX6800S-Pose", daemon=True)
@@ -1543,21 +1605,28 @@ def run_benchmark(sys_obj: Kinect120HzSystem, duration_s: float, save_snapshots:
     sys_obj.synthetic_occlusion = False
     pkt, skel, pose, st = sys_obj.get_snapshot()
     gpu_arr = np.array(sys_obj._gpu_ms_hist, dtype=np.float32) if sys_obj._gpu_ms_hist else np.array([0.0])
+    e2e_arr = np.array(sys_obj._e2e_ms_hist, dtype=np.float32) if sys_obj._e2e_ms_hist else np.array([0.0])
     dt_arr = np.array(sys_obj._out_dt_ms, dtype=np.float32) if sys_obj._out_dt_ms else np.array([0.0])
-    print("\n================ LIVE 120 Hz TRACKER BENCHMARK REPORT ================", flush=True)
-    print(f"  Hardware Capture : RGB = {pkt.rgb_fps:5.2f} FPS (lost={pkt.rgb_lost}) | NEAR-MODE Depth = {pkt.depth_fps:5.2f} FPS (lost={pkt.depth_lost})", flush=True)
-    print(f"  GPU Pose Engine  : {st['pose_hz']:5.2f} Hz (Sensor Fusion={st['sensor_hz']:5.2f} Hz, AsyncDepth={int(st['depth_fast_cnt'])}) | {st['backend']} + ST({st['st_backend']}): mean={gpu_arr.mean():.2f}ms  p50={np.median(gpu_arr):.2f}ms  p95={np.percentile(gpu_arr, 95):.2f}ms", flush=True)
-    print(f"  120 Hz Output    : {st['out_hz']:6.2f} Hz | tick dt: mean={dt_arr.mean():.3f}ms  std={dt_arr.std():.3f}ms | UDP pkts={int(st['udp_pkts'])}", flush=True)
-    print(f"  Active Track     : {skel.active} | Torso Z = {skel.torso_z:.2f} m | Range Mode = {pkt.range_mode.upper()} (dCol=+{pkt.dcol})", flush=True)
+    report_lines = [
+        "\n================ LIVE 120 Hz TRACKER BENCHMARK REPORT ================",
+        f"  Hardware Capture : RGB = {pkt.rgb_fps:5.2f} FPS (lost={pkt.rgb_lost}) | NEAR-MODE Depth = {pkt.depth_fps:5.2f} FPS (lost={pkt.depth_lost})",
+        f"  GPU Pose Engine  : {st['pose_hz']:5.2f} Hz (Sensor Fusion={st['sensor_hz']:5.2f} Hz, AsyncDepth={int(st['depth_fast_cnt'])}, AsyncND={int(st['nd_runs'])} @{st['nd_ms']:.1f}ms) | {st['backend']} + ST({st['st_backend']}): mean={gpu_arr.mean():.2f}ms  p50={np.median(gpu_arr):.2f}ms  p95={np.percentile(gpu_arr, 95):.2f}ms",
+        f"  Latency Profile  : ingest={st['ingest_ms']:.2f}ms | Est E2E Capture->SHM: mean={e2e_arr.mean():.1f}ms  p50={np.median(e2e_arr):.1f}ms  p95={np.percentile(e2e_arr, 95):.1f}ms",
+        f"  120 Hz Output    : {st['out_hz']:6.2f} Hz | tick dt: mean={dt_arr.mean():.3f}ms  std={dt_arr.std():.3f}ms | UDP pkts={int(st['udp_pkts'])}",
+        f"  Active Track     : {skel.active} | Torso Z = {skel.torso_z:.2f} m | Range Mode = {pkt.range_mode.upper()} (dCol=+{pkt.dcol})",
+    ]
     if sys_obj.multi_skeleton:
         with sys_obj._state_lock:
             n_m = len(sys_obj._latest_multi_skels)
-        print(f"  [EXP] Multi-Skel : {n_m} active tracks (max_people={sys_obj.max_people})", flush=True)
+        report_lines.append(f"  [EXP] Multi-Skel : {n_m} active tracks (max_people={sys_obj.max_people})")
     if bone_err_normal:
-        print(f"  Bone Rigidity    : Normal mean err = {np.mean(bone_err_normal):.1f} mm | During Synthetic Occlusion = {np.mean(bone_err_occ) if bone_err_occ else 0.0:.1f} mm", flush=True)
+        report_lines.append(f"  Bone Rigidity    : Normal mean err = {np.mean(bone_err_normal):.1f} mm | During Synthetic Occlusion = {np.mean(bone_err_occ) if bone_err_occ else 0.0:.1f} mm")
     if occ_pred_counts:
-        print(f"  Occlusion Pred   : Avg predicted hidden joints during stress-test = {np.mean(occ_pred_counts):.1f} / 20", flush=True)
-    print("======================================================================", flush=True)
+        report_lines.append(f"  Occlusion Pred   : Avg predicted hidden joints during stress-test = {np.mean(occ_pred_counts):.1f} / 20")
+    report_lines.append("======================================================================")
+    for _ln in report_lines:
+        print(_ln, flush=True)
+        _log_diag(_ln)
 
 
 def run_interactive(sys_obj: Kinect120HzSystem) -> None:
@@ -1601,12 +1670,19 @@ def run_interactive(sys_obj: Kinect120HzSystem) -> None:
 def run_headless(sys_obj: Kinect120HzSystem) -> None:
     """Zero-GUI low-overhead daemon loop for Amethyst VR full-body tracking (Ctrl+C to stop cleanly)."""
     shm_tag = sys_obj.amethyst_bridge.shm_name if sys_obj.amethyst_bridge is not None else "DISABLED"
-    print(
+    nd_tag = (
+        f"AsyncND({'ChronoGPU' if sys_obj._nd_ctx is not None else 'FastCPU240'}+{getattr(sys_obj._nd_v20, 'provider_name', '?')})"
+        if sys_obj._nd_enabled
+        else "SyncND"
+    )
+    banner = (
         f"[*] Kinect 1473 Turbo Headless Amethyst Daemon running! "
         f"SHM='{shm_tag}' | Backbone={sys_obj.pose_engine.backbone} ({sys_obj.pose_engine.backend_label}) | "
-        f"Profile={sys_obj.hw_profile} | Press Ctrl+C to stop cleanly.",
-        flush=True,
+        f"ST={sys_obj.tracker.st_backend_label} | {nd_tag} | AsyncSeg={sys_obj.async_seg} | "
+        f"Profile={sys_obj.hw_profile} | Press Ctrl+C to stop cleanly."
     )
+    print(banner, flush=True)
+    _log_diag(banner)
     last_log = 0.0
     try:
         while not sys_obj._stop.is_set():
@@ -1617,15 +1693,19 @@ def run_headless(sys_obj: Kinect120HzSystem) -> None:
                 pkt, skel, _, st = sys_obj.get_snapshot()
                 n_vis = sum(1 for s in skel.states if s == "VISIBLE")
                 n_occ = sum(1 for s in skel.states if s == "OCCLUDED")
-                print(
+                line = (
                     f"  [120Hz SHM] RGB={pkt.rgb_fps:5.1f}fps DEP={pkt.depth_fps:5.1f}fps | "
-                    f"Pose={st['pose_hz']:5.1f}Hz ({st['gpu_ms']:4.2f}ms) Fusion={st['sensor_hz']:5.1f}Hz | "
-                    f"Out={st['out_hz']:5.1f}Hz | Tracked={skel.active} (VIS={n_vis} OCC={n_occ} Z={skel.torso_z:.2f}m) | "
-                    f"ST-OccNet calls={sys_obj.tracker._st_infer_calls} skipped={sys_obj.tracker._st_skipped_calls}",
-                    flush=True,
+                    f"Pose={st['pose_hz']:5.1f}Hz ({st['gpu_ms']:4.2f}ms+ing={st['ingest_ms']:4.1f}ms) "
+                    f"Fusion={st['sensor_hz']:5.1f}Hz ND={int(st['nd_runs'])}({st['nd_ms']:4.1f}ms) | "
+                    f"E2E~{st['e2e_ms']:4.1f}ms Out={st['out_hz']:5.1f}Hz | "
+                    f"Tracked={skel.active} (VIS={n_vis} OCC={n_occ} Z={skel.torso_z:.2f}m) | "
+                    f"ST-OccNet calls={sys_obj.tracker._st_infer_calls} skipped={sys_obj.tracker._st_skipped_calls}"
                 )
+                print(line, flush=True)
+                _log_diag(line)
     except KeyboardInterrupt:
         print("\n[*] Stopping Kinect 1473 Amethyst Daemon cleanly (ramping PLL -> 240 MHz)...", flush=True)
+        _log_diag("[*] Stopping Kinect 1473 Amethyst Daemon cleanly (KeyboardInterrupt).")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1666,35 +1746,83 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+_DIAG_LOG_FH: Any = None
+_DIAG_LOG_LOCK = threading.Lock()
+
+
+def _log_diag(msg: str) -> None:
+    """Append a timestamped diagnostic line to `%LOCALAPPDATA%/Kononect/logs/amethyst_tracker.log` (never throws)."""
+    fh = _DIAG_LOG_FH
+    if fh is None:
+        return
+    try:
+        ts = time.strftime("%H:%M:%S")
+        with _DIAG_LOG_LOCK:
+            fh.write(f"[{ts}] {msg.rstrip()}\n")
+            fh.flush()
+    except Exception:
+        pass
+
+
 def _enable_tracker_crash_log() -> tuple[Any, Path | None]:
-    """Enable native SEH (0xC0000005) & thread crash logging to `%LOCALAPPDATA%/Kononect/logs/amethyst_tracker.log`."""
+    """Enable persistent telemetry + native SEH (0xC0000005) crash logging to `%LOCALAPPDATA%/Kononect/logs/amethyst_tracker.log`."""
+    global _DIAG_LOG_FH
     try:
         base = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else Path(__file__).resolve().parent
         log_dir = (base / "Kononect" / "logs") if os.environ.get("LOCALAPPDATA") else (base / "logs")
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "amethyst_tracker.log"
+        # Auto-rotate when log exceeds 2 MB so user diagnostics stay fast & easy to share
+        try:
+            if log_path.is_file() and log_path.stat().st_size > 2 * 1024 * 1024:
+                prev_log = log_dir / "amethyst_tracker.log.1"
+                if prev_log.exists():
+                    prev_log.unlink()
+                log_path.replace(prev_log)
+        except Exception:
+            pass
         fh = open(log_path, "a", encoding="utf-8", buffering=1)
         fh.write(f"\n=== Kononect 120Hz Tracker start ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n")
         faulthandler.enable(file=fh, all_threads=True)
+        _DIAG_LOG_FH = fh
         return fh, log_path
     except Exception:
+        _DIAG_LOG_FH = None
         return None, None
 
 
 def main() -> int:
+    global _DIAG_LOG_FH
     _crash_fh, _crash_log_path = _enable_tracker_crash_log()
     ap = build_arg_parser()
     args = ap.parse_args()
     if _crash_log_path is not None:
         print(f"[Kononect Log] {_crash_log_path}", flush=True)
+    try:
+        import onnxruntime as _ort_diag
+        _ort_info = f"ORT={_ort_diag.__version__} providers={_ort_diag.get_available_providers()}"
+    except Exception:
+        _ort_info = "ORT=unavailable"
+    _log_diag(f"CLI args: {' '.join(sys.argv[1:])} | Python={sys.version.split()[0]} | {_ort_info}")
 
     # Resolve --quality / --amethyst compute-optimal defaults without overriding explicit user flags:
-    #   balanced (default in --amethyst): vitpose-plus-small (3.4ms HIP Graph) + yolo11n-seg on idle iGPU + adaptive motion-wake!
-    #   mocap   (default interactive):    vitpose-plus-base  (7.9ms HIP Graph) + yolo11s-seg + adaptive motion-wake!
+    #   balanced (default in --amethyst): vitpose-plus-small (3.4ms HIP Graph / 5.6ms static DML) + yolo11n-seg + adaptive motion-wake!
+    #   mocap   (default interactive):    vitpose-plus-base  (7.9ms HIP Graph / 13ms DML) + yolo11s-seg + adaptive motion-wake!
     #   eco     (minimum VR overhead):    vitpose-plus-small + yolo11n-seg + 40 Hz cap + adaptive motion-wake (~6-10% dGPU)!
-    gpu_prof = detect_gpu_profile(preferred_backend=args.gpu, device_id=args.device_id) if detect_gpu_profile is not None else None
+    eff_gpu_arg = args.gpu
+    if detect_gpu_profile is not None:
+        try:
+            gpu_prof = detect_gpu_profile(
+                preferred_backend=eff_gpu_arg, device_id=args.device_id, allow_chrono=not args.no_chrono_gpu
+            )
+        except TypeError:
+            gpu_prof = detect_gpu_profile(preferred_backend=eff_gpu_arg, device_id=args.device_id)
+    else:
+        gpu_prof = None
     if gpu_prof is not None:
-        print(f"[Kononect GPU] {gpu_prof.summary()}", flush=True)
+        _gpu_line = f"[Kononect GPU] {gpu_prof.summary()}"
+        print(_gpu_line, flush=True)
+        _log_diag(_gpu_line)
     eff_device_id = int(gpu_prof.device_id) if (gpu_prof is not None and args.gpu == "igpu") else int(args.device_id)
     if args.quality is None or args.quality == "auto":
         quality = (gpu_prof.recommended_quality if (gpu_prof is not None and not args.amethyst) else ("balanced" if args.amethyst else "mocap"))
@@ -1744,10 +1872,19 @@ def main() -> int:
     except Exception:
         pass
     if args.precompile_only:
-        # Also warm-compile GPU kernels & graphs without touching Kinect USB
+        # Also warm-compile native Chrono-CUDA / Chrono-ROCm PTX/HSACO kernels & graphs without touching Kinect USB
+        try:
+            import kinect_chrono_gpu as _kcg_pre
+            if not args.no_chrono_gpu:
+                if _kcg_pre.is_chrono_cuda_available(eff_device_id, probe_only=True):
+                    _kcg_pre.is_chrono_cuda_available(eff_device_id, probe_only=False)
+                elif _kcg_pre.is_chrono_rocm_available(eff_device_id, probe_only=True):
+                    _kcg_pre.is_chrono_rocm_available(eff_device_id, probe_only=False)
+        except Exception:
+            pass
         try:
             from kononect.chrono_gpu_pose import ChronoGpuPoseContext, chrono_gpu_pose_available
-            if chrono_gpu_pose_available(eff_device_id):
+            if (not args.no_chrono_gpu) and chrono_gpu_pose_available(eff_device_id):
                 ChronoGpuPoseContext.get(eff_device_id)
         except Exception:
             pass
@@ -1766,12 +1903,12 @@ def main() -> int:
         seg_use_gpu=seg_use_gpu,
         seg_model=seg_model,
         gpu_sync_mode=gpu_sync,
-        gpu_backend=args.gpu,
+        gpu_backend=eff_gpu_arg,
         smart_st_gate=not args.no_smart_st_gate,
         shm_name=(args.shm_name if args.shm_name else None),
         multi_skeleton=args.multi_skeleton,
         max_people=args.max_people,
-        use_chrono_gpu=(not args.no_chrono_gpu) and (args.gpu in ("auto", "igpu", "chrono_rocm", "chrono_cuda", "rocm", "hip", "amd")),
+        use_chrono_gpu=(not args.no_chrono_gpu) and (eff_gpu_arg in ("auto", "igpu", "chrono_rocm", "chrono_cuda", "rocm", "hip", "amd", "nvidia")),
         hw_profile=hw_profile,
         dynamic_roi=args.dynamic_roi,
         max_pose_hz=max_pose_hz,
@@ -1782,6 +1919,14 @@ def main() -> int:
         user_height_m=args.user_height_m,
         enable_microphone=not bool(args.no_mic_boot),
     )
+    _log_diag(
+        f"Init complete: backbone={backbone} pose={sys_obj.pose_engine.backend_label} "
+        f"st={sys_obj.tracker.st_backend_label} async_seg={sys_obj.async_seg} "
+        f"async_nd={sys_obj._nd_enabled}({('ChronoGPU' if sys_obj._nd_ctx is not None else 'FastCPU240')}) "
+        f"v20={getattr(sys_obj._nd_v20 or sys_obj.tracker._depth_primary_runner, 'provider_name', 'NONE')} "
+        f"foot6dof={getattr(getattr(sys_obj._nd_foot6dof or sys_obj.tracker._foot_6dof_engine, 'roi_runner', None), 'provider_name', 'NONE')} "
+        f"hw_profile={hw_profile} detail={args.detail}"
+    )
     print(
         f"[+] Precompilation complete ({time.perf_counter() - _t_precompile_start:.2f}s) — launching Kononect tracker now!",
         flush=True,
@@ -1790,7 +1935,13 @@ def main() -> int:
 
     try:
         sys_obj.start()
+        _log_diag(
+            f"Capture started: model={getattr(sys_obj.cap, 'kinect_model', '?')} "
+            f"transport={getattr(sys_obj.cap, 'transport', '?')} "
+            f"range={getattr(sys_obj.cap, 'range_mode', '?')} mic={getattr(sys_obj.cap, 'mic_status', 'n/a')}"
+        )
     except KinectError as exc:
+        _log_diag(f"KinectError on start: {exc}")
         print(f"\n{exc}\n", file=sys.stderr)
         return 2
     try:
@@ -1801,10 +1952,17 @@ def main() -> int:
         else:
             run_interactive(sys_obj)
     except KinectError as exc:
+        _log_diag(f"KinectError during run: {exc}")
         print(f"\n{exc}\n", file=sys.stderr)
         return 2
+    except Exception as exc:
+        import traceback
+        _log_diag(f"Unhandled exception: {exc}\n{traceback.format_exc()}")
+        raise
     finally:
         sys_obj.stop()
+        _log_diag("=== Kononect 120Hz Tracker stopped cleanly ===")
+        _DIAG_LOG_FH = None
         if _crash_fh is not None:
             try:
                 faulthandler.disable()
