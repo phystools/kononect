@@ -1,5 +1,5 @@
 @echo off
-title Kononect v4.1.3 - 127Hz Extreme Kinect + Auto-GPU 120Hz Amethyst Daemon
+title Kononect v4.1.4 - 127Hz Extreme Kinect + Auto-GPU 120Hz Amethyst Daemon
 set "PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%PY%" (
     echo [*] First-time setup detected - auto-installing Kononect dependencies and models...

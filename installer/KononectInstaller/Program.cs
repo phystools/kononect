@@ -32,7 +32,7 @@ internal static class Program
 
         if (smokeTest)
         {
-            var msg = $"KONONECT_AVALONIA_INSTALLER_SMOKE_OK version=4.1.3 os={Environment.OSVersion.Platform}";
+            var msg = $"KONONECT_AVALONIA_INSTALLER_SMOKE_OK version=4.1.4 os={Environment.OSVersion.Platform}";
             Console.WriteLine(msg);
             if (!string.IsNullOrWhiteSpace(smokeOut))
             {

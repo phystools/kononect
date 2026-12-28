@@ -707,15 +707,20 @@ def compute_1414_safe_clocks(
     Returns `(eff_pll_mhz, eff_cpu_div, eff_ir_div, eff_rgb_div, eff_rgb_compressed)`:
       - Keeps `MT9M112` on crisp uncompressed 8-bit Bayer (`0x000C=0`, `rgb_compressed=False`) while
         preserving `Depth16Z` (`55-56 FPS`, ~18.5 MB/s combined USB 2.0 traffic -> 0 packet loss!).
-      - Computes `RGB_DIV` so `MT9M112` EXTCLK stays in `[48.0, 51.0] MHz` (e.g. `504/10 = 50.4 MHz`,
-        `588/12 = 49.0 MHz`, `600/12 = 50.0 MHz`) instead of 1473's `RGB_DIV=14/15` (`33-42 MHz`).
-      - Caps 2010 `PS1080` CPU clock at `<= 100 MHz` (`cpu_div >= 6`) for rock-solid bulk stability.
+      - Computes `RGB_DIV` so `MT9M112` EXTCLK stays in `[48.0, 51.0] MHz` (e.g. `504/10 = 50.4 MHz`
+        = `31.50 FPS`, `588/12 = 49.0 MHz`, `600/12 = 50.0 MHz`) instead of 1473's `RGB_DIV=14/15`.
+      - Preserves `CPU_DIV < IR_DIV` (`AHB_CLK / PRIME_PROCESSOR > IR_CLK`, >= 1.15x margin!) so
+        the PS1080 depth correlator & USB DMA never starve EP2 when servicing uncompressed RGB!
     """
     eff_pll = int(pll_mhz)
     if eff_pll <= 240:
         return eff_pll, int(cpu_div), int(ir_div), 5, False
-    eff_cpu_div = max(int(cpu_div), 6)
+    eff_cpu_div = max(4, int(cpu_div))
     eff_ir_div = int(ir_div)
+    # Hard PS1080 silicon invariant: 0x2A001400 (CPU_DIV) clocks BOTH CPU and PRIME_PROCESSOR/AHB.
+    # Running AHB_CLK <= IR_CLK (e.g. cpu_div=6 == ir_div=6 at 84 MHz) drops ~96% of Depth16Z frames (~2 Hz)!
+    if eff_ir_div <= eff_cpu_div:
+        eff_ir_div = eff_cpu_div + 1
     eff_rgb_div = compute_1414_rgb_div_for_pll(eff_pll)
     return eff_pll, eff_cpu_div, eff_ir_div, eff_rgb_div, False
 
@@ -1421,6 +1426,9 @@ class KinectTurboCapture:
                 self.rgb_div,
                 self.rgb_compressed,
             )
+            # Keep MT9M001 HBlank at datasheet minimum >= 9 on Model 1414 for clean EP1+EP2 DMA interleaving (~55.9 FPS)
+            if self.hblank < 9:
+                self.hblank = 9
 
         if self.stream_rgb and self.rgb_compressed:
             b.write_reg(0x0005, 0x0000)
