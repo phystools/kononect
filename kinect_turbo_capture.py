@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import deque
 import ctypes
+import math
 import struct
 import threading
 import time
@@ -680,6 +681,45 @@ def detect_rgb_cmos_sensor(b: KinectIsoBench, kinect_model: str = "unknown") -> 
     return "UNKNOWN", -1
 
 
+# Model 1414 (PS1080 + Aptina MT9M112) safe silicon clock ceiling:
+# Factory FIXED_PARAMS[29] is RGB_DIV=5 (240 / 5 = 48.0 MHz EXTCLK; datasheet max 54 MHz) vs
+# Model 1473's MT9M114 factory RGB_DIV=10 (24.0 MHz). Writing 1473's RGB_DIV=14/15 or enabling
+# 0x000C=1 (Bayer8Z) on Model 1414 starves MT9M112 (16 MHz during ramp / 33-39 MHz post-ramp)
+# and collapses RGB to ~4.65 FPS with inverted R<->B and 4-column striping, whereas keeping
+# MT9M112 within <= 51.0 MHz on uncompressed raw Bayer (0x000C=0) + Depth16Z runs ~86-88 Hz stably!
+MODEL_1414_MAX_RGB_EXTCLK_MHZ = 51.0
+
+
+def compute_1414_rgb_div_for_pll(pll_mhz: int, *, max_rgb_mhz: float = MODEL_1414_MAX_RGB_EXTCLK_MHZ) -> int:
+    """Return the minimum safe PS1080 RGB_DIV keeping Model 1414 MT9M112 EXTCLK <= `max_rgb_mhz`."""
+    return max(5, min(15, int(math.ceil(float(max(240, int(pll_mhz))) / float(max(max_rgb_mhz, 48.0))))))
+
+
+def compute_1414_safe_clocks(
+    pll_mhz: int,
+    cpu_div: int,
+    ir_div: int,
+    rgb_div: int,
+    rgb_compressed: bool,
+) -> tuple[int, int, int, int, bool]:
+    """Clamp overclock dividers & RGB stream format for Model 1414 (PS1080 + MT9M112) stability.
+
+    Returns `(eff_pll_mhz, eff_cpu_div, eff_ir_div, eff_rgb_div, eff_rgb_compressed)`:
+      - Keeps `MT9M112` on crisp uncompressed 8-bit Bayer (`0x000C=0`, `rgb_compressed=False`) while
+        preserving `Depth16Z` (`55-56 FPS`, ~18.5 MB/s combined USB 2.0 traffic -> 0 packet loss!).
+      - Computes `RGB_DIV` so `MT9M112` EXTCLK stays in `[48.0, 51.0] MHz` (e.g. `504/10 = 50.4 MHz`,
+        `588/12 = 49.0 MHz`, `600/12 = 50.0 MHz`) instead of 1473's `RGB_DIV=14/15` (`33-42 MHz`).
+      - Caps 2010 `PS1080` CPU clock at `<= 100 MHz` (`cpu_div >= 6`) for rock-solid bulk stability.
+    """
+    eff_pll = int(pll_mhz)
+    if eff_pll <= 240:
+        return eff_pll, int(cpu_div), int(ir_div), 5, False
+    eff_cpu_div = max(int(cpu_div), 6)
+    eff_ir_div = int(ir_div)
+    eff_rgb_div = compute_1414_rgb_div_for_pll(eff_pll)
+    return eff_pll, eff_cpu_div, eff_ir_div, eff_rgb_div, False
+
+
 @dataclass
 class FramePacket:
     rgb_bgr: np.ndarray | None
@@ -1320,11 +1360,15 @@ class KinectTurboCapture:
         if self.debug_unlocked and self._cur_n > 0x13:
             b.write_reg(0x0005, 0x0000)
             b.write_reg(0x0006, 0x0000)
-            write_ahb(b, 0x2A001404, 15)
+            is_1414_rec = self.kinect_model == "1414"
+            if not is_1414_rec:
+                write_ahb(b, 0x2A001404, 15)
             write_ahb(b, 0x2A001408, 8)
             write_ahb(b, 0x2A001400, 6)
             for n in range(self._cur_n - 1, 0x12, -1):
                 self._set_pll(n)
+                if is_1414_rec:
+                    write_ahb(b, 0x2A001404, compute_1414_rgb_div_for_pll((n + 1) * 12))
             write_ahb(b, 0x2A001404, self._orig_rdiv)
             write_ahb(b, 0x2A001408, self._orig_idiv)
             write_ahb(b, 0x2A001400, self._orig_cdiv)
@@ -1366,11 +1410,23 @@ class KinectTurboCapture:
             if self.rgb_sensor == "MT9M112" and (self.rgb_width < 640 or self.rgb_height < 480):
                 self.rgb_width = 640
                 self.rgb_height = 480
-            if self.rgb_compressed:
-                b.write_reg(0x0005, 0x0000)
-                b.write_reg(0x000C, 0x0001)
-                b.write_reg(0x0005, 0x0001)
-                time.sleep(0.08)
+
+        # Apply Model 1414 (PS1080 + MT9M112) safe RGB/CPU clock & uncompressed Bayer policy BEFORE 0x000C=1 / PLL ramp!
+        self._is_1414_mt9m112 = (self.kinect_model == "1414") or (self.rgb_sensor == "MT9M112")
+        if self._is_1414_mt9m112 and self.debug_unlocked and not self.stock_mode:
+            self.pll_mhz, self.cpu_div, self.ir_div, self.rgb_div, self.rgb_compressed = compute_1414_safe_clocks(
+                self.pll_mhz,
+                self.cpu_div,
+                self.ir_div,
+                self.rgb_div,
+                self.rgb_compressed,
+            )
+
+        if self.stream_rgb and self.rgb_compressed:
+            b.write_reg(0x0005, 0x0000)
+            b.write_reg(0x000C, 0x0001)
+            b.write_reg(0x0005, 0x0001)
+            time.sleep(0.08)
 
         # Restore factory MT9M001 vertical framing & blanking on debug-unlocked stock-clock sessions (240 MHz / ISO),
         # while still honoring the requested Optical Range Mode (`normal` / `near` / `ultra_near`)!
@@ -1435,13 +1491,20 @@ class KinectTurboCapture:
             safe_ramp_cdiv = max(self.cpu_div, 6)
             write_ahb(b, 0x2A001400, safe_ramp_cdiv)
             write_ahb(b, 0x2A001408, 8)
-            write_ahb(b, 0x2A001404, 15)
+            if not self._is_1414_mt9m112:
+                # Model 1473 (MT9M114, 24 MHz stock) uses safe RGB_DIV=15 during PLL ramp
+                write_ahb(b, 0x2A001404, 15)
             if target_n > self._cur_n:
                 for n in range(self._cur_n + 1, target_n + 1):
+                    if self._is_1414_mt9m112:
+                        # Step MT9M112 RGB_DIV smoothly on each 12 MHz hop so EXTCLK stays in 44..51 MHz (never 16 MHz!)
+                        write_ahb(b, 0x2A001404, compute_1414_rgb_div_for_pll((n + 1) * 12))
                     self._set_pll(n)
             elif target_n < self._cur_n:
                 for n in range(self._cur_n - 1, target_n - 1, -1):
                     self._set_pll(n)
+                    if self._is_1414_mt9m112:
+                        write_ahb(b, 0x2A001404, compute_1414_rgb_div_for_pll((n + 1) * 12))
 
             write_ahb(b, 0x2A001400, self.cpu_div)
             write_ahb(b, 0x2A001404, self.rgb_div)
@@ -2165,7 +2228,9 @@ class KinectTurboCapture:
                 b.write_reg(0x0006, 0x0000)
                 b.write_reg(0x000C, 0x0000)
                 if self.debug_unlocked and not self.stock_mode:
-                    write_ahb(b, 0x2A001404, 15)
+                    is_1414_stop = getattr(self, "_is_1414_mt9m112", self.kinect_model == "1414")
+                    if not is_1414_stop:
+                        write_ahb(b, 0x2A001404, 15)
                     write_ahb(b, 0x2A001408, 8)
                     write_ahb(b, 0x2A001400, 6)
                     # Ramp PLL safely down to stock 240 MHz
@@ -2173,6 +2238,8 @@ class KinectTurboCapture:
                     if self._cur_n > target_n:
                         for n in range(self._cur_n - 1, target_n - 1, -1):
                             self._set_pll(n)
+                            if is_1414_stop:
+                                write_ahb(b, 0x2A001404, compute_1414_rgb_div_for_pll((n + 1) * 12))
                     write_ahb(b, 0x2A001404, self._orig_rdiv)
                     write_ahb(b, 0x2A001408, self._orig_idiv)
                     write_ahb(b, 0x2A001400, self._orig_cdiv)

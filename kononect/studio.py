@@ -2596,6 +2596,32 @@ class _StudioRenderWorker:
 # Windows 11 Fluent UI Desktop Application (`PySide6` + `PySide6-Fluent-Widgets`)
 # ============================================================================
 
+def compute_dpi_safe_window_rect(
+    avail_x: int,
+    avail_y: int,
+    avail_w: int,
+    avail_h: int,
+    ideal_w: int,
+    ideal_h: int,
+    min_w: int,
+    min_h: int,
+    margin: int = 32,
+) -> tuple[int, int, int, int, int, int]:
+    """Return `(x, y, w, h, eff_min_w, eff_min_h)` guaranteed to fit inside a screen's working area at any DPI scale."""
+    aw = max(320, int(avail_w))
+    ah = max(240, int(avail_h))
+    m = max(0, int(margin))
+    max_w = max(320, aw - m) if aw > m + 320 else aw
+    max_h = max(240, ah - m) if ah > m + 240 else ah
+    eff_min_w = min(int(min_w), max_w)
+    eff_min_h = min(int(min_h), max_h)
+    w = max(eff_min_w, min(int(ideal_w), max_w))
+    h = max(eff_min_h, min(int(ideal_h), max_h))
+    x = int(avail_x) + max(0, (aw - w) // 2)
+    y = int(avail_y) + max(0, (ah - h) // 2)
+    return x, y, w, h, eff_min_w, eff_min_h
+
+
 def is_fluent_ui_available() -> bool:
     """Return True if PySide6 + PySide6-Fluent-Widgets are installed."""
     try:
@@ -2620,7 +2646,7 @@ def launch_fluent_studio(
     """Launch the native Windows 11 Fluent UI **Kononect Studio** (`MSFluentWindow` + dark Fluent design)."""
     os.environ.setdefault("QFLUENTWIDGETS_DISABLE_TIPS", "1")
 
-    from PySide6.QtCore import QProcess, QRect, Qt, QTimer, Signal
+    from PySide6.QtCore import QProcess, QProcessEnvironment, QRect, Qt, QTimer, Signal
     from PySide6.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QMouseEvent, QPainter, QPixmap, QShortcut, QWheelEvent
     from PySide6.QtWidgets import (
         QApplication,
@@ -2642,6 +2668,7 @@ def launch_fluent_studio(
         CheckBox,
         ComboBox,
         DoubleSpinBox,
+        FlowLayout,
         FluentIcon as FIF,
         InfoBar,
         InfoBarPosition,
@@ -2679,7 +2706,7 @@ def launch_fluent_studio(
             super().__init__(parent)
             self.setMouseTracking(True)
             self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
-            self.setMinimumSize(640, 460)
+            self.setMinimumSize(360, 240)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             self._frame_buf: np.ndarray | None = None
             self._qimg: QImage | None = None
@@ -2786,8 +2813,10 @@ def launch_fluent_studio(
             super().__init__()
             self.setWindowTitle("Kononect Studio — phystools | Kononect SDK Previewer")
             self.setWindowIcon(_make_studio_icon())
-            self.resize(1380, 860)
-            self.setMinimumSize(1080, 700)
+            self._ideal_size = (1320, 820)
+            self._base_min_size = (760, 500)
+            self._fit_to_current_screen(center=True)
+            self._screen_hooked = False
             # Disable transparent DWM Mica so Theme.DARK stays crisp and high-contrast even on Light-mode Windows 11
             try:
                 self.setMicaEffectEnabled(False)
@@ -2906,6 +2935,40 @@ def launch_fluent_studio(
             self._update_timer_pacing()
             self._tick(force_render=True)
 
+        def _fit_to_current_screen(self, *, center: bool = False) -> None:
+            scr = self.screen() or QApplication.primaryScreen()
+            if scr is None:
+                self.setMinimumSize(*self._base_min_size)
+                self.resize(*self._ideal_size)
+                return
+            avail = scr.availableGeometry()
+            cur_w = self.width() if (not center and self.width() > 0) else self._ideal_size[0]
+            cur_h = self.height() if (not center and self.height() > 0) else self._ideal_size[1]
+            x, y, w, h, min_w, min_h = compute_dpi_safe_window_rect(
+                avail.x(),
+                avail.y(),
+                avail.width(),
+                avail.height(),
+                cur_w,
+                cur_h,
+                self._base_min_size[0],
+                self._base_min_size[1],
+                margin=32,
+            )
+            self.setMinimumSize(min_w, min_h)
+            self.resize(w, h)
+            if center or (self.x() + w > avail.x() + avail.width()) or (self.y() + h > avail.y() + avail.height()):
+                self.move(x, y)
+
+        def showEvent(self, evt: Any) -> None:
+            super().showEvent(evt)
+            if not self._screen_hooked:
+                self._screen_hooked = True
+                self._fit_to_current_screen(center=True)
+                wh = self.windowHandle()
+                if wh is not None:
+                    wh.screenChanged.connect(lambda _s: self._fit_to_current_screen(center=False))
+
         # ---------- Page 1: Live Studio ----------
         def _build_live_studio_page(self) -> QWidget:
             page = QWidget(self)
@@ -2914,15 +2977,16 @@ def launch_fluent_studio(
             root_l.setContentsMargins(14, 10, 14, 10)
             root_l.setSpacing(10)
 
-            # Top Fluent Command Bar Card
+            # Top Fluent Command Bar Card (FlowLayout wraps cleanly on high-DPI / 150-200% scaled TVs so zero buttons clip!)
             top_card = SimpleCardWidget(page)
-            top_l = QHBoxLayout(top_card)
+            top_l = FlowLayout(top_card, needAni=False)
             top_l.setContentsMargins(10, 8, 10, 8)
-            top_l.setSpacing(6)
+            top_l.setHorizontalSpacing(6)
+            top_l.setVerticalSpacing(6)
 
             self._cam_combo = ComboBox(top_card)
             self._cam_combo.setMinimumWidth(145)
-            self._cam_combo.setMaximumWidth(205)
+            self._cam_combo.setMaximumWidth(210)
             top_l.addWidget(self._cam_combo)
 
             btn_rescan = ToolButton(FIF.SYNC, top_card)
@@ -2967,7 +3031,6 @@ def launch_fluent_studio(
             btn_install.clicked.connect(lambda: self.switchTo(self._page_diag))
             top_l.addWidget(btn_install)
 
-            top_l.addStretch(1)
             self._status_lbl = StrongBodyLabel("DISCONNECTED", top_card)
             self._status_lbl.setStyleSheet(
                 "color: #b0bcc9; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); "
@@ -2982,12 +3045,14 @@ def launch_fluent_studio(
 
             scroll = ScrollArea(splitter)
             scroll.setWidgetResizable(True)
-            scroll.setFixedWidth(332)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setMinimumWidth(318)
+            scroll.setMaximumWidth(360)
             scroll.enableTransparentBackground()
             insp = QWidget()
             insp.setStyleSheet("background: transparent;")
             insp_l = QVBoxLayout(insp)
-            insp_l.setContentsMargins(0, 0, 8, 0)
+            insp_l.setContentsMargins(0, 0, 12, 0)
             insp_l.setSpacing(10)
 
             # Card A: Sensor & Hardware Controls
@@ -3052,12 +3117,14 @@ def launch_fluent_studio(
 
             r_z = QHBoxLayout()
             self._zmin_spin = DoubleSpinBox(c_vp)
+            self._zmin_spin.setMinimumWidth(84)
             self._zmin_spin.setRange(0.25, 3.0)
             self._zmin_spin.setSingleStep(0.1)
             self._zmin_spin.setValue(0.40)
             self._zmin_spin.setSuffix(" m")
             self._zmin_spin.valueChanged.connect(lambda _v: self._request_redraw())
             self._zmax_spin = DoubleSpinBox(c_vp)
+            self._zmax_spin.setMinimumWidth(84)
             self._zmax_spin.setRange(1.0, 6.5)
             self._zmax_spin.setSingleStep(0.2)
             self._zmax_spin.setValue(4.50)
@@ -3128,7 +3195,9 @@ def launch_fluent_studio(
             self._viewport.resized.connect(self._request_redraw)
             vp_card_l.addWidget(self._viewport)
             splitter.addWidget(vp_card)
+            splitter.setStretchFactor(0, 0)
             splitter.setStretchFactor(1, 1)
+            splitter.setSizes([328, 900])
             root_l.addWidget(splitter, 1)
 
             # Bottom Timeline & Playback Scrubber Card
@@ -3165,7 +3234,7 @@ def launch_fluent_studio(
             tl_l.addWidget(self._scrub, 1)
 
             self._tl_lbl = CaptionLabel("Live Mode — connect camera or open a .zip clip", tl_card)
-            self._tl_lbl.setMinimumWidth(250)
+            self._tl_lbl.setMinimumWidth(160)
             self._tl_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             tl_l.addWidget(self._tl_lbl)
             root_l.addWidget(tl_card)
@@ -3275,24 +3344,25 @@ def launch_fluent_studio(
             r_dir.addWidget(b_br)
             il.addLayout(r_dir)
 
-            r_opts = QHBoxLayout()
-            self._inst_models_cb = CheckBox("Download FP16 ONNX Models", c_inst)
+            r_opts_wrap = QWidget(c_inst)
+            r_opts = FlowLayout(r_opts_wrap, needAni=False)
+            r_opts.setContentsMargins(0, 0, 0, 0)
+            r_opts.setHorizontalSpacing(10)
+            r_opts.setVerticalSpacing(6)
+            self._inst_models_cb = CheckBox("Download FP16 ONNX Models", r_opts_wrap)
             self._inst_models_cb.setChecked(True)
             r_opts.addWidget(self._inst_models_cb)
-            self._inst_preset_combo = ComboBox(c_inst)
+            self._inst_preset_combo = ComboBox(r_opts_wrap)
             self._inst_preset_combo.addItems(["balanced", "mocap", "all"])
             self._inst_preset_combo.setFixedWidth(110)
             r_opts.addWidget(self._inst_preset_combo)
-            r_opts.addSpacing(12)
-            self._inst_plugin_cb = CheckBox("Install Amethyst VR Plugin", c_inst)
+            self._inst_plugin_cb = CheckBox("Install Amethyst VR Plugin", r_opts_wrap)
             self._inst_plugin_cb.setChecked(True)
             r_opts.addWidget(self._inst_plugin_cb)
-            r_opts.addSpacing(12)
-            self._inst_flash_cb = CheckBox("Flash High-Hz Bank B Firmware (1414/1473)", c_inst)
+            self._inst_flash_cb = CheckBox("Flash High-Hz Bank B Firmware (1414/1473)", r_opts_wrap)
             self._inst_flash_cb.setChecked(False)
             r_opts.addWidget(self._inst_flash_cb)
-            r_opts.addStretch(1)
-            il.addLayout(r_opts)
+            il.addWidget(r_opts_wrap)
 
             r_go = QHBoxLayout()
             self._btn_oneclick_install = PrimaryPushButton(FIF.DOWNLOAD, "Start One-Click Install", c_inst)
@@ -3412,6 +3482,9 @@ def launch_fluent_studio(
             self._inst_prog.setRange(0, 0)  # indeterminate pulsing Fluent bar
 
             proc = QProcess(self)
+            proc_env = QProcessEnvironment.systemEnvironment()
+            proc_env.insert("PYTHONUNBUFFERED", "1")
+            proc.setProcessEnvironment(proc_env)
             proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
             proc.readyReadStandardOutput.connect(
                 lambda: self._inst_log.appendPlainText(bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace").rstrip())
@@ -3419,6 +3492,7 @@ def launch_fluent_studio(
             proc.finished.connect(self._on_install_finished)
             self._install_proc = proc
             proc.start("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", bootstrap_ps])
+            proc.closeWriteChannel()
 
         def _on_install_finished(self, exit_code: int, _exit_status: Any) -> None:
             self._btn_oneclick_install.setEnabled(True)
@@ -4520,6 +4594,11 @@ def launch_fluent_studio(
             self._close_player()
             super().closeEvent(evt)
 
+    if QApplication.instance() is None:
+        try:
+            QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+        except Exception:
+            pass
     app = QApplication.instance() or QApplication(sys.argv)
     setTheme(Theme.DARK)
     setThemeColor("#58D5A8")

@@ -42,6 +42,7 @@ public partial class MainWindow : Window
 
         Opened += async (_, _) =>
         {
+            FitWindowToWorkingArea();
             await RunPreFlightScanAsync();
             if (!string.IsNullOrWhiteSpace(_grabScreenshotPath))
             {
@@ -50,6 +51,36 @@ public partial class MainWindow : Window
                 Close();
             }
         };
+    }
+
+    private void FitWindowToWorkingArea()
+    {
+        try
+        {
+            var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+            if (screen is null) return;
+            double scale = Math.Max(1.0, screen.Scaling);
+            var wa = screen.WorkingArea;
+            double availW = wa.Width / scale;
+            double availH = wa.Height / scale;
+
+            double maxW = Math.Max(520.0, availW - 36.0);
+            double maxH = Math.Max(400.0, availH - 36.0);
+            if (MinWidth > maxW) MinWidth = maxW;
+            if (MinHeight > maxH) MinHeight = maxH;
+
+            double targetW = Math.Min(Math.Max(Width, MinWidth), maxW);
+            double targetH = Math.Min(Math.Max(Height, MinHeight), maxH);
+            Width = targetW;
+            Height = targetH;
+
+            int winPxW = (int)Math.Round(targetW * scale);
+            int winPxH = (int)Math.Round(targetH * scale);
+            int posX = wa.X + Math.Max(0, (wa.Width - winPxW) / 2);
+            int posY = wa.Y + Math.Max(0, (wa.Height - winPxH) / 2);
+            Position = new PixelPoint(posX, posY);
+        }
+        catch { }
     }
 
     private void CaptureWindowPng(string outPath)
@@ -292,7 +323,7 @@ public partial class MainWindow : Window
         try
         {
             Directory.CreateDirectory(installDir);
-            AppendLog($"=== Kononect v4.1.2 Avalonia One-Click Installer -> {installDir} ===");
+            AppendLog($"=== Kononect v4.1.3 Avalonia One-Click Installer -> {installDir} ===");
 
             // Step 1: Download standalone Fluent UI Desktop Apps (Kononect Studio + Data Collector)
             if (doTools)
@@ -301,7 +332,7 @@ public partial class MainWindow : Window
                 var toolsDir = Path.Combine(installDir, "tools");
                 Directory.CreateDirectory(toolsDir);
                 using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.2");
+                http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.3");
 
                 var studioPath = Path.Combine(toolsDir, "KononectStudio-Windows-x64.exe");
                 var recPath = Path.Combine(toolsDir, "KononectRecorder-Windows-x64.exe");
@@ -339,7 +370,7 @@ public partial class MainWindow : Window
                     {
                         AppendLog($"[2/4] Downloading source archive {RepoZipUrl} ...");
                         using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-                        http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.2");
+                        http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.3");
                         var tmpZip = Path.Combine(Path.GetTempPath(), "kononect_main.zip");
                         var tmpDir = Path.Combine(Path.GetTempPath(), "kononect_main_extract");
                         await DownloadFileAsync(http, RepoZipUrl, tmpZip);
@@ -350,7 +381,7 @@ public partial class MainWindow : Window
                 }
                 else
                 {
-                    AppendLog("[2/4] Existing Kononect install found -> updating to latest v4.1.2...");
+                    AppendLog("[2/4] Existing Kononect install found -> updating to latest v4.1.3...");
                     var hasGit = !string.IsNullOrWhiteSpace(RunQuickCapture("git", "--version"));
                     if (hasGit && Directory.Exists(Path.Combine(installDir, ".git")))
                     {
@@ -363,7 +394,7 @@ public partial class MainWindow : Window
                         try
                         {
                             using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-                            http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.2");
+                            http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.3");
                             var tmpZip = Path.Combine(Path.GetTempPath(), "kononect_main.zip");
                             var tmpDir = Path.Combine(Path.GetTempPath(), "kononect_main_extract");
                             await DownloadFileAsync(http, RepoZipUrl, tmpZip);
@@ -409,7 +440,7 @@ public partial class MainWindow : Window
                 else
                 {
                     using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-                    http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.2");
+                    http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.3");
                     var tmpZip = Path.Combine(Path.GetTempPath(), "plugin_Kinect1473Turbo.zip");
                     await DownloadFileAsync(http, PluginZipUrl, tmpZip);
                     var target = Path.Combine(plugRoot, "plugin_Kinect1473Turbo");
@@ -438,24 +469,28 @@ public partial class MainWindow : Window
 
     private async Task<int> RunStreamingProcessAsync(string fileName, string arguments)
     {
+        var psi = new ProcessStartInfo
+        {
+            FileName = fileName,
+            Arguments = arguments,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.Environment["PYTHONUNBUFFERED"] = "1";
         using var proc = new Process
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = arguments,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            },
+            StartInfo = psi,
             EnableRaisingEvents = true
         };
         proc.OutputDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };
         proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };
         proc.Start();
+        try { proc.StandardInput.Close(); } catch { }
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
         await proc.WaitForExitAsync();

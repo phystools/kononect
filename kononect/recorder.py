@@ -2295,7 +2295,7 @@ def launch_fluent_recorder_gui(*, _grab_all_tabs_dir: Path | None = None) -> int
         def __init__(self, parent: QWidget | None = None) -> None:
             super().__init__(parent)
             self._qimg: Any = None
-            self.setMinimumHeight(190)
+            self.setMinimumHeight(140)
             self.setMaximumHeight(260)
             self.setStyleSheet("background-color: #0e1117; border-radius: 6px;")
 
@@ -2335,8 +2335,10 @@ def launch_fluent_recorder_gui(*, _grab_all_tabs_dir: Path | None = None) -> int
             super().__init__()
             self.setWindowTitle("Kononect Data Collector — phystools | Raw Recorder & Previewer")
             self.setWindowIcon(_make_recorder_icon())
-            self.resize(960, 830)
-            self.setMinimumSize(820, 680)
+            self._ideal_size = (920, 780)
+            self._base_min_size = (640, 480)
+            self._screen_hooked = False
+            self._fit_to_current_screen(center=True)
             try:
                 self.setMicaEffectEnabled(False)
             except Exception:
@@ -2373,6 +2375,42 @@ def launch_fluent_recorder_gui(*, _grab_all_tabs_dir: Path | None = None) -> int
             self._populate_cams()
             self._refresh_clips()
             self._update_privacy_summary()
+
+        def _fit_to_current_screen(self, *, center: bool = False) -> None:
+            from .studio import compute_dpi_safe_window_rect
+
+            scr = self.screen() or QApplication.primaryScreen()
+            if scr is None:
+                self.setMinimumSize(*self._base_min_size)
+                self.resize(*self._ideal_size)
+                return
+            avail = scr.availableGeometry()
+            cur_w = self.width() if (not center and self.width() > 0) else self._ideal_size[0]
+            cur_h = self.height() if (not center and self.height() > 0) else self._ideal_size[1]
+            x, y, w, h, min_w, min_h = compute_dpi_safe_window_rect(
+                avail.x(),
+                avail.y(),
+                avail.width(),
+                avail.height(),
+                cur_w,
+                cur_h,
+                self._base_min_size[0],
+                self._base_min_size[1],
+                margin=32,
+            )
+            self.setMinimumSize(min_w, min_h)
+            self.resize(w, h)
+            if center or (self.x() + w > avail.x() + avail.width()) or (self.y() + h > avail.y() + avail.height()):
+                self.move(x, y)
+
+        def showEvent(self, evt: Any) -> None:
+            super().showEvent(evt)
+            if not self._screen_hooked:
+                self._screen_hooked = True
+                self._fit_to_current_screen(center=True)
+                wh = self.windowHandle()
+                if wh is not None:
+                    wh.screenChanged.connect(lambda _s: self._fit_to_current_screen(center=False))
 
         # ---------- Page 1: Data Collector ----------
         def _build_collect_page(self) -> QWidget:
@@ -3072,6 +3110,11 @@ def launch_fluent_recorder_gui(*, _grab_all_tabs_dir: Path | None = None) -> int
             else:
                 webbrowser.open(str(self._save_dir.resolve()))
 
+    if QApplication.instance() is None:
+        try:
+            QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+        except Exception:
+            pass
     app = QApplication.instance() or QApplication(sys.argv)
     setTheme(Theme.DARK)
     setThemeColor("#58D5A8")

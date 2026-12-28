@@ -265,7 +265,37 @@ def verify_bulk_after_reboot(device_index: int = 0) -> bool:
     return False
 
 
+def _enable_line_buffered_stdio() -> None:
+    """Ensure piped GUI consoles (KononectInstaller / KononectStudio) receive live progress lines."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(line_buffering=True)
+        except Exception:
+            pass
+
+
+def _confirm_or_abort(prompt: str, *, auto_yes: bool) -> bool:
+    """Ask interactive confirmation or fail cleanly instead of deadlocking when stdin is non-interactive."""
+    if auto_yes:
+        return True
+    if sys.stdin is None or not sys.stdin.isatty():
+        print(
+            "\n[!] Non-interactive terminal/pipe detected without --yes; refusing to hang on input prompt.\n"
+            "    Re-run with --yes (or update install.ps1 / Kononect Installer) to confirm automatically.",
+            flush=True,
+        )
+        return False
+    print(prompt, end="", flush=True)
+    try:
+        ans = input().strip().lower()
+    except EOFError:
+        return False
+    return ans == "y"
+
+
 def main() -> int:
+    _enable_line_buffered_stdio()
     ap = argparse.ArgumentParser(description="Kononect Brick-Proof Kinect 1414 / 1473 Firmware Flasher")
     ap.add_argument("--install", action="store_true", help="Backup & flash Kononect bulk_3072_v3 onto Bank B")
     ap.add_argument("--restore", type=Path, default=None, help="Restore pristine stock Bank B from a backed-up .bin file")
@@ -300,13 +330,12 @@ def main() -> int:
                     f"Restore file size mismatch for this Kinect ({model_str}): "
                     f"got {len(blob)} B, expected {expected_bytes} B (Bank B APPLICATION)"
                 )
-            if not args.yes:
-                ans = input(
-                    f"[?] Restore Model {model_str} Bank B (CRC=0x{rcrc:04x}) from {args.restore.name}? [y/N]: "
-                ).strip().lower()
-                if ans != "y":
-                    print("[-] Aborted.")
-                    return 0
+            if not _confirm_or_abort(
+                f"[?] Restore Model {model_str} Bank B (CRC=0x{rcrc:04x}) from {args.restore.name}? [y/N]: ",
+                auto_yes=bool(args.yes),
+            ):
+                print("[-] Aborted.")
+                return 0 if (sys.stdin is not None and sys.stdin.isatty()) else 2
             delete_file(client, bank_b[0]["id"])
             upload_file(client, BANK_B_OFFSET, 6, bank_b[0]["version_int"], blob, attr=0x0000)
             print("[+] Restored Bank B! Rebooting Kinect via SET_MODE(4)...")
@@ -344,16 +373,16 @@ def main() -> int:
         modded_crc = int(compat["modded_crc"])
         bank_b_words = int(compat["bank_b_words"])
 
-        if not args.yes:
-            print("\n=== SAFETY SUMMARY ===")
-            print(f"  0. Target hardware: {compat['name']}")
-            print("  1. Full 1 MiB SPI flash + stock Bank B backup will be saved BEFORE any write.")
-            print("  2. ONLY Bank B (0x060000) is upgraded; Factory Bank A (0x010000), bootloader, & REF_IMAGE are UNTOUCHED.")
-            print(f"  3. Verified patch: stock CRC 0x{stock_crc:04X} -> Kononect bulk_3072_v3 CRC 0x{modded_crc:04X}.")
-            ans = input("\n[?] Proceed with backup + Bank B upgrade? [y/N]: ").strip().lower()
-            if ans != "y":
-                print("[-] Aborted (no changes made).")
-                return 0
+        print("\n=== SAFETY SUMMARY ===")
+        print(f"  0. Target hardware: {compat['name']}")
+        print("  1. Full 1 MiB SPI flash + stock Bank B backup will be saved BEFORE any write.")
+        print("  2. ONLY Bank B (0x060000) is upgraded; Factory Bank A (0x010000), bootloader, & REF_IMAGE are UNTOUCHED.")
+        print(f"  3. Verified patch: stock CRC 0x{stock_crc:04X} -> Kononect bulk_3072_v3 CRC 0x{modded_crc:04X}.")
+        if args.yes:
+            print("  [*] --yes confirmed by caller -> proceeding automatically with backup + Bank B upgrade.", flush=True)
+        elif not _confirm_or_abort("\n[?] Proceed with backup + Bank B upgrade? [y/N]: ", auto_yes=False):
+            print("[-] Aborted (no changes made).")
+            return 0 if (sys.stdin is not None and sys.stdin.isatty()) else 2
 
         # Step 1: Mandatory local backup of full 1 MiB flash + stock Bank B!
         args.backup_dir.mkdir(parents=True, exist_ok=True)

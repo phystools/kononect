@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kononect v4.1.2 Cross-Platform Auto-Installer (Linux & macOS)
+# Kononect v4.1.3 Cross-Platform Auto-Installer (Linux & macOS)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,7 +38,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "========================================================================"
-echo "  KONONECT v4.1.2 — One-Click Auto-Installer (Linux / macOS)"
+echo "  KONONECT v4.1.3 — One-Click Auto-Installer (Linux / macOS)"
 echo "  https://github.com/phystools/kononect"
 echo "========================================================================"
 
@@ -87,7 +87,7 @@ echo "[*] Precompiling native JIT binaries & GPU kernels so live tracking launch
 
 echo ""
 echo "========================================================================"
-echo "  KONONECT v4.1.2 INSTALLATION COMPLETE!"
+echo "  KONONECT v4.1.3 INSTALLATION COMPLETE!"
 echo "  Activate: source .venv/bin/activate"
 echo "  Studio  : kononect-studio"
 echo "  Tracker : kononect-track --hw-profile extreme"
