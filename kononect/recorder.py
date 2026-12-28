@@ -228,19 +228,81 @@ class KdepzReader:
         return None if mm is None else (mm.astype(np.float32) * 0.001)
 
 
-class _FaceBlurrer:
-    """Fast privacy face anonymizer (OpenCV Haar cascade + temporal hold so faces stay blurred even during turns!)."""
+def _find_yunet_model() -> Path | None:
+    """Locate bundled OpenCV Zoo YuNet ONNX face detector (works on OpenCV 4.8+ and 5.x!)."""
+    fname = "face_detection_yunet_2023mar.onnx"
+    cands: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mp = Path(meipass)
+        cands.extend((mp / "kononect" / "assets" / fname, mp / "assets" / fname, mp / fname))
+    here = Path(__file__).resolve().parent
+    cands.extend((here / "assets" / fname, here.parent / "kononect" / "assets" / fname))
+    return next((p for p in cands if p.is_file()), None)
 
-    def __init__(self, detect_interval_s: float = 0.065) -> None:
-        cands = [Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"]
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            cands.insert(0, Path(meipass) / "cv2" / "data" / "haarcascade_frontalface_default.xml")
-        xml = next((p for p in cands if p.exists()), None)
-        self._cascade = cv2.CascadeClassifier(str(xml)) if xml is not None else None
+
+class _FaceBlurrer:
+    """Fast privacy face anonymizer using OpenCV YuNet ONNX (OpenCV 4.8+ & 5.x) with Haar 4.x fallback.
+
+    Includes temporal box persistence (`hold_s=0.65s`) so faces stay blurred cleanly across brief
+    profile turns and dim frames, while automatically clearing once a person leaves the view.
+    """
+
+    def __init__(
+        self,
+        detect_interval_s: float = 0.065,
+        *,
+        hold_s: float = 0.65,
+        require_detector: bool = False,
+    ) -> None:
+        self._yunet: Any = None
+        self._cascade: Any = None
+        self.backend_name: str = "none"
+
+        # 1) Primary detector: OpenCV FaceDetectorYN (YuNet 227 KB ONNX — works on BOTH OpenCV 4.8+ and 5.x!)
+        yunet_path = _find_yunet_model()
+        create_yn = getattr(cv2, "FaceDetectorYN_create", None)
+        if create_yn is None and hasattr(cv2, "FaceDetectorYN"):
+            create_yn = getattr(cv2.FaceDetectorYN, "create", None)
+        if yunet_path is not None and create_yn is not None:
+            try:
+                self._yunet = create_yn(str(yunet_path), "", (320, 240), 0.50, 0.30, 10)
+                self.backend_name = "yunet"
+            except Exception:
+                self._yunet = None
+
+        # 2) Legacy fallback: OpenCV 4.x Haar Cascade (removed in OpenCV 5.x!)
+        if self._yunet is None and hasattr(cv2, "CascadeClassifier"):
+            cands: list[Path] = []
+            meipass = getattr(sys, "_MEIPASS", None)
+            if meipass:
+                cands.append(Path(meipass) / "cv2" / "data" / "haarcascade_frontalface_default.xml")
+            haar_dir = getattr(getattr(cv2, "data", None), "haarcascades", None)
+            if haar_dir:
+                cands.append(Path(haar_dir) / "haarcascade_frontalface_default.xml")
+            xml = next((p for p in cands if p.is_file()), None)
+            if xml is not None:
+                try:
+                    cas = cv2.CascadeClassifier(str(xml))
+                    if not cas.empty():
+                        self._cascade = cas
+                        self.backend_name = "haar"
+                except Exception:
+                    self._cascade = None
+
+        self.is_active: bool = (self._yunet is not None) or (self._cascade is not None)
+        if require_detector and not self.is_active:
+            raise RuntimeError(
+                "Face blurring could not initialize any face detector (neither bundled YuNet ONNX "
+                "`kononect/assets/face_detection_yunet_2023mar.onnx` nor OpenCV Haar cascade is available). "
+                "Refusing to record unblurred video in `blur-face` privacy mode!"
+            )
+
         self._last_boxes: dict[str, list[tuple[int, int, int, int]]] = {}
+        self._last_hit_ts: dict[str, float] = {}
         self._last_detect_ts: dict[str, float] = {}
         self._detect_interval_s = float(detect_interval_s)
+        self._hold_s = float(hold_s)
         self._step = 0
 
     def blur(
@@ -253,38 +315,55 @@ class _FaceBlurrer:
     ) -> np.ndarray:
         out = bgr if in_place else bgr.copy()
         self._step += 1
+        now_t = float(timestamp) if timestamp is not None else (self._step / 30.0)
         boxes = self._last_boxes.get(cam_id, [])
         should_detect = False
-        if self._cascade is not None:
+        if self.is_active:
             if timestamp is not None:
                 last_t = self._last_detect_ts.get(cam_id)
-                if last_t is None or (timestamp - last_t) >= self._detect_interval_s or not boxes:
+                if last_t is None or (now_t - last_t) >= self._detect_interval_s or not boxes:
                     should_detect = True
             elif self._step % 2 == 1 or not boxes:
                 should_detect = True
 
-        if should_detect and self._cascade is not None:
-            if timestamp is not None:
-                self._last_detect_ts[cam_id] = float(timestamp)
+        if should_detect and self.is_active:
+            self._last_detect_ts[cam_id] = now_t
             h, w = out.shape[:2]
-            if h == 480 and w == 640:
-                # 2x strided view converts 4x fewer pixels directly to 320x240 grayscale (zero resize copy!)
-                small = cv2.cvtColor(out[::2, ::2], cv2.COLOR_BGR2GRAY)
-                sx, sy = 2.0, 2.0
-            else:
-                resized = cv2.resize(out, (320, 240), interpolation=cv2.INTER_LINEAR)
-                small = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
-                sx = w / 320.0
-                sy = h / 240.0
-            hits = self._cascade.detectMultiScale(small, scaleFactor=1.15, minNeighbors=3, minSize=(18, 18))
-            if len(hits) > 0:
-                boxes = [
-                    (int(x * sx), int(y * sy), int(bw * sx), int(bh * sy))
-                    for (x, y, bw, bh) in hits
-                ]
+            sx = w / 320.0
+            sy = h / 240.0
+            small_bgr = cv2.resize(out, (320, 240), interpolation=cv2.INTER_LINEAR)
+            detected: list[tuple[int, int, int, int]] = []
+            if self._yunet is not None:
+                try:
+                    self._yunet.setInputSize((320, 240))
+                    _, faces = self._yunet.detect(small_bgr)
+                    if faces is not None and len(faces) > 0:
+                        for row in faces:
+                            x, y, bw, bh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                            if bw >= 8.0 and bh >= 8.0:
+                                detected.append((int(x * sx), int(y * sy), int(bw * sx), int(bh * sy)))
+                except Exception:
+                    detected = []
+            elif self._cascade is not None:
+                small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+                hits = self._cascade.detectMultiScale(small_gray, scaleFactor=1.12, minNeighbors=3, minSize=(12, 12))
+                if len(hits) > 0:
+                    detected = [
+                        (int(x * sx), int(y * sy), int(bw * sx), int(bh * sy))
+                        for (x, y, bw, bh) in hits
+                    ]
+            if detected:
+                boxes = detected
                 self._last_boxes[cam_id] = boxes
+                self._last_hit_ts[cam_id] = now_t
+            elif boxes:
+                last_hit = self._last_hit_ts.get(cam_id, now_t)
+                if (now_t - last_hit) > self._hold_s:
+                    boxes = []
+                    self._last_boxes[cam_id] = []
+
         for (x, y, bw, bh) in boxes:
-            pad = int(0.28 * max(bw, bh))
+            pad = int(0.32 * max(bw, bh))
             x0 = max(0, x - pad)
             y0 = max(0, y - pad)
             x1 = min(out.shape[1], x + bw + pad)
@@ -398,7 +477,7 @@ class KononectDatasetRecorder:
         self.contributor = contributor
         self.notes = notes
         self.calibration = calibration
-        self._face_blur = _FaceBlurrer() if self._blur_during else None
+        self._face_blur = _FaceBlurrer(require_detector=True) if self._blur_during else None
         self._pending_post_blur: dict[str, tuple[Path, Path]] = {}
 
         self._async_write = bool(async_write)
@@ -497,7 +576,7 @@ class KononectDatasetRecorder:
             ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"KononectRgb-{cid}")
             self._rgb_executors[cid] = ex
             if self._blur_during:
-                self._rgb_face_blurrers[cid] = _FaceBlurrer()
+                self._rgb_face_blurrers[cid] = _FaceBlurrer(require_detector=True)
         return ex
 
     def _write_rgb_frame(
@@ -804,7 +883,7 @@ class KononectDatasetRecorder:
         if not cap.isOpened():
             raise RuntimeError(f"Post-recording face blur could not open temporary video: {raw_tmp_path}")
         vw: cv2.VideoWriter | None = None
-        fb = _FaceBlurrer(detect_interval_s=0.05)
+        fb = _FaceBlurrer(detect_interval_s=0.05, require_detector=True)
         dt = 1.0 / max(self.target_fps, 1.0)
         count = 0
         try:
@@ -898,6 +977,21 @@ class KononectDatasetRecorder:
             for fname in sorted(self._written_files)
             if (self.out_dir / fname).exists()
         }
+        cameras_meta: dict[str, Any] = {}
+        for n in self.nodes:
+            cam_d: dict[str, Any] = {
+                "modality": n.modality.value,
+                "label": n.label,
+                "intrinsics": n.intrinsics.to_dict(),
+                "extrinsics": n.extrinsics.to_dict(),
+            }
+            cam_obj = getattr(n, "camera", None)
+            if cam_obj is not None and hasattr(cam_obj, "capture_diagnostics"):
+                try:
+                    cam_d["hardware"] = cam_obj.capture_diagnostics()
+                except Exception:
+                    pass
+            cameras_meta[n.cam_id] = cam_d
         manifest = {
             "schema": "kononect-dataset-v1",
             "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -905,20 +999,17 @@ class KononectDatasetRecorder:
             "target_fps": float(self.target_fps),
             "privacy_mode": self.privacy,
             "blur_mode": self.blur_mode if self.privacy == "blur-face" else "none",
+            "face_blur_backend": (
+                self._face_blur.backend_name
+                if self._face_blur is not None
+                else ("yunet" if self._blur_after else "none")
+            ),
             "contributor": self.contributor or "anonymous",
             "notes": self.notes,
             "training_consent": "MITNC-1.0 community training submission",
             "platform": f"{platform.system()} {platform.release()}",
             "median_skew_ms": round(float(np.median(self._skews_ms)), 2) if self._skews_ms else 0.0,
-            "cameras": {
-                n.cam_id: {
-                    "modality": n.modality.value,
-                    "label": n.label,
-                    "intrinsics": n.intrinsics.to_dict(),
-                    "extrinsics": n.extrinsics.to_dict(),
-                }
-                for n in self.nodes
-            },
+            "cameras": cameras_meta,
             "files_sha256": checksums,
         }
         manifest_path = self.out_dir / "manifest.json"

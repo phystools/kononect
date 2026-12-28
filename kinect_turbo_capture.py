@@ -23,6 +23,22 @@ try:
     from numba import njit
 except Exception:
     njit = None  # type: ignore[assignment]
+try:
+    from kononect.rust_backend import (
+        rs_decode_bayer8z as _rs_decode_bayer8z,
+        rs_decode_depth16z_lut as _rs_decode_depth16z_lut,
+        rs_fast_codecs_available as _rs_fast_codecs_available,
+        rs_unpack_11bit_lut as _rs_unpack_11bit_lut,
+    )
+    _RS_FAST_CODEC_OK = bool(_rs_fast_codecs_available())
+except Exception:
+    _rs_decode_bayer8z = None  # type: ignore[assignment]
+    _rs_decode_depth16z_lut = None  # type: ignore[assignment]
+    _rs_unpack_11bit_lut = None  # type: ignore[assignment]
+    _RS_FAST_CODEC_OK = False
+
+_HAS_FAST_CODEC = bool(_RS_FAST_CODEC_OK or (njit is not None))
+FAST_CODEC_BACKEND = "rust" if _RS_FAST_CODEC_OK else ("numba" if njit is not None else "python")
 
 from bench_stream import (
     LIBUSB_TRANSFER_COMPLETED,
@@ -212,6 +228,17 @@ def _unpack_11bit_lut_impl(
 
 
 _unpack_11bit_lut_njit = njit(nogil=True, cache=True)(_unpack_11bit_lut_impl) if njit is not None else None
+
+
+def _unpack_11bit_lut_fast(
+    buf_u8: np.ndarray, lut: np.ndarray, flip_x: bool, out_raw: np.ndarray, out_m: np.ndarray
+) -> bool:
+    if _RS_FAST_CODEC_OK and _rs_unpack_11bit_lut is not None:
+        return _rs_unpack_11bit_lut(buf_u8, lut, flip_x, out_raw, out_m) == 307200
+    if _unpack_11bit_lut_njit is not None:
+        _unpack_11bit_lut_njit(buf_u8, lut, flip_x, out_raw, out_m)
+        return True
+    return False
 
 
 def _decode_depth16z_impl(
@@ -408,9 +435,20 @@ def _decode_depth16z_impl(
     return int(oi)
 
 
-decode_depth16z_lut = (
+_decode_depth16z_lut_njit = (
     njit(nogil=True, cache=True)(_decode_depth16z_impl) if njit is not None else _decode_depth16z_impl
 )
+
+
+def decode_depth16z_lut(
+    buf: np.ndarray, lut: np.ndarray, flip_x: bool, out_raw: np.ndarray, out_m: np.ndarray
+) -> int:
+    """Fast PS1080 Depth16Z decoder: prefers zero-JIT native Rust (~1.5 ms), falls back to Numba / Python."""
+    if _RS_FAST_CODEC_OK and _rs_decode_depth16z_lut is not None:
+        n = _rs_decode_depth16z_lut(buf, lut, flip_x, out_raw, out_m)
+        if n >= 0:
+            return n
+    return int(_decode_depth16z_lut_njit(buf, lut, flip_x, out_raw, out_m))
 
 
 def _decode_bayer8z_impl(buf: np.ndarray, out_flat: np.ndarray, max_px: int) -> int:
@@ -583,9 +621,18 @@ def _decode_bayer8z_impl(buf: np.ndarray, out_flat: np.ndarray, max_px: int) -> 
     return int(oi)
 
 
-decode_bayer8z = (
+_decode_bayer8z_njit = (
     njit(nogil=True, cache=True)(_decode_bayer8z_impl) if njit is not None else _decode_bayer8z_impl
 )
+
+
+def decode_bayer8z(buf: np.ndarray, out_flat: np.ndarray, max_px: int) -> int:
+    """Fast PS1080 Bayer8Z decoder: prefers zero-JIT native Rust (~1.7 ms), falls back to Numba / Python."""
+    if _RS_FAST_CODEC_OK and _rs_decode_bayer8z is not None:
+        n = _rs_decode_bayer8z(buf, out_flat, max_px)
+        if n >= 0:
+            return n
+    return int(_decode_bayer8z_njit(buf, out_flat, max_px))
 
 
 def write_mt9m114(b: KinectIsoBench, reg16: int, val16: int) -> int:
@@ -701,6 +748,8 @@ def compute_1414_safe_clocks(
     ir_div: int,
     rgb_div: int,
     rgb_compressed: bool,
+    *,
+    depth_compressed: bool = True,
 ) -> tuple[int, int, int, int, bool]:
     """Clamp overclock dividers & RGB stream format for Model 1414 (PS1080 + MT9M112) stability.
 
@@ -711,12 +760,20 @@ def compute_1414_safe_clocks(
         = `31.50 FPS`, `588/12 = 49.0 MHz`, `600/12 = 50.0 MHz`) instead of 1473's `RGB_DIV=14/15`.
       - Preserves `CPU_DIV < IR_DIV` (`AHB_CLK / PRIME_PROCESSOR > IR_CLK`, >= 1.15x margin!) so
         the PS1080 depth correlator & USB DMA never starve EP2 when servicing uncompressed RGB!
+      - When `depth_compressed=False` (422 KB Raw 11-bit Depth, e.g. `safe` profile or no fast codec),
+        clamps `cpu_div>=6, ir_div>=8` (`63 MHz` IR -> ~38 Hz zero-loss) because `c6/i7` raw 11-bit
+        + 31.5 FPS Raw Bayer overruns EP2's 2x4 KB DMA ring and collapses Depth to 2-9 Hz!
     """
     eff_pll = int(pll_mhz)
     if eff_pll <= 240:
         return eff_pll, int(cpu_div), int(ir_div), 5, False
     eff_cpu_div = max(4, int(cpu_div))
     eff_ir_div = int(ir_div)
+    if not depth_compressed:
+        # Uncompressed 422 KB Raw 11-bit Depth + 307 KB Raw Bayer requires ir_div>=8 at 504 MHz (~38 Hz, 0 loss).
+        eff_pll = min(eff_pll, 504)
+        eff_cpu_div = max(6, eff_cpu_div)
+        eff_ir_div = max(8, eff_ir_div)
     # Hard PS1080 silicon invariant: 0x2A001400 (CPU_DIV) clocks BOTH CPU and PRIME_PROCESSOR/AHB.
     # Running AHB_CLK <= IR_CLK (e.g. cpu_div=6 == ir_div=6 at 84 MHz) drops ~96% of Depth16Z frames (~2 Hz)!
     if eff_ir_div <= eff_cpu_div:
@@ -794,26 +851,27 @@ class KinectTurboCapture:
         self._led_last_hb_ts: float = -1e9
         self._led_api_connected: bool = False
         self._led_frame_seq: int = 0
-        self.rgb_compressed = bool(rgb_compressed) and self.stream_rgb and (njit is not None) and (self.rgb_width == 640 and self.rgb_height == 480)
-        self.depth_compressed = bool(depth_compressed) and self.stream_depth and (njit is not None)
+        self.rgb_compressed = bool(rgb_compressed) and self.stream_rgb and _HAS_FAST_CODEC and (self.rgb_width == 640 and self.rgb_height == 480)
+        self.depth_compressed = bool(depth_compressed) and self.stream_depth and _HAS_FAST_CODEC
         self.depth_height = max(140, min(480, int(depth_height)))
         self._no_numba_clamped = False
-        # Without Numba JIT (e.g. standalone PyInstaller .exe), raw uncompressed RGB (307 KB) + Depth (422 KB)
-        # exceeds USB 2.0's ~38 MB/s wire ceiling above ~42/45 FPS -> clamp to verified zero-starvation 'safe' timing!
-        if (njit is None) and self.stream_rgb and self.stream_depth and self.pll_mhz > 240:
+        # Without a native fast codec (neither Rust `kononect_core_rs` nor Numba JIT), raw uncompressed RGB (307 KB)
+        # + Raw 11-bit Depth (422 KB) overruns EP2 above ~38 FPS -> clamp to verified zero-loss raw timing!
+        if (not _HAS_FAST_CODEC) and self.stream_rgb and self.stream_depth and self.pll_mhz > 240:
             if (
                 rgb_compressed
                 or depth_compressed
-                or self.hblank < 90
+                or self.hblank < 120
                 or self.rgb_frame_lines < 676
                 or self.cpu_div < 6
+                or self.ir_div < 8
                 or self.depth_height < 480
             ):
                 self.pll_mhz = 504
                 self.cpu_div = 6
-                self.ir_div = 7
+                self.ir_div = 8
                 self.rgb_div = 15
-                self.hblank = 90
+                self.hblank = 120
                 self.vblank = 8
                 self.rgb_frame_lines = 676
                 self.rgb_width = 640
@@ -1355,8 +1413,8 @@ class KinectTurboCapture:
             self.depth_height = 480
             self.rgb_width = 640
             self.rgb_height = 480
-            if self.transport == "iso" or njit is None:
-                # Raw Bayer8 (9.2 MB/s) + Raw 11-bit (12.7 MB/s) fits stock ISO budget & decodes in <2 ms w/o Numba!
+            if self.transport == "iso" or (not _HAS_FAST_CODEC):
+                # Raw Bayer8 (9.2 MB/s) + Raw 11-bit (12.7 MB/s) fits stock ISO budget & decodes in <1 ms!
                 self.rgb_compressed = False
                 self.depth_compressed = False
 
@@ -1425,10 +1483,12 @@ class KinectTurboCapture:
                 self.ir_div,
                 self.rgb_div,
                 self.rgb_compressed,
+                depth_compressed=self.depth_compressed,
             )
-            # Keep MT9M001 HBlank at datasheet minimum >= 9 on Model 1414 for clean EP1+EP2 DMA interleaving (~55.9 FPS)
-            if self.hblank < 9:
-                self.hblank = 9
+            # Keep MT9M001 HBlank at datasheet minimum >= 9 (Depth16Z ~55.5 FPS) or >= 120 (Raw 11-bit ~38 FPS)
+            min_hb = 9 if self.depth_compressed else 120
+            if self.hblank < min_hb:
+                self.hblank = min_hb
 
         if self.stream_rgb and self.rgb_compressed:
             b.write_reg(0x0005, 0x0000)
@@ -1530,6 +1590,34 @@ class KinectTurboCapture:
         cap_name = "KinectStockIso" if self.transport == "iso" else "KinectTurboBulk"
         self._thread = threading.Thread(target=cap_target, name=cap_name, daemon=True)
         self._thread.start()
+
+    def capture_diagnostics(self) -> dict[str, object]:
+        """Return active hardware clocks, compression flags, codec backend, and packet-loss telemetry."""
+        with self._lock:
+            rgb_fps = float(self._rgb_fps)
+            dep_fps = float(self._depth_fps)
+            rgb_lost = int(self._rgb_lost)
+            dep_lost = int(self._depth_lost)
+        return {
+            "kinect_model": self.kinect_model,
+            "rgb_sensor": self.rgb_sensor,
+            "transport": self.transport,
+            "stock_mode": bool(self.stock_mode),
+            "pll_mhz": int(self.pll_mhz),
+            "cpu_div": int(self.cpu_div),
+            "ir_div": int(self.ir_div),
+            "rgb_div": int(self.rgb_div),
+            "hblank": int(self.hblank),
+            "vblank": int(self.vblank),
+            "rgb_compressed": bool(self.rgb_compressed),
+            "depth_compressed": bool(self.depth_compressed),
+            "codec_backend": FAST_CODEC_BACKEND,
+            "no_numba_clamped": bool(self._no_numba_clamped),
+            "rgb_fps": round(rgb_fps, 2),
+            "depth_fps": round(dep_fps, 2),
+            "rgb_lost": rgb_lost,
+            "depth_lost": dep_lost,
+        }
 
     def set_led_api_connected(self, connected: bool) -> None:
         """O(1) lock-free update of API / Amethyst connection status for the Kinect front LED watchdog."""
@@ -2113,9 +2201,9 @@ class KinectTurboCapture:
                             di = self._dep_ring_idx
                             raw11 = self._dep_raw_ring[di]
                             z_m = self._dep_m_ring[di]
-                            if _unpack_11bit_lut_njit is not None:
+                            if _HAS_FAST_CODEC:
                                 dep_view = np.frombuffer(buf, dtype=np.uint8, count=422400)
-                                _unpack_11bit_lut_njit(
+                                _unpack_11bit_lut_fast(
                                     dep_view,
                                     lut,
                                     self.flip_depth_x,

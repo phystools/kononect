@@ -22,6 +22,16 @@ def main() -> int:
     dist_dir = ROOT / "dist"
     build_dir = ROOT / "build_studio"
     haar_xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    yunet_onnx = ROOT / "kononect" / "assets" / "face_detection_yunet_2023mar.onnx"
+    rust_dll_name = (
+        "kononect_core_rs.dll" if platform.system() == "Windows"
+        else ("libkononect_core_rs.dylib" if platform.system() == "Darwin" else "libkononect_core_rs.so")
+    )
+    rust_dll = ROOT / "kononect" / "native" / rust_dll_name
+    if not yunet_onnx.is_file():
+        raise FileNotFoundError(f"Required YuNet face blur model missing: {yunet_onnx}")
+    if not rust_dll.is_file():
+        raise FileNotFoundError(f"Required native Rust fast codec DLL missing: {rust_dll}")
     libusb_dll = Path(str(libusb_package.get_library_path()))
     sep = ";" if platform.system() == "Windows" else ":"
     exe_name = "KononectStudio-Windows-x64" if platform.system() == "Windows" else f"KononectStudio-{platform.system()}-x64"
@@ -46,6 +56,10 @@ def main() -> int:
         str(ROOT),
         "--add-binary",
         f"{libusb_dll}{sep}libusb_package",
+        "--add-binary",
+        f"{rust_dll}{sep}kononect/native",
+        "--add-data",
+        f"{yunet_onnx}{sep}kononect/assets",
         "--collect-data",
         "qfluentwidgets",
         "--collect-data",
@@ -66,6 +80,8 @@ def main() -> int:
         "kononect.autoinstall",
         "--hidden-import",
         "kononect.camera",
+        "--hidden-import",
+        "kononect.rust_backend",
         "--hidden-import",
         "kononect.led",
         "--hidden-import",

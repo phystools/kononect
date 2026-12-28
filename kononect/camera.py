@@ -72,8 +72,8 @@ HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         "169 FPS 320x180 RGB + 156 FPS 640x160 Depth16Z = 325.5 Hz combined",
     ),
     "safe": HardwareProfile(
-        "safe", 504, 6, 7, 15, 90, 8, 676, 640, 480, False, False, 480,
-        "42 FPS Raw RGB + 45 FPS Raw 11-bit Depth = 87 Hz conservative",
+        "safe", 504, 6, 8, 15, 120, 8, 676, 640, 480, False, False, 480,
+        "32-42 FPS Raw RGB + 38 FPS Raw 11-bit Depth = 70-80 Hz zero-loss conservative",
     ),
     "stock": HardwareProfile(
         "stock", 240, 4, 5, 10, 90, 74, 676, 640, 480, False, False, 480,
@@ -176,6 +176,10 @@ class KinectCamera:
     def last_error(self) -> KinectError | None:
         """Most recent actionable `KinectError` if streaming stalled, failed, or disconnected."""
         return self._cap.last_error
+
+    def capture_diagnostics(self) -> dict[str, object]:
+        """Return active hardware clocks, compression flags, codec backend, and packet-loss telemetry."""
+        return self._cap.capture_diagnostics()
 
     def start(self) -> None:
         self._cap.start()

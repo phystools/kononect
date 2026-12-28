@@ -267,9 +267,10 @@ def _slerp_adaptive_unit(
         t_spd = (2.0 * theta) * hz_scale
         if t_spd > 1.0:
             t_spd = 1.0
-        t_120 = 0.22 + 0.54 * (t_spd * t_spd * (3.0 - 2.0 * t_spd))
+        # Responsive realtime-sync rotational SLERP (~14 ms rest -> ~3 ms fast swing at 120 Hz; 2.5x lower lag!)
+        t_120 = 0.44 + 0.48 * (t_spd * t_spd * (3.0 - 2.0 * t_spd))
     else:
-        t_120 = 0.14
+        t_120 = 0.18
     t = 1.0 - ((1.0 - t_120) ** dt_ratio_120)
     if t > 0.96:
         t = 0.96

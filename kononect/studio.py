@@ -46,6 +46,7 @@ from .recorder import (
     KononectBundlePlayer,
     KononectDatasetRecorder,
     PrivacyMode,
+    _FaceBlurrer,
     _LightweightCaptureRig,
     _parse_recorder_cam_spec,
     render_depth_colormap,
@@ -2870,6 +2871,9 @@ def launch_fluent_studio(
             self._canvas_buf: np.ndarray | None = None
             self._rgb_flip_ring: list[np.ndarray | None] = [None, None, None]
             self._rgb_flip_idx: int = 0
+            self._preview_face_blur: _FaceBlurrer | None = None
+            self._cached_blur_gen: int = -1
+            self._cached_blur_rgb: np.ndarray | None = None
             self._render_ready_sig.connect(self._present_ready_frame, Qt.ConnectionType.QueuedConnection)
             self._calib_update_sig.connect(self._on_calib_worker_update, Qt.ConnectionType.QueuedConnection)
             self._render_worker: _StudioRenderWorker = _StudioRenderWorker(on_ready=self._render_ready_sig.emit)
@@ -3095,6 +3099,7 @@ def launch_fluent_studio(
                 "Blur Faces (Community Upload)",
                 "Depth Only (Zero RGB)",
             ])
+            self._priv_combo.currentIndexChanged.connect(lambda _idx: self._request_redraw())
             hw_l.addWidget(self._priv_combo)
             insp_l.addWidget(c_hw)
 
@@ -3856,17 +3861,17 @@ def launch_fluent_studio(
                         tr = "STOCK ISO 30+30 Hz"
                         pill_tip = "Stock untouched Kinect firmware (USB Isochronous: 30 Hz RGB + 30 Hz Depth = 60 Hz combined)."
                     elif getattr(cap, "_no_numba_clamped", False):
-                        tr = "MODDED RAW 42+45 Hz"
+                        tr = "MODDED RAW 32+38 Hz"
                         pill_tip = (
-                            "Standalone lightweight build excludes Numba JIT, so lossless Bayer8Z/Depth16Z is off and "
-                            "uncompressed USB 2.0 is clamped to 42 Hz RGB + 45 Hz Depth (87 Hz combined) to prevent depth drops. "
-                            "Launch via Python SDK (`kononect-studio`) for full 117-129 Hz compressed capture."
+                            "No native fast codec (Rust or Numba) loaded, so lossless Bayer8Z/Depth16Z is off and "
+                            "uncompressed USB 2.0 is clamped to zero-loss raw timing (32-42 Hz RGB + 38 Hz Depth). "
+                            "Ensure kononect_core_rs.dll or Numba is present for full 87-129 Hz compressed capture."
                         )
                         InfoBar.info(
-                            title="Raw USB Mode (42 RGB + 45 Depth = 87 Hz)",
+                            title="Raw USB Mode (32-42 RGB + 38 Depth)",
                             content=(
-                                "Lightweight build excludes Numba JIT (lossless Bayer8Z/Depth16Z off), so modded capture "
-                                "uses zero-drop raw timing (42+45 Hz). Run `kononect-studio` from the SDK for 117-129 Hz."
+                                "Native fast codec unavailable (lossless Bayer8Z/Depth16Z off), so modded capture "
+                                "uses zero-drop raw timing. Reinstall or launch via SDK for full 87-129 Hz compressed mode."
                             ),
                             duration=7000,
                             position=InfoBarPosition.TOP,
@@ -3874,9 +3879,10 @@ def launch_fluent_studio(
                         )
                     else:
                         prof_name = getattr(node.camera.profile, "name", "bulk")
-                        tr = f"MODDED BULK ({prof_name})"
+                        codec_tag = str(cap.capture_diagnostics().get("codec_backend", "fast")).upper()
+                        tr = f"MODDED BULK ({prof_name} · {codec_tag})"
                         pill_tip = (
-                            f"Modded bulk_3072_v3 profile '{prof_name}' "
+                            f"Modded bulk_3072_v3 profile '{prof_name}' [{codec_tag} codec] "
                             f"(RGB {'Bayer8Z' if cap.rgb_compressed else 'Raw'} + Depth {'Depth16Z' if cap.depth_compressed else 'Raw'})."
                         )
                     self._status_lbl.setText(f"LIVE: KINECT {node.kinect_model} ({tr})")
@@ -4329,7 +4335,7 @@ def launch_fluent_studio(
                     if n0.stock_mode:
                         tr_s = "STOCK ISO (30+30)"
                     elif getattr(cap, "_no_numba_clamped", False):
-                        tr_s = "MODDED RAW (no-numba 42+45)"
+                        tr_s = "MODDED RAW (32+38)"
                     else:
                         tr_s = f"MODDED BULK ({getattr(n0.camera.profile, 'name', 'bulk')})"
                     model_line = f"Model: {n0.kinect_model} ({n0.camera.rgb_sensor}) | {tr_s}"
@@ -4518,6 +4524,23 @@ def launch_fluent_studio(
                 hist_on = bool(self._hist_sw.isChecked())
                 # Quantize loading badge text to 0.5s ticks so we don't needlessly re-render static frames every 16ms
                 badge_key = skel_badge if (not skel_badge.startswith("Loading GPU tracker")) else f"load:{int(now * 2)}"
+                blur_preview_on = (self._rig is not None) and (self._selected_privacy() == "blur-face") and (self._last_rgb is not None)
+                disp_rgb = self._last_rgb
+                if blur_preview_on and self._last_rgb is not None:
+                    if self._cached_blur_gen != self._frame_gen or self._cached_blur_rgb is None:
+                        if self._preview_face_blur is None:
+                            try:
+                                self._preview_face_blur = _FaceBlurrer(detect_interval_s=0.065)
+                            except Exception:
+                                self._preview_face_blur = None
+                        if self._preview_face_blur is not None and self._preview_face_blur.is_active:
+                            self._cached_blur_rgb = self._preview_face_blur.blur(
+                                "studio_preview", self._last_rgb, in_place=False, timestamp=now
+                            )
+                            self._cached_blur_gen = self._frame_gen
+                    if self._cached_blur_rgb is not None:
+                        disp_rgb = self._cached_blur_rgb
+                    cam_label = f"{cam_label} [FACE BLUR]"
                 render_key = (
                     self._frame_gen,
                     self._last_skel_gen if self._skel_enabled else -1,
@@ -4525,6 +4548,7 @@ def launch_fluent_studio(
                     self._calib_active,
                     self._last_calib_gen if self._calib_active else -1,
                     badge_key,
+                    blur_preview_on,
                     layout_s,
                     cmap,
                     round(z_min, 3),
@@ -4541,7 +4565,7 @@ def launch_fluent_studio(
                     vh,
                 )
                 render_kw: dict[str, Any] = {
-                    "rgb_bgr": self._last_rgb,
+                    "rgb_bgr": disp_rgb,
                     "depth_m": self._last_depth,
                     "layout": layout_s,
                     "cmap": cmap,

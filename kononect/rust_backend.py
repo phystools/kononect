@@ -6,7 +6,7 @@ via zero-copy `ctypes` pointers when built/bundled, transparently falling back t
 from __future__ import annotations
 
 import ctypes
-from ctypes import POINTER, Structure, byref, c_double, c_float, c_int, c_uint8
+from ctypes import POINTER, Structure, byref, c_double, c_float, c_int, c_uint8, c_uint16
 from pathlib import Path
 import sys
 import numpy as np
@@ -32,11 +32,17 @@ def _find_rust_lib() -> Path | None:
         "kononect_core_rs.dll" if sys.platform == "win32"
         else ("libkononect_core_rs.dylib" if sys.platform == "darwin" else "libkononect_core_rs.so")
     )
-    for cand in (
+    cands: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mp = Path(meipass)
+        cands.extend((mp / "kononect" / "native" / lib_name, mp / lib_name))
+    cands.extend((
         Path(__file__).resolve().parent / "native" / lib_name,
         root / "rust_core" / "target" / "release" / lib_name,
         root / lib_name,
-    ):
+    ))
+    for cand in cands:
         if cand.is_file():
             return cand
     return None
@@ -132,6 +138,16 @@ def _init_lib() -> ctypes.CDLL | None:
                 pf32, pf32,
             ]
             lib.rs_estimate_gv_root_env_240.restype = c_int
+        pu16 = POINTER(c_uint16)
+        if hasattr(lib, "rs_decode_depth16z_lut"):
+            lib.rs_decode_depth16z_lut.argtypes = [pu8, c_int, pf32, c_int, pu16, pf32]
+            lib.rs_decode_depth16z_lut.restype = c_int
+        if hasattr(lib, "rs_decode_bayer8z"):
+            lib.rs_decode_bayer8z.argtypes = [pu8, c_int, pu8, c_int]
+            lib.rs_decode_bayer8z.restype = c_int
+        if hasattr(lib, "rs_unpack_11bit_lut"):
+            lib.rs_unpack_11bit_lut.argtypes = [pu8, c_int, pf32, c_int, pu16, pf32]
+            lib.rs_unpack_11bit_lut.restype = c_int
 
         _LIB = lib
         _LIB_PATH = p
@@ -544,3 +560,62 @@ def rs_estimate_gv_root_env_240(
         stats.ctypes.data_as(POINTER(c_float)),
     ))
     return float(stats[0]), float(stats[1]), float(stats[2]), float(stats[3]), float(stats[4]), cnt, float(stats[5])
+
+
+def rs_fast_codecs_available() -> bool:
+    lib = _init_lib()
+    return bool(
+        lib is not None
+        and hasattr(lib, "rs_decode_depth16z_lut")
+        and hasattr(lib, "rs_decode_bayer8z")
+        and hasattr(lib, "rs_unpack_11bit_lut")
+    )
+
+
+def rs_decode_depth16z_lut(
+    buf: np.ndarray, lut: np.ndarray, flip_x: bool, out_raw: np.ndarray, out_m: np.ndarray
+) -> int:
+    lib = _init_lib()
+    if lib is None or not hasattr(lib, "rs_decode_depth16z_lut"):
+        return -1
+    b_c = buf if (buf.dtype == np.uint8 and buf.flags.c_contiguous) else np.ascontiguousarray(buf, dtype=np.uint8)
+    l_c = lut if (lut.dtype == np.float32 and lut.flags.c_contiguous) else np.ascontiguousarray(lut, dtype=np.float32)
+    return int(lib.rs_decode_depth16z_lut(
+        b_c.ctypes.data_as(POINTER(c_uint8)),
+        int(b_c.size),
+        l_c.ctypes.data_as(POINTER(c_float)),
+        1 if flip_x else 0,
+        out_raw.ctypes.data_as(POINTER(c_uint16)),
+        out_m.ctypes.data_as(POINTER(c_float)),
+    ))
+
+
+def rs_decode_bayer8z(buf: np.ndarray, out_flat: np.ndarray, max_px: int) -> int:
+    lib = _init_lib()
+    if lib is None or not hasattr(lib, "rs_decode_bayer8z"):
+        return -1
+    b_c = buf if (buf.dtype == np.uint8 and buf.flags.c_contiguous) else np.ascontiguousarray(buf, dtype=np.uint8)
+    return int(lib.rs_decode_bayer8z(
+        b_c.ctypes.data_as(POINTER(c_uint8)),
+        int(b_c.size),
+        out_flat.ctypes.data_as(POINTER(c_uint8)),
+        int(max_px),
+    ))
+
+
+def rs_unpack_11bit_lut(
+    buf_u8: np.ndarray, lut: np.ndarray, flip_x: bool, out_raw: np.ndarray, out_m: np.ndarray
+) -> int:
+    lib = _init_lib()
+    if lib is None or not hasattr(lib, "rs_unpack_11bit_lut"):
+        return -1
+    b_c = buf_u8 if (buf_u8.dtype == np.uint8 and buf_u8.flags.c_contiguous) else np.ascontiguousarray(buf_u8, dtype=np.uint8)
+    l_c = lut if (lut.dtype == np.float32 and lut.flags.c_contiguous) else np.ascontiguousarray(lut, dtype=np.float32)
+    return int(lib.rs_unpack_11bit_lut(
+        b_c.ctypes.data_as(POINTER(c_uint8)),
+        int(b_c.size),
+        l_c.ctypes.data_as(POINTER(c_float)),
+        1 if flip_x else 0,
+        out_raw.ctypes.data_as(POINTER(c_uint16)),
+        out_m.ctypes.data_as(POINTER(c_float)),
+    ))

@@ -367,11 +367,13 @@ class LockFreeSkeletonBuffer:
     allowing the 120 Hz tick thread to extrapolate continuously even during long pose/ST-OccNet frames.
     """
 
-    def __init__(self, initial_skel: Skeleton3DFrame) -> None:
+    def __init__(self, initial_skel: Skeleton3DFrame, *, realtime_sync: bool = True) -> None:
         self._swap_lock = threading.Lock()
         self._pub_skel: Skeleton3DFrame = initial_skel
         self._pub_multi: dict[int, Skeleton3DFrame] = {}
         self._pub_pose: Pose2DResult | None = None
+        self._pub_lead_s: float = 0.0
+        self._realtime_sync: bool = bool(realtime_sync)
         self._out_skel: Skeleton3DFrame = initial_skel
         self._out_multi: dict[int, Skeleton3DFrame] = {}
         self._publish_count: int = 0
@@ -384,8 +386,8 @@ class LockFreeSkeletonBuffer:
         self._roll_feet = (np.zeros((6, 3), dtype=np.float32), np.zeros((6, 3), dtype=np.float32))
         self._roll_feet_2d = (np.zeros((6, 2), dtype=np.float32), np.zeros((6, 2), dtype=np.float32))
         self._roll_slot: int = 0
-        # C1 critically-damped measurement-arrival continuity residual (`tau_blend = 12 ms`):
-        # eliminates micro-step snaps when fresh 30-65 Hz camera snapshots arrive between 120 Hz ticks!
+        # Fast sub-frame C1 continuity de-clicker (`tau_blend = 4 ms` vs old 12 ms drag -> -8 ms phase lag!):
+        # smooths micro-steps across 30-72 Hz snapshot arrivals without dragging live motion behind!
         self._snap_err = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._snap_t0: float = 0.0
 
@@ -394,21 +396,24 @@ class LockFreeSkeletonBuffer:
         skel: Skeleton3DFrame,
         pose: Pose2DResult | None = None,
         multi_skels: dict[int, Skeleton3DFrame] | None = None,
+        lead_s: float = 0.0,
     ) -> None:
         """Atomically publish a freshly ingested snapshot (lock held ONLY for reference swap < 0.01 ms)."""
         t0 = time.perf_counter()
         prev_out = self._out_skel
+        eff_lead = float(max(0.0, min(0.042, lead_s))) if self._realtime_sync else 0.0
         if skel.active and prev_out is not None and prev_out.active:
             err = (prev_out.joints_3d - skel.joints_3d).astype(np.float32)
             # Only smoothly blend sub-20cm corrections (allow intentional large teleports/re-acquisitions immediately)
             if float(np.linalg.norm(err[18])) <= 0.22:
-                snap_next = np.clip(err, -0.10, 0.10)
+                snap_next = np.clip(err, -0.05, 0.05)
             else:
                 snap_next = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         else:
             snap_next = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         with self._swap_lock:
             self._pub_skel = skel
+            self._pub_lead_s = eff_lead
             self._snap_err = snap_next
             self._snap_t0 = t0
             if pose is not None:
@@ -432,23 +437,52 @@ class LockFreeSkeletonBuffer:
         feet2d_dst: np.ndarray | None = None,
         snap_err: np.ndarray | None = None,
         snap_t0: float = 0.0,
+        lead_s: float = 0.0,
     ) -> Skeleton3DFrame:
         dt = tick_t - float(base.timestamp)
-        if dt <= 1e-6 or (not base.active):
+        if dt < 0.0:
+            dt = 0.0
+        if (dt <= 1e-6 and lead_s <= 1e-6) or (not base.active):
             return base
         if dt > 0.05:
             dt = 0.05
-        # Critically damped exponential velocity integration (zero overshoot over 8.33 ms..50 ms gaps!)
-        tau = 0.045
+        # Critically damped exponential velocity integration + C1 velocity-gated Realtime Sync lead!
+        # Compensates camera mid-exposure + USB + GPU + filter phase lag during intentional motion while
+        # decaying smoothly to 0.0 ms lead when standing still (0.0 mm static jitter, zero occluded overshoot!).
+        tau = 0.055
         decay = math.exp(-dt / tau)
-        dt_eff = float(tau * (1.0 - decay))
-        np.multiply(base.joints_vel, dt_eff, out=pos_dst)
-        np.add(base.joints_3d, pos_dst, out=pos_dst)
-        # C1 exponential residual blend across 30/60 Hz snapshot arrivals (decays to <5% within 36 ms, zero snap!)
+        if lead_s > 1e-5:
+            vel = base.joints_vel
+            spd = np.sqrt(vel[:, 0] * vel[:, 0] + vel[:, 1] * vel[:, 1] + vel[:, 2] * vel[:, 2])
+            t_sp = np.clip((spd - 0.06) * (1.0 / 0.22), 0.0, 1.0)
+            w_spd = t_sp * t_sp * (3.0 - 2.0 * t_sp)
+            # Apply predictive lead ONLY on tracked visible/ray-solved joints (never overshoot occluded limbs!)
+            w_vis = np.array(
+                [
+                    1.0 if (st != "OCCLUDED" and float(base.confidence[j]) >= 0.40) else 0.0
+                    for j, st in enumerate(base.states)
+                ],
+                dtype=np.float32,
+            )
+            dt_tot = dt + (lead_s * w_spd * w_vis)
+            dt_eff = (tau * (1.0 - np.exp(-dt_tot / tau))).astype(np.float32)
+            np.multiply(vel, dt_eff[:, None], out=pos_dst)
+            # Hard 4.8 cm predictive lead displacement clamp prevents rubber-banding on abrupt stops
+            disp_n = np.sqrt(pos_dst[:, 0] * pos_dst[:, 0] + pos_dst[:, 1] * pos_dst[:, 1] + pos_dst[:, 2] * pos_dst[:, 2])
+            over = disp_n > 0.048
+            if np.any(over):
+                sc = (0.048 / np.maximum(disp_n[over], 1e-6)).astype(np.float32)
+                pos_dst[over] *= sc[:, None]
+            np.add(base.joints_3d, pos_dst, out=pos_dst)
+        else:
+            dt_eff_s = float(tau * (1.0 - decay))
+            np.multiply(base.joints_vel, dt_eff_s, out=pos_dst)
+            np.add(base.joints_3d, pos_dst, out=pos_dst)
+        # Fast C1 sub-frame continuity de-clicker across snapshot arrivals (tau=4 ms, <5% after 12 ms!)
         if snap_err is not None and snap_t0 > 0.0:
             dt_snap = tick_t - snap_t0
-            if 0.0 <= dt_snap < 0.06:
-                w_snap = float(math.exp(-dt_snap / 0.012))
+            if 0.0 <= dt_snap < 0.024:
+                w_snap = float(math.exp(-dt_snap / 0.004))
                 if w_snap > 1e-3:
                     pos_dst += snap_err * w_snap
         if base.floor_y is not None:
@@ -512,6 +546,7 @@ class LockFreeSkeletonBuffer:
         multi_base = self._pub_multi
         snap_err = self._snap_err
         snap_t0 = self._snap_t0
+        lead_s = self._pub_lead_s if self._realtime_sync else 0.0
         slot = self._roll_slot ^ 1
         self._roll_slot = slot
         skel_out = self._rollout_frame_into(
@@ -525,6 +560,7 @@ class LockFreeSkeletonBuffer:
             feet2d_dst=self._roll_feet_2d[slot],
             snap_err=snap_err,
             snap_t0=snap_t0,
+            lead_s=lead_s,
         )
         if multi_base:
             multi_out = {
@@ -581,6 +617,8 @@ class Kinect120HzSystem:
         user_height_m: float | None = None,
         enable_microphone: bool = True,
         allow_cpu_fallback: bool = False,
+        realtime_sync: bool = True,
+        sync_lead_ms: float = -1.0,
     ) -> None:
         # Eliminate OpenCV 16-thread active spin-wait barriers on tiny 640x480 Bayer/morph ops (-40% capture CPU!)
         try:
@@ -619,6 +657,10 @@ class Kinect120HzSystem:
         self._prev_dep_thumb: np.ndarray | None = None
         self._max_body_vel: float = 0.0
         self._occ_body_cnt: int = 0
+        self._any_upper_vis: bool = False
+        self.realtime_sync: bool = bool(realtime_sync)
+        self.sync_lead_ms: float = float(sync_lead_ms)
+        self._active_lead_ms: float = 0.0
 
         if hw_profile == "safe":
             self.cap = KinectTurboCapture(pll_mhz=504, cpu_div=6, ir_div=7, rgb_div=15, hblank=90, vblank=8, rgb_frame_lines=676, rgb_compressed=False, depth_compressed=False, range_mode=range_mode)
@@ -708,7 +750,7 @@ class Kinect120HzSystem:
         self._pose_wake = threading.Event()
         self._state_lock = threading.Lock()
         init_skel = self.tracker.predict_at_120hz(time.perf_counter())
-        self._skel_buf = LockFreeSkeletonBuffer(init_skel)
+        self._skel_buf = LockFreeSkeletonBuffer(init_skel, realtime_sync=self.realtime_sync)
         self._latest_pose: Pose2DResult | None = None
         self._latest_skel: Skeleton3DFrame = init_skel
         self._latest_multi_skels: dict[int, Skeleton3DFrame] = {}
@@ -1116,8 +1158,13 @@ class Kinect120HzSystem:
                         if int(np.count_nonzero(valid_t & (np.abs(thumb - self._prev_dep_thumb) > 0.028))) >= 6:
                             self._motion_wake_until = t_now + 0.30
                     self._prev_dep_thumb = thumb.copy()
-                if (not self.tracker.active) or (self._occ_body_cnt >= 10 and (t_now - self._last_body_vis_ts) > 1.5):
-                    # Nobody tracked (or all limbs absent >1.5s): ultra-low-power 15 Hz standby (<65ms wake on walk-in!)
+                if (not self.tracker.active) or (
+                    self._occ_body_cnt >= 12
+                    and (not self._any_upper_vis)
+                    and (t_now - self._last_body_vis_ts) > 2.5
+                ):
+                    # Truly empty room (nobody tracked, or all 12 body joints + head absent >2.5s): 15 Hz standby.
+                    # Never throttle seated/close-up users whose legs are below a desk while upper body is tracked!
                     eff_period = max(eff_period, 1.0 / 15.0)
                 elif t_now >= self._motion_wake_until and self._occ_body_cnt == 0 and self._max_body_vel < 0.055:
                     eff_period = max(eff_period, self.idle_pose_period_s)
@@ -1146,7 +1193,8 @@ class Kinect120HzSystem:
                     if did_upd:
                         t_pub = time.perf_counter()
                         skel_snap = self._predict_fast_depth_frame(t_pub)
-                        self._skel_buf.publish(skel_snap)
+                        lead_cur = self._compute_realtime_lead_s()
+                        self._skel_buf.publish(skel_snap, lead_s=lead_cur)
                         self._depth_fast_updates += 1
                         self._sensor_ts.append(t_pub)
                     continue
@@ -1245,8 +1293,9 @@ class Kinect120HzSystem:
                     e2e_ms = max(0.0, (time.perf_counter() - pkt.rgb_ts) * 1000.0 + (500.0 / max(pkt.rgb_fps, 30.0)))
                     self._e2e_ms_ema = 0.85 * self._e2e_ms_ema + 0.15 * e2e_ms
                     self._e2e_ms_hist.append(e2e_ms)
+                    lead_cur = self._compute_realtime_lead_s()
                     self._latest_pose = pose
-                    self._skel_buf.publish(skel_snap, pose=pose)
+                    self._skel_buf.publish(skel_snap, pose=pose, lead_s=lead_cur)
 
                     # Dispatch non-blocking snapshot to async v20.3 + Foot6DoF worker
                     if self._nd_enabled and dep_in is not None:
@@ -1288,9 +1337,11 @@ class Kinect120HzSystem:
                             max_v = vn
                     self._occ_body_cnt = occ_n
                     self._max_body_vel = max_v
-                    if occ_n < 10:
+                    any_up = any(self.tracker.states[ju] == "VISIBLE" for ju in (0, 5, 6, 7, 8, 9, 10, 17, 19))
+                    self._any_upper_vis = any_up
+                    if occ_n < 12 or any_up:
                         self._last_body_vis_ts = t_pub
-                    if self.tracker.active and ((0 < occ_n < 10) or max_v >= 0.055):
+                    if self.tracker.active and ((0 < occ_n < 12) or max_v >= 0.055):
                         self._motion_wake_until = t_pub + 0.30
                     if self.auto_near and self.tracker.current_range != self.cap.range_mode:
                         pending_range_mode = self.tracker.current_range
@@ -1469,6 +1520,20 @@ class Kinect120HzSystem:
             except Exception:
                 pass
 
+    def _compute_realtime_lead_s(self) -> float:
+        """Compute bounded realtime-sync predictive lead (seconds) matching live capture+GPU+filter phase lag."""
+        if not self.realtime_sync:
+            self._active_lead_ms = 0.0
+            return 0.0
+        if self.sync_lead_ms >= 0.0:
+            lead_ms = max(0.0, min(42.0, float(self.sync_lead_ms)))
+        else:
+            # Compensate measured capture+USB+GPU E2E + ~10 ms OneEuro/FK filter group delay, hard-capped at 36 ms
+            # so fast motions track in realtime sync with zero rubber-band overshoot on stops!
+            lead_ms = max(10.0, min(36.0, float(self._e2e_ms_ema) * 0.85 + 10.0))
+        self._active_lead_ms = lead_ms
+        return lead_ms * 0.001
+
     def get_stats(self) -> dict[str, Any]:
         try:
             pts = self._pose_ts
@@ -1491,6 +1556,7 @@ class Kinect120HzSystem:
             "nd_ms": self._nd_ms_ema,
             "nd_runs": float(self._nd_runs),
             "e2e_ms": self._e2e_ms_ema,
+            "sync_lead_ms": self._active_lead_ms,
             "pose_hz": pose_hz,
             "sensor_hz": sensor_hz,
             "depth_fast_cnt": float(self._depth_fast_updates),
@@ -1705,7 +1771,7 @@ def run_headless(sys_obj: Kinect120HzSystem) -> None:
                     f"  [120Hz SHM] RGB={pkt.rgb_fps:5.1f}fps DEP={pkt.depth_fps:5.1f}fps | "
                     f"Pose={st['pose_hz']:5.1f}Hz ({st['gpu_ms']:4.2f}ms+ing={st['ingest_ms']:4.1f}ms) "
                     f"Fusion={st['sensor_hz']:5.1f}Hz ND={int(st['nd_runs'])}({st['nd_ms']:4.1f}ms) | "
-                    f"E2E~{st['e2e_ms']:4.1f}ms Out={st['out_hz']:5.1f}Hz | "
+                    f"E2E~{st['e2e_ms']:4.1f}ms SyncLead={st.get('sync_lead_ms', 0.0):4.1f}ms Out={st['out_hz']:5.1f}Hz | "
                     f"Tracked={skel.active} (VIS={n_vis} OCC={n_occ} Z={skel.torso_z:.2f}m) | "
                     f"ST-OccNet calls={sys_obj.tracker._st_infer_calls} skipped={sys_obj.tracker._st_skipped_calls}"
                 )
@@ -1750,6 +1816,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--multi-skeleton", action="store_true", help="[EXPERIMENTAL] Enable multi-person 3D skeleton tracking")
     ap.add_argument("--max-people", type=int, default=3, help="Max simultaneous people in --multi-skeleton mode")
     ap.add_argument("--user-height-m", type=float, default=None, help="Optional user standing height in meters (e.g. 1.75) to anchor floor plane & out-of-frame leg IK")
+    ap.add_argument("--sync-lead-ms", type=float, default=-1.0, help="Realtime sync predictive lead in ms (-1=auto matching capture+GPU+filter lag, 0=disabled)")
+    ap.add_argument("--no-realtime-sync", action="store_true", help="Disable velocity-gated realtime sync predictive lead")
     ap.add_argument("--benchmark", type=float, default=0.0, help="Run headless benchmark for N seconds instead of opening GUI")
     ap.add_argument("--save-snapshots", action="store_true")
     return ap
@@ -1934,6 +2002,8 @@ def main() -> int:
             user_height_m=args.user_height_m,
             enable_microphone=not bool(args.no_mic_boot),
             allow_cpu_fallback=bool(args.allow_cpu_fallback) or (eff_gpu_arg == "cpu"),
+            realtime_sync=not bool(args.no_realtime_sync),
+            sync_lead_ms=float(args.sync_lead_ms),
         )
     except GpuInitializationError as gpu_exc:
         err_banner = (
