@@ -59,11 +59,43 @@ DEV_DEPS: tuple[tuple[str, str], ...] = (
     ("matplotlib", "matplotlib>=3.8"),
 )
 
-CHRONO_OPTIONAL_DEPS: tuple[tuple[str, str], ...] = (
-    ("chronologic_engine", "chronologic-engine @ https://github.com/phystools/ChronoLogicEngine/archive/refs/heads/main.zip"),
+CHRONO_WIN_WHEEL_URL = (
+    "https://github.com/phystools/ChronoLogicEngine/releases/download/v0.2.0/"
+    "chronologic_engine-0.2.0-py3-none-win_amd64.whl"
 )
+CHRONO_SRC_URL = "https://github.com/phystools/ChronoLogicEngine/archive/refs/heads/main.zip"
+
+CHRONO_REQUIRED_DEPS: tuple[tuple[str, str], ...] = (
+    ("chronologic_engine", f"chronologic-engine @ {CHRONO_SRC_URL}"),
+)
+CHRONO_OPTIONAL_DEPS = CHRONO_REQUIRED_DEPS  # Backwards-compat alias; Chrono deps are ALWAYS required on GPU hosts!
 
 NVIDIA_CHRONO_NVRTC_DEP: tuple[str, str] = ("nvidia.cuda_nvrtc", "nvidia-cuda-nvrtc-cu12>=12.0")
+
+
+def _chrono_engine_pip_spec(hw: HostHardwareProfile) -> str:
+    """Return the precompiled native-binary wheel spec on Windows x64, or source archive on Linux/macOS."""
+    if hw.os_name == "windows" and hw.arch in ("amd64", "x86_64"):
+        return f"chronologic-engine @ {CHRONO_WIN_WHEEL_URL}"
+    return f"chronologic-engine @ {CHRONO_SRC_URL}"
+
+
+def _has_chrono_native_binaries() -> bool:
+    """Return True if `chronologic_engine` is installed AND ships compiled native GPU libraries."""
+    try:
+        spec = importlib.util.find_spec("chrono_engine")
+        if spec is None or not spec.submodule_search_locations:
+            return False
+        native_dir = Path(list(spec.submodule_search_locations)[0]) / "native"
+        if not native_dir.is_dir():
+            return False
+        if os.name == "nt":
+            return (native_dir / "chrono_dropin_shim.dll").is_file() and (native_dir / "chrono_engine_host.dll").is_file()
+        if sys.platform == "darwin":
+            return (native_dir / "libchrono_dropin_shim.dylib").is_file() and (native_dir / "libchrono_engine_host.dylib").is_file()
+        return (native_dir / "libchrono_dropin_shim.so").is_file() and (native_dir / "libchrono_engine_host.so").is_file()
+    except Exception:
+        return False
 
 ALL_ORT_DISTS: tuple[str, ...] = (
     "onnxruntime",
@@ -429,11 +461,21 @@ def plan_dependencies(
     if include_train:
         req.append("torch>=2.3.0")
 
+    # Ultrafast native GPU acceleration dependencies are REQUIRED (NEVER optional!) on NVIDIA & AMD hosts:
+    if include_chrono and gpu.strip().lower() != "cpu":
+        if profile.gpu_vendor == "nvidia" and profile.os_name in ("windows", "linux"):
+            req.append(NVIDIA_CHRONO_NVRTC_DEP[1])
+            notes.append(
+                "Required ultrafast accelerator: nvidia-cuda-nvrtc-cu12 (native Chrono-CUDA kernel JIT)."
+            )
+        if profile.gpu_vendor in ("amd", "nvidia"):
+            ce_spec = _chrono_engine_pip_spec(profile)
+            req.append(ce_spec)
+            notes.append(
+                "Required ultrafast accelerator: chronologic-engine (precompiled ChronoBLAS/ChronoMLOps native GPU binaries)."
+            )
+
     opt: list[str] = []
-    if include_chrono and profile.gpu_vendor == "nvidia" and profile.os_name in ("windows", "linux"):
-        opt.append(NVIDIA_CHRONO_NVRTC_DEP[1])
-    if include_chrono and profile.gpu_vendor in ("amd", "nvidia"):
-        opt.extend(spec for _, spec in CHRONO_OPTIONAL_DEPS)
 
     need_vcredist = (profile.os_name == "windows") and (not profile.has_vcredist)
     if need_vcredist:
@@ -533,11 +575,25 @@ def execute_install_plan(
         print(f"[*] Removing conflicting ONNX Runtime package(s): {', '.join(plan.conflicting_ort_packages)}", flush=True)
         _run_pip(py, ["uninstall", "-y", *plan.conflicting_ort_packages], check=False)
 
-    # 4. Install core + Studio + dev packages (excluding ORT so ORT can self-heal independently)
+    # 4. Install core + required ultrafast GPU accelerators + Studio + dev packages
+    #    (excluding ORT so ORT can self-heal independently; precompiled chronologic-engine wheel installs with --force-reinstall if native DLLs are missing!)
     non_ort_pkgs = [p for p in plan.required_packages if p != plan.ort_package]
-    if non_ort_pkgs:
-        print(f"[*] Installing {len(non_ort_pkgs)} core/UI packages...", flush=True)
-        _run_pip(py, ["install", *up_flags, *q_flags, *non_ort_pkgs], check=True)
+    chrono_pkgs = [p for p in non_ort_pkgs if p.startswith("chronologic-engine")]
+    std_pkgs = [p for p in non_ort_pkgs if not p.startswith("chronologic-engine")]
+    if std_pkgs:
+        print(f"[*] Installing {len(std_pkgs)} required core/accelerator/UI packages...", flush=True)
+        _run_pip(py, ["install", *up_flags, *q_flags, *std_pkgs], check=True)
+    for cp in chrono_pkgs:
+        print(f"[*] Installing REQUIRED ultrafast GPU accelerator: {cp}", flush=True)
+        extra_force = ["--force-reinstall", "--no-deps"] if cp.endswith(".whl") else []
+        rc_ce = _run_pip(py, ["install", *extra_force, *up_flags, *q_flags, cp], check=False)
+        if rc_ce != 0 and cp.endswith(".whl"):
+            # Fallback to source archive + build ONLY if prebuilt release wheel URL is unreachable
+            print(f"  [!] Prebuilt ChronoLogicEngine wheel failed (exit {rc_ce}); falling back to source install...", flush=True)
+            _run_pip(py, ["install", *up_flags, *q_flags, f"chronologic-engine @ {CHRONO_SRC_URL}"], check=True)
+        elif rc_ce != 0:
+            raise RuntimeError(f"Required ultrafast accelerator failed to install (exit {rc_ce}): {cp}")
+        print(f"  [+] Installed required accelerator: chronologic-engine", flush=True)
 
     # 5. Install chosen ONNX Runtime package + live provider self-test + automatic fallback
     print(f"[*] Installing GPU/CPU inference runtime: {plan.ort_package}", flush=True)
@@ -557,19 +613,20 @@ def execute_install_plan(
         raise RuntimeError("ONNX Runtime failed to load after installation.")
     print(f"  [+] ONNX Runtime verified — providers: {', '.join(provs)}", flush=True)
 
-    # 6. Optional best-effort packages (e.g. phystools-chronologic-engine)
+    # 6. Any extra optional packages (if configured)
     for opt_pkg in plan.optional_packages:
-        print(f"[*] Checking optional accelerator: {opt_pkg}", flush=True)
-        rc_opt = subprocess.run(
+        print(f"[*] Checking optional package: {opt_pkg}", flush=True)
+        res_opt = subprocess.run(
             [py, "-m", "pip", "install", *up_flags, "--quiet", opt_pkg],
             capture_output=True,
             text=True,
             check=False,
-        ).returncode
-        if rc_opt == 0:
-            print(f"  [+] Installed optional accelerator: {opt_pkg}", flush=True)
+        )
+        if res_opt.returncode == 0:
+            print(f"  [+] Installed optional package: {opt_pkg}", flush=True)
         else:
-            print(f"  [*] Optional package {opt_pkg} not on PyPI / skipped (DirectML/CUDA/CPU already ready).", flush=True)
+            err_tail = (res_opt.stderr or res_opt.stdout or "").strip().splitlines()[-1:] or ["unknown error"]
+            print(f"  [!] Optional package {opt_pkg} skipped: {err_tail[0]}", flush=True)
 
     # 7. Editable install of Kononect package + CLI entrypoints
     if plan.editable_install and (root / "pyproject.toml").is_file():
@@ -648,6 +705,43 @@ def _ensure_nvidia_chrono_nvrtc() -> None:
     )
 
 
+def _ensure_chrono_accelerators_ready() -> None:
+    """Fast (<2 ms) check on NVIDIA/AMD hosts: ensure required Chrono-CUDA NVRTC & precompiled ChronoLogicEngine DLLs exist."""
+    if os.environ.get("KONONECT_NO_AUTOINSTALL", "").strip() in ("1", "true", "yes"):
+        return
+    _ensure_nvidia_chrono_nvrtc()
+    # Ensure chronologic-engine with compiled native GPU binaries is present on Windows AMD/NVIDIA hosts!
+    has_gpu_driver = False
+    if os.name == "nt":
+        for drv in ("nvcuda.dll", "amdhip64_6.dll", "amdhip64.dll"):
+            try:
+                ctypes.CDLL(drv)
+                has_gpu_driver = True
+                break
+            except OSError:
+                continue
+    elif sys.platform.startswith("linux"):
+        has_gpu_driver = Path("/dev/nvidia0").exists() or Path("/dev/kfd").exists()
+    if not has_gpu_driver:
+        return
+    if _has_chrono_native_binaries():
+        return
+    hw = detect_host_hardware()
+    ce_spec = _chrono_engine_pip_spec(hw)
+    print(f"[*] GPU detected without precompiled ChronoLogicEngine binaries -> installing {ce_spec}...", flush=True)
+    extra = ["--force-reinstall", "--no-deps"] if ce_spec.endswith(".whl") else []
+    res = subprocess.run(
+        [sys.executable, "-m", "pip", "install", *extra, "--quiet", ce_spec],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if res.returncode != 0:
+        err_msg = (res.stderr or res.stdout or "").strip()
+        print(f"[!] [Kononect] Failed to auto-install required ChronoLogicEngine binaries: {err_msg[:300]}", file=sys.stderr, flush=True)
+
+
 def ensure_dependencies(
     groups: Sequence[str] = ("core", "ort"),
     *,
@@ -667,7 +761,7 @@ def ensure_dependencies(
     if not missing:
         if auto_install and ("ort" in grp_set):
             try:
-                _ensure_nvidia_chrono_nvrtc()
+                _ensure_chrono_accelerators_ready()
             except Exception:
                 pass
         return True

@@ -580,6 +580,7 @@ class Kinect120HzSystem:
         amethyst_mode: bool = False,
         user_height_m: float | None = None,
         enable_microphone: bool = True,
+        allow_cpu_fallback: bool = False,
     ) -> None:
         # Eliminate OpenCV 16-thread active spin-wait barriers on tiny 640x480 Bayer/morph ops (-40% capture CPU!)
         try:
@@ -651,6 +652,7 @@ class Kinect120HzSystem:
             seg_model=seg_model,
             gpu_sync_mode=gpu_sync_mode,
             gpu_backend=gpu_backend,
+            allow_cpu_fallback=allow_cpu_fallback,
         )
         # Never run async YOLO11-Seg concurrently on the SAME DirectML GPU adapter as ViTPose
         # (prevents native 0xC0000005 Access Violations on single-GPU NVIDIA/AMD DirectML setups).
@@ -881,6 +883,12 @@ class Kinect120HzSystem:
                 fg_pr = pm_120 if (pm_120 is not None and pm_120.shape == (120, 160) and pm_120.dtype in (np.bool_, np.uint8)) else None
                 if self._nd_ctx is not None:
                     dm240, fg240 = self._nd_ctx.run_gpu_depth_frontend(dep_m, rgb_b, fg_prior=fg_pr, copy_out=False)
+                    if rgb_b is not None:
+                        luma_p = float(self._nd_ctx.last_person_luma)
+                        luma_b = float(self._nd_ctx.last_bg_luma)
+                        self.tracker._last_person_luma = luma_p
+                        self.tracker._last_bg_luma = luma_b
+                        self.tracker._last_gpu_luma_ts = time.perf_counter()
                 else:
                     dm240, fg240 = self._nd_fast_fe.run(dep_m, fg_prior=fg_pr, copy_out=False)
                 h_u, l_lg = None, None
@@ -1728,6 +1736,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--backbone", choices=("vitpose-plus-base", "vitpose-plus-small", "vitpose-plus-large", "vitpose-base", "vitpose-small", "rtmw3d-l", "rtmw3d-x", "rtmpose-m"), default=None, help="SOTA pose backbone (default: vitpose-plus-small in --amethyst, vitpose-plus-base otherwise)")
     ap.add_argument("--no-async-seg", action="store_true", help="Disable asynchronous YOLO-Seg offloading")
     ap.add_argument("--no-chrono-gpu", action="store_true", help="Disable Chrono native RDNA2 ROCm/HIP Graph engine (use DirectML fallback)")
+    ap.add_argument("--allow-cpu-fallback", action="store_true", help="Allow running in CPU ONLY mode (with loud warning) if GPU initialization fails")
     ap.add_argument("--no-mic-boot", action="store_true", help="Skip automatic Kinect UAC microphone array RAM boot on startup")
     ap.add_argument("--hw-profile", choices=("ultra", "max", "extreme", "worldrecord", "roi120", "turbo260", "turbo300", "safe"), default=None, help="Kinect hardware profile: max (588MHz 66+55=121.4Hz zero-loss Bayer8Z+Depth16Z, default in --amethyst), extreme (588MHz 71.1+55.7=126.8Hz), worldrecord (600MHz 72.5+56.7=129.2Hz), ultra (504MHz 116.9Hz), roi120, turbo260, turbo300, safe")
     ap.add_argument("--max-pose-hz", type=float, default=0.0, help="Optional GPU pose cadence cap in Hz (default 0.0 = uncapped full camera rate; set e.g. 45 to cap VR dGPU budget)")
@@ -1891,34 +1900,66 @@ def main() -> int:
         print(f"[+] All dependencies, JIT binaries & GPU kernels precompiled ({time.perf_counter() - _t_precompile_start:.2f}s)!", flush=True)
         return 0
 
-    sys_obj = Kinect120HzSystem(
-        range_mode=args.range_mode,
-        auto_near=not args.no_auto_near,
-        target_hz=args.hz,
-        udp_port=udp_port,
-        device_id=eff_device_id,
-        backbone=backbone,
-        async_seg=not args.no_async_seg,
-        seg_device_id=seg_dev_id,
-        seg_use_gpu=seg_use_gpu,
-        seg_model=seg_model,
-        gpu_sync_mode=gpu_sync,
-        gpu_backend=eff_gpu_arg,
-        smart_st_gate=not args.no_smart_st_gate,
-        shm_name=(args.shm_name if args.shm_name else None),
-        multi_skeleton=args.multi_skeleton,
-        max_people=args.max_people,
-        use_chrono_gpu=(not args.no_chrono_gpu) and (eff_gpu_arg in ("auto", "igpu", "chrono_rocm", "chrono_cuda", "rocm", "hip", "amd", "nvidia")),
-        hw_profile=hw_profile,
-        dynamic_roi=args.dynamic_roi,
-        max_pose_hz=max_pose_hz,
-        min_gpu_gap_ms=args.min_gpu_gap_ms,
-        adaptive_hz=adaptive_hz,
-        tracking_detail=args.detail,
-        amethyst_mode=bool(args.amethyst),
-        user_height_m=args.user_height_m,
-        enable_microphone=not bool(args.no_mic_boot),
-    )
+    try:
+        from gpu_autotune import GpuInitializationError
+    except Exception:
+        GpuInitializationError = RuntimeError  # type: ignore[misc,assignment]
+
+    try:
+        sys_obj = Kinect120HzSystem(
+            range_mode=args.range_mode,
+            auto_near=not args.no_auto_near,
+            target_hz=args.hz,
+            udp_port=udp_port,
+            device_id=eff_device_id,
+            backbone=backbone,
+            async_seg=not args.no_async_seg,
+            seg_device_id=seg_dev_id,
+            seg_use_gpu=seg_use_gpu,
+            seg_model=seg_model,
+            gpu_sync_mode=gpu_sync,
+            gpu_backend=eff_gpu_arg,
+            smart_st_gate=not args.no_smart_st_gate,
+            shm_name=(args.shm_name if args.shm_name else None),
+            multi_skeleton=args.multi_skeleton,
+            max_people=args.max_people,
+            use_chrono_gpu=(not args.no_chrono_gpu) and (eff_gpu_arg in ("auto", "igpu", "chrono_rocm", "chrono_cuda", "rocm", "hip", "amd", "nvidia")),
+            hw_profile=hw_profile,
+            dynamic_roi=args.dynamic_roi,
+            max_pose_hz=max_pose_hz,
+            min_gpu_gap_ms=args.min_gpu_gap_ms,
+            adaptive_hz=adaptive_hz,
+            tracking_detail=args.detail,
+            amethyst_mode=bool(args.amethyst),
+            user_height_m=args.user_height_m,
+            enable_microphone=not bool(args.no_mic_boot),
+            allow_cpu_fallback=bool(args.allow_cpu_fallback) or (eff_gpu_arg == "cpu"),
+        )
+    except GpuInitializationError as gpu_exc:
+        err_banner = (
+            "\n========================================================================\n"
+            "  [ERROR] KONONECT GPU INITIALIZATION FAILED — CPU ONLY!\n"
+            f"  Reason  : {gpu_exc}\n"
+            f"  Log File: {_crash_log_path}\n"
+            "  Fix     : Re-run install.bat / install_deps.py to install GPU drivers &\n"
+            "            ChronoLogic Engine, OR pass --gpu cpu / --allow-cpu-fallback\n"
+            "            to explicitly force CPU ONLY mode.\n"
+            "========================================================================\n"
+        )
+        print(err_banner, file=sys.stderr, flush=True)
+        _log_diag(f"[ERROR] GPU INITIALIZATION FAILED — CPU ONLY: {gpu_exc}")
+        if _crash_fh is not None:
+            try:
+                _crash_fh.close()
+            except Exception:
+                pass
+        return 3
+
+    _cpu_warns: list[str] = []
+    if getattr(sys_obj.pose_engine, "cpu_fallback_active", False):
+        _cpu_warns.append(f"pose=CPU ONLY ({getattr(sys_obj.pose_engine, 'cpu_fallback_reason', '')})")
+    if hasattr(sys_obj.tracker, "get_cpu_fallback_warnings"):
+        _cpu_warns.extend(sys_obj.tracker.get_cpu_fallback_warnings())
     _log_diag(
         f"Init complete: backbone={backbone} pose={sys_obj.pose_engine.backend_label} "
         f"st={sys_obj.tracker.st_backend_label} async_seg={sys_obj.async_seg} "
@@ -1927,6 +1968,19 @@ def main() -> int:
         f"foot6dof={getattr(getattr(sys_obj._nd_foot6dof or sys_obj.tracker._foot_6dof_engine, 'roi_runner', None), 'provider_name', 'NONE')} "
         f"hw_profile={hw_profile} detail={args.detail}"
     )
+    if _cpu_warns:
+        warn_box = (
+            "\n========================================================================\n"
+            "  [WARNING] GPU FALLBACK TO CPU DETECTED (DEGRADED PERFORMANCE)!\n"
+            + "".join(f"  - {w}\n" for w in _cpu_warns)
+            + f"  Log File: {_crash_log_path}\n"
+            "========================================================================\n"
+        )
+        print(warn_box, file=sys.stderr, flush=True)
+        _log_diag(f"[WARNING] GPU FALLBACK TO CPU DETECTED: {' ; '.join(_cpu_warns)}")
+    elif eff_gpu_arg == "cpu":
+        print("[!] [Kononect GPU] WARNING: Running in explicit CPU ONLY mode (--gpu cpu).", file=sys.stderr, flush=True)
+        _log_diag("[WARNING] Explicit CPU ONLY mode (--gpu cpu).")
     print(
         f"[+] Precompilation complete ({time.perf_counter() - _t_precompile_start:.2f}s) — launching Kononect tracker now!",
         flush=True,

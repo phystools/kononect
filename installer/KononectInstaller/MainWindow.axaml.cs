@@ -292,7 +292,7 @@ public partial class MainWindow : Window
         try
         {
             Directory.CreateDirectory(installDir);
-            AppendLog($"=== Kononect v4.1.1 Avalonia One-Click Installer -> {installDir} ===");
+            AppendLog($"=== Kononect v4.1.2 Avalonia One-Click Installer -> {installDir} ===");
 
             // Step 1: Download standalone Fluent UI Desktop Apps (Kononect Studio + Data Collector)
             if (doTools)
@@ -301,7 +301,7 @@ public partial class MainWindow : Window
                 var toolsDir = Path.Combine(installDir, "tools");
                 Directory.CreateDirectory(toolsDir);
                 using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.1");
+                http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.2");
 
                 var studioPath = Path.Combine(toolsDir, "KononectStudio-Windows-x64.exe");
                 var recPath = Path.Combine(toolsDir, "KononectRecorder-Windows-x64.exe");
@@ -339,7 +339,7 @@ public partial class MainWindow : Window
                     {
                         AppendLog($"[2/4] Downloading source archive {RepoZipUrl} ...");
                         using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-                        http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.1");
+                        http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.2");
                         var tmpZip = Path.Combine(Path.GetTempPath(), "kononect_main.zip");
                         var tmpDir = Path.Combine(Path.GetTempPath(), "kononect_main_extract");
                         await DownloadFileAsync(http, RepoZipUrl, tmpZip);
@@ -350,7 +350,7 @@ public partial class MainWindow : Window
                 }
                 else
                 {
-                    AppendLog("[2/4] Existing Kononect install found -> updating to latest v4.1.1...");
+                    AppendLog("[2/4] Existing Kononect install found -> updating to latest v4.1.2...");
                     var hasGit = !string.IsNullOrWhiteSpace(RunQuickCapture("git", "--version"));
                     if (hasGit && Directory.Exists(Path.Combine(installDir, ".git")))
                     {
@@ -363,7 +363,7 @@ public partial class MainWindow : Window
                         try
                         {
                             using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-                            http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.1");
+                            http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.2");
                             var tmpZip = Path.Combine(Path.GetTempPath(), "kononect_main.zip");
                             var tmpDir = Path.Combine(Path.GetTempPath(), "kononect_main_extract");
                             await DownloadFileAsync(http, RepoZipUrl, tmpZip);
@@ -409,7 +409,7 @@ public partial class MainWindow : Window
                 else
                 {
                     using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-                    http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.1");
+                    http.DefaultRequestHeaders.UserAgent.ParseAdd("KononectInstaller/4.1.2");
                     var tmpZip = Path.Combine(Path.GetTempPath(), "plugin_Kinect1473Turbo.zip");
                     await DownloadFileAsync(http, PluginZipUrl, tmpZip);
                     var target = Path.Combine(plugRoot, "plugin_Kinect1473Turbo");

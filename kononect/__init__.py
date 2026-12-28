@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 import sys
 
-__version__ = "4.1.1"
+__version__ = "4.1.2"
 
 # PEP 562 lazy export table: keeps `import kononect` / `python -m kononect.autoinstall` /
 # `python -m kononect.studio` 100% stdlib-only on fresh environments before cv2/numpy/ORT are installed,
@@ -60,6 +60,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     # gpu_runtime (optional in lightweight KononectRecorder.exe)
     "AcceleratedORTSession": ("gpu_runtime", "AcceleratedORTSession"),
     "AdapterInfo": ("gpu_runtime", "AdapterInfo"),
+    "GpuInitializationError": ("gpu_runtime", "GpuInitializationError"),
     "GpuProfile": ("gpu_runtime", "GpuProfile"),
     "benchmark_gpu": ("gpu_runtime", "benchmark_gpu"),
     "build_ort_providers": ("gpu_runtime", "build_ort_providers"),
@@ -207,6 +208,7 @@ __all__ = [
     "DepthCompletionResult",
     "FloorPlane",
     "FramePacket",
+    "GpuInitializationError",
     "GpuProfile",
     "HardwareProfile",
     "KdepzReader",

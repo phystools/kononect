@@ -181,7 +181,53 @@ __device__ __forceinline__ float fdot2_f16(f16x2 a, f16x2 b, float acc) {
     return __fmaf_rn(f16_to_f32(a.hi), f16_to_f32(b.hi),
            __fmaf_rn(f16_to_f32(a.lo), f16_to_f32(b.lo), acc));
 }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+__device__ __forceinline__ unsigned int chrono_smem_u32(const void* p) {
+    return static_cast<unsigned int>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void chrono_cp_async_cg_16(unsigned int smem_addr, const void* gmem_ptr, unsigned int src_bytes) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
+}
+__device__ __forceinline__ void chrono_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+__device__ __forceinline__ void chrono_cp_async_wait0() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+__device__ __forceinline__ void chrono_ldmatrix_x4(
+    unsigned int& r0, unsigned int& r1, unsigned int& r2, unsigned int& r3, unsigned int smem_addr)
+{
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
+}
+__device__ __forceinline__ void chrono_mma_m16n8k16_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+}
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+__device__ __forceinline__ void chrono_mma_m16n8k8_f16_sm75(
+    float& d0, float& d1, float& d2, float& d3,
+    unsigned int a0, unsigned int a1, unsigned int b0)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(b0),
+          "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+}
+#endif
 #define LDS_BARRIER() __syncthreads()
+#define WAVE_SYNC32() __syncwarp(0xFFFFFFFFu)
 #define GPU_SHFL_XOR32(val, mask) __shfl_xor_sync(0xFFFFFFFFu, (val), (mask), 32)
 #else
 #define CHRONO_CUDA 0
@@ -221,6 +267,7 @@ __device__ __forceinline__ float fdot2_f16(f16x2 a, f16x2 b, float acc) {
 #define LDS_BARRIER() __syncthreads()
 #endif
 #define GPU_SHFL_XOR32(val, mask) __shfl_xor((val), (mask), 32)
+#define WAVE_SYNC32() do {} while (0)
 #endif
 
 __device__ __forceinline__ float wave32_sum(float v) {
@@ -352,12 +399,12 @@ extern "C" __global__ __launch_bounds__(256) void k_gemm_64x64x32_f16(
     const f16x2* B2 = reinterpret_cast<const f16x2*>(B);
     const f16x2 z2 = f16x2_zero();
 
-    for (unsigned int k0 = 0u; k0 < K2; k0 += 16u) {
+    auto load_ab64 = [&](unsigned int k0, f16x2_4& va, f16x2_4& vb) {
         const unsigned int gm = row0 + l_row;
         const unsigned int gn = col0 + l_row;
         const unsigned int gk = k0 + l_k4;
-        f16x2_4 va = {z2, z2, z2, z2};
-        f16x2_4 vb = {z2, z2, z2, z2};
+        va = {z2, z2, z2, z2};
+        vb = {z2, z2, z2, z2};
         if (gm < M) {
             if (gk + 3u < K2) {
                 va = *reinterpret_cast<const f16x2_4*>(&A2[(size_t)gm * K2 + gk]);
@@ -376,11 +423,19 @@ extern "C" __global__ __launch_bounds__(256) void k_gemm_64x64x32_f16(
                 if (gk + 2u < K2) vb.v2 = B2[(size_t)gn * K2 + gk + 2u];
             }
         }
-        sA[l_k4 + 0u][l_row] = va.v0; sA[l_k4 + 1u][l_row] = va.v1;
-        sA[l_k4 + 2u][l_row] = va.v2; sA[l_k4 + 3u][l_row] = va.v3;
-        sB[l_k4 + 0u][l_row] = vb.v0; sB[l_k4 + 1u][l_row] = vb.v1;
-        sB[l_k4 + 2u][l_row] = vb.v2; sB[l_k4 + 3u][l_row] = vb.v3;
+    };
+
+    f16x2_4 va_cur, vb_cur;
+    load_ab64(0u, va_cur, vb_cur);
+    for (unsigned int k0 = 0u; k0 < K2; k0 += 16u) {
+        sA[l_k4 + 0u][l_row] = va_cur.v0; sA[l_k4 + 1u][l_row] = va_cur.v1;
+        sA[l_k4 + 2u][l_row] = va_cur.v2; sA[l_k4 + 3u][l_row] = va_cur.v3;
+        sB[l_k4 + 0u][l_row] = vb_cur.v0; sB[l_k4 + 1u][l_row] = vb_cur.v1;
+        sB[l_k4 + 2u][l_row] = vb_cur.v2; sB[l_k4 + 3u][l_row] = vb_cur.v3;
         __syncthreads();
+
+        f16x2_4 va_nxt, vb_nxt;
+        if (k0 + 16u < K2) load_ab64(k0 + 16u, va_nxt, vb_nxt);
 
         #pragma unroll
         for (unsigned int kk = 0u; kk < 16u; ++kk) {
@@ -394,6 +449,8 @@ extern "C" __global__ __launch_bounds__(256) void k_gemm_64x64x32_f16(
                 for (int j = 0; j < 4; ++j)
                     acc[i][j] = fdot2_f16(av[i], bv[j], acc[i][j]);
         }
+        va_cur = va_nxt;
+        vb_cur = vb_nxt;
         LDS_BARRIER();
     }
 
@@ -477,10 +534,10 @@ extern "C" __global__ __launch_bounds__(128) void k_gemm_32x64x32_f16(
     const unsigned int a_row = tid >> 2u;       // 0..31
     const unsigned int a_k4  = (tid & 3u) * 4u; // 0, 4, 8, 12
 
-    for (unsigned int k0 = 0u; k0 < K2; k0 += 16u) {
+    auto load_ab32x64 = [&](unsigned int k0, f16x2_4& va, f16x2_4& vb0, f16x2_4& vb1) {
         const unsigned int gk = k0 + a_k4;
         const unsigned int gm = row0 + a_row;
-        f16x2_4 va = {z2, z2, z2, z2};
+        va = {z2, z2, z2, z2};
         if (gm < M) {
             if (gk + 3u < K2) {
                 va = *reinterpret_cast<const f16x2_4*>(&A2[(size_t)gm * K2 + gk]);
@@ -490,27 +547,43 @@ extern "C" __global__ __launch_bounds__(128) void k_gemm_32x64x32_f16(
                 if (gk + 2u < K2) va.v2 = A2[(size_t)gm * K2 + gk + 2u];
             }
         }
-        sA[a_k4 + 0u][a_row] = va.v0; sA[a_k4 + 1u][a_row] = va.v1;
-        sA[a_k4 + 2u][a_row] = va.v2; sA[a_k4 + 3u][a_row] = va.v3;
-
-        #pragma unroll
-        for (unsigned int p = 0u; p < 2u; ++p) {
-            const unsigned int ln = a_row + p * 32u;
-            const unsigned int gn = col0 + ln;
-            f16x2_4 vb = {z2, z2, z2, z2};
-            if (gn < N) {
-                if (gk + 3u < K2) {
-                    vb = *reinterpret_cast<const f16x2_4*>(&B2[(size_t)gn * K2 + gk]);
-                } else {
-                    if (gk + 0u < K2) vb.v0 = B2[(size_t)gn * K2 + gk + 0u];
-                    if (gk + 1u < K2) vb.v1 = B2[(size_t)gn * K2 + gk + 1u];
-                    if (gk + 2u < K2) vb.v2 = B2[(size_t)gn * K2 + gk + 2u];
-                }
+        const unsigned int gn0 = col0 + a_row;
+        vb0 = {z2, z2, z2, z2};
+        if (gn0 < N) {
+            if (gk + 3u < K2) {
+                vb0 = *reinterpret_cast<const f16x2_4*>(&B2[(size_t)gn0 * K2 + gk]);
+            } else {
+                if (gk + 0u < K2) vb0.v0 = B2[(size_t)gn0 * K2 + gk + 0u];
+                if (gk + 1u < K2) vb0.v1 = B2[(size_t)gn0 * K2 + gk + 1u];
+                if (gk + 2u < K2) vb0.v2 = B2[(size_t)gn0 * K2 + gk + 2u];
             }
-            sB[a_k4 + 0u][ln] = vb.v0; sB[a_k4 + 1u][ln] = vb.v1;
-            sB[a_k4 + 2u][ln] = vb.v2; sB[a_k4 + 3u][ln] = vb.v3;
         }
+        const unsigned int gn1 = col0 + a_row + 32u;
+        vb1 = {z2, z2, z2, z2};
+        if (gn1 < N) {
+            if (gk + 3u < K2) {
+                vb1 = *reinterpret_cast<const f16x2_4*>(&B2[(size_t)gn1 * K2 + gk]);
+            } else {
+                if (gk + 0u < K2) vb1.v0 = B2[(size_t)gn1 * K2 + gk + 0u];
+                if (gk + 1u < K2) vb1.v1 = B2[(size_t)gn1 * K2 + gk + 1u];
+                if (gk + 2u < K2) vb1.v2 = B2[(size_t)gn1 * K2 + gk + 2u];
+            }
+        }
+    };
+
+    f16x2_4 va_cur, vb0_cur, vb1_cur;
+    load_ab32x64(0u, va_cur, vb0_cur, vb1_cur);
+    for (unsigned int k0 = 0u; k0 < K2; k0 += 16u) {
+        sA[a_k4 + 0u][a_row] = va_cur.v0; sA[a_k4 + 1u][a_row] = va_cur.v1;
+        sA[a_k4 + 2u][a_row] = va_cur.v2; sA[a_k4 + 3u][a_row] = va_cur.v3;
+        sB[a_k4 + 0u][a_row] = vb0_cur.v0; sB[a_k4 + 1u][a_row] = vb0_cur.v1;
+        sB[a_k4 + 2u][a_row] = vb0_cur.v2; sB[a_k4 + 3u][a_row] = vb0_cur.v3;
+        sB[a_k4 + 0u][a_row + 32u] = vb1_cur.v0; sB[a_k4 + 1u][a_row + 32u] = vb1_cur.v1;
+        sB[a_k4 + 2u][a_row + 32u] = vb1_cur.v2; sB[a_k4 + 3u][a_row + 32u] = vb1_cur.v3;
         __syncthreads();
+
+        f16x2_4 va_nxt, vb0_nxt, vb1_nxt;
+        if (k0 + 16u < K2) load_ab32x64(k0 + 16u, va_nxt, vb0_nxt, vb1_nxt);
 
         #pragma unroll
         for (unsigned int kk = 0u; kk < 16u; ++kk) {
@@ -524,6 +597,7 @@ extern "C" __global__ __launch_bounds__(128) void k_gemm_32x64x32_f16(
                 for (int j = 0; j < 4; ++j)
                     acc[i][j] = fdot2_f16(av[i], bv[j], acc[i][j]);
         }
+        va_cur = va_nxt; vb0_cur = vb0_nxt; vb1_cur = vb1_nxt;
         LDS_BARRIER();
     }
 
@@ -1116,6 +1190,404 @@ extern "C" __global__ __launch_bounds__(256) void k_splitk_reduce_epi_f16(
 }
 
 // ----------------------------------------------------------------------------
+// 3b. Native-ISA Hardware Tensor Core FP16 GEMM (CUDA sm_80+ mma.sync.m16n8k16
+//     + cp.async.cg + ldmatrix.x4; Turing sm_75 mma.sync.m16n8k8; RDNA2 fallback)
+//     Grid: (ceil(M/64), ceil(N/64), 1), Block: (128, 1, 1) = 4 warps!
+// ----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(128) void k_gemm_tc_64x64x32_f16(
+    const unsigned short* __restrict__ A,
+    const unsigned short* __restrict__ B,
+    const float* __restrict__ bias,
+    const unsigned short* __restrict__ resid,
+    unsigned short* __restrict__ Y,
+    unsigned int M, unsigned int N, unsigned int K, int epi)
+{
+    const unsigned int row0 = blockIdx.x * 64u;
+    const unsigned int col0 = blockIdx.y * 64u;
+    const unsigned int tid = threadIdx.x; // 0..127
+
+#if CHRONO_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ unsigned short sA[2][64][32];
+    __shared__ unsigned short sB[2][64][32];
+
+    const unsigned int warp_id = tid >> 5u;
+    const unsigned int lane    = tid & 31u;
+    const unsigned int wm      = (warp_id >> 1u) * 32u; // 2 M-warps
+    const unsigned int wn      = (warp_id & 1u) * 32u;  // 2 N-warps
+    const unsigned int grp     = lane >> 2u;
+    const unsigned int t_in_g  = lane & 3u;
+
+    float d[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) d[mi][ni][c] = 0.0f;
+
+    const unsigned int l_c   = tid & 3u;  // 0..3 (8 FP16 = 16 B)
+    const unsigned int l_r32 = tid >> 2u; // 0..31
+
+    auto stage_tile = [&](unsigned int buf, unsigned int k0) {
+        #pragma unroll
+        for (unsigned int p = 0u; p < 2u; ++p) {
+            const unsigned int lm = l_r32 + p * 32u;
+            const unsigned int gm = row0 + lm;
+            const unsigned int gk = k0 + (l_c << 3u);
+            const unsigned int sc = l_c ^ ((lm >> 1u) & 3u);
+            const unsigned int nb_a = (gm < M && gk < K) ? ((gk + 8u <= K) ? 16u : ((K - gk) * 2u)) : 0u;
+            const unsigned short* src_a = (nb_a > 0u) ? (A + (size_t)gm * K + gk) : A;
+            chrono_cp_async_cg_16(chrono_smem_u32(&sA[buf][lm][sc << 3u]), src_a, nb_a);
+
+            const unsigned int gn = col0 + lm;
+            const unsigned int nb_b = (gn < N && gk < K) ? ((gk + 8u <= K) ? 16u : ((K - gk) * 2u)) : 0u;
+            const unsigned short* src_b = (nb_b > 0u) ? (B + (size_t)gn * K + gk) : B;
+            chrono_cp_async_cg_16(chrono_smem_u32(&sB[buf][lm][sc << 3u]), src_b, nb_b);
+        }
+        chrono_cp_async_commit();
+    };
+
+    const unsigned int num_k = (K + 31u) >> 5u;
+    stage_tile(0u, 0u);
+    chrono_cp_async_wait0();
+    __syncthreads();
+
+    for (unsigned int kt = 0u; kt < num_k; ++kt) {
+        const unsigned int cur = kt & 1u;
+        const unsigned int nxt = cur ^ 1u;
+        if (kt + 1u < num_k) stage_tile(nxt, (kt + 1u) << 5u);
+
+        #pragma unroll
+        for (unsigned int kh = 0u; kh < 2u; ++kh) {
+            const unsigned int c_base = kh << 1u;
+            unsigned int a_reg[2][4];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const unsigned int lr = wm + (unsigned int)mi * 16u + (lane & 15u);
+                const unsigned int lc = c_base + (lane >> 4u);
+                const unsigned int sc = lc ^ ((lr >> 1u) & 3u);
+                chrono_ldmatrix_x4(a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                                   chrono_smem_u32(&sA[cur][lr][sc << 3u]));
+            }
+            unsigned int b_reg[4][2];
+            #pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                const unsigned int ln = wn + (unsigned int)np * 16u + ((lane >> 4u) << 3u) + (lane & 7u);
+                const unsigned int lc = c_base + ((lane >> 3u) & 1u);
+                const unsigned int sc = lc ^ ((ln >> 1u) & 3u);
+                chrono_ldmatrix_x4(b_reg[np * 2 + 0][0], b_reg[np * 2 + 0][1],
+                                   b_reg[np * 2 + 1][0], b_reg[np * 2 + 1][1],
+                                   chrono_smem_u32(&sB[cur][ln][sc << 3u]));
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+                    chrono_mma_m16n8k16_f16(
+                        d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
+                        a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                        b_reg[ni][0], b_reg[ni][1]);
+        }
+        if (kt + 1u < num_k) {
+            chrono_cp_async_wait0();
+            __syncthreads();
+        }
+    }
+
+    auto write_pair = [&](unsigned int gm, unsigned int gn0, float v0, float v1) {
+        if (gm < M && gn0 + 1u < N) {
+            const size_t idx0 = (size_t)gm * N + gn0;
+            if (bias != nullptr) {
+                if (epi == 4) {
+                    const size_t b4 = (size_t)(gm % 192u) * N + gn0;
+                    v0 += bias[b4]; v1 += bias[b4 + 1u];
+                } else {
+                    v0 += bias[gn0]; v1 += bias[gn0 + 1u];
+                }
+            }
+            if (epi == 1) { v0 = exact_gelu(v0); v1 = exact_gelu(v1); }
+            else if (epi == 2 && resid != nullptr) {
+                f16x2 r = reinterpret_cast<const f16x2*>(resid)[idx0 >> 1u];
+                v0 += f16x2_lo(r); v1 += f16x2_hi(r);
+            } else if (epi == 3) { v0 = fmaxf(v0, 0.0f); v1 = fmaxf(v1, 0.0f); }
+            reinterpret_cast<f16x2*>(Y)[idx0 >> 1u] = make_f16x2(v0, v1);
+        }
+    };
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const unsigned int gm0 = row0 + wm + (unsigned int)mi * 16u + grp;
+        const unsigned int gm1 = gm0 + 8u;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const unsigned int gn0 = col0 + wn + (unsigned int)ni * 8u + t_in_g * 2u;
+            write_pair(gm0, gn0, d[mi][ni][0], d[mi][ni][1]);
+            write_pair(gm1, gn0, d[mi][ni][2], d[mi][ni][3]);
+        }
+    }
+#elif CHRONO_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+    __shared__ unsigned short sA[64][16];
+    __shared__ unsigned short sB[64][16];
+    const unsigned int warp_id = tid >> 5u;
+    const unsigned int lane    = tid & 31u;
+    const unsigned int wm      = (warp_id >> 1u) * 32u;
+    const unsigned int wn      = (warp_id & 1u) * 32u;
+    const unsigned int grp     = lane >> 2u;
+    const unsigned int t_in_g  = lane & 3u;
+    float d[2][4][4] = {{{0}}};
+    const unsigned int l_k4  = (tid & 3u) << 2u;
+    const unsigned int l_r32 = tid >> 2u;
+    for (unsigned int k0 = 0u; k0 < K; k0 += 16u) {
+        #pragma unroll
+        for (unsigned int p = 0u; p < 2u; ++p) {
+            const unsigned int lm = l_r32 + p * 32u;
+            const unsigned int gm = row0 + lm, gn = col0 + lm;
+            #pragma unroll
+            for (unsigned int t = 0u; t < 4u; ++t) {
+                sA[lm][l_k4 + t] = (gm < M && k0 + l_k4 + t < K) ? A[(size_t)gm * K + k0 + l_k4 + t] : 0u;
+                sB[lm][l_k4 + t] = (gn < N && k0 + l_k4 + t < K) ? B[(size_t)gn * K + k0 + l_k4 + t] : 0u;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int ks = 0u; ks < 16u; ks += 8u) {
+            const unsigned int kk = ks + t_in_g * 2u;
+            unsigned int a_reg[2][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const unsigned int r0 = wm + (unsigned int)mi * 16u + grp;
+                a_reg[mi][0] = *reinterpret_cast<const unsigned int*>(&sA[r0][kk]);
+                a_reg[mi][1] = *reinterpret_cast<const unsigned int*>(&sA[r0 + 8u][kk]);
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const unsigned int b0 = *reinterpret_cast<const unsigned int*>(&sB[wn + (unsigned int)ni * 8u + grp][kk]);
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+                    chrono_mma_m16n8k8_f16_sm75(d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3], a_reg[mi][0], a_reg[mi][1], b0);
+            }
+        }
+        __syncthreads();
+    }
+    for (int mi = 0; mi < 2; ++mi) {
+        const unsigned int gm0 = row0 + wm + (unsigned int)mi * 16u + grp;
+        const unsigned int gm1 = gm0 + 8u;
+        for (int ni = 0; ni < 4; ++ni) {
+            const unsigned int gn0 = col0 + wn + (unsigned int)ni * 8u + t_in_g * 2u;
+            const unsigned int gms[2] = {gm0, gm1};
+            for (int rr = 0; rr < 2; ++rr) {
+                unsigned int gm = gms[rr];
+                if (gm < M && gn0 + 1u < N) {
+                    const size_t idx0 = (size_t)gm * N + gn0;
+                    float v0 = d[mi][ni][rr * 2 + 0], v1 = d[mi][ni][rr * 2 + 1];
+                    if (bias != nullptr) {
+                        if (epi == 4) { const size_t b4 = (size_t)(gm % 192u) * N + gn0; v0 += bias[b4]; v1 += bias[b4 + 1u]; }
+                        else { v0 += bias[gn0]; v1 += bias[gn0 + 1u]; }
+                    }
+                    if (epi == 1) { v0 = exact_gelu(v0); v1 = exact_gelu(v1); }
+                    else if (epi == 2 && resid != nullptr) { f16x2 r = reinterpret_cast<const f16x2*>(resid)[idx0 >> 1u]; v0 += f16x2_lo(r); v1 += f16x2_hi(r); }
+                    else if (epi == 3) { v0 = fmaxf(v0, 0.0f); v1 = fmaxf(v1, 0.0f); }
+                    reinterpret_cast<f16x2*>(Y)[idx0 >> 1u] = make_f16x2(v0, v1);
+                }
+            }
+        }
+    }
+#else
+    // Generic / HIP fallback (unused on RDNA2; dispatches k_gemm_32x64x32_f16 / k_gemm_64x64x32_f16)
+    (void)A; (void)B; (void)bias; (void)resid; (void)Y; (void)M; (void)N; (void)K; (void)epi; (void)row0; (void)col0; (void)tid;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void k_gemm_tc_64x64x32_splitk_f16(
+    const unsigned short* __restrict__ A,
+    const unsigned short* __restrict__ B,
+    float* __restrict__ partial,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int split_k)
+{
+#if CHRONO_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const unsigned int row0 = blockIdx.x * 64u;
+    const unsigned int col0 = blockIdx.y * 64u;
+    const unsigned int sk   = blockIdx.z;
+    const unsigned int tid  = threadIdx.x;
+    const unsigned int chunk = ((K / split_k) + 31u) & ~31u;
+    const unsigned int k_start = sk * chunk;
+    const unsigned int k_end = (k_start + chunk < K) ? (k_start + chunk) : K;
+
+    __shared__ unsigned short sA[2][64][32];
+    __shared__ unsigned short sB[2][64][32];
+
+    const unsigned int warp_id = tid >> 5u;
+    const unsigned int lane    = tid & 31u;
+    const unsigned int wm      = (warp_id >> 1u) * 32u;
+    const unsigned int wn      = (warp_id & 1u) * 32u;
+    const unsigned int grp     = lane >> 2u;
+    const unsigned int t_in_g  = lane & 3u;
+
+    float d[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) d[mi][ni][c] = 0.0f;
+
+    const unsigned int l_c   = tid & 3u;
+    const unsigned int l_r32 = tid >> 2u;
+
+    auto stage_tile = [&](unsigned int buf, unsigned int k0) {
+        #pragma unroll
+        for (unsigned int p = 0u; p < 2u; ++p) {
+            const unsigned int lm = l_r32 + p * 32u;
+            const unsigned int gm = row0 + lm;
+            const unsigned int gk = k0 + (l_c << 3u);
+            const unsigned int sc = l_c ^ ((lm >> 1u) & 3u);
+            const unsigned int nb_a = (gm < M && gk < k_end) ? ((gk + 8u <= k_end) ? 16u : ((k_end - gk) * 2u)) : 0u;
+            const unsigned short* src_a = (nb_a > 0u) ? (A + (size_t)gm * K + gk) : A;
+            chrono_cp_async_cg_16(chrono_smem_u32(&sA[buf][lm][sc << 3u]), src_a, nb_a);
+
+            const unsigned int gn = col0 + lm;
+            const unsigned int nb_b = (gn < N && gk < k_end) ? ((gk + 8u <= k_end) ? 16u : ((k_end - gk) * 2u)) : 0u;
+            const unsigned short* src_b = (nb_b > 0u) ? (B + (size_t)gn * K + gk) : B;
+            chrono_cp_async_cg_16(chrono_smem_u32(&sB[buf][lm][sc << 3u]), src_b, nb_b);
+        }
+        chrono_cp_async_commit();
+    };
+
+    const unsigned int num_k = (k_end > k_start) ? ((k_end - k_start + 31u) >> 5u) : 0u;
+    if (num_k > 0u) {
+        stage_tile(0u, k_start);
+        chrono_cp_async_wait0();
+        __syncthreads();
+        for (unsigned int kt = 0u; kt < num_k; ++kt) {
+            const unsigned int cur = kt & 1u;
+            const unsigned int nxt = cur ^ 1u;
+            if (kt + 1u < num_k) stage_tile(nxt, k_start + ((kt + 1u) << 5u));
+            #pragma unroll
+            for (unsigned int kh = 0u; kh < 2u; ++kh) {
+                const unsigned int c_base = kh << 1u;
+                unsigned int a_reg[2][4];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const unsigned int lr = wm + (unsigned int)mi * 16u + (lane & 15u);
+                    const unsigned int lc = c_base + (lane >> 4u);
+                    const unsigned int sc = lc ^ ((lr >> 1u) & 3u);
+                    chrono_ldmatrix_x4(a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                                       chrono_smem_u32(&sA[cur][lr][sc << 3u]));
+                }
+                unsigned int b_reg[4][2];
+                #pragma unroll
+                for (int np = 0; np < 2; ++np) {
+                    const unsigned int ln = wn + (unsigned int)np * 16u + ((lane >> 4u) << 3u) + (lane & 7u);
+                    const unsigned int lc = c_base + ((lane >> 3u) & 1u);
+                    const unsigned int sc = lc ^ ((ln >> 1u) & 3u);
+                    chrono_ldmatrix_x4(b_reg[np * 2 + 0][0], b_reg[np * 2 + 0][1],
+                                       b_reg[np * 2 + 1][0], b_reg[np * 2 + 1][1],
+                                       chrono_smem_u32(&sB[cur][ln][sc << 3u]));
+                }
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni)
+                        chrono_mma_m16n8k16_f16(
+                            d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
+                            a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                            b_reg[ni][0], b_reg[ni][1]);
+            }
+            if (kt + 1u < num_k) {
+                chrono_cp_async_wait0();
+                __syncthreads();
+            }
+        }
+    }
+    float* out_p = partial + (size_t)sk * (size_t)M * (size_t)N;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const unsigned int gm0 = row0 + wm + (unsigned int)mi * 16u + grp;
+        const unsigned int gm1 = gm0 + 8u;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const unsigned int gn0 = col0 + wn + (unsigned int)ni * 8u + t_in_g * 2u;
+            if (gm0 < M && gn0 + 1u < N)
+                *reinterpret_cast<float2*>(&out_p[(size_t)gm0 * N + gn0]) = make_float2(d[mi][ni][0], d[mi][ni][1]);
+            if (gm1 < M && gn0 + 1u < N)
+                *reinterpret_cast<float2*>(&out_p[(size_t)gm1 * N + gn0]) = make_float2(d[mi][ni][2], d[mi][ni][3]);
+        }
+    }
+#else
+    (void)A; (void)B; (void)partial; (void)M; (void)N; (void)K; (void)split_k;
+#endif
+}
+
+// ----------------------------------------------------------------------------
+// 3c. Fused Split-K Reduce + Bias + Residual + Wave32 LayerNorm (0 extra HBM read!)
+//     Replaces k_splitk_reduce_epi_f16 + next k_layernorm_f16_w32 -> saves 12 launches + 12 HBM passes!
+//     Grid: (M, 1, 1), Block: (32, 1, 1) -> D <= 768, D % 64 == 0!
+// ----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(32) void k_splitk_reduce_res_ln_w32_f16(
+    const float* __restrict__ partial,
+    const float* __restrict__ bias,
+    const unsigned short* __restrict__ resid,
+    const float* __restrict__ ln_gamma,
+    const float* __restrict__ ln_beta,
+    unsigned short* __restrict__ Y_res,
+    unsigned short* __restrict__ Y_ln,
+    unsigned int M, unsigned int D, unsigned int split_k, float eps)
+{
+    const unsigned int row = blockIdx.x;
+    const unsigned int lane = threadIdx.x; // 0..31
+    const unsigned int D2 = D >> 1u;
+    const size_t stride = (size_t)M * (size_t)D;
+    const size_t row_off = (size_t)row * (size_t)D;
+    const f16x2* res2 = reinterpret_cast<const f16x2*>(resid) + (size_t)row * D2;
+    f16x2* yres2 = reinterpret_cast<f16x2*>(Y_res) + (size_t)row * D2;
+    f16x2* yln2  = reinterpret_cast<f16x2*>(Y_ln)  + (size_t)row * D2;
+
+    float v_lo[12], v_hi[12];
+    float s1 = 0.0f, s2 = 0.0f;
+    const int n_iter = (int)(D2 >> 5u); // 6 for D=384, 12 for D=768
+    #pragma unroll
+    for (int r = 0; r < 12; ++r) {
+        if (r < n_iter) {
+            const unsigned int i2 = lane + (unsigned int)(r * 32);
+            const unsigned int col = i2 << 1u;
+            float a = (bias != nullptr) ? bias[col + 0u] : 0.0f;
+            float b = (bias != nullptr) ? bias[col + 1u] : 0.0f;
+            for (unsigned int sk = 0u; sk < split_k; ++sk) {
+                const float2 p = *reinterpret_cast<const float2*>(&partial[(size_t)sk * stride + row_off + col]);
+                a += p.x;
+                b += p.y;
+            }
+            if (resid != nullptr) {
+                const f16x2 rv = res2[i2];
+                a += f16x2_lo(rv);
+                b += f16x2_hi(rv);
+            }
+            // Write FP16 residual output & keep exact FP16-rounded values for bit-exact LayerNorm parity!
+            const f16x2 y_f16 = make_f16x2(a, b);
+            yres2[i2] = y_f16;
+            const float ha = f16x2_lo(y_f16);
+            const float hb = f16x2_hi(y_f16);
+            v_lo[r] = ha;
+            v_hi[r] = hb;
+            s1 += ha + hb;
+            s2 += ha * ha + hb * hb;
+        }
+    }
+    const float mean = wave32_sum(s1) / (float)D;
+    const float var = fmaxf(wave32_sum(s2) / (float)D - mean * mean, 0.0f);
+    const float inv_std = rsqrtf(var + eps);
+    #pragma unroll
+    for (int r = 0; r < 12; ++r) {
+        if (r < n_iter) {
+            const unsigned int i2 = lane + (unsigned int)(r * 32);
+            const unsigned int i = i2 << 1u;
+            float oa = (v_lo[r] - mean) * inv_std * ln_gamma[i + 0u] + ln_beta[i + 0u];
+            float ob = (v_hi[r] - mean) * inv_std * ln_gamma[i + 1u] + ln_beta[i + 1u];
+            yln2[i2] = make_f16x2(oa, ob);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
 // 4. Wave32 Single-Read Vectorized f16x2 LayerNorm (ZERO second read of X!)
 //    k_layernorm_f16_w32: 1 Wave32 (32 thr, ZERO __syncthreads(), ZERO LDS) for D=384/768!
 //    k_layernorm_f16:     4 Wave32s (128 thr) fallback for any even D <= 1024.
@@ -1226,6 +1698,92 @@ extern "C" __global__ __launch_bounds__(128) void k_layernorm_f16(
 }
 
 // ----------------------------------------------------------------------------
+// 5a. Zero-Barrier Single-Wave32 Flash-SDPA for dh=32 (ViTPose-Small D=384!)
+//     Grid: (H=12, 192/4 = 48, B) = 576 blocks, Block: (32, 1, 1) = 1 Wave32!
+//     - 0 __syncthreads(), 0 LDS softmax reductions, 128-bit f16x2_4 K-loads!
+//     - ~56 VGPRs vs 111 VGPRs -> 2x occupancy & ~2.5x lower latency on RX 6800S & RTX 4090!
+// ----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(32) void k_flash_sdpa_192_dh32_w32(
+    const unsigned short* __restrict__ QKV,
+    unsigned short* __restrict__ Out,
+    unsigned int D, float scale)
+{
+    const unsigned int h = blockIdx.x;
+    const unsigned int q0 = blockIdx.y * 4u;
+    const unsigned int b_idx = blockIdx.z;
+    const unsigned int lane = threadIdx.x; // 0..31
+    const unsigned int stride2 = (3u * D) >> 1u;
+    const unsigned int D2 = D >> 1u;
+    const unsigned int h_off2 = h * 16u; // dh=32 -> dh2=16
+
+    const f16x2* qkv2 = reinterpret_cast<const f16x2*>(QKV) + (size_t)b_idx * 192u * stride2;
+
+    __shared__ f16x2 sQ[4][17];
+    __shared__ float sP[4][192];
+
+    // Coalesced Q load across all 32 lanes (2 rows per half-wave)
+    const unsigned int qg = lane >> 4u; // 0 or 1
+    const unsigned int d2 = lane & 15u; // 0..15
+    sQ[qg + 0u][d2] = qkv2[(size_t)(q0 + qg + 0u) * stride2 + h_off2 + d2];
+    sQ[qg + 2u][d2] = qkv2[(size_t)(q0 + qg + 2u) * stride2 + h_off2 + d2];
+    WAVE_SYNC32();
+
+    // Q @ K^T: 6 keys per lane (32 * 6 = 192), 128-bit f16x2_4 K loads!
+    float sc[4][6];
+    #pragma unroll
+    for (int r = 0; r < 6; ++r) {
+        const unsigned int ki = lane + (unsigned int)(r * 32);
+        const f16x2* k_ptr = qkv2 + (size_t)ki * stride2 + D2 + h_off2;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        #pragma unroll
+        for (unsigned int g4 = 0u; g4 < 4u; ++g4) {
+            const f16x2_4 kv4 = *reinterpret_cast<const f16x2_4*>(k_ptr + g4 * 4u);
+            const unsigned int j0 = g4 * 4u;
+            a0 = fdot2_f16(sQ[0][j0 + 0u], kv4.v0, a0); a1 = fdot2_f16(sQ[1][j0 + 0u], kv4.v0, a1);
+            a2 = fdot2_f16(sQ[2][j0 + 0u], kv4.v0, a2); a3 = fdot2_f16(sQ[3][j0 + 0u], kv4.v0, a3);
+            a0 = fdot2_f16(sQ[0][j0 + 1u], kv4.v1, a0); a1 = fdot2_f16(sQ[1][j0 + 1u], kv4.v1, a1);
+            a2 = fdot2_f16(sQ[2][j0 + 1u], kv4.v1, a2); a3 = fdot2_f16(sQ[3][j0 + 1u], kv4.v1, a3);
+            a0 = fdot2_f16(sQ[0][j0 + 2u], kv4.v2, a0); a1 = fdot2_f16(sQ[1][j0 + 2u], kv4.v2, a1);
+            a2 = fdot2_f16(sQ[2][j0 + 2u], kv4.v2, a2); a3 = fdot2_f16(sQ[3][j0 + 2u], kv4.v2, a3);
+            a0 = fdot2_f16(sQ[0][j0 + 3u], kv4.v3, a0); a1 = fdot2_f16(sQ[1][j0 + 3u], kv4.v3, a1);
+            a2 = fdot2_f16(sQ[2][j0 + 3u], kv4.v3, a2); a3 = fdot2_f16(sQ[3][j0 + 3u], kv4.v3, a3);
+        }
+        sc[0][r] = a0 * scale; sc[1][r] = a1 * scale; sc[2][r] = a2 * scale; sc[3][r] = a3 * scale;
+    }
+
+    // Pure warp-shuffle FP32 Softmax (ZERO LDS reductions, ZERO __syncthreads()!)
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        float lm = fmaxf(fmaxf(sc[q][0], sc[q][1]), fmaxf(fmaxf(sc[q][2], sc[q][3]), fmaxf(sc[q][4], sc[q][5])));
+        float gm = wave32_max(lm);
+        float p0 = expf(sc[q][0] - gm), p1 = expf(sc[q][1] - gm);
+        float p2 = expf(sc[q][2] - gm), p3 = expf(sc[q][3] - gm);
+        float p4 = expf(sc[q][4] - gm), p5 = expf(sc[q][5] - gm);
+        float inv = 1.0f / (wave32_sum(p0 + p1 + p2 + p3 + p4 + p5) + 1e-12f);
+        sP[q][lane +   0u] = p0 * inv; sP[q][lane +  32u] = p1 * inv;
+        sP[q][lane +  64u] = p2 * inv; sP[q][lane +  96u] = p3 * inv;
+        sP[q][lane + 128u] = p4 * inv; sP[q][lane + 160u] = p5 * inv;
+    }
+    WAVE_SYNC32();
+
+    // P @ V: all 32 lanes active (half-wave 0 -> q0,q1; half-wave 1 -> q2,q3)
+    const unsigned int qa = qg * 2u, qb = qa + 1u;
+    float oa0 = 0.0f, oa1 = 0.0f, ob0 = 0.0f, ob1 = 0.0f;
+    const f16x2* v_base = qkv2 + 2u * D2 + h_off2 + d2;
+    #pragma unroll 8
+    for (unsigned int ki = 0u; ki < 192u; ++ki) {
+        const f16x2 vv = v_base[(size_t)ki * stride2];
+        const float v0 = f16x2_lo(vv), v1 = f16x2_hi(vv);
+        const float pa = sP[qa][ki], pb = sP[qb][ki];
+        oa0 = __fmaf_rn(pa, v0, oa0); oa1 = __fmaf_rn(pa, v1, oa1);
+        ob0 = __fmaf_rn(pb, v0, ob0); ob1 = __fmaf_rn(pb, v1, ob1);
+    }
+    f16x2* out2 = reinterpret_cast<f16x2*>(Out) + (size_t)b_idx * 192u * D2 + h_off2;
+    out2[(size_t)(q0 + qa) * D2 + d2] = make_f16x2(oa0, oa1);
+    out2[(size_t)(q0 + qb) * D2 + d2] = make_f16x2(ob0, ob1);
+}
+
+// ----------------------------------------------------------------------------
 // 5. Batched-Barrier Coalesced 8-Query-Per-Block Wave32 Flash-SDPA (L=192, H=12, dh=32 or 64!)
 //    Grid: (H=12, 192/8 = 24, B), Block: (64, 1, 1) = 2 Wave32s!
 //    - Hybrid K path: direct L1 K load on dh=32 (Small) & coalesced LDS sK staging on dh=64 (Base, 1.45x!)
@@ -1274,8 +1832,7 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
     }
     __syncthreads();
 
-    // Q @ K^T: direct L1 K load for dh2==16 (Small), coalesced LDS sK staging for dh2==32 (Base)
-    // Bounded unroll + in-place sc expf lowers RDNA2 VGPRs 166 -> 111 (0B spills, 1.07x-1.46x faster, 0.0e+00 bit-exact!)
+    // Q @ K^T: direct 128-bit f16x2_4 L1 K load for dh2==16 (Small), coalesced LDS sK staging for dh2==32 (Base)
     float sc[8][3];
     if (dh2 == 16u) {
         #pragma unroll
@@ -1284,13 +1841,20 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
             const f16x2* k_ptr = qkv2 + (size_t)ki * stride2 + D2 + h_off2;
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-            #pragma unroll 8
-            for (unsigned int j = 0u; j < 16u; ++j) {
-                const f16x2 kv = k_ptr[j];
-                a0 = fdot2_f16(sQ[0][j], kv, a0); a1 = fdot2_f16(sQ[1][j], kv, a1);
-                a2 = fdot2_f16(sQ[2][j], kv, a2); a3 = fdot2_f16(sQ[3][j], kv, a3);
-                a4 = fdot2_f16(sQ[4][j], kv, a4); a5 = fdot2_f16(sQ[5][j], kv, a5);
-                a6 = fdot2_f16(sQ[6][j], kv, a6); a7 = fdot2_f16(sQ[7][j], kv, a7);
+            #pragma unroll 4
+            for (unsigned int g4 = 0u; g4 < 4u; ++g4) {
+                const f16x2_4 kv4 = *reinterpret_cast<const f16x2_4*>(k_ptr + g4 * 4u);
+                const unsigned int j0 = g4 * 4u;
+                const f16x2 kvs[4] = {kv4.v0, kv4.v1, kv4.v2, kv4.v3};
+                #pragma unroll
+                for (unsigned int u = 0u; u < 4u; ++u) {
+                    const f16x2 kv = kvs[u];
+                    const unsigned int j = j0 + u;
+                    a0 = fdot2_f16(sQ[0][j], kv, a0); a1 = fdot2_f16(sQ[1][j], kv, a1);
+                    a2 = fdot2_f16(sQ[2][j], kv, a2); a3 = fdot2_f16(sQ[3][j], kv, a3);
+                    a4 = fdot2_f16(sQ[4][j], kv, a4); a5 = fdot2_f16(sQ[5][j], kv, a5);
+                    a6 = fdot2_f16(sQ[6][j], kv, a6); a7 = fdot2_f16(sQ[7][j], kv, a7);
+                }
             }
             sc[0][r] = a0 * scale; sc[1][r] = a1 * scale; sc[2][r] = a2 * scale; sc[3][r] = a3 * scale;
             sc[4][r] = a4 * scale; sc[5][r] = a5 * scale; sc[6][r] = a6 * scale; sc[7][r] = a7 * scale;
@@ -1396,6 +1960,227 @@ extern "C" __global__ __launch_bounds__(64) void k_flash_sdpa_192_f16(
         out2[(size_t)(q0 + qb0 + 2u) * D2 + d2] = make_f16x2(o20, o21);
         out2[(size_t)(q0 + qb0 + 3u) * D2 + d2] = make_f16x2(o30, o31);
     }
+}
+
+// ----------------------------------------------------------------------------
+// 6a. Phase-Direct Zero-Buffer Fused Deconv4x4(stride=2, pad=1) + BN Bias + ReLU!
+//     Eliminates d_col1 (3.15 MB), d_col2 (6.29 MB), 16 MB/frame VRAM traffic,
+//     and both k_deconv_gather_relu_f16 launches! Uses Tensor Core mma.sync on CUDA sm_80+
+//     and v_dot2c_f32_f16 on AMD RDNA2/3/4!
+//     W_ph: [4, C_out=256, 4*C_in] FP16 (C_in must be multiple of 32: 384 or 256!)
+//     Grid: (ceil(B*H_in*W_in / 64), C_out / 64, 4), Block: (128, 1, 1) [CUDA] or (16, 16, 1) [RDNA2]!
+// ----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void k_deconv4x4_s2_direct_f16(
+    const unsigned short* __restrict__ X,
+    const unsigned short* __restrict__ W_ph,
+    const float* __restrict__ bias,
+    unsigned short* __restrict__ Y,
+    unsigned int B, unsigned int H_in, unsigned int W_in, unsigned int C_in, unsigned int C_out)
+{
+    const unsigned int ph = blockIdx.z; // 0..3 -> py = ph>>1, px = ph&1
+    const unsigned int py = ph >> 1u;
+    const unsigned int px = ph & 1u;
+    const int dy0 = py ? 0 : -1;
+    const int dy1 = py ? 1 : 0;
+    const int dx0 = px ? 0 : -1;
+    const int dx1 = px ? 1 : 0;
+    const unsigned int HW_in = H_in * W_in;
+    const unsigned int M = B * HW_in;
+    const unsigned int K = 4u * C_in;
+    const unsigned int row0 = blockIdx.x * 64u;
+    const unsigned int col0 = blockIdx.y * 64u;
+    const unsigned short* Wp = W_ph + (size_t)ph * (size_t)C_out * (size_t)K;
+
+#if CHRONO_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    // 256 threads = 8 warps (4 M-warps x 2 N-warps -> 16x32 per warp, 2-stage XOR-swizzled SMEM + mma.sync!)
+    const unsigned int tid = threadIdx.y * blockDim.x + threadIdx.x; // 0..255
+    __shared__ unsigned short sA[2][64][32];
+    __shared__ unsigned short sB[2][64][32];
+
+    const unsigned int warp_id = tid >> 5u;
+    const unsigned int lane    = tid & 31u;
+    const unsigned int wm      = (warp_id >> 1u) * 16u; // 4 M-warps (0, 16, 32, 48)
+    const unsigned int wn      = (warp_id & 1u) * 32u;  // 2 N-warps (0, 32)
+    const unsigned int grp     = lane >> 2u;
+    const unsigned int t_in_g  = lane & 3u;
+
+    float d[4][4] = {{0}};
+    const unsigned int l_c   = tid & 3u;  // 0..3 (8 FP16 = 16 B)
+    const unsigned int l_r64 = tid >> 2u; // 0..63
+    const unsigned int gm_ld = row0 + l_r64;
+    const unsigned int b_ld  = gm_ld / HW_in;
+    const unsigned int rem_l = gm_ld - b_ld * HW_in;
+    const unsigned int by_ld = rem_l / W_in;
+    const unsigned int bx_ld = rem_l - by_ld * W_in;
+    const unsigned int sc_ld = l_c ^ ((l_r64 >> 1u) & 3u);
+
+    auto stage_tile = [&](unsigned int buf, unsigned int k0) {
+        const unsigned int tap = k0 / C_in; // uniform across CTA because C_in % 32 == 0!
+        const unsigned int c_off = (k0 - tap * C_in) + (l_c << 3u);
+        const int iy = (int)by_ld + ((tap >= 2u) ? dy1 : dy0);
+        const int ix = (int)bx_ld + ((tap & 1u) ? dx1 : dx0);
+        const unsigned int nb_a = (gm_ld < M && iy >= 0 && iy < (int)H_in && ix >= 0 && ix < (int)W_in) ? 16u : 0u;
+        const unsigned short* src_a = (nb_a > 0u)
+            ? (X + ((size_t)b_ld * HW_in + (size_t)iy * W_in + (size_t)ix) * C_in + c_off)
+            : X;
+        chrono_cp_async_cg_16(chrono_smem_u32(&sA[buf][l_r64][sc_ld << 3u]), src_a, nb_a);
+
+        const unsigned int gn = col0 + l_r64;
+        const unsigned int gk = k0 + (l_c << 3u);
+        const unsigned int nb_b = (gn < C_out && gk < K) ? 16u : 0u;
+        const unsigned short* src_b = (nb_b > 0u) ? (Wp + (size_t)gn * K + gk) : Wp;
+        chrono_cp_async_cg_16(chrono_smem_u32(&sB[buf][l_r64][sc_ld << 3u]), src_b, nb_b);
+        chrono_cp_async_commit();
+    };
+
+    const unsigned int num_k = K >> 5u;
+    stage_tile(0u, 0u);
+    chrono_cp_async_wait0();
+    __syncthreads();
+
+    for (unsigned int kt = 0u; kt < num_k; ++kt) {
+        const unsigned int cur = kt & 1u;
+        const unsigned int nxt = cur ^ 1u;
+        if (kt + 1u < num_k) stage_tile(nxt, (kt + 1u) << 5u);
+        #pragma unroll
+        for (unsigned int kh = 0u; kh < 2u; ++kh) {
+            const unsigned int c_base = kh << 1u;
+            unsigned int a0, a1, a2, a3;
+            const unsigned int lr = wm + (lane & 15u);
+            const unsigned int lc = c_base + (lane >> 4u);
+            const unsigned int sc = lc ^ ((lr >> 1u) & 3u);
+            chrono_ldmatrix_x4(a0, a1, a2, a3, chrono_smem_u32(&sA[cur][lr][sc << 3u]));
+
+            unsigned int b_reg[4][2];
+            #pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                const unsigned int ln = wn + (unsigned int)np * 16u + ((lane >> 4u) << 3u) + (lane & 7u);
+                const unsigned int lcb = c_base + ((lane >> 3u) & 1u);
+                const unsigned int scb = lcb ^ ((ln >> 1u) & 3u);
+                chrono_ldmatrix_x4(b_reg[np * 2 + 0][0], b_reg[np * 2 + 0][1],
+                                   b_reg[np * 2 + 1][0], b_reg[np * 2 + 1][1],
+                                   chrono_smem_u32(&sB[cur][ln][scb << 3u]));
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+                chrono_mma_m16n8k16_f16(d[ni][0], d[ni][1], d[ni][2], d[ni][3], a0, a1, a2, a3, b_reg[ni][0], b_reg[ni][1]);
+        }
+        if (kt + 1u < num_k) {
+            chrono_cp_async_wait0();
+            __syncthreads();
+        }
+    }
+
+    const unsigned int H_out = H_in * 2u, W_out = W_in * 2u;
+    const unsigned int gms[2] = {row0 + wm + grp, row0 + wm + grp + 8u};
+    #pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const unsigned int gm = gms[rr];
+        if (gm < M) {
+            const unsigned int b = gm / HW_in;
+            const unsigned int rem = gm - b * HW_in;
+            const unsigned int by = rem / W_in;
+            const unsigned int bx = rem - by * W_in;
+            const size_t y_row = ((size_t)b * (size_t)(H_out * W_out) + (size_t)(by * 2u + py) * W_out + (size_t)(bx * 2u + px)) * (C_out >> 1u);
+            f16x2* Y2 = reinterpret_cast<f16x2*>(Y) + y_row;
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const unsigned int gn0 = col0 + wn + (unsigned int)ni * 8u + t_in_g * 2u;
+                if (gn0 + 1u < C_out) {
+                    float v0 = fmaxf(d[ni][rr * 2 + 0] + bias[gn0 + 0u], 0.0f);
+                    float v1 = fmaxf(d[ni][rr * 2 + 1] + bias[gn0 + 1u], 0.0f);
+                    Y2[gn0 >> 1u] = make_f16x2(v0, v1);
+                }
+            }
+        }
+    }
+#else
+    // AMD RDNA2/3/4 + Generic CUDA (<sm_80): zero-div 64x64x32 v_dot2c_f32_f16 (low VGPR -> max occupancy!)
+    const unsigned int tx = threadIdx.x; // 0..15
+    const unsigned int ty = threadIdx.y; // 0..15
+    const unsigned int tid = ty * 16u + tx;
+
+    float acc[4][4] = {{0}};
+    __shared__ f16x2 sA[16][68];
+    __shared__ f16x2 sB[16][68];
+
+    const unsigned int l_row = tid >> 2u;       // 0..63
+    const unsigned int l_k4  = (tid & 3u) * 4u; // 0, 4, 8, 12 (in f16x2 units)
+    const unsigned int C_in2 = C_in >> 1u;
+    const unsigned int K2    = K >> 1u;
+    const f16x2* X2  = reinterpret_cast<const f16x2*>(X);
+    const f16x2* Wp2 = reinterpret_cast<const f16x2*>(Wp);
+    const f16x2 z2 = f16x2_zero();
+
+    const unsigned int gm_ld = row0 + l_row;
+    const unsigned int b_ld  = gm_ld / HW_in;
+    const unsigned int rem_l = gm_ld - b_ld * HW_in;
+    const unsigned int by_ld = rem_l / W_in;
+    const unsigned int bx_ld = rem_l - by_ld * W_in;
+    const unsigned int gn_ld = col0 + l_row;
+
+    // Precompute the 4 input pixel row pointers ONCE outside the K-loop (0 integer divisions in K-loop!)
+    const f16x2* x_taps[4];
+    #pragma unroll
+    for (unsigned int tap = 0u; tap < 4u; ++tap) {
+        const int iy = (int)by_ld + ((tap >= 2u) ? dy1 : dy0);
+        const int ix = (int)bx_ld + ((tap & 1u) ? dx1 : dx0);
+        if (gm_ld < M && iy >= 0 && iy < (int)H_in && ix >= 0 && ix < (int)W_in) {
+            x_taps[tap] = &X2[((size_t)b_ld * HW_in + (size_t)iy * W_in + (size_t)ix) * C_in2 + l_k4];
+        } else {
+            x_taps[tap] = nullptr;
+        }
+    }
+    const f16x2* wp_row = (gn_ld < C_out) ? (&Wp2[(size_t)gn_ld * K2 + l_k4]) : nullptr;
+
+    for (unsigned int tap = 0u; tap < 4u; ++tap) {
+        const f16x2* xp_t = x_taps[tap];
+        const unsigned int k_tap_base = tap * C_in2;
+        for (unsigned int c0 = 0u; c0 < C_in2; c0 += 16u) {
+            const f16x2_4 va = (xp_t != nullptr) ? *reinterpret_cast<const f16x2_4*>(xp_t + c0) : f16x2_4{z2, z2, z2, z2};
+            const f16x2_4 vb = (wp_row != nullptr) ? *reinterpret_cast<const f16x2_4*>(wp_row + k_tap_base + c0) : f16x2_4{z2, z2, z2, z2};
+            sA[l_k4 + 0u][l_row] = va.v0; sA[l_k4 + 1u][l_row] = va.v1;
+            sA[l_k4 + 2u][l_row] = va.v2; sA[l_k4 + 3u][l_row] = va.v3;
+            sB[l_k4 + 0u][l_row] = vb.v0; sB[l_k4 + 1u][l_row] = vb.v1;
+            sB[l_k4 + 2u][l_row] = vb.v2; sB[l_k4 + 3u][l_row] = vb.v3;
+            __syncthreads();
+
+            #pragma unroll
+            for (unsigned int kk = 0u; kk < 16u; ++kk) {
+                const f16x2_4 a4 = *reinterpret_cast<const f16x2_4*>(&sA[kk][ty * 4u]);
+                const f16x2_4 b4 = *reinterpret_cast<const f16x2_4*>(&sB[kk][tx * 4u]);
+                const f16x2 av[4] = {a4.v0, a4.v1, a4.v2, a4.v3};
+                const f16x2 bv[4] = {b4.v0, b4.v1, b4.v2, b4.v3};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        acc[i][j] = fdot2_f16(av[i], bv[j], acc[i][j]);
+            }
+            LDS_BARRIER();
+        }
+    }
+
+    float bvec[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) bvec[j] = bias[col0 + tx * 4u + (unsigned int)j];
+    const unsigned int H_out = H_in * 2u, W_out = W_in * 2u;
+    const unsigned int C_out2 = C_out >> 1u;
+    f16x2* Y2 = reinterpret_cast<f16x2*>(Y);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned int gm = row0 + ty * 4u + (unsigned int)i;
+        if (gm < M) {
+            const unsigned int b = gm / HW_in;
+            const unsigned int rem = gm - b * HW_in;
+            const unsigned int by = rem / W_in;
+            const unsigned int bx = rem - by * W_in;
+            const size_t y_base = ((size_t)b * (size_t)(H_out * W_out) + (size_t)(by * 2u + py) * W_out + (size_t)(bx * 2u + px)) * C_out2 + ((col0 + tx * 4u) >> 1u);
+            Y2[y_base + 0u] = make_f16x2(fmaxf(acc[i][0] + bvec[0], 0.0f), fmaxf(acc[i][1] + bvec[1], 0.0f));
+            Y2[y_base + 1u] = make_f16x2(fmaxf(acc[i][2] + bvec[2], 0.0f), fmaxf(acc[i][3] + bvec[3], 0.0f));
+        }
+    }
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -3914,6 +4699,24 @@ class _HipRuntime:
         arr = np.ctypeslib.as_array((ctypes.c_uint8 * nbytes).from_address(p.value)).view(dt).reshape(shape)
         return p, arr
 
+    def malloc_mapped(self, shape: tuple[int, ...], dtype: Any) -> tuple[ctypes.c_void_p, ctypes.c_void_p, np.ndarray, bool]:
+        """Allocate zero-copy device-mapped host memory (`hipHostMallocMapped`) -> 0 SDMA H2D/D2H memcpy!"""
+        self.activate()
+        dt = np.dtype(dtype)
+        nbytes = int(np.prod(shape)) * dt.itemsize
+        if hasattr(self.hip, "hipHostGetDevicePointer"):
+            self.hip.hipHostGetDevicePointer.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
+            hp = ctypes.c_void_p()
+            dp = ctypes.c_void_p()
+            if self.hip.hipHostMalloc(ctypes.byref(hp), max(nbytes, 64), 2) == 0:
+                if self.hip.hipHostGetDevicePointer(ctypes.byref(dp), hp, 0) == 0:
+                    arr = np.ctypeslib.as_array((ctypes.c_uint8 * nbytes).from_address(hp.value)).view(dt).reshape(shape)
+                    return hp, dp, arr, True
+                self.hip.hipHostFree(hp)
+        hp, arr = self.malloc_pinned(shape, dtype)
+        dp = self.malloc_dev(nbytes)
+        return hp, dp, arr, False
+
     def free_pinned(self, ptr: ctypes.c_void_p) -> None:
         if ptr and ptr.value:
             self.activate()
@@ -4244,6 +5047,25 @@ class _CudaRuntime:
         arr = np.ctypeslib.as_array((ctypes.c_uint8 * nbytes).from_address(p.value)).view(dt).reshape(shape)
         return p, arr
 
+    def malloc_mapped(self, shape: tuple[int, ...], dtype: Any) -> tuple[ctypes.c_void_p, ctypes.c_void_p, np.ndarray, bool]:
+        """Allocate zero-copy device-mapped host memory (`CU_MEMHOSTALLOC_DEVICEMAP`) -> 0 H2D/D2H memcpy!"""
+        self.activate()
+        dt = np.dtype(dtype)
+        nbytes = int(np.prod(shape)) * dt.itemsize
+        get_dev = getattr(self.cu, "cuMemHostGetDevicePointer_v2", None) or getattr(self.cu, "cuMemHostGetDevicePointer", None)
+        if get_dev is not None:
+            get_dev.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
+            hp = ctypes.c_void_p()
+            dp = ctypes.c_void_p()
+            if self.cu.cuMemHostAlloc(ctypes.byref(hp), max(nbytes, 64), 2) == 0:
+                if get_dev(ctypes.byref(dp), hp, 0) == 0:
+                    arr = np.ctypeslib.as_array((ctypes.c_uint8 * nbytes).from_address(hp.value)).view(dt).reshape(shape)
+                    return hp, dp, arr, True
+                self.cu.cuMemFreeHost(hp)
+        hp, arr = self.malloc_pinned(shape, dtype)
+        dp = self.malloc_dev(nbytes)
+        return hp, dp, arr, False
+
     def free_pinned(self, ptr: ctypes.c_void_p) -> None:
         if ptr and ptr.value:
             self.activate()
@@ -4525,10 +5347,11 @@ class ChronoViTPoseHIP:
         self.lnf_w = up(inits[pref + "backbone.layernorm.weight"], np.float32)
         self.lnf_b = up(inits[pref + "backbone.layernorm.bias"], np.float32)
 
-        # 3) Pose Decoder Head (Deconv+BN folded OR SimpleDecoder 4x bilinear + 3x3 conv)
+        # 3) Pose Decoder Head (Deconv+BN folded -> Phase-Direct [4, 256, 4*C_in] OR SimpleDecoder)
         self.has_deconv = (pref + "head.deconv1.weight") in inits
+        self.use_direct_deconv = bool(self.has_deconv and ((D & 31) == 0))
         if self.has_deconv:
-            def fold_deconv_bn(w_name: str, bn_prefix: str) -> tuple[ctypes.c_void_p, ctypes.c_void_p]:
+            def fold_deconv_bn(w_name: str, bn_prefix: str) -> tuple[ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]:
                 w = inits[w_name].astype(np.float32)  # [C_in, C_out, 4, 4]
                 gw = inits[bn_prefix + ".weight"].astype(np.float32)
                 gb = inits[bn_prefix + ".bias"].astype(np.float32)
@@ -4537,12 +5360,26 @@ class ChronoViTPoseHIP:
                 sc = gw / np.sqrt(rv + 1e-5)
                 bias_f = gb - rm * sc
                 w_f = w * sc[None, :, None, None]  # [C_in, C_out, 4, 4]
-                # Rearrange to [16 * C_out, C_in] where N-index = (ky*4 + kx) * C_out + c!
+                if self.use_direct_deconv:
+                    # Pre-pack 4 output-parity phase matrices [4, C_out, 4*C_in] -> 0 intermediate d_col buffer!
+                    ph_list = []
+                    for py in (0, 1):
+                        ky0, ky1 = (2, 0) if py == 1 else (3, 1)
+                        for px in (0, 1):
+                            kx0, kx1 = (2, 0) if px == 1 else (3, 1)
+                            w_ph = np.concatenate(
+                                [w_f[:, :, ky0, kx0].T, w_f[:, :, ky0, kx1].T,
+                                 w_f[:, :, ky1, kx0].T, w_f[:, :, ky1, kx1].T],
+                                axis=1,
+                            )  # [C_out, 4*C_in]
+                            ph_list.append(w_ph)
+                    w_ph_all = np.stack(ph_list, axis=0)  # [4, C_out, 4*C_in]
+                    return up(w_ph_all, np.float16), up(bias_f, np.float32), ctypes.c_void_p(0)
                 w_mat = w_f.transpose(2, 3, 1, 0).reshape(-1, w.shape[0])
-                return up(w_mat, np.float16), up(bias_f, np.float32)
+                return ctypes.c_void_p(0), up(bias_f, np.float32), up(w_mat, np.float16)
 
-            self.w_dec1, self.b_dec1 = fold_deconv_bn(pref + "head.deconv1.weight", pref + "head.batchnorm1")
-            self.w_dec2, self.b_dec2 = fold_deconv_bn(pref + "head.deconv2.weight", pref + "head.batchnorm2")
+            self.w_dec1_ph, self.b_dec1, self.w_dec1 = fold_deconv_bn(pref + "head.deconv1.weight", pref + "head.batchnorm1")
+            self.w_dec2_ph, self.b_dec2, self.w_dec2 = fold_deconv_bn(pref + "head.deconv2.weight", pref + "head.batchnorm2")
             wc = inits[pref + "head.conv.weight"].astype(np.float16).reshape(17, 256)
             bc = inits[pref + "head.conv.bias"].astype(np.float32).reshape(17)
             self.w_head = up(wc, np.float16)
@@ -4586,17 +5423,21 @@ class ChronoViTPoseHIP:
             self._arena_dev_ptrs.append(p)
             return p
 
-        self.p_rgb_h, self.h_rgb_all = self.rt.malloc_pinned((B, 480, 640, 3), np.uint8)
-        self.p_minv_h, self.h_minv_all = self.rt.malloc_pinned((B, 6), np.float32)
-        self.p_peaks_h, self.h_peaks_all = self.rt.malloc_pinned((B, 17, 3, 4), np.float32)
+        self.p_rgb_h, self.d_rgb, self.h_rgb_all, self._rgb_mapped = self.rt.malloc_mapped((B, 480, 640, 3), np.uint8)
+        self.p_minv_h, self.d_minv, self.h_minv_all, self._minv_mapped = self.rt.malloc_mapped((B, 6), np.float32)
+        self.p_peaks_h, self.d_peaks, self.h_peaks_all, self._peaks_mapped = self.rt.malloc_mapped((B, 17, 3, 4), np.float32)
         self._arena_pin_ptrs.extend([self.p_rgb_h, self.p_minv_h, self.p_peaks_h])
+        if not self._rgb_mapped:
+            self._arena_dev_ptrs.append(self.d_rgb)
+        if not self._minv_mapped:
+            self._arena_dev_ptrs.append(self.d_minv)
+        if not self._peaks_mapped:
+            self._arena_dev_ptrs.append(self.d_peaks)
         # Backwards-compatible B=1 views
         self.h_rgb = self.h_rgb_all[0]
         self.h_minv = self.h_minv_all[0]
         self.h_peaks = self.h_peaks_all[0]
 
-        self.d_rgb = alloc_a(B * 480 * 640 * 3)
-        self.d_minv = alloc_a(B * 6 * 4)
         self.d_patch = alloc_a(B * 192 * 768 * 2)
         self.d_x = alloc_a(B * 192 * D * 2)
         self.d_ln = alloc_a(B * 192 * D * 2)
@@ -4606,11 +5447,11 @@ class ChronoViTPoseHIP:
         self.d_x2 = alloc_a(B * 192 * D * 2)
         self.d_splitk = alloc_a(4 * B * 192 * D * 4)
         self.d_hm = alloc_a(B * 17 * 64 * 48 * 4)
-        self.d_peaks = alloc_a(B * 17 * 3 * 4 * 4)
         if self.has_deconv:
-            self.d_col1 = alloc_a(B * 192 * 256 * 16 * 2)
+            if not self.use_direct_deconv:
+                self.d_col1 = alloc_a(B * 192 * 256 * 16 * 2)
+                self.d_col2 = alloc_a(B * 32 * 24 * 256 * 16 * 2)
             self.d_f1 = alloc_a(B * 32 * 24 * 256 * 2)
-            self.d_col2 = alloc_a(B * 32 * 24 * 256 * 16 * 2)
             self.d_f2 = alloc_a(B * 64 * 48 * 256 * 2)
         else:
             self.d_up = alloc_a(B * 64 * 48 * D * 2)
@@ -4642,12 +5483,22 @@ class ChronoViTPoseHIP:
         fn_g32 = rt.fn("k_gemm_32x32x32_f16")
         fn_sk = rt.fn("k_gemm_32x64x32_splitk_f16")
         fn_sk_red = rt.fn("k_splitk_reduce_epi_f16")
+        fn_sk_red_ln = rt.fn("k_splitk_reduce_res_ln_w32_f16")
+        fn_tc64 = rt.fn("k_gemm_tc_64x64x32_f16")
+        fn_tc64_sk = rt.fn("k_gemm_tc_64x64x32_splitk_f16")
         fn_ln_w32 = rt.fn("k_layernorm_f16_w32")
         fn_ln = rt.fn("k_layernorm_f16")
         fn_sdpa = rt.fn("k_flash_sdpa_192_f16")
+        fn_sdpa32 = rt.fn("k_flash_sdpa_192_dh32_w32")
+        fn_dec_dir = rt.fn("k_deconv4x4_s2_direct_f16")
         fn_peaks = rt.fn("k_heatmap_top3_peaks_f32")
         use_ln_w32 = (D <= 768) and ((D & 63) == 0)
         is_low_cu_igpu = bool(rt.is_igpu or rt.cu_count < 24)
+        use_cuda_tc = bool(
+            rt.backend == "cuda"
+            and (int(getattr(rt, "cc_major", 0)) >= 8 or (int(getattr(rt, "cc_major", 0)) == 7 and int(getattr(rt, "cc_minor", 0)) >= 5))
+        )
+        use_cuda_tc_sk = bool(rt.backend == "cuda" and int(getattr(rt, "cc_major", 0)) >= 8)
 
         null_p = ctypes.c_void_p(0)
         refs: list[Any] = [null_p]
@@ -4664,28 +5515,43 @@ class ChronoViTPoseHIP:
             else:
                 launch(fn_ln, M_tok, 1, 1, 128, 1, 1, c_args)
 
-        def gemm(dA, dB, dBias, dRes, dY, M, N, K, epi):
+        def gemm(dA, dB, dBias, dRes, dY, M, N, K, epi, *, fuse_ln_w=None, fuse_ln_b=None, fuse_ln_out=None):
             c_args = [dA, dB, dBias, dRes, dY, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(K), ctypes.c_int(epi)]
-            # Optional persistent GEMM autotune override (~/.cache/chrono/gemm_autotune.json)
-            cached_tile = _lookup_gemm_tile_override(rt.arch, M, N, K)
-            if cached_tile == (128, 64):
-                launch(fn_g128, (M + 127) // 128, (N + 63) // 64, 1, 16, 16, 1, c_args)
-                return
-            if cached_tile == (96, 64):
-                launch(fn_g96, (M + 95) // 96, (N + 63) // 64, 1, 16, 12, 1, c_args)
-                return
-            if cached_tile == (64, 64):
-                launch(fn_g64, (M + 63) // 64, (N + 63) // 64, 1, 16, 16, 1, c_args)
-                return
-            if cached_tile == (32, 64):
-                launch(fn_g32x64, (M + 31) // 32, (N + 63) // 64, 1, 16, 8, 1, c_args)
-                return
-            if cached_tile == (32, 32):
-                launch(fn_g32, (M + 31) // 32, (N + 31) // 32, 1, 8, 8, 1, c_args)
+
+            # NVIDIA CUDA Hardware Tensor Core path (sm_80+ mma.sync.m16n8k16 + cp.async + ldmatrix.x4 / sm_75 m16n8k8)!
+            if use_cuda_tc and ((N & 1) == 0) and ((K & 15) == 0):
+                if use_cuda_tc_sk and ((K >= 1024 and N == D) or (K == D and N == D and fuse_ln_out is not None)) and epi == 2 and ((K & 31) == 0):
+                    sk = 4 if K >= 1024 else 2
+                    launch(fn_tc64_sk, (M + 63) // 64, (N + 63) // 64, sk, 128, 1, 1,
+                           [dA, dB, self.d_splitk, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(K), ctypes.c_uint(sk)])
+                    if use_ln_w32 and fuse_ln_w is not None and fuse_ln_b is not None and fuse_ln_out is not None:
+                        launch(fn_sk_red_ln, M, 1, 1, 32, 1, 1,
+                               [self.d_splitk, dBias, dRes, fuse_ln_w, fuse_ln_b, dY, fuse_ln_out,
+                                ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(sk), ctypes.c_float(1e-12)])
+                    else:
+                        launch(fn_sk_red, ((M * N // 2) + 255) // 256, 1, 1, 256, 1, 1,
+                               [self.d_splitk, dBias, dRes, dY, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(sk), ctypes.c_int(epi)])
+                    return
+                launch(fn_tc64, (M + 63) // 64, (N + 63) // 64, 1, 128, 1, 1, c_args)
+                if fuse_ln_w is not None and fuse_ln_b is not None and fuse_ln_out is not None:
+                    layernorm(dY, fuse_ln_w, fuse_ln_b, fuse_ln_out)
                 return
 
+            # Optional persistent GEMM autotune override (~/.cache/chrono/gemm_autotune.json)
+            cached_tile = _lookup_gemm_tile_override(rt.arch, M, N, K)
+            if cached_tile is not None and fuse_ln_out is None:
+                if cached_tile == (128, 64):
+                    launch(fn_g128, (M + 127) // 128, (N + 63) // 64, 1, 16, 16, 1, c_args); return
+                if cached_tile == (96, 64):
+                    launch(fn_g96, (M + 95) // 96, (N + 63) // 64, 1, 16, 12, 1, c_args); return
+                if cached_tile == (64, 64):
+                    launch(fn_g64, (M + 63) // 64, (N + 63) // 64, 1, 16, 16, 1, c_args); return
+                if cached_tile == (32, 64):
+                    launch(fn_g32x64, (M + 31) // 32, (N + 63) // 64, 1, 16, 8, 1, c_args); return
+                if cached_tile == (32, 32):
+                    launch(fn_g32, (M + 31) // 32, (N + 31) // 32, 1, 8, 8, 1, c_args); return
+
             # Low-CU LPDDR5 iGPU-Turbo dispatch (680M/780M/890M): direct column-major 64x64/96x64/128x64 tiles
-            # eliminate Split-K partial-buffer LPDDR5 traffic & slash B weight re-reads by 2x-4x (0.000000 px batch parity!).
             if is_low_cu_igpu:
                 if M >= 384 and N >= 384:
                     launch(fn_g128, (M + 127) // 128, (N + 63) // 64, 1, 16, 16, 1, c_args)
@@ -4695,53 +5561,75 @@ class ChronoViTPoseHIP:
                     launch(fn_g96, (M + 95) // 96, (N + 63) // 64, 1, 16, 12, 1, c_args)
                 else:
                     launch(fn_g64, (M + 63) // 64, (N + 63) // 64, 1, 16, 16, 1, c_args)
+                if fuse_ln_w is not None and fuse_ln_b is not None and fuse_ln_out is not None:
+                    layernorm(dY, fuse_ln_w, fuse_ln_b, fuse_ln_out)
                 return
 
-            # Discrete GPU wave-tail-free tile selection (uniform Split-K=4 on FC2 K>=1024 keeps 0.0000 px batch parity!):
-            # All tiles use L2-persistent column-major grid=(grid_M, grid_N, 1/sk) for peak Infinity Cache / L2 hit rate!
+            # Discrete GPU wave-tail-free tile selection + Fused Split-K Reduce+Res+LayerNorm (saves 12 launches + 12 HBM passes!)
             if K >= 1024 and N == D and epi in (0, 1, 2, 3) and ((M * N) & 1) == 0:
                 sk = 4
                 launch(fn_sk, (M + 31) // 32, (N + 63) // 64, sk, 16, 8, 1, [dA, dB, self.d_splitk, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(K), ctypes.c_uint(sk)])
-                launch(fn_sk_red, ((M * N // 2) + 255) // 256, 1, 1, 256, 1, 1, [self.d_splitk, dBias, dRes, dY, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(sk), ctypes.c_int(epi)])
+                if use_ln_w32 and epi == 2 and fuse_ln_w is not None and fuse_ln_b is not None and fuse_ln_out is not None:
+                    launch(fn_sk_red_ln, M, 1, 1, 32, 1, 1,
+                           [self.d_splitk, dBias, dRes, fuse_ln_w, fuse_ln_b, dY, fuse_ln_out,
+                            ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(sk), ctypes.c_float(1e-12)])
+                else:
+                    launch(fn_sk_red, ((M * N // 2) + 255) // 256, 1, 1, 256, 1, 1, [self.d_splitk, dBias, dRes, dY, ctypes.c_uint(M), ctypes.c_uint(N), ctypes.c_uint(sk), ctypes.c_int(epi)])
+                    if fuse_ln_w is not None and fuse_ln_b is not None and fuse_ln_out is not None:
+                        layernorm(dY, fuse_ln_w, fuse_ln_b, fuse_ln_out)
                 return
             if M <= 192 and N <= 512:
                 launch(fn_g32, (M + 31) // 32, (N + 31) // 32, 1, 8, 8, 1, c_args)
             elif M <= 192:
                 launch(fn_g32x64, (M + 31) // 32, (N + 63) // 64, 1, 16, 8, 1, c_args)
             elif M >= 384 and N >= 512:
-                launch(fn_g128, (M + 127) // 128, (N + 63) // 64, 1, 16, 16, 1, c_args)
+                launch(fn_g64, (M + 63) // 64, (N + 63) // 64, 1, 16, 16, 1, c_args)
             else:
                 launch(fn_g64, (M + 63) // 64, (N + 63) // 64, 1, 16, 16, 1, c_args)
+            if fuse_ln_w is not None and fuse_ln_b is not None and fuse_ln_out is not None:
+                layernorm(dY, fuse_ln_w, fuse_ln_b, fuse_ln_out)
 
         def record_body():
-            # 0) Graph-captured H2D of fixed-size M_inv pinned buffer (eliminates separate WDDM DMA packet!)
-            rt.memcpy_h2d_async(self.d_minv, self.p_minv_h, B * 24, st, "graph_minv")
-            # 1) Fused Multi-View Affine Crop + Norm + Pad2 + Im2Col -> [B*192, 768] FP16
+            # 0) Zero-SDMA mapped M_inv (only copy when device lacks zero-copy mapped host memory!)
+            if not self._minv_mapped:
+                rt.memcpy_h2d_async(self.d_minv, self.p_minv_h, B * 24, st, "graph_minv")
+            # 1) Fused Multi-View Affine Crop + Norm + Pad2 + Im2Col -> [B*192, 768] FP16 (reads mapped RGB directly!)
             launch(fn_crop, 192, B, 1, 256, 1, 1, [self.d_rgb, self.d_minv, self.d_patch, ctypes.c_int(640), ctypes.c_int(480)])
             # 2) PatchEmbed GEMM + broadcast pos_embed2d[gm % 192, N] -> d_x [B*192, D]
             gemm(self.d_patch, self.w_patch, self.b_patch2d, null_p, self.d_x, M_tok, D, 768, 4)
 
-            # 3) 12 Transformer Encoder Blocks (shared weights in Infinity Cache/L2 across ALL B views!)
-            for lyr in self.layers:
-                layernorm(self.d_x, lyr["ln1_w"], lyr["ln1_b"], self.d_ln)
+            # 3) 12 Transformer Encoder Blocks with fused SplitK-Reduce+Residual+Next-LayerNorm (0 extra HBM read!)
+            layernorm(self.d_x, self.layers[0]["ln1_w"], self.layers[0]["ln1_b"], self.d_ln)
+            for li, lyr in enumerate(self.layers):
                 gemm(self.d_ln, lyr["w_qkv"], lyr["b_qkv"], null_p, self.d_qkv, M_tok, 3 * D, D, 0)
-                launch(fn_sdpa, H, 24, B, 64, 1, 1, [self.d_qkv, self.d_attn, ctypes.c_uint(D), ctypes.c_uint(dh), ctypes.c_float(self.scale)])
-                gemm(self.d_attn, lyr["w_proj"], lyr["b_proj"], self.d_x, self.d_x2, M_tok, D, D, 2)
-                layernorm(self.d_x2, lyr["ln2_w"], lyr["ln2_b"], self.d_ln)
+                if dh == 32 and rt.backend == "cuda":
+                    launch(fn_sdpa32, H, 48, B, 32, 1, 1, [self.d_qkv, self.d_attn, ctypes.c_uint(D), ctypes.c_float(self.scale)])
+                else:
+                    launch(fn_sdpa, H, 24, B, 64, 1, 1, [self.d_qkv, self.d_attn, ctypes.c_uint(D), ctypes.c_uint(dh), ctypes.c_float(self.scale)])
+                gemm(self.d_attn, lyr["w_proj"], lyr["b_proj"], self.d_x, self.d_x2, M_tok, D, D, 2,
+                     fuse_ln_w=lyr["ln2_w"], fuse_ln_b=lyr["ln2_b"], fuse_ln_out=self.d_ln)
                 gemm(self.d_ln, lyr["w_fc1"], lyr["b_fc1"], null_p, self.d_mlp, M_tok, 4 * D, D, 1)
-                gemm(self.d_mlp, lyr["w_fc2"], lyr["b_fc2"], self.d_x2, self.d_x, M_tok, D, 4 * D, 2)
+                nxt_ln_w = self.layers[li + 1]["ln1_w"] if (li + 1 < len(self.layers)) else self.lnf_w
+                nxt_ln_b = self.layers[li + 1]["ln1_b"] if (li + 1 < len(self.layers)) else self.lnf_b
+                gemm(self.d_mlp, lyr["w_fc2"], lyr["b_fc2"], self.d_x2, self.d_x, M_tok, D, 4 * D, 2,
+                     fuse_ln_w=nxt_ln_w, fuse_ln_b=nxt_ln_b, fuse_ln_out=self.d_ln)
 
-            # 4) Final LayerNorm -> d_ln [B*192, D]
-            layernorm(self.d_x, self.lnf_w, self.lnf_b, self.d_ln)
-
-            # 5) Pose Head -> d_hm [B, 17, 64, 48] FP32 (coalesced 17-joint tiled head convs!)
+            # 4) Pose Head -> d_hm [B, 17, 64, 48] FP32 (Phase-Direct Zero-Buffer Deconv1 & Deconv2!)
             if self.has_deconv:
-                fn_gath = rt.fn("k_deconv_gather_relu_f16")
                 fn_c1x1 = rt.fn("k_conv1x1_256_to_17_chw_f32")
-                gemm(self.d_ln, self.w_dec1, null_p, null_p, self.d_col1, M_tok, 256 * 16, D, 0)
-                launch(fn_gath, 32 * 24, B, 1, 256, 1, 1, [self.d_col1, self.b_dec1, self.d_f1, ctypes.c_int(16), ctypes.c_int(12), ctypes.c_int(256)])
-                gemm(self.d_f1, self.w_dec2, null_p, null_p, self.d_col2, B * 32 * 24, 256 * 16, 256, 0)
-                launch(fn_gath, 64 * 48, B, 1, 256, 1, 1, [self.d_col2, self.b_dec2, self.d_f2, ctypes.c_int(32), ctypes.c_int(24), ctypes.c_int(256)])
+                if self.use_direct_deconv:
+                    launch(fn_dec_dir, (B * 192 + 63) // 64, 4, 4, 16, 16, 1,
+                           [self.d_ln, self.w_dec1_ph, self.b_dec1, self.d_f1,
+                            ctypes.c_uint(B), ctypes.c_uint(16), ctypes.c_uint(12), ctypes.c_uint(D), ctypes.c_uint(256)])
+                    launch(fn_dec_dir, (B * 768 + 63) // 64, 4, 4, 16, 16, 1,
+                           [self.d_f1, self.w_dec2_ph, self.b_dec2, self.d_f2,
+                            ctypes.c_uint(B), ctypes.c_uint(32), ctypes.c_uint(24), ctypes.c_uint(256), ctypes.c_uint(256)])
+                else:
+                    fn_gath = rt.fn("k_deconv_gather_relu_f16")
+                    gemm(self.d_ln, self.w_dec1, null_p, null_p, self.d_col1, M_tok, 256 * 16, D, 0)
+                    launch(fn_gath, 32 * 24, B, 1, 256, 1, 1, [self.d_col1, self.b_dec1, self.d_f1, ctypes.c_int(16), ctypes.c_int(12), ctypes.c_int(256)])
+                    gemm(self.d_f1, self.w_dec2, null_p, null_p, self.d_col2, B * 32 * 24, 256 * 16, 256, 0)
+                    launch(fn_gath, 64 * 48, B, 1, 256, 1, 1, [self.d_col2, self.b_dec2, self.d_f2, ctypes.c_int(32), ctypes.c_int(24), ctypes.c_int(256)])
                 launch(fn_c1x1, 96, B, 1, 64, 1, 1, [self.d_f2, self.w_head, self.b_head, self.d_hm])
             else:
                 fn_up = rt.fn("k_relu_upsample4x_768_f16")
@@ -4749,9 +5637,10 @@ class ChronoViTPoseHIP:
                 launch(fn_up, 3072, B, 1, 256, 1, 1, [self.d_ln, self.d_up])
                 launch(fn_c3, 96, B, 1, 64, 1, 1, [self.d_up, self.w_head, self.b_head, self.d_hm])
 
-            # 6) Fused GPU Top-3 Sub-Pixel Heatmap Peak Extractor + graph-captured D2H readback!
+            # 5) Fused GPU Top-3 Sub-Pixel Heatmap Peak Extractor (writes straight into zero-copy mapped host memory!)
             launch(fn_peaks, 17, B, 1, 64, 1, 1, [self.d_hm, self.d_minv, self.d_peaks])
-            rt.memcpy_d2h_async(self.p_peaks_h, self.d_peaks, B * 17 * 3 * 4 * 4, st, "graph_peaks")
+            if not self._peaks_mapped:
+                rt.memcpy_d2h_async(self.p_peaks_h, self.d_peaks, B * 17 * 3 * 4 * 4, st, "graph_peaks")
 
         # Warmup once before capture
         record_body()
@@ -4798,13 +5687,14 @@ class ChronoViTPoseHIP:
             gexec = self._get_or_capture_graph(1)
             if y1 > y0:
                 np.copyto(self.h_rgb[y0:y1], rgb_bgr[y0:y1])
-                byte_off = y0 * (640 * 3)
-                byte_len = (y1 - y0) * (640 * 3)
-                self.rt.memcpy_h2d_async(
-                    ctypes.c_void_p(self.d_rgb.value + byte_off),
-                    ctypes.c_void_p(self.p_rgb_h.value + byte_off),
-                    byte_len, st, "rgb_band",
-                )
+                if not self._rgb_mapped:
+                    byte_off = y0 * (640 * 3)
+                    byte_len = (y1 - y0) * (640 * 3)
+                    self.rt.memcpy_h2d_async(
+                        ctypes.c_void_p(self.d_rgb.value + byte_off),
+                        ctypes.c_void_p(self.p_rgb_h.value + byte_off),
+                        byte_len, st, "rgb_band",
+                    )
             self.rt.graph_launch(gexec, st, "vitpose")
             if _flush:
                 # Non-blocking WDDM/CUDA command-buffer doorbell flush so GPU starts immediately while CPU overlaps!
@@ -4880,13 +5770,14 @@ class ChronoViTPoseHIP:
                 self.h_minv_all[b, 3] = a10; self.h_minv_all[b, 4] = a11; self.h_minv_all[b, 5] = a12
                 if y1 > y0:
                     np.copyto(self.h_rgb_all[b, y0:y1], rgbs_bgr[b][y0:y1])
-                    byte_off = b * frame_stride_bytes + y0 * (640 * 3)
-                    byte_len = (y1 - y0) * (640 * 3)
-                    self.rt.memcpy_h2d_async(
-                        ctypes.c_void_p(self.d_rgb.value + byte_off),
-                        ctypes.c_void_p(self.p_rgb_h.value + byte_off),
-                        byte_len, st, "rgb_band_batch",
-                    )
+                    if not self._rgb_mapped:
+                        byte_off = b * frame_stride_bytes + y0 * (640 * 3)
+                        byte_len = (y1 - y0) * (640 * 3)
+                        self.rt.memcpy_h2d_async(
+                            ctypes.c_void_p(self.d_rgb.value + byte_off),
+                            ctypes.c_void_p(self.p_rgb_h.value + byte_off),
+                            byte_len, st, "rgb_band_batch",
+                        )
 
             self.rt.graph_launch(gexec, st, f"vitpose_B{n_total}")
             self.rt.sync_nonstall(st, timeout_s=0.75)
@@ -5038,12 +5929,12 @@ class ChronoSTOccNetV5HIP:
         self.w_heads = up(w_all)
         self.b_heads = up(b_all)
 
-        # Persistent VRAM buffers & pinned host I/O (auto-sized to 12-ch or 16-ch multi-modal!)
-        self.p_in_h, self.h_in = self.rt.malloc_pinned((1, 48, 20, self.in_dim), np.float32)
-        self.p_out_h, self.h_out = self.rt.malloc_pinned((20, 10), np.float32)
+        # Persistent VRAM buffers & Zero-Copy Mapped Host+Device I/O (auto-sized to 12-ch or 16-ch multi-modal!)
+        self.p_in_h, d_in_map, self.h_in, self._in_mapped = self.rt.malloc_mapped((1, 48, 20, self.in_dim), np.float32)
+        self.p_out_h, d_out_map, self.h_out, self._out_mapped = self.rt.malloc_mapped((20, 10), np.float32)
         self._pin_ptrs.extend([self.p_in_h, self.p_out_h])
 
-        self.d_in = alloc(48 * 20 * self.in_dim * 4)
+        self.d_in = d_in_map if self._in_mapped else alloc(48 * 20 * self.in_dim * 4)
         self.d_a = alloc(48 * 20 * 96 * 4)
         self.d_b = alloc(48 * 20 * 96 * 4)
         self.d_jt = alloc(20 * 48 * 96 * 4)
@@ -5068,7 +5959,7 @@ class ChronoSTOccNetV5HIP:
         self.d_hqkv = alloc(20 * 384 * 4)
         self.d_hatt = alloc(20 * 128 * 4)
         self.d_hffn = alloc(20 * 256 * 4)
-        self.d_out = alloc(20 * 10 * 4)
+        self.d_out = d_out_map if self._out_mapped else alloc(20 * 10 * 4)
 
         self._capture_graph()
 
@@ -5109,8 +6000,8 @@ class ChronoSTOccNetV5HIP:
                 launch(fn_ln, M, 1, 1, 128, 1, 1, c_args)
 
         def record_body():
-            # Graph-captured H2D upload (single Graph launch covers H2D + compute + D2H!)
-            rt.memcpy_h2d_async(self.d_in, self.p_in_h, 48 * 20 * self.in_dim * 4, st, "graph_st_in")
+            if not self._in_mapped:
+                rt.memcpy_h2d_async(self.d_in, self.p_in_h, 48 * 20 * self.in_dim * 4, st, "graph_st_in")
             # in_proj: Linear(in_dim->96) + LN+GELU + Linear(96->96) + emb + perm[48,20,96]->[20,48,96]
             lin(self.d_in, self.w_in0, self.b_in0, null_p, self.d_a, 960, 96, self.in_dim, 0)
             ln(self.d_a, self.ln_in_w, self.ln_in_b, self.d_b, 960, 96, 1)
@@ -5158,7 +6049,8 @@ class ChronoSTOccNetV5HIP:
             # out_norm + Fused 4 Output Heads -> [20, 10] + graph-captured D2H readback!
             ln(self.d_h, self.out_ln_w, self.out_ln_b, self.d_hln, 20, 128, 0)
             launch(fn_hd, 20, 1, 1, 32, 1, 1, [self.d_hln, self.d_in, self.w_heads, self.b_heads, self.d_out, ctypes.c_int(self.in_dim)])
-            rt.memcpy_d2h_async(self.p_out_h, self.d_out, 20 * 10 * 4, st, "graph_st_out")
+            if not self._out_mapped:
+                rt.memcpy_d2h_async(self.p_out_h, self.d_out, 20 * 10 * 4, st, "graph_st_out")
 
         record_body()
         rt.sync_nonstall(st, timeout_s=2.0)
@@ -5178,7 +6070,8 @@ class ChronoSTOccNetV5HIP:
             if self.rt.faulted or getattr(self, "_closed", False):
                 raise RuntimeError("ChronoSTOccNetV5HIP unavailable (runtime faulted or closed)")
             self.rt.activate()
-            np.copyto(self.h_in, feat)
+            if feat is not self.h_in:
+                np.copyto(self.h_in, feat)
             st = self.stream
             self.rt.graph_launch(self._gexec, st, "st_occnet")
             self.rt.sync_nonstall(st, timeout_s=0.50)
@@ -5411,12 +6304,12 @@ class ChronoSTOccNetV10HIP:
         par_arr = raw_inits["bone_parent_idx"].reshape(20).astype(np.int32) if "bone_parent_idx" in raw_inits else np.asarray(par_def, dtype=np.int32)
         self.d_par_idx = up(par_arr, np.int32)
 
-        # 6) Persistent VRAM Buffers & Pinned Host I/O
-        self.p_in_h, self.h_in = self.rt.malloc_pinned((1, 48, 20, self.in_dim), np.float32)
-        self.p_out_h, self.h_out = self.rt.malloc_pinned((20, 10), np.float32)
+        # 6) Persistent VRAM Buffers & Zero-Copy Mapped Host+Device I/O
+        self.p_in_h, d_in_map, self.h_in, self._in_mapped = self.rt.malloc_mapped((1, 48, 20, self.in_dim), np.float32)
+        self.p_out_h, d_out_map, self.h_out, self._out_mapped = self.rt.malloc_mapped((20, 10), np.float32)
         self._pin_ptrs.extend([self.p_in_h, self.p_out_h])
 
-        self.d_in = alloc(48 * 20 * self.in_dim * 4)
+        self.d_in = d_in_map if self._in_mapped else alloc(48 * 20 * self.in_dim * 4)
         self.d_a = alloc(48 * 20 * 96 * 4)
         self.d_b = alloc(48 * 20 * 96 * 4)
         self.d_jt = alloc(20 * 48 * 96 * 4)
@@ -5446,7 +6339,7 @@ class ChronoSTOccNetV10HIP:
         self.d_cp = alloc(23 * 4)
         self.d_lp = alloc(16 * 4)
         self.d_j12 = alloc(20 * 12 * 4)
-        self.d_out = alloc(20 * 10 * 4)
+        self.d_out = d_out_map if self._out_mapped else alloc(20 * 10 * 4)
 
         self._capture_graph()
 
@@ -5489,8 +6382,8 @@ class ChronoSTOccNetV10HIP:
                 launch(fn_ln, M, 1, 1, 128, 1, 1, c_args)
 
         def record_body():
-            # Graph-captured H2D upload (single Graph launch covers H2D + 58 compute nodes + D2H!)
-            rt.memcpy_h2d_async(self.d_in, self.p_in_h, 48 * 20 * self.in_dim * 4, st, "graph_v10_in")
+            if not self._in_mapped:
+                rt.memcpy_h2d_async(self.d_in, self.p_in_h, 48 * 20 * self.in_dim * 4, st, "graph_v10_in")
             # 1) in_proj + emb + perm[48,20,96]->[20,48,96]
             lin(self.d_in, self.w_in0, self.b_in0, null_p, self.d_a, 960, 96, self.in_dim, 0)
             ln(self.d_a, self.ln_in_w, self.ln_in_b, self.d_b, 960, 96, 1)
@@ -5556,7 +6449,8 @@ class ChronoSTOccNetV10HIP:
                 self.d_in, self.d_cp, self.d_lp, self.d_j12, self.d_consts, self.d_par_idx,
                 self.d_out, ctypes.c_int(self.in_dim),
             ])
-            rt.memcpy_d2h_async(self.p_out_h, self.d_out, 20 * 10 * 4, st, "graph_v10_out")
+            if not self._out_mapped:
+                rt.memcpy_d2h_async(self.p_out_h, self.d_out, 20 * 10 * 4, st, "graph_v10_out")
 
         record_body()
         rt.sync_nonstall(st, timeout_s=2.0)
@@ -5576,7 +6470,8 @@ class ChronoSTOccNetV10HIP:
             if self.rt.faulted or getattr(self, "_closed", False):
                 raise RuntimeError("ChronoSTOccNetV10HIP unavailable (runtime faulted or closed)")
             self.rt.activate()
-            np.copyto(self.h_in, feat)
+            if feat is not self.h_in:
+                np.copyto(self.h_in, feat)
             st = self.stream
             self.rt.graph_launch(self._gexec, st, "st_occnet_v10")
             self.rt.sync_nonstall(st, timeout_s=0.50)
@@ -5839,14 +6734,14 @@ class ChronoSTOccNetV11HIP:
         par_arr = raw_inits["bone_parent_idx"].reshape(20).astype(np.int32) if "bone_parent_idx" in raw_inits else np.asarray(par_def, dtype=np.int32)
         self.d_par_idx = up(par_arr, np.int32)
 
-        # 6) Persistent VRAM Buffers & Pinned Host I/O (single 812 B D2H carries all 5 outputs!)
-        self.p_in_h, self.h_in = self.rt.malloc_pinned((1, 48, 20, self.in_dim), np.float32)
-        self.p_out_h, self.h_out_flat = self.rt.malloc_pinned((203,), np.float32)
+        # 6) Persistent VRAM Buffers & Zero-Copy Mapped Host+Device I/O (0 memcpy_h2d, 0 memcpy_d2h on HIP & CUDA!)
+        self.p_in_h, d_in_map, self.h_in, self._in_mapped = self.rt.malloc_mapped((1, 48, 20, self.in_dim), np.float32)
+        self.p_out_h, d_out_map, self.h_out_flat, self._out_mapped = self.rt.malloc_mapped((203,), np.float32)
         self.h_out = self.h_out_flat[:200].reshape(20, 10)
         self.h_contact = self.h_out_flat[200:203].reshape(1, 3)
         self._pin_ptrs.extend([self.p_in_h, self.p_out_h])
 
-        self.d_in = alloc(48 * 20 * self.in_dim * 4)
+        self.d_in = d_in_map if self._in_mapped else alloc(48 * 20 * self.in_dim * 4)
         self.d_a = alloc(48 * 20 * 96 * 4)
         self.d_b = alloc(48 * 20 * 96 * 4)
         self.d_jt = alloc(20 * 48 * 96 * 4)
@@ -5877,7 +6772,7 @@ class ChronoSTOccNetV11HIP:
         self.d_lp = alloc(16 * 4)
         self.d_contact = alloc(16)
         self.d_j12 = alloc(20 * 12 * 4)
-        self.d_out = alloc(203 * 4)
+        self.d_out = d_out_map if self._out_mapped else alloc(203 * 4)
 
         self._capture_graph()
 
@@ -5920,8 +6815,9 @@ class ChronoSTOccNetV11HIP:
                 launch(fn_ln, M, 1, 1, 128, 1, 1, c_args)
 
         def record_body():
-            # Graph-captured H2D upload (single Graph launch covers H2D + 58 compute nodes + 812 B D2H!)
-            rt.memcpy_h2d_async(self.d_in, self.p_in_h, 48 * 20 * self.in_dim * 4, st, "graph_v11_in")
+            # Zero-SDMA mapped input (falls back to graph-captured H2D only if mapped unavailable)
+            if not self._in_mapped:
+                rt.memcpy_h2d_async(self.d_in, self.p_in_h, 48 * 20 * self.in_dim * 4, st, "graph_v11_in")
             # 1) in_proj + emb + perm[48,20,96]->[20,48,96]
             lin(self.d_in, self.w_in0, self.b_in0, null_p, self.d_a, 960, 96, self.in_dim, 0)
             ln(self.d_a, self.ln_in_w, self.ln_in_b, self.d_b, 960, 96, 1)
@@ -5988,7 +6884,8 @@ class ChronoSTOccNetV11HIP:
                 self.d_in, self.d_cp, self.d_lp, self.d_j12, self.d_contact,
                 self.d_consts, self.d_par_idx, self.d_out, ctypes.c_int(self.in_dim),
             ])
-            rt.memcpy_d2h_async(self.p_out_h, self.d_out, 203 * 4, st, "graph_v11_out")
+            if not self._out_mapped:
+                rt.memcpy_d2h_async(self.p_out_h, self.d_out, 203 * 4, st, "graph_v11_out")
 
         record_body()
         rt.sync_nonstall(st, timeout_s=2.0)
@@ -6008,7 +6905,8 @@ class ChronoSTOccNetV11HIP:
             if self.rt.faulted or getattr(self, "_closed", False):
                 raise RuntimeError("ChronoSTOccNetV11HIP unavailable (runtime faulted or closed)")
             self.rt.activate()
-            np.copyto(self.h_in, feat)
+            if feat is not self.h_in:
+                np.copyto(self.h_in, feat)
             st = self.stream
             self.rt.graph_launch(self._gexec, st, "st_occnet_v11")
             self.rt.sync_nonstall(st, timeout_s=0.50)

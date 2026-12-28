@@ -28,6 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -225,6 +226,9 @@ class Foot6DoFROIRunner:
         self.provider_name: str = "NONE"
         self.device_id: int = int(device_id)
         self._dml_lock: Any = None
+        self.gpu_init_errors: list[str] = []
+        self.cpu_fallback_active: bool = False
+        self.cpu_fallback_reason: str = ""
         if self.onnx_path.is_file():
             _force_cpu = (
                 providers is not None
@@ -246,35 +250,59 @@ class Foot6DoFROIRunner:
                         )
                         self.in_channels = int(self._chrono_engine.in_channels)
                         self.provider_name = f"ChronoBLAS({self._chrono_engine.ctx.arch_name})"
-                except Exception:
+                    else:
+                        self.gpu_init_errors.append(
+                            "Foot6DoF ChronoBLAS unavailable (chronologic-engine package/native DLL missing or DML collision)"
+                        )
+                except Exception as exc:
+                    err_msg = f"Foot6DoF ChronoBLAS init failed: {exc}"
+                    self.gpu_init_errors.append(err_msg)
+                    print(f"[!] [Kononect GPU] {err_msg}; trying GPU ONNX Runtime provider...", file=sys.stderr, flush=True)
                     self._chrono_engine = None
         if self.onnx_path.is_file() and self._chrono_engine is None:
             avail = ort.get_available_providers()
-            _chrono_active = False
+            _hip_active = False
+            _dml_dev = self.device_id
             _get_dml_lock = None
             _retain_dml = None
-            try:
-                from gpu_autotune import (
-                    get_dml_device_lock as _gdl,
-                    is_chrono_gpu_active_on as _cgpu_chk,
-                    retain_dml_session as _ret_dml,
-                )
+            _reg_dml = None
+            if not _force_cpu:
+                try:
+                    from gpu_autotune import (
+                        enumerate_dxgi_adapters as _enum_dxgi,
+                        get_dml_device_lock as _gdl,
+                        is_chrono_hip_active_on as _hip_chk,
+                        register_active_dml_device as _reg_d,
+                        retain_dml_session as _ret_dml,
+                    )
 
-                _chrono_active = bool(_cgpu_chk(self.device_id))
-                _get_dml_lock = _gdl
-                _retain_dml = _ret_dml
-            except Exception:
-                pass
+                    if self.device_id == 0:
+                        _adps = _enum_dxgi()
+                        _disc = [a for a in _adps if not a.is_integrated]
+                        if _disc:
+                            _dml_dev = int(max(_disc, key=lambda a: a.dedicated_vram_bytes).index)
+                        elif _adps:
+                            _dml_dev = int(_adps[0].index)
+                    _hip_active = bool(_hip_chk(self.device_id)) or bool(_hip_chk(_dml_dev))
+                    _get_dml_lock = _gdl
+                    _retain_dml = _ret_dml
+                    _reg_dml = _reg_d
+                except Exception:
+                    pass
             if providers is None:
                 cand: list[Any] = []
                 if "CUDAExecutionProvider" in avail:
-                    cand.append("CUDAExecutionProvider")
-                if (not _chrono_active) and ("DmlExecutionProvider" in avail):
-                    cand.append(("DmlExecutionProvider", {"device_id": self.device_id}))
+                    cand.append(("CUDAExecutionProvider", {"device_id": self.device_id}))
+                if (not _hip_active) and ("DmlExecutionProvider" in avail):
+                    cand.append(("DmlExecutionProvider", {"device_id": _dml_dev}))
+                elif _hip_active and "DmlExecutionProvider" in avail:
+                    self.gpu_init_errors.append(
+                        f"DirectML blocked on AMD HIP-active device {self.device_id} (install precompiled chronologic-engine HSACO/DLLs for GPU Foot6DoF)"
+                    )
                 cand.append("CPUExecutionProvider")
             else:
                 cand = [
-                    ("DmlExecutionProvider", {"device_id": self.device_id})
+                    ("DmlExecutionProvider", {"device_id": _dml_dev})
                     if p == "DmlExecutionProvider"
                     else p
                     for p in providers
@@ -287,6 +315,12 @@ class Foot6DoFROIRunner:
             so.intra_op_num_threads = 4
             so.inter_op_num_threads = 1
             _uses_dml = any((pr[0] if isinstance(pr, (tuple, list)) else pr) == "DmlExecutionProvider" for pr in cand)
+            if _uses_dml and hasattr(so, "add_free_dimension_override_by_name"):
+                for _dn in ("B", "batch_size", "batch", "N"):
+                    try:
+                        so.add_free_dimension_override_by_name(_dn, 2)
+                    except Exception:
+                        pass
             if _uses_dml:
                 self._sess = ort.InferenceSession(
                     str(self.onnx_path), sess_options=so, providers=cand, disabled_optimizers=["SimplifiedLayerNormFusion"]
@@ -295,10 +329,23 @@ class Foot6DoFROIRunner:
                 self._sess = ort.InferenceSession(str(self.onnx_path), sess_options=so, providers=cand)
             self.provider_name = self._sess.get_providers()[0]
             if self.provider_name == "DmlExecutionProvider":
+                self.device_id = _dml_dev
+                if _reg_dml is not None:
+                    _reg_dml(_dml_dev)
                 if _get_dml_lock is not None:
-                    self._dml_lock = _get_dml_lock(self.device_id)
+                    self._dml_lock = _get_dml_lock(_dml_dev)
                 if _retain_dml is not None:
-                    _retain_dml(self._sess, self.device_id)
+                    _retain_dml(self._sess, _dml_dev)
+            elif self.provider_name == "CPUExecutionProvider" and (not _force_cpu):
+                self.cpu_fallback_active = True
+                self.cpu_fallback_reason = " | ".join(dict.fromkeys(self.gpu_init_errors)) or (
+                    f"No GPU provider succeeded for {self.onnx_path.name} (ORT available={avail})"
+                )
+                print(
+                    f"[WARNING] [Kononect GPU] Foot6DoF-ROI FELL BACK TO CPUExecutionProvider: {self.cpu_fallback_reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             inp0 = self._sess.get_inputs()[0]
             self._roi_in_name = inp0.name
             if len(inp0.shape) >= 2 and isinstance(inp0.shape[1], int):
@@ -685,6 +732,22 @@ class Foot6DoFEngine:
         roi_res = self.roi_runner.infer_pair(dm, fg, raw_valid, (pts[15], pts[16]), meta_lr, rgb_bgr=rgb_use)
         used_roi = roi_res is not None
 
+        # 1b) Read fused GPU Foot Cloud PCA already computed inside Foot6DoF's SINGLE GPU Graph (0 extra sync, 0 CPU!)
+        _gpu_pca_pair: list[tuple[np.ndarray | None, np.ndarray | None, float]] | None = None
+        _chrono_ft = getattr(self.roi_runner, "_chrono_engine", None)
+        if _chrono_ft is not None and (not allow_ankle_snap) and hasattr(_chrono_ft, "last_gpu_pca_out") and roi_res is not None:
+            po = _chrono_ft.last_gpu_pca_out
+            _gpu_pca_pair = []
+            for _si in range(2):
+                if float(po[_si, 0]) > 0.5:
+                    _gpu_pca_pair.append((
+                        po[_si, 1:4].astype(np.float64).copy(),
+                        (po[_si, 5:8].astype(np.float64).copy() if float(po[_si, 4]) > 0.5 else None),
+                        float(po[_si, 8]),
+                    ))
+                else:
+                    _gpu_pca_pair.append((None, None, 0.0))
+
         # 2) Dense stride=1 local 3D point cloud extraction ONLY around ankle bounding boxes (fast <0.25 ms!)
         foot_len = 0.32 * float(lt)
         heel_len = 0.14 * float(lt)
@@ -744,12 +807,16 @@ class Foot6DoFEngine:
                     v_sh = kn - ank
                     u_shin = v_sh / max(float(np.linalg.norm(v_sh)), 1e-4)
 
-            # B) Local dense stride=1 unbiased 3D U6 foot cloud PCA (Rust zero-alloc path -> Python fallback!)
+            # B) Local dense stride=1 unbiased 3D U6 foot cloud PCA (100% GPU VRAM -> Rust -> Python fallback!)
             pca_fwd: np.ndarray | None = None
             pca_up: np.ndarray | None = None
             pca_conf = 0.0
             z_a = float(ank[2])
-            if 0.45 <= z_a <= 4.30:
+            if _gpu_pca_pair is not None:
+                pca_fwd, pca_up, pca_conf = _gpu_pca_pair[si]
+                if pca_fwd is not None:
+                    pca_flags[si] = True
+            elif 0.45 <= z_a <= 4.30:
                 _used_rs_pca = False
                 try:
                     from kononect.rust_backend import rs_foot_cloud_pca_240 as _rs_pca

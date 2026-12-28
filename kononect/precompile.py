@@ -99,6 +99,19 @@ def precompile_runtime(
             _fe.run(np.full((240, 320), 2.0, dtype=np.float32), fg_prior=np.ones((120, 160), dtype=np.bool_))
         except Exception:
             pass
+        try:
+            import numpy as np
+            import pose_estimator_dml as _ped
+            _pk = np.zeros((17, 4), dtype=np.float32)
+            _dm = np.zeros((120, 160), dtype=np.bool_)
+            _pr = np.full((17, 2), np.nan, dtype=np.float32)
+            _rgb_z = np.zeros((480, 640, 3), dtype=np.uint8)
+            _xy, _cf, _ = _ped._decode_vitpose_peaks_njit(_pk, 1.0, _pr, False, _dm, False, _dm, False, 1.8, _ped.FX_RGB)
+            _ped._pose_postprocess_17_njit(_rgb_z, _xy, _cf, _dm, _dm, _dm, False, False)
+            if hasattr(_ped, "_person_mask_bounds_and_zref_njit"):
+                _ped._person_mask_bounds_and_zref_njit(_dm, _dm, False)
+        except Exception:
+            pass
 
     dt = time.perf_counter() - t0
     if announce_launch:

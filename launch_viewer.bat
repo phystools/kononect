@@ -1,5 +1,5 @@
 @echo off
-title Kononect v4.1.1 - 127Hz Live 2D+3D Mocap Viewer (Auto-GPU)
+title Kononect v4.1.2 - 127Hz Live 2D+3D Mocap Viewer (Auto-GPU)
 set "PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%PY%" (
     echo [*] First-time setup detected - auto-installing Kononect dependencies and models...

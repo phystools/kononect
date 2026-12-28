@@ -24,8 +24,9 @@ def test_select_ort_matrix_across_os_and_gpus() -> None:
     assert pkg.startswith("onnxruntime-directml")
     assert fb is not None and fb.startswith("onnxruntime>=")
     plan_nv = ai.plan_dependencies(hw=hw_win_nv_nodll)
-    assert any("nvidia-cuda-nvrtc-cu12" in p for p in plan_nv.optional_packages)
-    assert any("chronologic-engine" in p for p in plan_nv.optional_packages)
+    assert any("nvidia-cuda-nvrtc-cu12" in p for p in plan_nv.required_packages)
+    assert any("chronologic-engine" in p and "win_amd64.whl" in p for p in plan_nv.required_packages)
+    assert plan_nv.optional_packages == ()
 
     # Windows NVIDIA with CUDA 12 + cuDNN 9 DLLs -> onnxruntime-gpu + nvidia-cuda-nvrtc-cu12 + chronologic-engine
     hw_win_nv_cuda = ai.HostHardwareProfile(
@@ -44,8 +45,9 @@ def test_select_ort_matrix_across_os_and_gpus() -> None:
     plan_amd = ai.plan_dependencies(hw=hw_win_amd, installed_ort_dists=("onnxruntime",))
     assert plan_amd.ort_package.startswith("onnxruntime-directml")
     assert plan_amd.conflicting_ort_packages == ("onnxruntime",)
-    assert any("chronologic-engine" in p for p in plan_amd.optional_packages)
-    assert not any("nvidia-cuda-nvrtc-cu12" in p for p in plan_amd.optional_packages)
+    assert any("chronologic-engine" in p and "win_amd64.whl" in p for p in plan_amd.required_packages)
+    assert not any("nvidia-cuda-nvrtc-cu12" in p for p in plan_amd.required_packages)
+    assert plan_amd.optional_packages == ()
     assert any("PySide6" in p for p in plan_amd.required_packages)
 
     # Linux NVIDIA -> onnxruntime-gpu with CPU fallback

@@ -1508,7 +1508,14 @@ class DirectMLPoseEngine:
         seg_threads: int = 0,
         gpu_sync_mode: str = "fast",
         gpu_backend: str = "auto",
+        allow_cpu_fallback: bool = False,
     ) -> None:
+        self._requested_gpu_backend = str(gpu_backend or "auto").strip().lower()
+        self.allow_cpu_fallback = bool(allow_cpu_fallback) or (self._requested_gpu_backend == "cpu")
+        self.gpu_init_errors: list[str] = []
+        self.is_cpu_only: bool = False
+        self.cpu_fallback_active: bool = False
+        self.cpu_fallback_reason: str = ""
         if detect_gpu_profile is not None:
             try:
                 self.gpu_profile = detect_gpu_profile(
@@ -1518,6 +1525,8 @@ class DirectMLPoseEngine:
                 self.gpu_profile = detect_gpu_profile(preferred_backend=gpu_backend, device_id=device_id)
         else:
             self.gpu_profile = None
+        if self.gpu_profile is not None and getattr(self.gpu_profile, "gpu_init_errors", ()):
+            self.gpu_init_errors.extend(self.gpu_profile.gpu_init_errors)
         self.device_id = device_id if self.gpu_profile is None else (device_id if device_id != 0 else self.gpu_profile.device_id)
         if seg_device_id is None:
             self.seg_device_id = (
@@ -1612,7 +1621,9 @@ class DirectMLPoseEngine:
                     set_chrono_sync_mode(gpu_sync_mode, device_id=self.device_id)
                     self._pose_active_provider = f"ChronoCUDA({self._chrono_vit.rt.arch})"
                 except Exception as e:
-                    print(f"[!] Chrono CUDA ViTPose init failed ({e}); falling back to auto-detected ORT provider.", flush=True)
+                    err_s = f"Chrono-CUDA ViTPose init failed: {e}"
+                    self.gpu_init_errors.append(err_s)
+                    print(f"[!] {err_s}; falling back to auto-detected GPU ORT provider.", file=sys.stderr, flush=True)
                     self._chrono_vit = None
             elif want_rocm and is_chrono_rocm_available(self.device_id):
                 try:
@@ -1620,28 +1631,85 @@ class DirectMLPoseEngine:
                     set_chrono_sync_mode(gpu_sync_mode, device_id=self.device_id)
                     self._pose_active_provider = f"ChronoROCm({self._chrono_vit.rt.arch})"
                 except Exception as e:
-                    print(f"[!] Chrono ROCm ViTPose init failed ({e}); falling back to auto-detected ORT provider.", flush=True)
+                    err_s = f"Chrono-ROCm ViTPose init failed: {e}"
+                    self.gpu_init_errors.append(err_s)
+                    print(f"[!] {err_s}; falling back to auto-detected GPU ORT provider.", file=sys.stderr, flush=True)
                     self._chrono_vit = None
 
         if self._chrono_vit is None:
+            _require_pose_gpu = (self._requested_gpu_backend != "cpu") and (not self.allow_cpu_fallback)
             if create_optimized_ort_session is not None and self.gpu_profile is not None:
-                self.rtm_sess, self._pose_active_provider = create_optimized_ort_session(
-                    rtm_path,
-                    profile=self.gpu_profile,
-                    role="pose",
-                    device_id_override=self.device_id,
-                    cache_dir=MODELS_DIR / "trt_cache",
-                )
+                try:
+                    self.rtm_sess, self._pose_active_provider = create_optimized_ort_session(
+                        rtm_path,
+                        profile=self.gpu_profile,
+                        role=("cpu" if self._requested_gpu_backend == "cpu" else "pose"),
+                        device_id_override=self.device_id,
+                        cache_dir=MODELS_DIR / "trt_cache",
+                        require_gpu=_require_pose_gpu,
+                    )
+                except Exception as exc:
+                    if self.gpu_init_errors and hasattr(exc, "reasons"):
+                        # Preserve upstream Chrono errors alongside ORT GPU failure details!
+                        from gpu_autotune import GpuInitializationError
+
+                        if isinstance(exc, GpuInitializationError):
+                            all_reasons = tuple(dict.fromkeys([*self.gpu_init_errors, *exc.reasons]))
+                            raise GpuInitializationError(
+                                f"GPU initialization failed for pose ({Path(rtm_path).name}) — CPU ONLY fallback blocked: "
+                                f"{' | '.join(all_reasons[-3:])}",
+                                component="pose",
+                                reasons=all_reasons,
+                                detected_gpus=exc.detected_gpus,
+                                attempted_providers=exc.attempted_providers,
+                            ) from exc
+                    raise
                 _register_session_dml_device(self.rtm_sess, self._pose_active_provider, self.device_id)
                 if AcceleratedORTSession is not None:
                     self._rtm_accel = AcceleratedORTSession(self.rtm_sess, self._pose_active_provider, device_id=self.device_id)
             else:
                 self.rtm_sess = ort.InferenceSession(
-                    str(rtm_path), sess_options=so, providers=provs_pose, disabled_optimizers=["SimplifiedLayerNormFusion"]
+                    str(rtm_path), sess_options=so, providers=(["CPUExecutionProvider"] if self._requested_gpu_backend == "cpu" else provs_pose),
+                    disabled_optimizers=["SimplifiedLayerNormFusion"],
                 )
-                self._pose_active_provider = (self.rtm_sess.get_providers() or ["CPU"])[0]
+                self._pose_active_provider = (self.rtm_sess.get_providers() or ["CPUExecutionProvider"])[0]
                 _register_session_dml_device(self.rtm_sess, self._pose_active_provider, self.device_id)
             self.rtm_in = self.rtm_sess.get_inputs()[0].name
+
+        if self._chrono_vit is None and self._pose_active_provider == "CPUExecutionProvider":
+            self.is_cpu_only = True
+            if self._requested_gpu_backend != "cpu":
+                self.cpu_fallback_active = True
+                try:
+                    from gpu_autotune import get_last_ort_gpu_fallback_reason
+                    _ort_fb = get_last_ort_gpu_fallback_reason()
+                    if _ort_fb:
+                        self.gpu_init_errors.append(_ort_fb)
+                except Exception:
+                    pass
+                self.cpu_fallback_reason = " | ".join(dict.fromkeys(self.gpu_init_errors)) or (
+                    f"No GPU execution provider could initialize for {Path(rtm_path).name}."
+                )
+                print(
+                    f"[ERROR] [Kononect GPU] WARNING — POSE ENGINE FELL BACK TO CPU ONLY: {self.cpu_fallback_reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if not self.allow_cpu_fallback:
+                    from gpu_autotune import GpuInitializationError
+
+                    raise GpuInitializationError(
+                        f"GPU initialization failed for pose ({Path(rtm_path).name}) — CPU ONLY fallback blocked: {self.cpu_fallback_reason}",
+                        component="pose",
+                        reasons=tuple(dict.fromkeys(self.gpu_init_errors)) or (self.cpu_fallback_reason,),
+                        detected_gpus=(
+                            tuple(a.name for a in self.gpu_profile.adapters)
+                            if (self.gpu_profile is not None and self.gpu_profile.adapters)
+                            else ()
+                        ),
+                    )
+            else:
+                print("[!] [Kononect GPU] WARNING: Running in explicit CPU ONLY mode (--gpu cpu).", file=sys.stderr, flush=True)
 
         # Semantic segmentation backend (auto-offloads onto secondary iGPU when available -> 0% dGPU contention!):
         self.det_sess = None
@@ -1706,6 +1774,9 @@ class DirectMLPoseEngine:
             c_be = getattr(getattr(self._chrono_vit, "rt", None), "backend", "rocm")
             c_tag = "Chrono-CUDA" if c_be == "cuda" else "Chrono-ROCm"
             self.backend_label = f"{c_tag}({self._chrono_vit.rt.arch})+{self.seg_backend_label}"
+        elif self.is_cpu_only:
+            cpu_tag = "CPU ONLY [GPU FALLBACK]" if self.cpu_fallback_active else "CPU ONLY"
+            self.backend_label = f"{cpu_tag}+{self.seg_backend_label}"
         elif self.gpu_profile is not None:
             short_p = self._pose_active_provider.replace("ExecutionProvider", "")
             self.backend_label = f"{short_p}({self.gpu_profile.arch_name})+{self.seg_backend_label}"

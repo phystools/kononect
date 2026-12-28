@@ -302,7 +302,11 @@ class BodyTracker:
         zero_lag_stabilizer: bool = False,
         async_vitpose: bool = True,
         tracking_detail: str = "feet",
+        allow_cpu_fallback: bool = False,
+        async_neural_depth: bool = False,
     ) -> None:
+        self._requested_gpu = str(gpu or "auto").strip().lower()
+        self.allow_cpu_fallback = bool(allow_cpu_fallback) or (self._requested_gpu == "cpu")
         self.gpu_profile: GpuProfile = detect_gpu_profile(preferred_backend=gpu, device_id=device_id)
         q = self.gpu_profile.recommended_quality if quality == "auto" else quality
         self.quality = q
@@ -328,6 +332,7 @@ class BodyTracker:
             seg_model=sm,
             gpu_sync_mode=sync,
             gpu_backend=gpu,
+            allow_cpu_fallback=self.allow_cpu_fallback,
         )
         self.multi_person = bool(multi_person)
         self.max_people = int(max_people)
@@ -355,7 +360,7 @@ class BodyTracker:
             st_model=st_model,
             zero_lag_stabilizer=zero_lag_stabilizer,
             tracking_detail=self.tracking_detail,
-            depth_upscaler_tier=("auto" if use_chrono else "fast240"),
+            depth_upscaler_tier=("auto_fast" if use_chrono else "fast240"),
         )
         if resolved_v11_path is not None:
             _maybe_attach_chrono_st_v11(
@@ -427,6 +432,258 @@ class BodyTracker:
         if self.async_seg:
             self._seg_thread = threading.Thread(target=self._seg_worker, name="BodyTrackerAsyncSeg", daemon=True)
             self._seg_thread.start()
+
+        # Optional decoupled background Neural Depth worker (used by Kononect Studio so heavy v20.3 + Foot6DoF
+        # never stalls Studio's real-time frame cadence, matching Amethyst's 60-129 Hz architecture!).
+        self._nd_stop = threading.Event()
+        self._nd_wake = threading.Event()
+        self._nd_req: tuple[Any, ...] | None = None
+        self._nd_res: tuple[Any, ...] | None = None
+        self._nd_res_seq: int = 0
+        self._nd_applied_seq: int = 0
+        self._nd_last_submit_ts: float = 0.0
+        self._nd_enabled: bool = False
+        self._nd_ctx: Any = None
+        self._nd_fast_fe: Any = None
+        self._nd_v20: Any = None
+        self._nd_foot6dof: Any = None
+        self._nd_cloud_ext: Any = None
+        self._nd_thread: threading.Thread | None = None
+        if (
+            bool(async_neural_depth)
+            and self.multi_tracker is None
+            and getattr(self.tracker, "_depth_primary_runner", None) is not None
+            and getattr(self.tracker._depth_primary_runner, "available", False)
+        ):
+            self._nd_ctx = getattr(self.tracker, "_gpu_depth_ctx", None)
+            if self._nd_ctx is None:
+                self._nd_fast_fe = getattr(self.tracker, "_fast_depth_fe", None)
+                if self._nd_fast_fe is None:
+                    try:
+                        from kononect.depth_completer import FastCpuDepthFrontend240
+                        self._nd_fast_fe = FastCpuDepthFrontend240()
+                    except Exception:
+                        self._nd_fast_fe = None
+            if self._nd_ctx is not None or self._nd_fast_fe is not None:
+                self._nd_enabled = True
+                self._nd_v20 = self.tracker._depth_primary_runner
+                self._nd_foot6dof = getattr(self.tracker, "_foot_6dof_engine", None)
+                self._nd_cloud_ext = getattr(self.tracker, "_depth_cloud_extractor", None)
+                self._nd_thread = threading.Thread(
+                    target=self._neural_depth_worker, name="BodyTrackerAsyncND", daemon=True,
+                )
+                self._nd_thread.start()
+
+    def get_cpu_fallback_warnings(self) -> list[str]:
+        """Return explicit warnings for every neural stage running on CPU when GPU was expected."""
+        warns: list[str] = []
+        if getattr(self.pose_engine, "cpu_fallback_active", False):
+            rsn = getattr(self.pose_engine, "cpu_fallback_reason", "") or "pose fell back to CPUExecutionProvider"
+            warns.append(f"pose=CPU ONLY ({rsn})")
+        if hasattr(self.tracker, "get_cpu_fallback_warnings"):
+            warns.extend(self.tracker.get_cpu_fallback_warnings())
+        return warns
+
+    @property
+    def active_backend_display(self) -> str:
+        """Truthful runtime backend label reflecting actual active providers (never masks CPU fallback as GPU!)."""
+        pe = self.pose_engine
+        if getattr(pe, "is_cpu_only", False) or getattr(pe, "_pose_active_provider", "") == "CPUExecutionProvider":
+            return "CPU ONLY (GPU FALLBACK)" if getattr(pe, "cpu_fallback_active", False) else "CPU ONLY"
+        base = str(getattr(pe, "_pose_active_provider", "") or self.gpu_profile.backend)
+        base = base.replace("ExecutionProvider", "")
+        if base.startswith("ChronoCUDA"):
+            base = "chrono_cuda"
+        elif base.startswith("ChronoROCm"):
+            base = "chrono_rocm"
+        elif base == "Dml":
+            base = "directml"
+        warns = self.get_cpu_fallback_warnings()
+        if warns:
+            tags = [w.split("=")[0].strip() for w in warns]
+            return f"{base} [CPU FALLBACK: {','.join(tags)}]"
+        return base
+
+    def _neural_depth_worker(self) -> None:
+        """Decoupled background v20.3 + Foot6DoF-ROI worker for zero-stall real-time Studio tracking."""
+        prev_pts26: np.ndarray | None = None
+        ransac_fp: tuple[np.ndarray, float] | None = None
+        ransac_tick = 0
+        while not self._nd_stop.is_set():
+            self._nd_wake.wait(timeout=0.05)
+            self._nd_wake.clear()
+            if self._nd_stop.is_set():
+                break
+            req = self._nd_req
+            if req is None:
+                continue
+            self._nd_req = None
+            try:
+                dep_m, rgb_b, fg_pr, pose_snap, obs_p26, obs_c26, bl19, floor_y, user_h = req
+                if self._nd_ctx is not None:
+                    dm240, fg240 = self._nd_ctx.run_gpu_depth_frontend(dep_m, rgb_b, fg_prior=fg_pr, copy_out=False)
+                    luma_p = float(self._nd_ctx.last_person_luma)
+                    luma_b = float(self._nd_ctx.last_bg_luma)
+                else:
+                    dm240, fg240 = self._nd_fast_fe.run(dep_m, fg_prior=fg_pr, copy_out=False)
+                    if rgb_b is not None:
+                        _g = rgb_b[::8, ::8, 1]
+                        luma_b = float(np.median(_g)) / 255.0
+                        luma_p = luma_b
+                    else:
+                        luma_p, luma_b = 0.0, 0.0
+                is_dark = (luma_p <= 0.068) and (luma_b <= 0.12)
+                h_u, l_lg = None, None
+                try:
+                    from kononect.gravity_floor import (
+                        assess_floor_plane_confidence as _assess_fp,
+                        estimate_floor_plane_ransac as _est_fp,
+                        estimate_user_height_and_leg_reach as _est_hl,
+                    )
+                    lt_est = float(bl19[0] + bl19[1]) if (len(bl19) >= 2 and float(bl19[0] + bl19[1]) >= 0.32) else 0.48
+                    h_u, l_lg = _est_hl(lt_est, bl19, user_height_m=user_h)
+                    if (ransac_tick % 60) == 0:
+                        ng_r, df_r, _ = _est_fp([dm240], [fg240])
+                        ng_ok, df_ok, fc_ok = _assess_fp(ng_r, df_r, [dm240], [fg240])
+                        ransac_fp = (ng_ok, float(df_ok)) if fc_ok >= 0.5 else None
+                    ransac_tick += 1
+                except Exception:
+                    pass
+                pr_pts, pr_cf = (
+                    self.tracker._build_prompt_26_from_pose2d(pose_snap, dm240, fg240)
+                    if (pose_snap is not None and not is_dark)
+                    else (None, None)
+                )
+                dn_p, dn_c, _ = self._nd_v20.infer(
+                    dm240,
+                    fg240,
+                    prev_pts26_override=prev_pts26,
+                    rgb_bgr=rgb_b,
+                    luma_person=luma_p,
+                    luma_bg=luma_b,
+                    floor_plane=ransac_fp,
+                    has_floor_conf=(1.0 if ransac_fp is not None else 0.0),
+                    prompt_pts_cam=pr_pts,
+                    prompt_conf=pr_cf,
+                    user_height_m=h_u,
+                    leg_reach_m=l_lg,
+                )
+                if dn_p is None:
+                    continue
+                p26_f = dn_p.copy()
+                cf26_f = dn_c.copy() if dn_c is not None else np.full((26,), 0.78, dtype=np.float32)
+                lt_cur = float(np.clip(np.linalg.norm(p26_f[17] - p26_f[18]), 0.34, 0.70))
+                fy_cur = float(floor_y) if floor_y is not None else float(min(p26_f[15, 1], p26_f[16, 1]) - 0.06)
+                if self._nd_cloud_ext is not None:
+                    vis_obs = np.where(obs_c26 >= 0.25, 1.0, 0.0).astype(np.float32) if obs_c26 is not None else None
+                    p26_f, cf26_f, _, _ = self._nd_cloud_ext.extract_and_fuse(
+                        obs_p26 if (not is_dark) else None,
+                        obs_c26 if (not is_dark) else None,
+                        vis_obs if (not is_dark) else None,
+                        dm240,
+                        fg240,
+                        bone_lengths_19=bl19,
+                        lt=lt_cur,
+                        floor_y=fy_cur,
+                        floor_plane=ransac_fp,
+                        depth_neural_pts=dn_p,
+                        depth_neural_conf=dn_c,
+                        luma_person=luma_p,
+                        luma_bg=luma_b,
+                        user_height_m=user_h,
+                        neural_prompt_fused=True,
+                    )
+                rel6: np.ndarray | None = None
+                ff_lr = getattr(self._nd_v20, "last_foot_fwd_lr", None)
+                fu_lr = getattr(self._nd_v20, "last_foot_up_lr", None)
+                ct5 = getattr(self._nd_v20, "last_contact_5", None)
+                if self._nd_foot6dof is not None and p26_f.shape[0] >= 26:
+                    ct_lr = (
+                        (max(float(ct5[0]), float(ct5[1])), max(float(ct5[2]), float(ct5[3])))
+                        if (ct5 is not None and len(ct5) >= 4)
+                        else None
+                    )
+                    p26_ft, _ = self._nd_foot6dof.refine_feet_and_ankles(
+                        p26_f,
+                        dm240,
+                        fg240,
+                        bone_lengths_19=bl19,
+                        lt=lt_cur,
+                        floor_y=fy_cur,
+                        obs_rgb_pts=obs_p26,
+                        obs_rgb_conf=obs_c26,
+                        rgb_bgr=rgb_b,
+                        luma_person=luma_p,
+                        luma_bg=luma_b,
+                        allow_ankle_snap=False,
+                        v15_foot_fwd_lr=ff_lr,
+                        v15_foot_up_lr=fu_lr,
+                        contact_lr=ct_lr,
+                        floor_plane=ransac_fp,
+                    )
+                    rel6 = np.empty((6, 3), dtype=np.float32)
+                    rel6[0:3] = p26_ft[20:23] - p26_ft[15][None, :]
+                    rel6[3:6] = p26_ft[23:26] - p26_ft[16][None, :]
+                prev_pts26 = p26_f.copy()
+                self._nd_res_seq += 1
+                self._nd_res = (p26_f, cf26_f, rel6, ff_lr, fu_lr, ct5, ransac_fp, time.perf_counter(), self._nd_res_seq)
+            except Exception:
+                self._nd_stop.wait(timeout=0.05)
+
+    def _apply_and_submit_async_nd(
+        self,
+        pose: Pose2DResult,
+        rgb_in: np.ndarray,
+        dep_in: np.ndarray | None,
+        ts: float,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, bool]:
+        """Pull latest async neural depth output into tracker & submit next non-blocking depth job."""
+        if not self._nd_enabled or dep_in is None:
+            return None, None, False
+        tr = self.tracker
+        nd_pts: np.ndarray | None = None
+        nd_conf: np.ndarray | None = None
+        res = self._nd_res
+        if res is not None:
+            p26_f, cf26_f, rel6, ff_lr, fu_lr, ct5, r_fp, r_ts, r_seq = res
+            if (time.perf_counter() - r_ts) <= 0.60:
+                nd_pts = p26_f
+                nd_conf = cf26_f
+                if r_seq != self._nd_applied_seq:
+                    self._nd_applied_seq = r_seq
+                    if rel6 is not None:
+                        tr._last_foot6dof_rel_6 = rel6
+                    tr._last_v15_foot_fwd_lr = ff_lr
+                    tr._last_v15_foot_up_lr = fu_lr
+                    tr._last_contact_5 = ct5
+                    if r_fp is not None:
+                        tr._ransac_floor_plane = r_fp
+        # Submit next non-blocking depth job (~18 Hz lit / uncapped dark) whenever worker is idle!
+        now_s = time.perf_counter()
+        if self._nd_req is None and (now_s - self._nd_last_submit_ts) >= 0.050:
+            fg_pr = pose.person_mask.copy() if (pose.person_mask is not None) else None
+            obs_p26 = np.zeros((26, 3), dtype=np.float32)
+            obs_c26 = np.zeros((26,), dtype=np.float32)
+            if tr.active:
+                obs_p26[:20] = tr._kf_x[:, :, 0]
+                obs_c26[:20] = tr.conf[:20]
+                if getattr(tr, "_has_feet", False):
+                    obs_p26[20:26] = tr._feet_3d[:6]
+                    obs_c26[20:26] = tr._feet_conf[:6]
+            self._nd_req = (
+                dep_in.copy(),
+                rgb_in.copy(),
+                fg_pr,
+                pose,
+                obs_p26,
+                obs_c26,
+                tr.bone_lengths.copy(),
+                tr.floor_y,
+                tr._effective_user_height_m(),
+            )
+            self._nd_last_submit_ts = now_s
+            self._nd_wake.set()
+        return nd_pts, nd_conf, True
 
     def _seg_worker(self) -> None:
         while not self._seg_stop.is_set():
@@ -810,7 +1067,11 @@ class BodyTracker:
             skip_detect=use_skip_det,
         )
         self.last_pose = pose
-        self.tracker.ingest_measurement(pose, dep_in, dcol, ts, rgb_bgr=rgb_in)
+        nd_pts, nd_conf, skip_sync_nd = self._apply_and_submit_async_nd(pose, rgb_in, dep_in, ts)
+        self.tracker.ingest_measurement(
+            pose, dep_in, dcol, ts, rgb_bgr=rgb_in,
+            depth_neural_pts=nd_pts, depth_neural_conf=nd_conf, skip_sync_v20=skip_sync_nd,
+        )
         return self.tracker.predict_at_120hz(ts)
 
     def _process_rgbd_async_vitpose(
@@ -982,17 +1243,24 @@ class BodyTracker:
         self.last_pose = pose
 
         # 4) Ingest measurement & finish precomputed silhouette refinement (exact 0.000000 parity!)
+        nd_pts, nd_conf, skip_sync_nd = self._apply_and_submit_async_nd(pose, rgb_in, dep_in, ts)
         if sil_pre is not None and dep_in is not None:
             orig_sil = tr.use_silhouette_refinement
             tr.use_silhouette_refinement = False
             try:
-                tr.ingest_measurement(pose, dep_in, dcol, ts, rgb_bgr=rgb_in)
+                tr.ingest_measurement(
+                    pose, dep_in, dcol, ts, rgb_bgr=rgb_in,
+                    depth_neural_pts=nd_pts, depth_neural_conf=nd_conf, skip_sync_v20=skip_sync_nd,
+                )
             finally:
                 tr.use_silhouette_refinement = orig_sil
             if orig_sil and tr.active and (not tr._dark_fallback_active) and (pose.bbox_xyxy is not None and pose.person_score >= 0.15):
                 self._finish_silhouette_stage(pose, dep_in, dcol, sil_pre)
         else:
-            tr.ingest_measurement(pose, dep_in, dcol, ts, rgb_bgr=rgb_in)
+            tr.ingest_measurement(
+                pose, dep_in, dcol, ts, rgb_bgr=rgb_in,
+                depth_neural_pts=nd_pts, depth_neural_conf=nd_conf, skip_sync_v20=skip_sync_nd,
+            )
         return tr.predict_at_120hz(ts)
 
     def step(self, packet: FramePacket, camera: Any = None) -> Skeleton3DFrame:
@@ -1018,6 +1286,11 @@ class BodyTracker:
         return self.tracker.predict_at_120hz(time.perf_counter() if timestamp is None else float(timestamp))
 
     def close(self) -> None:
+        self._nd_stop.set()
+        self._nd_wake.set()
+        if self._nd_thread is not None:
+            self._nd_thread.join(timeout=1.5)
+            self._nd_thread = None
         self._seg_stop.set()
         with self._seg_cond:
             self._seg_pending = None

@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -564,6 +565,9 @@ class DepthPrimaryA2J26Runner:
         self.last_contact_5: np.ndarray | None = None
         self.device_id: int = int(device_id)
         self._dml_lock: Any = None
+        self.gpu_init_errors: list[str] = []
+        self.cpu_fallback_active: bool = False
+        self.cpu_fallback_reason: str = ""
         if self.onnx_path.is_file():
             _force_cpu = (
                 providers is not None
@@ -590,35 +594,61 @@ class DepthPrimaryA2J26Runner:
                         self.cliff_dim = 20
                         self.prompt_dim = 10
                         self.provider_name = f"ChronoBLAS({self._chrono_v20.ctx.arch_name})"
-                except Exception:
+                    else:
+                        self.gpu_init_errors.append(
+                            "v20.3 ChronoBLAS unavailable (chronologic-engine package/native DLL missing or DML collision)"
+                        )
+                except Exception as exc:
+                    err_msg = f"v20.3 ChronoBLAS init failed: {exc}"
+                    self.gpu_init_errors.append(err_msg)
+                    print(f"[!] [Kononect GPU] {err_msg}; trying GPU ONNX Runtime provider...", file=sys.stderr, flush=True)
                     self._chrono_v20 = None
         if self.onnx_path.is_file() and self._chrono_v20 is None:
             avail = ort.get_available_providers()
-            _chrono_active = False
+            _hip_active = False
+            _dml_dev = self.device_id
             _get_dml_lock = None
             _retain_dml = None
-            try:
-                from gpu_autotune import (
-                    get_dml_device_lock as _gdl,
-                    is_chrono_gpu_active_on as _cgpu_chk,
-                    retain_dml_session as _ret_dml,
-                )
+            _reg_dml = None
+            if not _force_cpu:
+                try:
+                    from gpu_autotune import (
+                        enumerate_dxgi_adapters as _enum_dxgi,
+                        get_dml_device_lock as _gdl,
+                        is_chrono_hip_active_on as _hip_chk,
+                        register_active_dml_device as _reg_d,
+                        retain_dml_session as _ret_dml,
+                    )
 
-                _chrono_active = bool(_cgpu_chk(self.device_id))
-                _get_dml_lock = _gdl
-                _retain_dml = _ret_dml
-            except Exception:
-                pass
+                    # Read-only DXGI adapter lookup (never touches amdhip64_6.dll / nvcuda.dll!)
+                    if self.device_id == 0:
+                        _adps = _enum_dxgi()
+                        _disc = [a for a in _adps if not a.is_integrated]
+                        if _disc:
+                            _dml_dev = int(max(_disc, key=lambda a: a.dedicated_vram_bytes).index)
+                        elif _adps:
+                            _dml_dev = int(_adps[0].index)
+                    # Only AMD ROCm-HIP + DirectML on the SAME Windows adapter triggers WDDM TDR!
+                    _hip_active = bool(_hip_chk(self.device_id)) or bool(_hip_chk(_dml_dev))
+                    _get_dml_lock = _gdl
+                    _retain_dml = _ret_dml
+                    _reg_dml = _reg_d
+                except Exception:
+                    pass
             if providers is None:
                 cand: list[Any] = []
                 if "CUDAExecutionProvider" in avail:
-                    cand.append("CUDAExecutionProvider")
-                if (not _chrono_active) and ("DmlExecutionProvider" in avail):
-                    cand.append(("DmlExecutionProvider", {"device_id": self.device_id}))
+                    cand.append(("CUDAExecutionProvider", {"device_id": self.device_id}))
+                if (not _hip_active) and ("DmlExecutionProvider" in avail):
+                    cand.append(("DmlExecutionProvider", {"device_id": _dml_dev}))
+                elif _hip_active and "DmlExecutionProvider" in avail:
+                    self.gpu_init_errors.append(
+                        f"DirectML blocked on AMD HIP-active device {self.device_id} (install precompiled chronologic-engine HSACO/DLLs for GPU v20.3)"
+                    )
                 cand.append("CPUExecutionProvider")
             else:
                 cand = [
-                    ("DmlExecutionProvider", {"device_id": self.device_id})
+                    ("DmlExecutionProvider", {"device_id": _dml_dev})
                     if p == "DmlExecutionProvider"
                     else p
                     for p in providers
@@ -631,6 +661,12 @@ class DepthPrimaryA2J26Runner:
             so.intra_op_num_threads = 4
             so.inter_op_num_threads = 1
             _uses_dml = any((pr[0] if isinstance(pr, (tuple, list)) else pr) == "DmlExecutionProvider" for pr in cand)
+            if _uses_dml and hasattr(so, "add_free_dimension_override_by_name"):
+                for _dn in ("B", "batch_size", "batch", "N"):
+                    try:
+                        so.add_free_dimension_override_by_name(_dn, 1)
+                    except Exception:
+                        pass
             if _uses_dml:
                 self._sess = ort.InferenceSession(
                     str(self.onnx_path), sess_options=so, providers=cand, disabled_optimizers=["SimplifiedLayerNormFusion"]
@@ -660,10 +696,23 @@ class DepthPrimaryA2J26Runner:
             self.is_progressive_rgbd = (self.in_channels >= 11)
             self.provider_name = self._sess.get_providers()[0]
             if self.provider_name == "DmlExecutionProvider":
+                self.device_id = _dml_dev
+                if _reg_dml is not None:
+                    _reg_dml(_dml_dev)
                 if _get_dml_lock is not None:
-                    self._dml_lock = _get_dml_lock(self.device_id)
+                    self._dml_lock = _get_dml_lock(_dml_dev)
                 if _retain_dml is not None:
-                    _retain_dml(self._sess, self.device_id)
+                    _retain_dml(self._sess, _dml_dev)
+            elif self.provider_name == "CPUExecutionProvider" and (not _force_cpu):
+                self.cpu_fallback_active = True
+                self.cpu_fallback_reason = " | ".join(dict.fromkeys(self.gpu_init_errors)) or (
+                    f"No GPU provider succeeded for {self.onnx_path.name} (ORT available={avail})"
+                )
+                print(
+                    f"[WARNING] [Kononect GPU] v20 Depth-Primary Pose FELL BACK TO CPUExecutionProvider: {self.cpu_fallback_reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     @property
     def available(self) -> bool:
@@ -879,31 +928,6 @@ class DepthPrimaryA2J26Runner:
                 else None
             )
 
-        bbox_res = self._select_person_bbox_fast(fg, dm, floor_plane=floor_plane, has_floor_conf=has_floor_conf)
-        if bbox_res is None:
-            return None, None, (time.perf_counter() - t0) * 1000.0
-        x0, x1, y0, y1 = bbox_res
-        cx_b, cy_b = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
-        self._prev_box_cxcy = (cx_b, cy_b)
-
-        ch_s, cw_s = self.crop_h, self.crop_w
-        if self.is_progressive_rgbd and ch_s == cw_s:
-            side_b = max(x1 - x0, y1 - y0, 62.0) * 1.24
-            bw, bh = side_b, side_b
-        else:
-            aspect = float(cw_s) / float(ch_s)
-            bw = max(x1 - x0, 58.0) * 1.24
-            bh = max(y1 - y0, 76.0) * 1.24
-            if bw > bh * aspect:
-                bh = bw / aspect
-            else:
-                bw = bh * aspect
-        bx0, by0 = cx_b - 0.5 * bw, cy_b - 0.5 * bh
-
-        sx_w = float(cw_s) / bw
-        sy_h = float(ch_s) / bh
-        is_0lux = (rgb_bgr is None) or (float(luma_person) <= 0.045 and float(luma_bg) <= 0.055) or (float(luma_bg) <= 0.088 and float(luma_person) <= 0.135)
-
         if self.is_gv_point3d:
             from kononect.gravity_floor import gravity_view_rotation
             fl_conf = float(np.clip(has_floor_conf, 0.0, 1.0)) if floor_plane is not None else 0.0
@@ -922,57 +946,63 @@ class DepthPrimaryA2J26Runner:
             dfl = 0.0
             R_gv = np.eye(3, dtype=np.float32)
 
+        ch_s, cw_s = self.crop_h, self.crop_w
+        is_0lux = (rgb_bgr is None) or (float(luma_person) <= 0.045 and float(luma_bg) <= 0.055) or (float(luma_bg) <= 0.088 and float(luma_person) <= 0.135)
         _chrono_fg_thr = 0.45
+        _gpu_env_tuple: tuple[float, float, float, float, float] | None = None
+
         if self._chrono_v20 is not None:
-            pts_gv = self._pts_gv_buf
-            _rs_gv = None
-            try:
-                from kononect.rust_backend import rs_estimate_gv_root_env_240 as _rs_gv_fn
-                _rs_gv = _rs_gv_fn(
-                    dm, fg, float(bx0), float(by0), float(bw), float(bh),
-                    float(self.fx_240), float(self.fy_240), float(self.cx_240), float(self.cy_240),
-                    ng, float(dfl), float(fl_conf), R_gv, pts_gv,
-                )
-            except Exception:
-                _rs_gv = None
-            if _rs_gv is not None:
-                root_x, root_y, root_z, z_top, z_bot, cnt_fg, _chrono_fg_thr = _rs_gv
-                if cnt_fg < 18:
-                    return None, None, (time.perf_counter() - t0) * 1000.0
-            elif _estimate_gv_root_env_and_256_njit is not None:
-                root_x, root_y, root_z, z_top, z_bot, cnt_fg, _chrono_fg_thr = _estimate_gv_root_env_and_256_njit(
-                    dm, fg, float(bx0), float(by0), float(bw), float(bh),
-                    float(self.fx_240), float(self.fy_240), float(self.cx_240), float(self.cy_240),
-                    ng, float(dfl), float(fl_conf), R_gv, pts_gv,
-                )
-                if cnt_fg < 18:
-                    return None, None, (time.perf_counter() - t0) * 1000.0
-            else:
-                ix0, iy0 = max(0, int(bx0)), max(0, int(by0))
-                ix1, iy1 = min(320, int(math.ceil(bx0 + bw))), min(240, int(math.ceil(by0 + bh)))
-                dm_b = dm[iy0:iy1, ix0:ix1]; fg_b = fg[iy0:iy1, ix0:ix1]
-                m_f = (dm_b > 0.35) & (fg_b > 0.45)
-                if int(np.count_nonzero(m_f)) < 36:
-                    m_f = (dm_b > 0.35) & (fg_b > 0.25); _chrono_fg_thr = 0.25
-                if int(np.count_nonzero(m_f)) < 18:
-                    return None, None, (time.perf_counter() - t0) * 1000.0
-                yy_b, xx_b = np.nonzero(m_f)
-                zz = dm_b[yy_b, xx_b]
-                xx = (xx_b + ix0 - self.cx_240) * zz / self.fx_240
-                yy = -(yy_b + iy0 - self.cy_240) * zz / self.fy_240
-                root_x = float(np.mean(xx)); root_y = float(np.mean(yy)); root_z = float(np.mean(zz)) + 0.08
-                m_t = (yy_b + iy0) < (by0 + 0.5 * bh)
-                z_top = float(np.mean(zz[m_t])) if np.any(m_t) else root_z
-                z_bot = float(np.mean(zz[~m_t])) if np.any(~m_t) else root_z
-                pts_gv.fill(0.0)
-                idx_s = np.linspace(0, len(zz) - 1, min(256, len(zz))).astype(np.int64)
-                P_cam = np.stack([xx[idx_s], yy[idx_s], zz[idx_s]], axis=-1).astype(np.float32)
-                pts_gv[0, :len(idx_s), 0:3] = np.clip(((P_cam - np.array([root_x, root_y, root_z], np.float32)) @ R_gv.T) / 1.2, -1.8, 1.8)
-                pts_gv[0, :len(idx_s), 3] = np.clip(((P_cam @ ng - dfl) * fl_conf) / 1.5, -0.25, 1.8)
-                pts_gv[0, :len(idx_s), 8] = 1.0
+            # 100% GPU-resident zero-copy BBox + CCL + 3D Root + GV Envelope (~35 us GPU vs 2.05 ms CPU!)
+            prev_on_fl = bool(
+                fl_conf >= 0.5
+                and self._prev_pts26 is not None
+                and float(self._prev_pts26[18, 2]) > 0.35
+                and (float(np.dot(self._prev_pts26[18], ng)) - dfl) < 0.62
+            )
+            bo = self._chrono_v20.ctx.run_gpu_bbox_and_root(
+                dm, fg,
+                prev_cxcy=self._prev_box_cxcy,
+                ng=ng, dfl=dfl, fl_conf=fl_conf, prev_on_floor=prev_on_fl,
+                fx_240=self.fx_240, fy_240=self.fy_240, cx_240=self.cx_240, cy_240=self.cy_240,
+                R_gv=R_gv,
+                is_prog_square=bool(self.is_progressive_rgbd and ch_s == cw_s),
+                aspect=(float(cw_s) / float(ch_s)),
+            )
+            if bo is None:
+                return None, None, (time.perf_counter() - t0) * 1000.0
+            x0, x1, y0, y1 = float(bo[1]), float(bo[2]), float(bo[3]), float(bo[4])
+            cx_b, cy_b = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            self._prev_box_cxcy = (cx_b, cy_b)
+            bx0, by0, bw, bh = float(bo[5]), float(bo[6]), float(bo[7]), float(bo[8])
+            root_x, root_y, root_z = float(bo[9]), float(bo[10]), float(bo[11])
+            z_top, z_bot = float(bo[12]), float(bo[13])
+            _chrono_fg_thr = float(bo[15])
+            _gpu_env_tuple = (float(bo[16]), float(bo[17]), float(bo[18]), float(bo[19]), float(bo[20]))
             root_3 = np.array([root_x, root_y, root_z], dtype=np.float32)
+            pts_gv = self._pts_gv_buf
             c_in = None
         else:
+            bbox_res = self._select_person_bbox_fast(fg, dm, floor_plane=floor_plane, has_floor_conf=has_floor_conf)
+            if bbox_res is None:
+                return None, None, (time.perf_counter() - t0) * 1000.0
+            x0, x1, y0, y1 = bbox_res
+            cx_b, cy_b = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            self._prev_box_cxcy = (cx_b, cy_b)
+
+            if self.is_progressive_rgbd and ch_s == cw_s:
+                side_b = max(x1 - x0, y1 - y0, 62.0) * 1.24
+                bw, bh = side_b, side_b
+            else:
+                aspect = float(cw_s) / float(ch_s)
+                bw = max(x1 - x0, 58.0) * 1.24
+                bh = max(y1 - y0, 76.0) * 1.24
+                if bw > bh * aspect:
+                    bh = bw / aspect
+                else:
+                    bw = bh * aspect
+            bx0, by0 = cx_b - 0.5 * bw, cy_b - 0.5 * bh
+            sx_w = float(cw_s) / bw
+            sy_h = float(ch_s) / bh
             M = np.array([[sx_w, 0.0, -bx0 * sx_w], [0.0, sy_h, -by0 * sy_h]], dtype=np.float32)
             dep_c = cv2.warpAffine(dm, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
             fg_c = cv2.warpAffine(fg, M, (cw_s, ch_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
@@ -1119,19 +1149,24 @@ class DepthPrimaryA2J26Runner:
 
                 if self.cliff_dim >= 16:
                     # Exact 3D GV Cloud Envelope + User-Height & Floor-Frustum conditioning matching `train_v19` 1:1!
-                    pt_val = pts_gv[0, :, 8] > 0.5
-                    n_pv = int(np.count_nonzero(pt_val))
-                    if n_pv > 0:
-                        px_gv = pts_gv[0, pt_val, :3] * 1.2
-                        spans = np.clip(px_gv.max(axis=0) - px_gv.min(axis=0), 0.0, 2.5)
-                        h_pts = np.sort(pts_gv[0, pt_val, 3] * 1.5)
-                        i10 = min(n_pv - 1, int(round(0.10 * (n_pv - 1))))
-                        i90 = min(n_pv - 1, int(round(0.90 * (n_pv - 1))))
-                        h10_m = float(h_pts[i10])
-                        h90_m = float(h_pts[i90])
+                    if _gpu_env_tuple is not None:
+                        spans = np.array(_gpu_env_tuple[:3], dtype=np.float32)
+                        h10_m = _gpu_env_tuple[3]
+                        h90_m = _gpu_env_tuple[4]
                     else:
-                        spans = np.zeros(3, dtype=np.float32)
-                        h10_m = 0.0; h90_m = 0.0
+                        pt_val = pts_gv[0, :, 8] > 0.5
+                        n_pv = int(np.count_nonzero(pt_val))
+                        if n_pv > 0:
+                            px_gv = pts_gv[0, pt_val, :3] * 1.2
+                            spans = np.clip(px_gv.max(axis=0) - px_gv.min(axis=0), 0.0, 2.5)
+                            h_pts = np.sort(pts_gv[0, pt_val, 3] * 1.5)
+                            i10 = min(n_pv - 1, int(round(0.10 * (n_pv - 1))))
+                            i90 = min(n_pv - 1, int(round(0.90 * (n_pv - 1))))
+                            h10_m = float(h_pts[i10])
+                            h90_m = float(h_pts[i90])
+                        else:
+                            spans = np.zeros(3, dtype=np.float32)
+                            h10_m = 0.0; h90_m = 0.0
                     if self.cliff_dim >= 20:
                         h_u = float(np.clip(user_height_m, 1.20, 2.25)) if user_height_m is not None else 1.72
                         l_lg = float(np.clip(leg_reach_m, 0.55, 1.25)) if leg_reach_m is not None else (0.482 * h_u)
@@ -1390,14 +1425,20 @@ class DepthPrimaryCloudPoseExtractor:
         fy_640: float = 525.5639,
         cx_640: float = 328.9427,
         cy_640: float = 236.0,
+        device_id: int | None = None,
     ) -> None:
         self.fx_640 = float(fx_640)
         self.fy_640 = float(fy_640)
         self.cx_640 = float(cx_640)
         self.cy_640 = float(cy_640)
+        self._device_id: int | None = None if device_id is None else int(device_id)
+        self._gpu_fusion: Any = None
+        self._gpu_fusion_tried: bool = False
         self.reset()
 
     def reset(self) -> None:
+        if getattr(self, "_gpu_fusion", None) is not None:
+            self._gpu_fusion.reset()
         self._prev_pts: np.ndarray | None = None
         self._kick_stance_side: int = 0  # 0=none, 1=L_stance (R kicks), 2=R_stance (L kicks)
         self._kick_active: bool = False
@@ -1451,6 +1492,51 @@ class DepthPrimaryCloudPoseExtractor:
         """Extract depth-primary 3D pose, kicks, OOF exits, & feet with ZERO hard binary toggle jumps."""
         t0 = time.perf_counter()
         H, W = int(depth_u6_m.shape[0]), int(depth_u6_m.shape[1])
+
+        # 100% GPU-Resident Zero-Copy Fast Path (reads VRAM d_dm/d_fg directly, ~0.20 ms GPU vs ~5.4 ms CPU!)
+        if (H, W) == (240, 320):
+            if not self._gpu_fusion_tried:
+                self._gpu_fusion_tried = True
+                try:
+                    from kononect.chrono_gpu_pose import ChronoGpuPoseContext
+                    if ChronoGpuPoseContext._instances:
+                        _dev0 = self._device_id
+                        if _dev0 is None or _dev0 not in ChronoGpuPoseContext._instances:
+                            for _did, _c in ChronoGpuPoseContext._instances.items():
+                                if depth_u6_m is _c.h_dm_arr and fg_u6 is _c.h_fg_arr:
+                                    _dev0 = int(_did)
+                                    break
+                        if _dev0 is None:
+                            _dev0 = next(iter(ChronoGpuPoseContext._instances.keys()))
+                        from kononect.gpu_depth_fusion import ChronoGpuDepthFusionEngine
+                        self._gpu_fusion = ChronoGpuDepthFusionEngine(device_id=_dev0)
+                except Exception:
+                    self._gpu_fusion = None
+            if self._gpu_fusion is not None:
+                pts_g, cf_g, vis_g, ri, rf = self._gpu_fusion.extract_and_fuse_gpu(
+                    pts_obs, conf_obs, vis_obs, depth_u6_m, fg_u6,
+                    bone_lengths_19=bone_lengths_19, lt=lt, floor_y=floor_y,
+                    floor_plane=floor_plane,
+                    depth_neural_pts=depth_neural_pts, depth_neural_conf=depth_neural_conf,
+                    luma_person=luma_person, luma_bg=luma_bg,
+                    rgb_weight_lower=rgb_weight_lower, rgb_weight_upper=rgb_weight_upper,
+                    user_height_m=user_height_m, neural_prompt_fused=neural_prompt_fused,
+                    fx_640=self.fx_640, fy_640=self.fy_640, cx_640=self.cx_640, cy_640=self.cy_640,
+                )
+                self._prev_pts = pts_g.copy()
+                rep = DepthPoseExtractionReport(
+                    ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                    n_fg_pts=ri[0], gnd_pts=ri[1], bot_fg=ri[2],
+                    kick_theft_fixed=bool(ri[3]), oof_legs_fixed=bool(ri[4]),
+                    feet_cloud_fitted=0, joints_relifted=ri[5], stance_side=ri[6],
+                    luma_person=round(float(luma_person), 3),
+                    rgb_light_weight=round(float(rf[0]), 3),
+                    dark_pure_depth_active=bool(ri[7]),
+                    w_oof_max=round(float(rf[1]), 3),
+                    w_kick=round(float(rf[2]), 3),
+                )
+                return pts_g, cf_g, vis_g, rep
+
         sx = float(W) / 640.0
         sy = float(H) / 480.0
         fx = self.fx_640 * sx

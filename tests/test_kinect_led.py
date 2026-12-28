@@ -18,6 +18,7 @@ import kononect
 from kinect_turbo_capture import KinectTurboCapture
 import kononect.led as led_mod
 from kononect.led import (
+    DEFAULT_1473_YELLOW_GREEN_RED_RATIO,
     DEFAULT_SHM_NAME,
     KinectAccelTilt,
     KinectLedController,
@@ -86,13 +87,18 @@ def test_model_1414_blink_yellow_uses_native_yellow_and_restores_green() -> None
 def test_model_1473_blink_yellow_uses_high_rate_red_green_pwm_and_off_gap() -> None:
     tr = _MockTransport(native_yellow=False, backend="mock_1473")
     ctrl = KinectLedController(transport=tr)
-    assert ctrl.start_mode(LedMode.BLINK_YELLOW, on_s=0.06, off_s=0.06, restore_on_stop=LedMode.SOLID_GREEN)
-    time.sleep(0.20)
+    assert ctrl.start_mode(LedMode.BLINK_YELLOW, on_s=0.08, off_s=0.05, restore_on_stop=LedMode.SOLID_GREEN)
+    time.sleep(0.24)
     ctrl.stop(close_transport=True)
 
     assert tr.closed
-    assert tr.sent.count(LED_1473_SOLID_GREEN) >= 5
-    assert tr.sent.count(LED_1473_SOLID_RED) >= 5
+    g_cnt = tr.sent[:-1].count(LED_1473_SOLID_GREEN)
+    r_cnt = tr.sent[:-1].count(LED_1473_SOLID_RED)
+    assert g_cnt >= 10
+    assert r_cnt >= 2
+    # Default 5:1 Green:Red optical balance (compensates brighter Red die on Model 1473)
+    assert DEFAULT_1473_YELLOW_GREEN_RED_RATIO == 5
+    assert g_cnt >= 3 * r_cnt
     assert LED_1473_OFF in tr.sent
     assert tr.sent[-1] == LED_1473_SOLID_GREEN
 
@@ -169,8 +175,14 @@ def test_modded_api_connected_solid_yellow_active_pattern(native_yellow: bool) -
         assert LED_1414_OFF not in tr.sent
         assert tr.sent[-1] == LED_1414_GREEN
     else:
-        assert tr.sent.count(LED_1473_SOLID_GREEN) >= 10
-        assert tr.sent.count(LED_1473_SOLID_RED) >= 10
+        # Exclude the final restore SOLID_GREEN command when checking the PWM duty balance
+        pwm_slice = tr.sent[:-1]
+        g_cnt = pwm_slice.count(LED_1473_SOLID_GREEN)
+        r_cnt = pwm_slice.count(LED_1473_SOLID_RED)
+        assert g_cnt >= 25
+        assert r_cnt >= 4
+        # Green-dominant 5:1 PWM ratio (~83.3% G / 16.7% R) prevents red-dominated yellow on 1473
+        assert g_cnt >= 3 * r_cnt
         assert LED_1473_OFF not in tr.sent
         assert tr.sent[-1] == LED_1473_SOLID_GREEN
 
@@ -290,8 +302,9 @@ def test_feed_heartbeat_is_o1_lock_free_with_zero_caller_usb_io() -> None:
         ((True, False), True, (False, None, False), LedMode.SOLID_GREEN),
         ((True, True), True, (False, None, False), LedMode.BLINK_YELLOW),
         ((True, True), True, (True, 18.0, False), LedMode.MODDED_API_CONNECTED),
-        ((True, True), True, (False, 4200.0, True), LedMode.FAULT_STALLED),
-        ((True, False), True, (False, 5100.0, True), LedMode.FAULT_STALLED),
+        # Stale software SHM with healthy 12V camera MUST NEVER turn LED red -> report idle mode!
+        ((True, True), True, (False, 4200.0, True), LedMode.BLINK_YELLOW),
+        ((True, False), True, (False, 5100.0, True), LedMode.SOLID_GREEN),
     ],
 )
 def test_check_power_and_api_status_recommendations(
@@ -346,18 +359,18 @@ def test_amethyst_shm_seqlock_probe_live_clean_close_and_zombie_stall() -> None:
             assert h_closed.shm_active is False
             assert h_closed.recommended_mode == LedMode.BLINK_YELLOW
 
-            # 4) Zombie stalled publisher (flags!=0, tick_ms older than stale_ms) -> FAULT_STALLED
+            # 4) Stale software SHM with healthy 12V camera -> BLINK_YELLOW (NEVER Red for software faults!)
             _AMETHYST_SHM_HDR_STRUCT.pack_into(mm, 0, _AMETHYST_SHM_MAGIC, _AMETHYST_SHM_VERSION, 8, now_ms - 5000, 8, 20)
             h_stale = check_power_and_api_status(shm_name=shm_tag, stale_ms=2000.0)
             assert h_stale.shm_active is False
             assert h_stale.shm_age_ms is not None and h_stale.shm_age_ms >= 4500.0
-            assert h_stale.recommended_mode == LedMode.FAULT_STALLED
+            assert h_stale.recommended_mode == LedMode.BLINK_YELLOW
 
-            # 5) Writer hard-crashed mid-seqlock write (odd seq + stale timestamp) -> FAULT_STALLED
+            # 5) Writer crashed mid-seqlock write (software fault, 12V healthy) -> BLINK_YELLOW (never Red!)
             _AMETHYST_SHM_HDR_STRUCT.pack_into(mm, 0, _AMETHYST_SHM_MAGIC, _AMETHYST_SHM_VERSION, 9, now_ms - 5000, 8, 20)
             h_odd_stale = check_power_and_api_status(shm_name=shm_tag, stale_ms=2000.0)
             assert h_odd_stale.shm_active is False
-            assert h_odd_stale.recommended_mode == LedMode.FAULT_STALLED
+            assert h_odd_stale.recommended_mode == LedMode.BLINK_YELLOW
         finally:
             mm.close()
 
@@ -367,7 +380,7 @@ def test_amethyst_shm_seqlock_probe_live_clean_close_and_zombie_stall() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_crash_guardian_waits_for_child_exit_flashes_red_and_resets_green_or_off() -> None:
+def test_crash_guardian_waits_for_child_exit_never_flashes_red_when_12v_healthy() -> None:
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.15)"])
     tr_12v = _MockTransport(native_yellow=True, backend="mock_1414")
     t0 = time.monotonic()
@@ -377,13 +390,13 @@ def test_crash_guardian_waits_for_child_exit_flashes_red_and_resets_green_or_off
     child.wait(timeout=2.0)
 
     assert rc == 0
-    assert dt >= 0.25  # Actually waited for child process exit + Red flash window
+    assert dt >= 0.12  # Waited for child process exit
     assert tr_12v.closed
-    assert LED_1414_RED in tr_12v.sent
-    assert LED_1414_OFF in tr_12v.sent
-    assert tr_12v.sent[-1] == LED_1414_GREEN  # Restored cleanly to SOLID_GREEN when 12V present
+    # Software crash with healthy 12V camera MUST NEVER flash Red -> cleanly restores SOLID_GREEN!
+    assert LED_1414_RED not in tr_12v.sent
+    assert tr_12v.sent[-1] == LED_1414_GREEN
 
-    # When 12V camera is absent, guardian restores to OFF instead of SOLID_GREEN
+    # When 12V camera power/connection IS lost, guardian signals hardware NO_12V_POWER Red then OFF
     tr_no12v = _MockTransport(native_yellow=False, backend="mock_1473")
     with patch.object(led_mod, "_probe_camera_usb", return_value=(False, False)):
         rc2 = run_crash_guardian(child.pid, device_index=0, flash_duration_s=0.18, transport=tr_no12v)

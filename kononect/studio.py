@@ -1566,14 +1566,15 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
     """Isolated zero-GIL-contention BodyTracker subprocess worker (SharedMemory 0.2ms IPC + live calibration hot-reload)."""
     # Protect JSON protocol on stdout from any stray backend/ORT/Numba prints during init or inference!
     proto_out = sys.stdout.buffer
-    sys.stdout = sys.stderr
+    orig_stderr = sys.stderr
+    sys.stdout = orig_stderr
 
-    # Write native Windows SEH crashes (0xC0000005), startup GPU/backend summary & periodic FPS telemetry to Studio log!
+    # Write native Windows SEH crashes (0xC0000005), ALL GPU/stderr warnings, startup summary & periodic FPS telemetry to Studio log!
     _log_fh = None
+    _log_path = _get_studio_log_path()
     try:
         import faulthandler
 
-        _log_path = _get_studio_log_path()
         try:
             if _log_path.is_file() and _log_path.stat().st_size > 2 * 1024 * 1024:
                 _prev = _log_path.with_name(_log_path.name + ".1")
@@ -1585,6 +1586,43 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
         _log_fh = open(_log_path, "a", encoding="utf-8", buffering=1)
         _log_fh.write(f"\n=== Kononect Studio Skeleton Worker start ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n")
         faulthandler.enable(file=_log_fh, all_threads=True)
+
+        class _TeeLogStream:
+            def __init__(self, primary: Any, log_file: Any) -> None:
+                self._primary = primary
+                self._log = log_file
+
+            def write(self, data: str) -> int:
+                n = 0
+                try:
+                    n = self._primary.write(data)
+                except Exception:
+                    pass
+                try:
+                    if data:
+                        self._log.write(data)
+                        if "\n" in data:
+                            self._log.flush()
+                except Exception:
+                    pass
+                return n
+
+            def flush(self) -> None:
+                try:
+                    self._primary.flush()
+                except Exception:
+                    pass
+                try:
+                    self._log.flush()
+                except Exception:
+                    pass
+
+            def fileno(self) -> int:
+                return self._primary.fileno()
+
+        _tee = _TeeLogStream(orig_stderr, _log_fh)
+        sys.stderr = _tee  # type: ignore[assignment]
+        sys.stdout = _tee  # type: ignore[assignment]
     except Exception:
         _log_fh = None
 
@@ -1610,17 +1648,57 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
         if meta is not None and bool(meta.get("autoload_ok", False)):
             init_calib_path = Path(body_calibration)
 
-    bt_kwargs: dict[str, Any] = {"quality": "balanced", "gpu": "auto"}
+    bt_kwargs: dict[str, Any] = {
+        "quality": "balanced",
+        "gpu": "auto",
+        "allow_cpu_fallback": False,
+        "async_neural_depth": True,
+    }
     passed_init_calib = False
-    if init_calib_path is not None:
-        try:
-            if "body_calibration" in inspect.signature(BodyTracker.__init__).parameters:
-                bt_kwargs["body_calibration"] = init_calib_path
-                passed_init_calib = True
-        except Exception:
-            passed_init_calib = False
+    try:
+        bt_sig_params = inspect.signature(BodyTracker.__init__).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in bt_sig_params.values())
+        if init_calib_path is not None and ("body_calibration" in bt_sig_params or has_varkw):
+            bt_kwargs["body_calibration"] = init_calib_path
+            passed_init_calib = True
+        if "allow_cpu_fallback" not in bt_sig_params and not has_varkw:
+            bt_kwargs.pop("allow_cpu_fallback", None)
+        if "async_neural_depth" not in bt_sig_params and not has_varkw:
+            bt_kwargs.pop("async_neural_depth", None)
+    except Exception:
+        passed_init_calib = False
 
-    tracker = BodyTracker(**bt_kwargs)
+    try:
+        from kononect.gpu_runtime import GpuInitializationError
+    except Exception:
+        GpuInitializationError = RuntimeError  # type: ignore[misc,assignment]
+
+    try:
+        tracker = BodyTracker(**bt_kwargs)
+    except GpuInitializationError as gpu_exc:
+        _wlog(f"[ERROR] GPU INITIALIZATION FAILED — CPU ONLY (refusing silent CPU execution): {gpu_exc}")
+        proto_out.write(
+            (
+                json.dumps(
+                    {
+                        "ready": False,
+                        "gpu_error": str(gpu_exc),
+                        "cpu_only": True,
+                        "backend": "CPU ONLY (GPU INIT FAILED)",
+                        "log_path": str(_log_path),
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        proto_out.flush()
+        if _log_fh is not None:
+            try:
+                _log_fh.close()
+            except Exception:
+                pass
+        return 3
+
     if init_calib_path is not None:
         if passed_init_calib:
             inner_trk = getattr(tracker, "tracker", tracker)
@@ -1630,12 +1708,45 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
     else:
         calib_loaded = False
 
-    backend = f"{tracker.gpu_profile.backend}"
+    backend = str(getattr(tracker, "active_backend_display", tracker.gpu_profile.backend))
+    cpu_warnings = (
+        list(tracker.get_cpu_fallback_warnings())
+        if hasattr(tracker, "get_cpu_fallback_warnings")
+        else []
+    )
+    _v20_prov = getattr(getattr(tracker.tracker, "_depth_primary_runner", None), "provider_name", "NONE")
+    _ft_prov = getattr(getattr(getattr(tracker.tracker, "_foot_6dof_engine", None), "roi_runner", None), "provider_name", "NONE")
+    _up_tag = (
+        "ChronoGPU"
+        if getattr(tracker.tracker, "_gpu_depth_ctx", None) is not None
+        else (
+            "FastCPU240"
+            if getattr(tracker.tracker, "_fast_depth_fe", None) is not None
+            else getattr(getattr(tracker.tracker, "_depth_completer", None), "_ort_provider_tag", "NONE")
+        )
+    )
     _wlog(
         f"Ready: GPU={tracker.gpu_profile.summary()} | pose={tracker.pose_engine.backend_label} | "
-        f"st={tracker.tracker.st_backend_label} | async_seg={tracker.async_seg} | calib={calib_loaded}"
+        f"st={tracker.tracker.st_backend_label} | v20={_v20_prov} | foot6dof={_ft_prov} | "
+        f"depth_fe={_up_tag} | async_seg={tracker.async_seg} | async_nd={getattr(tracker, '_nd_enabled', False)} | calib={calib_loaded}"
     )
-    proto_out.write((json.dumps({"ready": True, "backend": backend, "calib_loaded": calib_loaded, "shm_proto": 2}) + "\n").encode("utf-8"))
+    if cpu_warnings:
+        _wlog(f"[WARNING] GPU FALLBACK TO CPU DETECTED: {' ; '.join(cpu_warnings)}")
+    proto_out.write(
+        (
+            json.dumps(
+                {
+                    "ready": True,
+                    "backend": backend,
+                    "calib_loaded": calib_loaded,
+                    "shm_proto": 2,
+                    "cpu_warnings": cpu_warnings,
+                    "log_path": str(_log_path),
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+    )
     proto_out.flush()
     _stat_t0 = time.perf_counter()
     _stat_n = 0
@@ -1836,6 +1947,7 @@ class _StudioSkeletonRunner:
         self._start_ts: float = 0.0
         self._status: str = "Loading GPU pose model..."
         self._error: str = ""
+        self._cpu_warning: str = ""
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._using_shm: bool = False
@@ -1867,6 +1979,7 @@ class _StudioSkeletonRunner:
 
         self._stop = False
         self._error = ""
+        self._cpu_warning = ""
         self._ready = False
         self._start_ts = time.perf_counter()
         self._status = "Loading GPU tracker..."
@@ -1895,6 +2008,11 @@ class _StudioSkeletonRunner:
     def calib_loaded(self) -> bool:
         with self._lock:
             return self._calib_loaded
+
+    @property
+    def cpu_warning(self) -> str:
+        with self._lock:
+            return self._cpu_warning
 
     def get_latest(self) -> tuple[StudioSkeletonOverlay | None, str, str]:
         ov, _gen, st, err = self.get_latest_with_gen()
@@ -2025,13 +2143,26 @@ class _StudioSkeletonRunner:
                     stderr_t.join(timeout=0.5)
                 raise RuntimeError(_format_worker_exit_err("Skeleton worker failed to start"))
             info = json.loads(ready_line.decode("utf-8", errors="replace"))
+            if not info.get("ready", True) or info.get("gpu_error"):
+                g_err = str(info.get("gpu_error") or "GPU initialization failed")
+                log_p = str(info.get("log_path") or _get_studio_log_path())
+                with self._lock:
+                    self._status = "CPU ONLY — GPU Init Failed"
+                    self._cpu_warning = f"CPU ONLY — GPU Init Failed: {g_err}"
+                raise RuntimeError(f"GPU Init Failed (CPU ONLY): {g_err} (log: {log_p})")
             backend = str(info.get("backend", "sdk"))
+            cpu_warns = [str(w) for w in (info.get("cpu_warnings") or []) if str(w).strip()]
             use_bin_out = bool(shm is not None and shm_out_mv is not None and int(info.get("shm_proto", 1)) >= 2)
             if shm is not None and not use_bin_out:
                 shm_dep_f32 = np.ndarray((480, 640), dtype=np.float32, buffer=shm.buf, offset=_SKEL_SHM_RGB_BYTES)
             with self._lock:
                 self._ready = True
                 self._calib_loaded = bool(info.get("calib_loaded", False))
+                if cpu_warns:
+                    log_p = str(info.get("log_path") or _get_studio_log_path())
+                    self._cpu_warning = f"GPU fallback to CPU active: {'; '.join(cpu_warns)} (log: {log_p})"
+                elif backend.upper().startswith("CPU"):
+                    self._cpu_warning = f"Running in {backend} mode (GPU not active)."
                 self._status = f"Ready ({backend}) — searching..."
             trig_s = struct.Struct("<ii")
             hdr_s = struct.Struct("<IIii")
@@ -4225,17 +4356,39 @@ def launch_fluent_studio(
                         self._last_skel_gen = sgen
                     if sk_err and sk_err != self._skel_err_shown:
                         self._skel_err_shown = sk_err
-                        InfoBar.warning("Skeleton Tracker", sk_err[:160], duration=7000, position=InfoBarPosition.TOP, parent=self)
+                        if "GPU Init Failed" in sk_err or "CPU ONLY" in sk_err:
+                            InfoBar.error("GPU Init Failed — CPU ONLY", sk_err[:260], duration=15000, position=InfoBarPosition.TOP, parent=self)
+                        else:
+                            InfoBar.warning("Skeleton Tracker", sk_err[:160], duration=7000, position=InfoBarPosition.TOP, parent=self)
+                    sk_cpu_warn = getattr(self._skel_runner, "cpu_warning", "")
+                    if sk_cpu_warn and sk_cpu_warn != getattr(self, "_skel_cpu_warn_shown", ""):
+                        self._skel_cpu_warn_shown = sk_cpu_warn
+                        InfoBar.error(
+                            "CPU Fallback Warning — GPU Init Failed",
+                            sk_cpu_warn[:260],
+                            duration=15000,
+                            position=InfoBarPosition.TOP,
+                            parent=self,
+                        )
                     if self._last_skeleton is not None and self._last_skeleton.active:
                         if not self._skel_ready_announced:
                             self._skel_ready_announced = True
-                            InfoBar.success(
-                                "Precompilation Complete — Launching Tracker!",
-                                f"All binaries ready — live tracking active on {self._last_skeleton.backend} ({self._last_skeleton.infer_ms:.1f} ms) across all panes.",
-                                duration=3500,
-                                position=InfoBarPosition.TOP,
-                                parent=self,
-                            )
+                            if sk_cpu_warn or str(self._last_skeleton.backend).upper().startswith("CPU") or "CPU FALLBACK" in str(self._last_skeleton.backend).upper():
+                                InfoBar.warning(
+                                    "Tracker Active — CPU Fallback Warning",
+                                    f"Tracking on {self._last_skeleton.backend} ({self._last_skeleton.infer_ms:.1f} ms). Check studio_worker.log for GPU details.",
+                                    duration=10000,
+                                    position=InfoBarPosition.TOP,
+                                    parent=self,
+                                )
+                            else:
+                                InfoBar.success(
+                                    "Precompilation Complete — Launching Tracker!",
+                                    f"All binaries ready — live tracking active on {self._last_skeleton.backend} ({self._last_skeleton.infer_ms:.1f} ms) across all panes.",
+                                    duration=3500,
+                                    position=InfoBarPosition.TOP,
+                                    parent=self,
+                                )
                         sk_rate = (
                             f"{self._last_skeleton.fps:4.1f} Hz ({self._last_skeleton.infer_ms:.1f}ms)"
                             if self._last_skeleton.fps > 0.1
@@ -4243,7 +4396,10 @@ def launch_fluent_studio(
                         )
                         skel_line = f"\nSkel: {self._last_skeleton.visible_count}/20 vis | {sk_rate} | {self._last_skeleton.backend}"
                     else:
-                        skel_badge = f"Error: {sk_err[:40]}" if sk_err else st_txt
+                        if sk_err and ("GPU Init Failed" in sk_err or "CPU ONLY" in sk_err):
+                            skel_badge = f"CPU ONLY — GPU Init Failed"
+                        else:
+                            skel_badge = f"Error: {sk_err[:40]}" if sk_err else st_txt
                         skel_line = f"\nSkel: {skel_badge}"
                 elif self._last_skeleton is not None and self._last_skeleton.active:
                     sk_rate = (

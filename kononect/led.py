@@ -5,17 +5,17 @@ Anti-Zombie Keepalive Watchdog signaling — plus live 3-axis accelerometer and 
 (`read_accel_and_tilt()`) without disrupting Windows 11 Memory Integrity (HVCI) or camera streaming
 on `VID_045E&PID_02AE`.
 
-Semantic LED status modes (Red is strictly reserved for errors):
+Semantic LED status modes (Red is STRICTLY reserved for internal hardware or USB/12V connection faults — NEVER software errors):
   - `LedMode.SOLID_GREEN` (`green`): Stock (unmodified firmware) healthy state.
   - `LedMode.BLINK_YELLOW` (`blink-yellow`): Idle / not connected (modded firmware ready, no active API/tracking consumer).
   - `LedMode.SOLID_YELLOW` (`yellow`) / `LedMode.MODDED_API_CONNECTED` (`modded-api-connected`):
     Active tracking / connected to Amethyst SHM or SDK API (steady solid Yellow — native hardware
-    Yellow on Model 1414, continuous ~360 Hz optical R+G yellow on Model 1473 / K4W).
-  - `LedMode.NO_12V_POWER` (`no-12v-power`, ERROR ONLY): Fast double-blink Red
+    Yellow on Model 1414, continuous Green-dominant ~5:1 optical G+R PWM yellow on Model 1473 / K4W).
+  - `LedMode.NO_12V_POWER` (`no-12v-power`, HARDWARE/CONNECTION FAULT ONLY): Fast double-blink Red
     (`140ms Red / 140ms Off / 140ms Red / 650ms Off`) when 5V Motor/Audio MCU (`02B0`/`02BB`/`02AD`)
     is present on USB but the 12V camera (`02AE`) is absent.
-  - `LedMode.FAULT_STALLED` (`fault-stalled`, ERROR ONLY): Rapid flashing Red (`150ms Red / 150ms Off`)
-    signaling camera stall, keepalive watchdog timeout, or zombie/crash fault.
+  - `LedMode.FAULT_STALLED` (`fault-stalled`, HARDWARE/CONNECTION FAULT ONLY): Rapid flashing Red
+    (`150ms Red / 150ms Off`) signaling a physical camera USB stall or internal hardware watchdog timeout.
 
 Hardware protocol notes (verified on real Kinect 1414 and 1473 hardware):
   - **Front LED wiring:** Physically connected to the NUI Motor/Audio MCU, NOT the PS1080 camera
@@ -32,8 +32,9 @@ Hardware protocol notes (verified on real Kinect 1414 and 1473 hardware):
         `1=Off`, `2=BlinkGreen`, `3=SolidGreen`, `4=SolidRed` (other values return `status=1`).
       Because USB bulk round-trips run at `~360 Hz` (`~2.8 ms/cmd`), `SOLID_YELLOW` and Yellow
       phases of `BLINK_YELLOW` / `MODDED_API_CONNECTED` time-division-multiplex `3 (Green)` <->
-      `4 (Red)` at `~180 Hz` per color (~3x above human critical flicker fusion), producing steady
-      optical yellow/amber!
+      `4 (Red)` with a Green-dominant duty cycle (default `5:1` Green:Red = `83.3% G / 16.7% R`,
+      `~60 Hz` full cycle, ~3x above human red-green chromatic flicker fusion) to compensate for
+      the much brighter AlGaInP Red die and produce crisp optical yellow!
 """
 
 from __future__ import annotations
@@ -79,6 +80,11 @@ LED_1473_OFF = 1
 LED_1473_BLINK_GREEN = 2
 LED_1473_SOLID_GREEN = 3
 LED_1473_SOLID_RED = 4
+
+# Default Green:Red PWM slot ratio for Model 1473 optical yellow mixing.
+# The 1473 bi-color LED's AlGaInP Red die is ~4-6x stronger chromatically than its Green die;
+# 1:1 reads mainly red, whereas 5:1 Green:Red (~83.3% G / 16.7% R) balances into crisp yellow.
+DEFAULT_1473_YELLOW_GREEN_RED_RATIO = 5
 
 FREENECT_COUNTS_PER_G = 819.0
 GRAVITY_MPS2 = 9.80665
@@ -606,21 +612,20 @@ def check_power_and_api_status(
     """Inspect Kinect 12V camera power, modded BULK firmware, Motor/Audio MCU, and Amethyst SHM status.
 
     Returns a `KinectSystemHealth` dataclass with the recommended semantic `LedMode`:
-      - `NO_12V_POWER`: Motor/Audio MCU present on 5V USB, but 12V camera (`02AE`) is absent.
+      - `NO_12V_POWER`: Motor/Audio MCU present on 5V USB, but 12V camera (`02AE`) is absent
+        (hardware power / USB connection fault -> Red double-blink).
       - `OFF`: Neither 12V camera nor Motor/Audio MCU detected.
-      - `FAULT_STALLED`: Camera present, but Amethyst SHM publisher stalled/crashed without clean close.
-      - `MODDED_API_CONNECTED`: Modded BULK camera + live Amethyst SHM heartbeat.
-      - `BLINK_YELLOW`: Modded BULK camera, idle / no active Amethyst SHM connection.
+      - `MODDED_API_CONNECTED`: Modded BULK camera + live Amethyst SHM heartbeat (solid Yellow).
+      - `BLINK_YELLOW`: Modded BULK camera, idle / no active Amethyst SHM connection (including
+        when a host software process stops updating SHM — software errors NEVER turn the LED red).
       - `SOLID_GREEN`: Stock non-modded camera healthy.
     """
     has_12v, is_modded = _probe_camera_usb(device_index)
     has_audio_motor = _probe_audio_motor_usb(device_index)
-    shm_active, shm_age_ms, shm_stalled = _probe_amethyst_shm(shm_name, stale_ms=stale_ms)
+    shm_active, shm_age_ms, _shm_stalled = _probe_amethyst_shm(shm_name, stale_ms=stale_ms)
 
     if not has_12v:
         rec = LedMode.NO_12V_POWER if has_audio_motor else LedMode.OFF
-    elif shm_stalled:
-        rec = LedMode.FAULT_STALLED
     elif is_modded:
         rec = LedMode.MODDED_API_CONNECTED if shm_active else LedMode.BLINK_YELLOW
     else:
@@ -639,10 +644,11 @@ def check_power_and_api_status(
 class KinectLedController:
     """High-level Xbox 360 Kinect 1414 / 1473 front LED, accelerometer, & keepalive watchdog controller.
 
-    Safely runs background semantic status patterns — including `BLINK_YELLOW` (modded firmware),
-    `MODDED_API_CONNECTED` (Yellow + rhythmic Green heartbeat), `NO_12V_POWER` (double-blink Red),
-    and `FAULT_STALLED` (rapid flashing Red) — using native hardware yellow on Model 1414 and
-    high-rate (`~360 Hz`) optical Red+Green PWM color mixing on Model 1473 / K4W.
+    Safely runs background semantic status patterns — including `BLINK_YELLOW` (idle modded firmware),
+    `MODDED_API_CONNECTED` (steady solid Yellow active tracking), `NO_12V_POWER` (double-blink Red),
+    and `FAULT_STALLED` (rapid flashing Red on physical camera USB stall) — using native hardware
+    yellow on Model 1414 and Green-dominant (`5:1` G:R) optical PWM yellow on Model 1473 / K4W.
+    Red is strictly reserved for internal hardware or USB/12V connection faults — NEVER software errors.
     """
 
     def __init__(
@@ -650,11 +656,28 @@ class KinectLedController:
         device_index: int = 0,
         *,
         transport: _LedTransport | None = None,
-        red_green_ratio: int = 1,
+        green_red_ratio: int | None = None,
+        red_green_ratio: int | None = None,
     ) -> None:
         self.device_index = int(device_index)
         self._transport: _LedTransport | None = transport
-        self._red_green_ratio = max(1, int(red_green_ratio))
+        env_gr = os.environ.get("KONONECT_LED_YELLOW_GREEN_RATIO", "").strip()
+        if green_red_ratio is not None:
+            self._green_red_ratio: int | None = max(1, int(green_red_ratio))
+            self._red_green_ratio: int = 1
+        elif red_green_ratio is not None:
+            self._green_red_ratio = None
+            self._red_green_ratio = max(1, int(red_green_ratio))
+        else:
+            parsed_gr = DEFAULT_1473_YELLOW_GREEN_RED_RATIO
+            if env_gr:
+                try:
+                    parsed_gr = max(1, int(env_gr))
+                except ValueError:
+                    parsed_gr = DEFAULT_1473_YELLOW_GREEN_RED_RATIO
+            self._green_red_ratio = parsed_gr
+            self._red_green_ratio = 1
+        self._pwm_step: int = 0
         self._stop_evt = threading.Event()
         self._wake_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -830,19 +853,35 @@ class KinectLedController:
                     return False
 
     def _run_pwm_yellow_window(self, duration_s: float, expected_mode: LedMode | None = None) -> bool:
-        """Optically mix Green (3) + Red (4) at ~360 Hz (>3x human flicker fusion) on Model 1473."""
+        """Optically mix Green (3) + Red (4) on Model 1473 with Green-dominant PWM duty.
+
+        On the Xbox 360 Kinect 1473 bi-color SMD LED, the AlGaInP Red die is ~4-6x brighter/
+        more chromatically dominant than the Green die (1:1 reads mainly red). Defaulting to
+        5:1 Green:Red (~83.3% G / 16.7% R, ~60 Hz cycle at ~360 Hz USB rate, well above human
+        ~15-25 Hz red-green chromatic flicker fusion) balances both dies into crisp yellow.
+        """
         if self._transport is None:
             return False
         deadline = time.perf_counter() + max(0.01, float(duration_s))
-        step = 0
-        period = 1 + self._red_green_ratio
-        while (not self._stop_evt.is_set()) and (time.perf_counter() < deadline):
-            if expected_mode is not None and self._resolve_effective_mode() != expected_mode:
-                return True
-            code = LED_1473_SOLID_GREEN if (step % period == 0) else LED_1473_SOLID_RED
-            if not self._transport.send_raw_led(code):
-                return False
-            step += 1
+        if self._green_red_ratio is not None:
+            period = self._green_red_ratio + 1
+            red_slot = self._green_red_ratio
+            while (not self._stop_evt.is_set()) and (time.perf_counter() < deadline):
+                if expected_mode is not None and self._resolve_effective_mode() != expected_mode:
+                    return True
+                code = LED_1473_SOLID_RED if (self._pwm_step % period == red_slot) else LED_1473_SOLID_GREEN
+                if not self._transport.send_raw_led(code):
+                    return False
+                self._pwm_step += 1
+        else:
+            period = 1 + self._red_green_ratio
+            while (not self._stop_evt.is_set()) and (time.perf_counter() < deadline):
+                if expected_mode is not None and self._resolve_effective_mode() != expected_mode:
+                    return True
+                code = LED_1473_SOLID_GREEN if (self._pwm_step % period == 0) else LED_1473_SOLID_RED
+                if not self._transport.send_raw_led(code):
+                    return False
+                self._pwm_step += 1
         return True
 
     def _drive_yellow_phase(self, duration_s: float, expected_mode: LedMode) -> bool:
@@ -1071,7 +1110,13 @@ def run_crash_guardian(
     flash_duration_s: float = 1.5,
     transport: _LedTransport | None = None,
 ) -> int:
-    """Out-of-process anti-zombie crash guardian: wait for `parent_pid` death, flash Red, then cleanly reset LED."""
+    """Out-of-process anti-zombie cleanup guardian: wait for `parent_pid` exit and reset LED cleanly.
+
+    Red is strictly reserved for internal hardware or USB/12V connection faults — NEVER software
+    errors. Therefore, if the 12V Kinect camera is still healthy on USB when the host process exits,
+    restore `SOLID_GREEN` immediately with zero Red flash; only flash Red (`NO_12V_POWER`) when
+    12V camera power/connection itself was lost.
+    """
     if not _wait_for_pid_exit(parent_pid):
         return 1
 
@@ -1090,10 +1135,14 @@ def run_crash_guardian(
         return 1
 
     has_12v, _ = _probe_camera_usb(device_index)
-    restore_mode = LedMode.SOLID_GREEN if has_12v else LedMode.OFF
     try:
-        if ctrl.start_mode(LedMode.FAULT_STALLED, restore_on_stop=restore_mode):
-            time.sleep(max(0.05, float(flash_duration_s)))
+        if has_12v:
+            # Hardware is healthy; host process exit is software-side -> restore cleanly, never Red!
+            ctrl.start_mode(LedMode.SOLID_GREEN, restore_on_stop=LedMode.SOLID_GREEN)
+        else:
+            # 12V camera power/connection lost -> signal hardware fault before turning LED off
+            if ctrl.start_mode(LedMode.NO_12V_POWER, restore_on_stop=LedMode.OFF):
+                time.sleep(max(0.05, float(flash_duration_s)))
     finally:
         ctrl.stop(close_transport=True)
     return 0
@@ -1224,11 +1273,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--watch-shm", action="store_true", help="Standalone keepalive monitor polling Amethyst SHM every 250 ms and updating LED automatically.")
     ap.add_argument("--shm-name", type=str, default=DEFAULT_SHM_NAME, help=f"Windows Named Shared Memory tag (default: {DEFAULT_SHM_NAME}).")
     ap.add_argument("--poll-ms", type=float, default=250.0, help="Polling interval in ms for --watch-shm (default: 250).")
-    ap.add_argument("--stale-ms", type=float, default=2500.0, help="SHM heartbeat timeout in ms before FAULT_STALLED (default: 2500).")
+    ap.add_argument("--stale-ms", type=float, default=2500.0, help="SHM heartbeat timeout in ms before reporting idle (default: 2500).")
     ap.add_argument("--crash-flash-s", type=float, default=1.5, help="Red flash duration in seconds on --watch-pid exit (default: 1.5).")
     ap.add_argument("--duration", type=float, default=0.0, help="Seconds to run before restoring solid green (0 = run until Ctrl+C).")
     ap.add_argument("--on-s", type=float, default=0.45, help="Blink ON phase duration in seconds.")
     ap.add_argument("--off-s", type=float, default=0.45, help="Blink OFF phase duration in seconds.")
+    ap.add_argument(
+        "--yellow-green-ratio",
+        type=int,
+        default=None,
+        help=f"Model 1473 optical yellow Green:Red PWM slot ratio (default: {DEFAULT_1473_YELLOW_GREEN_RED_RATIO}, i.e. 5:1 G:R).",
+    )
     ap.add_argument("--device-index", type=int, default=0, help="Kinect index (default: 0).")
     ap.add_argument("--accel", action="store_true", help="Also read and print live Kinect accelerometer & tilt.")
     args = ap.parse_args(argv)
@@ -1270,7 +1325,7 @@ def main(argv: list[str] | None = None) -> int:
             f"shm_active={health.shm_active} -> LED mode={mode.value}"
         )
 
-    ctrl = KinectLedController(device_index=args.device_index)
+    ctrl = KinectLedController(device_index=args.device_index, green_red_ratio=args.yellow_green_ratio)
     if not ctrl.open():
         print("[!] Could not open Kinect Motor/Audio LED controller (check USB connection & WinUSB/libusb driver).")
         return 1

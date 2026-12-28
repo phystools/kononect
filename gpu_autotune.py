@@ -194,6 +194,34 @@ class GpuArchTuning:
     l2_cache_bytes: int = 0
 
 
+class GpuInitializationError(RuntimeError):
+    """Raised loudly when GPU initialization fails and silent CPU execution is refused."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        component: str = "gpu",
+        reasons: Sequence[str] = (),
+        detected_gpus: Sequence[str] = (),
+        attempted_providers: Sequence[str] = (),
+    ) -> None:
+        self.component = str(component)
+        self.reasons = tuple(str(r) for r in reasons if str(r).strip())
+        self.detected_gpus = tuple(str(g) for g in detected_gpus if str(g).strip())
+        self.attempted_providers = tuple(str(p) for p in attempted_providers if str(p).strip())
+        super().__init__(message)
+
+
+_LAST_ORT_GPU_FALLBACK = threading.local()
+
+
+def get_last_ort_gpu_fallback_reason() -> str:
+    """Return the last GPU->CPU fallback diagnostic recorded on the current thread (or '')."""
+    return str(getattr(_LAST_ORT_GPU_FALLBACK, "reason", ""))
+
+
+
 @dataclass(frozen=True)
 class GpuProfile:
     """Chrono-style live hardware profile & auto-tuned runtime configuration."""
@@ -226,6 +254,7 @@ class GpuProfile:
     apple_gpu_family: int | None = None
     has_fast_fp64: bool = False
     chrono_engine_version: str = ""
+    gpu_init_errors: tuple[str, ...] = ()
 
     @property
     def vram_gb(self) -> float:
@@ -1018,6 +1047,7 @@ def _finalize_profile(prof: GpuProfile) -> GpuProfile:
         apple_gpu_family=apple_fam,
         has_fast_fp64=fast_fp64,
         chrono_engine_version=ce_ver,
+        gpu_init_errors=prof.gpu_init_errors,
     )
 
 
@@ -1139,6 +1169,7 @@ def detect_gpu_profile(
             ))
 
     # 1. NVIDIA Chrono-CUDA (default #1) -> TensorRT -> CUDA -> DirectML (strictly last resort!)
+    probe_errors: list[str] = []
     if pref in ("auto", "tensorrt", "cuda", "chrono_cuda", "nvidia"):
         nv = _probe_nvidia_cuda(device_id)
         if nv is not None and (trt_ok or cuda_ok or dml_ok or (allow_chrono and nv.get("chrono_cuda_available"))):
@@ -1157,6 +1188,10 @@ def detect_gpu_profile(
             else:
                 backend = "cpu"
                 pose_prov = "CPUExecutionProvider"
+                probe_errors.append(
+                    f"NVIDIA GPU '{nv['device_name']}' ({nv['arch_name']}) detected, but requested backend '{pref}' "
+                    f"had no active runtime (chrono_cuda={nv.get('chrono_cuda_available')}, ORT={list(provs)})."
+                )
             vram_gb = nv["total_vram_bytes"] / float(1024 ** 3)
             rec_q = "mocap" if (nv["num_multiprocessors"] >= 36 and vram_gb >= 7.5) else "balanced"
             if sec_id is not None and dml_ok:
@@ -1198,7 +1233,14 @@ def detect_gpu_profile(
                 available_ort_providers=provs,
                 adapters=adapters,
                 l2_cache_bytes=nv["l2_cache_bytes"],
+                gpu_init_errors=tuple(probe_errors),
             ))
+        elif nv is not None:
+            probe_errors.append(
+                f"NVIDIA GPU '{nv['device_name']}' ({nv['arch_name']}) detected via nvcuda, but Chrono-CUDA is "
+                f"unavailable (missing nvidia-cuda-nvrtc-cu12 / NVRTC DLL) AND no GPU ONNX Runtime provider is "
+                f"installed (ORT providers={list(provs)})."
+            )
 
     # 2. AMD Chrono-ROCm (default #1) -> MIGraphX -> ROCm -> DirectML (strictly last resort!)
     if pref in ("auto", "chrono_rocm", "rocm", "migraphx", "hip", "amd"):
@@ -1226,6 +1268,10 @@ def detect_gpu_profile(
             else:
                 backend = "cpu"
                 pose_prov = "CPUExecutionProvider"
+                probe_errors.append(
+                    f"AMD GPU '{amd['device_name']}' ({amd['arch_name']}) detected via HIP, but Chrono-ROCm is "
+                    f"unavailable and no GPU ONNX Runtime provider could bind (ORT providers={list(provs)})."
+                )
 
             is_apu = bool(amd["integrated"])
             vram_gb = float(vram) / float(1024 ** 3)
@@ -1271,6 +1317,7 @@ def detect_gpu_profile(
                 available_ort_providers=provs,
                 adapters=adapters,
                 l2_cache_bytes=amd["l2_cache_bytes"],
+                gpu_init_errors=tuple(probe_errors),
             ))
 
     # 3. Apple Silicon Metal / CoreML (M1..M6+)
@@ -1381,6 +1428,22 @@ def detect_gpu_profile(
             ))
 
     # 5. Universal Zero-Spin CPU SIMD Fallback (AVX-512 / AVX2 / NEON)
+    if pref != "cpu":
+        if primary_adp is not None and not probe_errors:
+            probe_errors.append(
+                f"Physical GPU '{primary_adp.name}' ({primary_adp.vendor.upper()}) detected, but no GPU execution "
+                f"provider is available (ORT providers={list(provs)}). Re-run install.bat / install_deps.py to install "
+                f"ChronoLogic Engine + GPU ONNX Runtime."
+            )
+        elif pref != "auto" and not probe_errors:
+            probe_errors.append(
+                f"Requested GPU backend '{pref}' could not be initialized (detected adapters="
+                f"{[a.name for a in adapters]}, ORT providers={list(provs)})."
+            )
+        elif not adapters and not probe_errors:
+            probe_errors.append(
+                f"No supported GPU adapter detected (ORT providers={list(provs)})."
+            )
     cpu_name = platform.processor() or platform.machine() or "CPU"
     simd_arch, simd_lanes = _detect_cpu_simd()
     phys_cores = get_physical_cpu_count()
@@ -1407,6 +1470,7 @@ def detect_gpu_profile(
         recommended_sync_mode="fast",
         available_ort_providers=provs,
         adapters=adapters,
+        gpu_init_errors=tuple(probe_errors),
     ))
 
 
@@ -1593,14 +1657,16 @@ def create_optimized_ort_session(
     *,
     enable_graph: bool = False,
     free_dim_overrides: dict[str, int] | None = None,
+    require_gpu: bool = False,
 ) -> tuple[Any, str]:
     """Create a zero-spin, hardware-tuned `ort.InferenceSession` and return `(session, active_provider_name)`.
 
     Includes automatic resilience against ORT 1.24 `SimplifiedLayerNormFusion` crashes on mixed-precision
     FP16 models, static DirectML free-dimension overrides (`batch_size=1`, `B=1` -> 5.2x faster ViTPose-Small
-    & 18.6x faster ST-OccNet v12 via full D3D12 metacommand fusion!), and graceful fallback if a provider
-    option key is unsupported on older ORT builds.
+    & 18.6x faster ST-OccNet v12 via full D3D12 metacommand fusion!), and loud GPU->CPU fallback diagnostics
+    (raising `GpuInitializationError` when `require_gpu=True` so GPU failures are never silently masked!).
     """
+    _LAST_ORT_GPU_FALLBACK.reason = ""
     if ort is None:
         raise RuntimeError("onnxruntime is not installed")
     prof = profile if profile is not None else detect_gpu_profile()
@@ -1617,6 +1683,8 @@ def create_optimized_ort_session(
         )
 
     primary_prov = _provider_name(providers[0]) if providers else "CPUExecutionProvider"
+    requested_gpu_provs = tuple(_provider_name(p) for p in providers if _provider_name(p) != "CPUExecutionProvider")
+    want_gpu = (role != "cpu") and (prof.backend != "cpu" or bool(prof.gpu_init_errors) or require_gpu)
     uses_dml = any(_provider_name(p) == "DmlExecutionProvider" for p in providers)
     is_ov_primary = primary_prov == "OpenVINOExecutionProvider"
 
@@ -1703,12 +1771,16 @@ def create_optimized_ort_session(
     if minimal_provs and minimal_provs != providers:
         attempts.append((ort.GraphOptimizationLevel.ORT_ENABLE_ALL, minimal_provs, ["SimplifiedLayerNormFusion"], 3))
         attempts.append((ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED, minimal_provs, None, 3))
-    attempts.append((ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED, ["CPUExecutionProvider"], None, 3))
+    if not (require_gpu and role != "cpu"):
+        attempts.append((ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED, ["CPUExecutionProvider"], None, 3))
 
     last_err: Exception | None = None
+    attempt_errors: list[str] = []
     sess = None
     used_provs: list[Any] = []
     for opt_lvl, prov_list, dis_opt, log_sev in attempts:
+        if require_gpu and role != "cpu" and all(_provider_name(p) == "CPUExecutionProvider" for p in prov_list):
+            continue
         try:
             so = _make_so(opt_lvl, log_sev=log_sev)
             if dis_opt is not None:
@@ -1719,13 +1791,54 @@ def create_optimized_ort_session(
             break
         except Exception as e:
             last_err = e
+            p_tags = ",".join(_provider_name(p) for p in prov_list)
+            attempt_errors.append(f"[{p_tags}]: {e}")
             continue
 
     if sess is None:
+        if require_gpu and role != "cpu":
+            reasons = list(prof.gpu_init_errors) + attempt_errors
+            if not reasons:
+                reasons.append(
+                    f"No GPU ONNX Runtime provider succeeded for {Path(mpath_s).name} "
+                    f"(attempted={list(requested_gpu_provs)}, available={list(prof.available_ort_providers)})."
+                )
+            msg = f"GPU initialization failed for {role} ({Path(mpath_s).name}) — refusing silent CPU fallback: {' | '.join(reasons[-3:])}"
+            _LAST_ORT_GPU_FALLBACK.reason = msg
+            print(f"[ERROR] [Kononect GPU] {msg}", file=sys.stderr, flush=True)
+            raise GpuInitializationError(
+                msg,
+                component=role,
+                reasons=reasons,
+                detected_gpus=tuple(a.name for a in prof.adapters) or ((prof.device_name,) if prof.vendor != "cpu" else ()),
+                attempted_providers=requested_gpu_provs,
+            )
         raise last_err if last_err is not None else RuntimeError(f"Failed to initialize ORT session for {model_path}")
 
     active_list = sess.get_providers()
     active = active_list[0] if active_list else "CPUExecutionProvider"
+    if want_gpu and active == "CPUExecutionProvider":
+        reasons = list(prof.gpu_init_errors) + attempt_errors
+        if requested_gpu_provs and not attempt_errors:
+            reasons.append(
+                f"ONNX Runtime silently dropped GPU provider(s) {list(requested_gpu_provs)} to CPUExecutionProvider "
+                f"for {Path(mpath_s).name}."
+            )
+        elif not reasons:
+            reasons.append(
+                f"No GPU execution provider available for {Path(mpath_s).name} (ORT providers={list(prof.available_ort_providers)})."
+            )
+        fb_msg = f"{role} ({Path(mpath_s).name}) fell back to CPUExecutionProvider: {' | '.join(reasons[-3:])}"
+        _LAST_ORT_GPU_FALLBACK.reason = fb_msg
+        print(f"[ERROR] [Kononect GPU] WARNING — CPU FALLBACK: {fb_msg}", file=sys.stderr, flush=True)
+        if require_gpu:
+            raise GpuInitializationError(
+                f"GPU initialization failed for {role} ({Path(mpath_s).name}) — CPU ONLY fallback blocked: {' | '.join(reasons[-3:])}",
+                component=role,
+                reasons=reasons,
+                detected_gpus=tuple(a.name for a in prof.adapters) or ((prof.device_name,) if prof.vendor != "cpu" else ()),
+                attempted_providers=requested_gpu_provs,
+            )
     if active == "DmlExecutionProvider":
         dml_dev_used = 0 if device_id_override is None else int(device_id_override)
         for p in used_provs:

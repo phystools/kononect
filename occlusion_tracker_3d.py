@@ -18,6 +18,7 @@ Upgrades proven by 60-second stress-test forensics + blind held-out validation:
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -7191,15 +7192,15 @@ class OcclusionAwareTracker3D:
             _hip_on_dev = _hip_on_dev or bool(_hip_chk2(device_id))
         except Exception:
             pass
-        # When ChronoLogic GPU pose runtime (`v20.3`) is active in default "auto" mode, run the 100% GPU-resident
-        # zero-copy `ChronoGpuDepthFrontend` (~0.55 ms directly into shared `240x320` VRAM -> 0 B H2D for v20.3 &
-        # Foot6DoF, 0% secondary iGPU DirectML contention with YOLO11-Seg -> unlocks ~120-129 Hz real-time tracking!).
+        # When ChronoLogic GPU pose runtime (`v20.3`) is active in default "auto"/"auto_fast" mode, run the 100%
+        # GPU-resident zero-copy `ChronoGpuDepthFrontend` (~0.13-0.24 ms directly into shared `240x320` VRAM ->
+        # 0 B H2D for v20.3 & Foot6DoF, 0% secondary iGPU DirectML contention -> unlocks ~120-129 Hz real-time!).
         self._gpu_depth_ctx: Any = (
             self._depth_primary_runner._chrono_v20.ctx
             if (
                 self.use_depth_upscaler
                 and use_chrono_gpu
-                and self.depth_upscaler_tier == "auto"
+                and self.depth_upscaler_tier in ("auto", "auto_fast")
                 and self._depth_primary_runner is not None
                 and getattr(self._depth_primary_runner, "_chrono_v20", None) is not None
             )
@@ -7237,7 +7238,7 @@ class OcclusionAwareTracker3D:
             if (
                 self.use_depth_upscaler
                 and self._gpu_depth_ctx is None
-                and self.depth_upscaler_tier == "fast240"
+                and self.depth_upscaler_tier in ("fast240", "auto_fast")
                 and FastCpuDepthFrontend240 is not None
             )
             else None
@@ -7285,6 +7286,27 @@ class OcclusionAwareTracker3D:
         )
         self._last_person_luma: float = 0.50
         self._last_bg_luma: float = 0.50
+        self._last_gpu_luma_ts: float = -1e9
+        self._p26_buf = np.zeros((26, 3), dtype=np.float32)
+        self._cf26_buf = np.zeros((26,), dtype=np.float32)
+        self._oof26_buf = np.zeros((26,), dtype=np.bool_)
+        self._gpu_kin_post: Any = None
+        if use_chrono_gpu and _be_low not in ("cpu", "dml", "directml"):
+            try:
+                from kononect.gpu_kinematics import ChronoGpuKinematicsPostEngine
+
+                self._gpu_kin_post = ChronoGpuKinematicsPostEngine(
+                    backend=gpu_backend,
+                    device_id=device_id,
+                    max_coast_hold_s=0.45,
+                    minimal_mode=True,
+                    fx_rgb=FX_RGB,
+                    fy_rgb=FY_RGB,
+                    cx_rgb=CX_RGB,
+                    cy_rgb=CY_RGB,
+                )
+            except Exception:
+                self._gpu_kin_post = None
         self._last_depth_bone_report: Any = None
         self._last_depth_pose_report: Any = None
         self._prev_oof_ik_pts: np.ndarray | None = None
@@ -7315,8 +7337,23 @@ class OcclusionAwareTracker3D:
                 self.st_backend_label = "RX6800S-ROCm"
             else:
                 self.st_backend_label = f"Chrono-ROCm({st_arch})"
+        elif self._st_sess_info is not None:
+            _st_sess = self._st_sess_info[0]
+            _st_provs = _st_sess.get_providers() if hasattr(_st_sess, "get_providers") else []
+            _st_p0 = str(_st_provs[0]) if _st_provs else "CPUExecutionProvider"
+            if _st_p0 == "CPUExecutionProvider":
+                self.st_backend_label = "CPUExecutionProvider"
+                if _be_low != "cpu":
+                    print(
+                        f"[WARNING] [Kononect GPU] ST-OccNet FELL BACK TO CPUExecutionProvider "
+                        f"(requested gpu_backend={gpu_backend}, use_chrono_gpu={use_chrono_gpu}).",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            else:
+                self.st_backend_label = _st_p0.replace("ExecutionProvider", "")
         else:
-            self.st_backend_label = "DML/CPU" if self._st_sess_info is not None else "NONE"
+            self.st_backend_label = "NONE"
 
         self._kf_x = np.zeros((NUM_JOINTS, 3, 2), dtype=np.float64)
         self._kf_p_slab = np.zeros((3, NUM_JOINTS, 3), dtype=np.float64)
@@ -7439,6 +7476,15 @@ class OcclusionAwareTracker3D:
         self._buf_v_entry = np.zeros((self._st_seq_len, NUM_JOINTS, 3), dtype=np.float32)
         self._v_entry_latched = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._st_feat = np.empty((1, self._st_seq_len, NUM_JOINTS, self._st_in_dim), dtype=np.float32)
+        if (
+            self._st_sess_info is not None
+            and self._st_sess_info[1] == "__chrono_hip__"
+            and getattr(self._st_sess_info[0], "_in_mapped", False)
+            and hasattr(self._st_sess_info[0], "h_in")
+            and self._st_sess_info[0].h_in.shape == (1, self._st_seq_len, NUM_JOINTS, self._st_in_dim)
+        ):
+            # Zero-copy direct-to-mapped GPU ring buffer: 0 np.copyto, 0 memcpy_h2d, 0 memcpy_d2h!
+            self._st_feat = self._st_sess_info[0].h_in
         self._st_feed_dict: dict[str, np.ndarray] | None = (
             {self._st_sess_info[1]: self._st_feat}
             if (self._st_sess_info is not None and self._st_sess_info[1] != "__chrono_hip__")
@@ -7535,6 +7581,33 @@ class OcclusionAwareTracker3D:
         if body_calibration is not None:
             self.set_body_calibration(body_calibration)
         self._warmup_jit_once()
+
+    def get_cpu_fallback_warnings(self) -> list[str]:
+        """Return explicit diagnostic warnings for any neural engine that fell back to CPU when GPU was expected."""
+        if str(self.gpu_backend).strip().lower() == "cpu":
+            return []
+        warns: list[str] = []
+        if self._st_sess_info is not None and self.st_backend_label == "CPUExecutionProvider":
+            warns.append(
+                f"ST-OccNet fell back to CPUExecutionProvider (requested gpu_backend={self.gpu_backend})"
+            )
+        dp = getattr(self, "_depth_primary_runner", None)
+        if dp is not None and getattr(dp, "available", False):
+            if getattr(dp, "cpu_fallback_active", False) or getattr(dp, "provider_name", "") == "CPUExecutionProvider":
+                rsn = getattr(dp, "cpu_fallback_reason", "") or "v20 Depth-Primary Pose running on CPUExecutionProvider"
+                warns.append(f"v20={dp.provider_name} ({rsn})")
+        ft_eng = getattr(self, "_foot_6dof_engine", None)
+        ft_r = getattr(ft_eng, "roi_runner", None) if ft_eng is not None else None
+        if ft_r is not None and getattr(ft_r, "available", False):
+            if getattr(ft_r, "cpu_fallback_active", False) or getattr(ft_r, "provider_name", "") == "CPUExecutionProvider":
+                rsn = getattr(ft_r, "cpu_fallback_reason", "") or "Foot6DoF-ROI running on CPUExecutionProvider"
+                warns.append(f"foot6dof={ft_r.provider_name} ({rsn})")
+        dc = getattr(self, "_depth_completer", None)
+        if dc is not None and getattr(dc, "_ort_sess", None) is not None:
+            tag = str(getattr(dc, "_ort_provider_tag", ""))
+            if tag.upper().startswith("CPU"):
+                warns.append("depth_upscaler=CPUExecutionProvider (PromptDA-Nano running on CPU)")
+        return warns
 
     @staticmethod
     def _resolve_and_validate_calibration(
@@ -9398,6 +9471,7 @@ class OcclusionAwareTracker3D:
         upscaled_fg_mask: np.ndarray | None = None,
         depth_neural_pts: np.ndarray | None = None,
         depth_neural_conf: np.ndarray | None = None,
+        skip_sync_v20: bool = False,
     ) -> None:
         """Fuse Global-Attention Pose + Semantic Masks + Online 3D BG Depth + KinectST-OccNet into 3D state."""
         self._meas_seq += 1
@@ -9406,7 +9480,13 @@ class OcclusionAwareTracker3D:
         if rgb_bgr is not None:
             self._last_rgb_bgr = rgb_bgr
 
-        if compute_scene_and_person_luma_01 is not None and rgb_bgr is not None:
+        _has_fresh_gpu_luma = (time.perf_counter() - self._last_gpu_luma_ts) <= 0.25
+        _will_run_gpu_fe = (
+            upscaled_depth_m is None
+            and self._gpu_depth_ctx is not None
+            and depth_m is not None
+        )
+        if compute_scene_and_person_luma_01 is not None and rgb_bgr is not None and not _has_fresh_gpu_luma and not _will_run_gpu_fe:
             self._last_person_luma, self._last_bg_luma = compute_scene_and_person_luma_01(
                 rgb_bgr, self._last_upscaled_fg_mask,
             )
@@ -9425,7 +9505,7 @@ class OcclusionAwareTracker3D:
             and float(pose.person_score) >= 0.15
             and not ((self._last_person_luma <= 0.068) and (self._last_bg_luma <= 0.12))
         )
-        _skip_v20_hi_hz = (
+        _skip_v20_hi_hz = bool(skip_sync_v20) or (
             upscaled_depth_m is None
             and depth_neural_pts is None
             and (self._gpu_depth_ctx is not None or self._fast_depth_fe is not None)
@@ -9463,6 +9543,10 @@ class OcclusionAwareTracker3D:
                 )
                 self._last_upscaled_depth_m = _dm240
                 self._last_upscaled_fg_mask = _fg240
+                if rgb_bgr is not None:
+                    self._last_person_luma = float(self._gpu_depth_ctx.last_person_luma)
+                    self._last_bg_luma = float(self._gpu_depth_ctx.last_bg_luma)
+                    self._last_gpu_luma_ts = time.perf_counter()
             except Exception:
                 self._last_upscaled_depth_m = None
                 self._last_upscaled_fg_mask = None
@@ -9975,6 +10059,7 @@ class OcclusionAwareTracker3D:
         feet_3d = None
         feet_2d = None
         feet_conf = None
+        _gpu_quats_ready: np.ndarray | None = None
         if self.tracking_detail != "basic" and self._has_feet:
             feet_3d = np.zeros((6, 3), dtype=np.float32)
             feet_2d = np.zeros((6, 2), dtype=np.float32)
@@ -9983,17 +10068,22 @@ class OcclusionAwareTracker3D:
                 if feet_conf[k] >= 0.30:
                     sm_f = self._feet_filters[k].filter(self._feet_3d[k], dt, occluded=False)
                     feet_3d[k] = sm_f
-                    feet_2d[k] = project_3d_to_rgb(sm_f)
+                    if self._gpu_kin_post is None:
+                        feet_2d[k] = project_3d_to_rgb(sm_f)
             if self.active and float(joints_3d[17, 2]) > 0.25 and float(joints_3d[18, 2]) > 0.25:
-                p26_f = np.zeros((26, 3), dtype=np.float32)
+                p26_f = self._p26_buf
                 p26_f[:20] = joints_3d
                 p26_f[20:26] = feet_3d
                 # Simple-math geometric depth-based bone refinement + analytical 2-bone OOF IK fallback
-                oof_m26 = np.zeros((26,), dtype=np.bool_)
+                oof_m26 = self._oof26_buf
                 oof_m26[:20] = self._out_of_frame_bot[:20]
+                oof_m26[20:26] = False
                 for _kj in (7, 8, 9, 10, 13, 14, 15, 16):
-                    if float(p26_f[_kj, 2]) > 0.25:
-                        _u2, _v2 = project_3d_to_rgb(p26_f[_kj])
+                    _zk = float(p26_f[_kj, 2])
+                    if _zk > 0.25:
+                        _iz = 1.0 / _zk
+                        _u2 = FX_RGB * float(p26_f[_kj, 0]) * _iz + CX_RGB
+                        _v2 = CY_RGB - FY_RGB * float(p26_f[_kj, 1]) * _iz
                         if _u2 < 4.0 or _u2 > 635.0 or _v2 < 4.0 or _v2 > 475.0:
                             oof_m26[_kj] = True
                 if oof_m26[15]:
@@ -10081,97 +10171,199 @@ class OcclusionAwareTracker3D:
                     and self._depth_primary_runner is not None
                     and bool(getattr(self._depth_primary_runner, "available", False))
                 )
-                if not hasattr(self, "_valid_pose_gate"):
-                    self._valid_pose_gate = ValidReachablePoseGate(
-                        max_coast_hold_s=0.45,
-                        minimal_mode=bool(getattr(self, "_st_in_dim", 0) == 32 or _has_omni_dp),
-                    )
                 obs_ok = (now - self.last_meas_ts) <= 0.35 and (float(np.mean(self.conf[:20])) >= 0.20)
                 seat_p = float(self.last_contact_probs[4]) if (hasattr(self, "last_contact_probs") and self.last_contact_probs is not None and len(self.last_contact_probs) >= 5) else 0.0
                 _fp_cur_26 = self._effective_floor_plane()
-                p26_f, self._last_vel_leg_telemetry = self._valid_pose_gate.step_validate_and_update(
-                    p26_f, dt, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, floor_plane=_fp_cur_26, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
-                )
-                if _has_omni_dp and self._kin_one_euro_fk is not None and (now - self.last_meas_ts) <= 0.25:
-                    _cf26_oe = np.zeros((26,), dtype=np.float32)
-                    _cf26_oe[:20] = self.conf[:20]
-                    _cf26_oe[20:26] = feet_conf[:6]
-                    if self._last_depth_neural_conf is not None and len(self._last_depth_neural_conf) >= 26:
-                        np.maximum(_cf26_oe, 0.90 * self._last_depth_neural_conf[:26], out=_cf26_oe)
-                    p26_f = self._kin_one_euro_fk.step(
-                        p26_f,
-                        float(max(dt, 1.0 / 120.0)),
-                        bone_lengths_19=self.bone_lengths,
-                        floor_plane=_fp_cur_26,
-                        conf=_cf26_oe,
-                    )
-                joints_3d[:] = p26_f[:20]
-                if (
+                _will_run_foot6 = (
                     _is_fresh_meas
                     and self._foot_6dof_engine is not None
                     and self._last_upscaled_depth_m is not None
                     and self._last_upscaled_fg_mask is not None
                     and (now - self.last_meas_ts) <= 0.18
-                ):
-                    _lt_ft = float(np.linalg.norm(p26_f[17] - p26_f[18]))
-                    if not (0.28 <= _lt_ft <= 0.78):
-                        _lt_ft = 0.50
-                    _obs_p26 = np.zeros((26, 3), dtype=np.float32)
-                    _obs_c26 = np.zeros((26,), dtype=np.float32)
-                    _obs_p26[:20] = joints_3d
-                    _obs_c26[:20] = self.conf[:20]
-                    _obs_p26[20:26] = self._feet_3d[:6]
-                    _obs_c26[20:26] = self._feet_conf[:6]
-                    _ct5_ft = self._last_contact_5
-                    _ct_lr_ft = (
-                        (max(float(_ct5_ft[0]), float(_ct5_ft[1])), max(float(_ct5_ft[2]), float(_ct5_ft[3])))
-                        if (_ct5_ft is not None and len(_ct5_ft) >= 4)
-                        else None
+                )
+                _use_cached_frel = (not _is_fresh_meas) and (self._last_foot6dof_rel_6 is not None)
+                _run_oe_fk = bool(_has_omni_dp and self._kin_one_euro_fk is not None and (now - self.last_meas_ts) <= 0.25)
+                if self._gpu_kin_post is not None:
+                    # 100% GPU-Resident Zero-Copy Wave32/Warp32 Post-Processor (SINGLE source of truth — zero CPU/GPU state split!):
+                    # PoseGate + OneEuroFK + CachedFootRel + 2D RGB Proj + 6-DoF Quaternions in ONE GPU launch!
+                    self._gpu_kin_post.minimal_mode = bool(getattr(self, "_st_in_dim", 0) == 32 or _has_omni_dp)
+                    _cf26_g = self._cf26_buf
+                    _cf26_g[:20] = self.conf[:20]
+                    _cf26_g[20:26] = feet_conf[:6]
+                    if _run_oe_fk and self._last_depth_neural_conf is not None and len(self._last_depth_neural_conf) >= 26:
+                        np.maximum(_cf26_g, 0.90 * self._last_depth_neural_conf[:26], out=_cf26_g)
+                    _oe_p = (
+                        (
+                            float(self._kin_one_euro_fk.root_min_cutoff),
+                            float(self._kin_one_euro_fk.dir_min_cutoff_upper),
+                            float(self._kin_one_euro_fk.dir_min_cutoff_lower),
+                            float(self._kin_one_euro_fk.beta_root),
+                            float(self._kin_one_euro_fk.beta_dir),
+                            float(self._kin_one_euro_fk.d_cutoff),
+                        )
+                        if _run_oe_fk
+                        else (2.0, 2.2, 1.45, 0.045, 0.050, 1.5)
                     )
-                    p26_f, self._last_foot6dof_report = self._foot_6dof_engine.refine_feet_and_ankles(
+                    _pts_g, _j2d_g, _q_g, self._last_vel_leg_telemetry = self._gpu_kin_post.step(
                         p26_f,
-                        self._last_upscaled_depth_m,
-                        self._last_upscaled_fg_mask,
-                        bone_lengths_19=self.bone_lengths,
-                        lt=_lt_ft,
+                        dt,
+                        obs_valid=obs_ok,
+                        obs_conf=_cf26_g,
                         floor_y=self.floor_y,
-                        obs_rgb_pts=_obs_p26,
-                        obs_rgb_conf=_obs_c26,
-                        rgb_bgr=self._last_rgb_bgr,
-                        luma_person=self._last_person_luma,
-                        luma_bg=self._last_bg_luma,
-                        allow_ankle_snap=False,
-                        v15_foot_fwd_lr=self._last_v15_foot_fwd_lr,
-                        v15_foot_up_lr=self._last_v15_foot_up_lr,
-                        contact_lr=_ct_lr_ft,
                         floor_plane=_fp_cur_26,
+                        bone_lengths_19=self.bone_lengths,
+                        seat_prob=seat_p,
+                        run_one_euro_fk=_run_oe_fk,
+                        one_euro_params=_oe_p,
+                        cached_foot_rel_6=(self._last_foot6dof_rel_6 if (_use_cached_frel and not _will_run_foot6) else None),
+                        active=self.active,
+                        slerp_alpha=0.55,
+                        copy_out=False,
                     )
-                    _rel6 = np.empty((6, 3), dtype=np.float32)
-                    _rel6[0:3] = p26_f[20:23] - p26_f[15][None, :]
-                    _rel6[3:6] = p26_f[23:26] - p26_f[16][None, :]
-                    self._last_foot6dof_rel_6 = _rel6
-                    self._last_neural_post_seq = self._meas_seq
-                elif (not _is_fresh_meas) and self._last_foot6dof_rel_6 is not None:
-                    p26_f[20:23] = p26_f[15][None, :] + self._last_foot6dof_rel_6[0:3]
-                    p26_f[23:26] = p26_f[16][None, :] + self._last_foot6dof_rel_6[3:6]
-                elif _is_fresh_meas:
-                    self._last_neural_post_seq = self._meas_seq
-                    joints_3d[:] = p26_f[:20]
+                    joints_3d[:] = _pts_g[:20]
+                    joints_2d[:] = _j2d_g[:20]
+                    if _will_run_foot6:
+                        p26_f[:] = _pts_g
+                        _lt_ft = float(np.linalg.norm(p26_f[17] - p26_f[18]))
+                        if not (0.28 <= _lt_ft <= 0.78):
+                            _lt_ft = 0.50
+                        _obs_p26 = np.zeros((26, 3), dtype=np.float32)
+                        _obs_c26 = np.zeros((26,), dtype=np.float32)
+                        _obs_p26[:20] = joints_3d
+                        _obs_c26[:20] = self.conf[:20]
+                        _obs_p26[20:26] = self._feet_3d[:6]
+                        _obs_c26[20:26] = self._feet_conf[:6]
+                        _ct5_ft = self._last_contact_5
+                        _ct_lr_ft = (
+                            (max(float(_ct5_ft[0]), float(_ct5_ft[1])), max(float(_ct5_ft[2]), float(_ct5_ft[3])))
+                            if (_ct5_ft is not None and len(_ct5_ft) >= 4)
+                            else None
+                        )
+                        p26_f, self._last_foot6dof_report = self._foot_6dof_engine.refine_feet_and_ankles(
+                            p26_f,
+                            self._last_upscaled_depth_m,
+                            self._last_upscaled_fg_mask,
+                            bone_lengths_19=self.bone_lengths,
+                            lt=_lt_ft,
+                            floor_y=self.floor_y,
+                            obs_rgb_pts=_obs_p26,
+                            obs_rgb_conf=_obs_c26,
+                            rgb_bgr=self._last_rgb_bgr,
+                            luma_person=self._last_person_luma,
+                            luma_bg=self._last_bg_luma,
+                            allow_ankle_snap=False,
+                            v15_foot_fwd_lr=self._last_v15_foot_fwd_lr,
+                            v15_foot_up_lr=self._last_v15_foot_up_lr,
+                            contact_lr=_ct_lr_ft,
+                            floor_plane=_fp_cur_26,
+                        )
+                        _rel6 = np.empty((6, 3), dtype=np.float32)
+                        _rel6[0:3] = p26_f[20:23] - p26_f[15][None, :]
+                        _rel6[3:6] = p26_f[23:26] - p26_f[16][None, :]
+                        self._last_foot6dof_rel_6 = _rel6
+                        self._last_neural_post_seq = self._meas_seq
+                        feet_3d[:] = p26_f[20:26]
+                        for k in range(6):
+                            if feet_conf[k] >= 0.30:
+                                feet_2d[k] = project_3d_to_rgb(feet_3d[k])
+                        if self._prev_oof_ik_pts is None or self._prev_oof_ik_pts.shape != (26, 3):
+                            self._prev_oof_ik_pts = p26_f.copy()
+                        else:
+                            np.copyto(self._prev_oof_ik_pts, p26_f)
+                    else:
+                        feet_3d[:] = _pts_g[20:26]
+                        feet_2d[:] = _j2d_g[20:26]
+                        if self._prev_oof_ik_pts is None or self._prev_oof_ik_pts.shape != (26, 3):
+                            self._prev_oof_ik_pts = _pts_g.copy()
+                        else:
+                            np.copyto(self._prev_oof_ik_pts, _pts_g)
+                        if _is_fresh_meas:
+                            self._last_neural_post_seq = self._meas_seq
+                        if self.tracking_detail != "ultradetailed":
+                            _gpu_quats_ready = _q_g.copy()
                 else:
-                    p26_f, self._prev_foot_fwd_l, self._prev_foot_fwd_r = enforce_rigid_foot_sole_triangle(
-                        p26_f,
-                        floor_y=self.floor_y,
-                        prev_fwd_l=getattr(self, "_prev_foot_fwd_l", None),
-                        prev_fwd_r=getattr(self, "_prev_foot_fwd_r", None),
+                    if not hasattr(self, "_valid_pose_gate"):
+                        self._valid_pose_gate = ValidReachablePoseGate(
+                            max_coast_hold_s=0.45,
+                            minimal_mode=bool(getattr(self, "_st_in_dim", 0) == 32 or _has_omni_dp),
+                        )
+                    p26_f, self._last_vel_leg_telemetry = self._valid_pose_gate.step_validate_and_update(
+                        p26_f, dt, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, floor_plane=_fp_cur_26, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
                     )
-                self._prev_oof_ik_pts = p26_f.copy()
-                feet_3d[:] = p26_f[20:26]
-                for k in range(20):
-                    if float(joints_3d[k, 2]) > 0.20:
-                        joints_2d[k] = project_3d_to_rgb(joints_3d[k])
-                for k in range(6):
-                    if feet_conf[k] >= 0.30:
-                        feet_2d[k] = project_3d_to_rgb(feet_3d[k])
+                    if _run_oe_fk:
+                        _cf26_oe = self._cf26_buf
+                        _cf26_oe[:20] = self.conf[:20]
+                        _cf26_oe[20:26] = feet_conf[:6]
+                        if self._last_depth_neural_conf is not None and len(self._last_depth_neural_conf) >= 26:
+                            np.maximum(_cf26_oe, 0.90 * self._last_depth_neural_conf[:26], out=_cf26_oe)
+                        p26_f = self._kin_one_euro_fk.step(
+                            p26_f,
+                            float(max(dt, 1.0 / 120.0)),
+                            bone_lengths_19=self.bone_lengths,
+                            floor_plane=_fp_cur_26,
+                            conf=_cf26_oe,
+                        )
+                    joints_3d[:] = p26_f[:20]
+                    if _will_run_foot6:
+                        _lt_ft = float(np.linalg.norm(p26_f[17] - p26_f[18]))
+                        if not (0.28 <= _lt_ft <= 0.78):
+                            _lt_ft = 0.50
+                        _obs_p26 = np.zeros((26, 3), dtype=np.float32)
+                        _obs_c26 = np.zeros((26,), dtype=np.float32)
+                        _obs_p26[:20] = joints_3d
+                        _obs_c26[:20] = self.conf[:20]
+                        _obs_p26[20:26] = self._feet_3d[:6]
+                        _obs_c26[20:26] = self._feet_conf[:6]
+                        _ct5_ft = self._last_contact_5
+                        _ct_lr_ft = (
+                            (max(float(_ct5_ft[0]), float(_ct5_ft[1])), max(float(_ct5_ft[2]), float(_ct5_ft[3])))
+                            if (_ct5_ft is not None and len(_ct5_ft) >= 4)
+                            else None
+                        )
+                        p26_f, self._last_foot6dof_report = self._foot_6dof_engine.refine_feet_and_ankles(
+                            p26_f,
+                            self._last_upscaled_depth_m,
+                            self._last_upscaled_fg_mask,
+                            bone_lengths_19=self.bone_lengths,
+                            lt=_lt_ft,
+                            floor_y=self.floor_y,
+                            obs_rgb_pts=_obs_p26,
+                            obs_rgb_conf=_obs_c26,
+                            rgb_bgr=self._last_rgb_bgr,
+                            luma_person=self._last_person_luma,
+                            luma_bg=self._last_bg_luma,
+                            allow_ankle_snap=False,
+                            v15_foot_fwd_lr=self._last_v15_foot_fwd_lr,
+                            v15_foot_up_lr=self._last_v15_foot_up_lr,
+                            contact_lr=_ct_lr_ft,
+                            floor_plane=_fp_cur_26,
+                        )
+                        _rel6 = np.empty((6, 3), dtype=np.float32)
+                        _rel6[0:3] = p26_f[20:23] - p26_f[15][None, :]
+                        _rel6[3:6] = p26_f[23:26] - p26_f[16][None, :]
+                        self._last_foot6dof_rel_6 = _rel6
+                        self._last_neural_post_seq = self._meas_seq
+                    elif _use_cached_frel:
+                        p26_f[20:23] = p26_f[15][None, :] + self._last_foot6dof_rel_6[0:3]
+                        p26_f[23:26] = p26_f[16][None, :] + self._last_foot6dof_rel_6[3:6]
+                    elif _is_fresh_meas:
+                        self._last_neural_post_seq = self._meas_seq
+                        joints_3d[:] = p26_f[:20]
+                    else:
+                        p26_f, self._prev_foot_fwd_l, self._prev_foot_fwd_r = enforce_rigid_foot_sole_triangle(
+                            p26_f,
+                            floor_y=self.floor_y,
+                            prev_fwd_l=getattr(self, "_prev_foot_fwd_l", None),
+                            prev_fwd_r=getattr(self, "_prev_foot_fwd_r", None),
+                        )
+                    self._prev_oof_ik_pts = p26_f.copy()
+                    feet_3d[:] = p26_f[20:26]
+                    for k in range(20):
+                        if float(joints_3d[k, 2]) > 0.20:
+                            joints_2d[k] = project_3d_to_rgb(joints_3d[k])
+                    for k in range(6):
+                        if feet_conf[k] >= 0.30:
+                            feet_2d[k] = project_3d_to_rgb(feet_3d[k])
         elif self.active and float(joints_3d[17, 2]) > 0.25 and float(joints_3d[18, 2]) > 0.25:
             oof_m20 = self._out_of_frame_bot[:20].copy()
             for _kj in (7, 8, 9, 10, 13, 14, 15, 16):
@@ -10204,18 +10396,38 @@ class OcclusionAwareTracker3D:
                     floor_y=self.floor_y,
                     prev_pts=(self._prev_oof_ik_pts[:20] if self._prev_oof_ik_pts is not None else None),
                 )
-            if not hasattr(self, "_valid_pose_gate"):
-                self._valid_pose_gate = ValidReachablePoseGate(max_coast_hold_s=0.45, minimal_mode=bool(getattr(self, "_st_in_dim", 0) == 32))
             obs_ok = (now - self.last_meas_ts) <= 0.35 and (float(np.mean(self.conf[:20])) >= 0.20)
             seat_p = float(self.last_contact_probs[4]) if (hasattr(self, "last_contact_probs") and self.last_contact_probs is not None and len(self.last_contact_probs) >= 5) else 0.0
-            j20_f, self._last_vel_leg_telemetry = self._valid_pose_gate.step_validate_and_update(
-                j20_in, dt, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
-            )
-            joints_3d[:] = j20_f
-            self._prev_oof_ik_pts = j20_f.copy()
-            for k in range(20):
-                if float(joints_3d[k, 2]) > 0.20:
-                    joints_2d[k] = project_3d_to_rgb(joints_3d[k])
+            if self._gpu_kin_post is not None and self.tracking_detail != "ultradetailed":
+                self._gpu_kin_post.minimal_mode = bool(getattr(self, "_st_in_dim", 0) == 32)
+                _pts20_g, _j2d20_g, _q20_g, self._last_vel_leg_telemetry = self._gpu_kin_post.step(
+                    j20_in,
+                    dt,
+                    obs_valid=obs_ok,
+                    obs_conf=self.conf[:20],
+                    floor_y=self.floor_y,
+                    bone_lengths_19=self.bone_lengths,
+                    seat_prob=seat_p,
+                    run_one_euro_fk=False,
+                    active=self.active,
+                    slerp_alpha=0.55,
+                    copy_out=False,
+                )
+                joints_3d[:] = _pts20_g[:20]
+                joints_2d[:] = _j2d20_g[:20]
+                self._prev_oof_ik_pts = _pts20_g[:20].copy()
+                _gpu_quats_ready = _q20_g[:20].copy()
+            else:
+                if not hasattr(self, "_valid_pose_gate"):
+                    self._valid_pose_gate = ValidReachablePoseGate(max_coast_hold_s=0.45, minimal_mode=bool(getattr(self, "_st_in_dim", 0) == 32))
+                j20_f, self._last_vel_leg_telemetry = self._valid_pose_gate.step_validate_and_update(
+                    j20_in, dt, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
+                )
+                joints_3d[:] = j20_f
+                self._prev_oof_ik_pts = j20_f.copy()
+                for k in range(20):
+                    if float(joints_3d[k, 2]) > 0.20:
+                        joints_2d[k] = project_3d_to_rgb(joints_3d[k])
 
         ultra_3d = None
         ultra_2d = None
@@ -10242,20 +10454,24 @@ class OcclusionAwareTracker3D:
                 ultra_conf[7] = float(self.conf[0])
 
         # Full-skeleton 6-DoF joint orientations (qx, qy, qz, qw) for ALL active joints (20/26/34) with SLERP continuity
-        n_q = 34 if ultra_3d is not None else (26 if feet_3d is not None else 20)
-        pts_q = np.zeros((n_q, 3), dtype=np.float32)
-        pts_q[:20] = joints_3d
-        if n_q >= 26 and feet_3d is not None:
-            pts_q[20:26] = feet_3d[:6]
-        if n_q >= 34 and ultra_3d is not None:
-            pts_q[26:34] = ultra_3d[:8]
-        prev_q = getattr(self, "_prev_joints_quat", None)
-        if prev_q is not None and prev_q.shape[0] != n_q:
-            prev_q = None
-        joints_quat = compute_all_joint_orientations_6dof(
-            pts_q, prev_quats=prev_q, slerp_alpha=0.55 if self.active else 1.0,
-        )
-        self._prev_joints_quat = joints_quat if self.active else None
+        if _gpu_quats_ready is not None:
+            joints_quat = _gpu_quats_ready
+            self._prev_joints_quat = joints_quat if self.active else None
+        else:
+            n_q = 34 if ultra_3d is not None else (26 if feet_3d is not None else 20)
+            pts_q = np.zeros((n_q, 3), dtype=np.float32)
+            pts_q[:20] = joints_3d
+            if n_q >= 26 and feet_3d is not None:
+                pts_q[20:26] = feet_3d[:6]
+            if n_q >= 34 and ultra_3d is not None:
+                pts_q[26:34] = ultra_3d[:8]
+            prev_q = getattr(self, "_prev_joints_quat", None)
+            if prev_q is not None and prev_q.shape[0] != n_q:
+                prev_q = None
+            joints_quat = compute_all_joint_orientations_6dof(
+                pts_q, prev_quats=prev_q, slerp_alpha=0.55 if self.active else 1.0,
+            )
+            self._prev_joints_quat = joints_quat if self.active else None
 
         return Skeleton3DFrame(
             timestamp=now,

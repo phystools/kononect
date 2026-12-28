@@ -29,6 +29,7 @@ from kinect_chrono_gpu import HSACO_CACHE_DIR
 from kononect.chrono_gpu_pose import (
     ChronoArenaSlice,
     ChronoGpuPoseContext,
+    MappedHostBuffer,
     PinnedHostBuffer,
     ZeroCopyGpuArena,
     _compile_pose_kernels,
@@ -720,7 +721,9 @@ extern "C" __global__ void k_v20_a2j3d_and_fuse(
         if (tid < s) s_b[tid] = fmaxf(s_b[tid], s_b[tid + s]);
         __syncthreads();
     }
-    float ew = expf(lg - s_b[0]);
+    float mx = s_b[0];
+    __syncthreads();
+    float ew = expf(lg - mx);
     s_b[tid] = ew;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
@@ -994,7 +997,9 @@ extern "C" __global__ void k_v20_stage2_attn(
         if (tid < s) s_w[tid] = fmaxf(s_w[tid], s_w[tid + s]);
         __syncthreads();
     }
-    float ew = expf(lg - s_w[0]);
+    float mx = s_w[0];
+    __syncthreads();
+    float ew = expf(lg - mx);
     s_w[tid] = ew;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
@@ -1002,6 +1007,7 @@ extern "C" __global__ void k_v20_stage2_attn(
         __syncthreads();
     }
     float inv_s = 1.0f / fmaxf(s_w[0], 1e-12f);
+    __syncthreads();
     s_w[tid] = ew * inv_s;
     __syncthreads();
 
@@ -1140,6 +1146,7 @@ class ChronoOmniBodyV3Engine:
         self.onnx_path = Path(onnx_path)
         self.precision = str(precision).lower()
         self.ctx = ChronoGpuPoseContext.get(device_id)
+        self.ctx.ensure_device_current()
         code = _compile_v20_kernels(self.ctx.backend, self.ctx.arch_name)
         self.mod = int(self.ctx.shim.cu_module_load_data(code))
         self.fns: dict[str, int] = {}
@@ -1278,8 +1285,15 @@ class ChronoOmniBodyV3Engine:
         self.d_xd = self.arena.alloc((192 * 192, 11), np.float32)
         self.d_xr = self.arena.alloc((192 * 192, 3), np.float32)
         self.d_pts_gv = self.arena.alloc((256, 9), np.float32)
-        # Contiguous slab: vparams[32] (0..128) | prev7[182] (128..856) | cliff20[20] (856..936) | prompt10[260] (936..1976)
-        self.d_in_slab = self.arena.alloc((512,), np.float32)
+        # Contiguous zero-copy mapped input slab: vparams[32] | prev7[182] | cliff20[20] | prompt10[260] (0 H2D memcpy!)
+        self.h_in_slab = MappedHostBuffer(
+            self.ctx.shim, (512,), np.float32, backend=self.ctx.backend, device_id=self.ctx.device_id,
+        )
+        self.d_in_slab = (
+            ChronoArenaSlice(ptr=self.h_in_slab.dev_ptr, shape=(512,), dtype=np.dtype(np.float32), nbytes=512 * 4)
+            if self.h_in_slab.mapped
+            else self.arena.alloc((512,), np.float32)
+        )
         b_in = self.d_in_slab.ptr
         self.d_vparams = ChronoArenaSlice(ptr=b_in + 0, shape=(32,), dtype=np.dtype(np.float32), nbytes=128)
         self.d_prev7 = ChronoArenaSlice(ptr=b_in + 128, shape=(26, 7), dtype=np.dtype(np.float32), nbytes=728)
@@ -1434,16 +1448,21 @@ class ChronoOmniBodyV3Engine:
         self.d_q_ct = self.arena.alloc((1, 880), np.float32)
         self.d_ct_h = self.arena.alloc((1, 176), np.float32)
         self.d_ct_log = self.arena.alloc((1, 5), np.float32)
-        self.d_out121 = self.arena.alloc((121,), np.float32)
+        self.h_out121 = MappedHostBuffer(
+            self.ctx.shim, (121,), np.float32, backend=self.ctx.backend, device_id=self.ctx.device_id,
+        )
+        self.d_out121 = (
+            ChronoArenaSlice(ptr=self.h_out121.dev_ptr, shape=(121,), dtype=np.dtype(np.float32), nbytes=121 * 4)
+            if self.h_out121.mapped
+            else self.arena.alloc((121,), np.float32)
+        )
 
-        # Tiny pinned host staging buffers (ONE 2 KB input slab + 484-byte output!)
-        self.h_in_slab = PinnedHostBuffer(self.ctx.shim, (512,), np.float32)
+        # Zero-copy mapped host views into input slab (0 H2D / 0 D2H memcpy!)
         self.h_vparams_arr = self.h_in_slab.arr[0:32]
         self.h_prev7_arr = self.h_in_slab.arr[32:214].reshape(26, 7)
         self.h_cliff20_arr = self.h_in_slab.arr[214:234].reshape(1, 20)
         self.h_prompt10_arr = self.h_in_slab.arr[234:494].reshape(26, 10)
         self.h_mem = PinnedHostBuffer(self.ctx.shim, (26, 64), np.float32)
-        self.h_out121 = PinnedHostBuffer(self.ctx.shim, (121,), np.float32)
         # Only allocated for exact NCHW parity test path:
         self.h_rgbd14_nchw = PinnedHostBuffer(self.ctx.shim, (1, 14, 192, 192), np.float32)
         self.h_pts_gv = PinnedHostBuffer(self.ctx.shim, (256, 9), np.float32)
@@ -1875,7 +1894,8 @@ class ChronoOmniBodyV3Engine:
         self._l("k_v20_pack_outputs", (1, 1, 1), (128, 1, 1),
                 [c_uint64(self.d_pos_fk.ptr), c_uint64(self.d_conf_j.ptr),
                  c_uint64(self.d_fo.ptr), c_uint64(self.d_ct_log.ptr), c_uint64(self.d_out121.ptr)])
-        c.shim.cu_memcpy_dtoh_async(self.h_out121.ptr, self.d_out121.ptr, self.h_out121.nbytes, c.stream)
+        if not self.h_out121.mapped:
+            c.shim.cu_memcpy_dtoh_async(self.h_out121.ptr, self.d_out121.ptr, self.h_out121.nbytes, c.stream)
         if not auto_advance_mem:
             c.shim.cu_memcpy_dtoh_async(self.h_mem.ptr, self.d_mem_out.ptr, self.h_mem.nbytes, c.stream)
 
@@ -1888,7 +1908,8 @@ class ChronoOmniBodyV3Engine:
             self.h_vparams_arr[3] = 160.0
             self.h_vparams_arr[4] = 264.6
             self.h_vparams_arr[5] = 262.8
-            c.shim.cu_memcpy_htod_async(self.d_in_slab.ptr, self.h_in_slab.ptr, 494 * 4, c.stream)
+            if not self.h_in_slab.mapped:
+                c.shim.cu_memcpy_htod_async(self.d_in_slab.ptr, self.h_in_slab.ptr, 494 * 4, c.stream)
             # Eager warmup once so ChronoBLAS populates dispatch cache before graph capture!
             self._record_body(from_vram=True, auto_advance_mem=True, skip_rgb_stream=False)
             c.shim.cu_memcpy_dtod_async(self.d_r4_zero.ptr, self.d_r4.ptr, 48 * 48 * 88 * 4, c.stream)
@@ -1933,7 +1954,8 @@ class ChronoOmniBodyV3Engine:
             np.copyto(self.h_mem.arr, mem_in.reshape(26, 64))
             c.shim.cu_memcpy_htod_async(self.d_rgbd14_nchw.ptr, self.h_rgbd14_nchw.ptr, self.h_rgbd14_nchw.nbytes, c.stream)
             c.shim.cu_memcpy_htod_async(self.d_pts_gv.ptr, self.h_pts_gv.ptr, self.h_pts_gv.nbytes, c.stream)
-            c.shim.cu_memcpy_htod_async(self.d_in_slab.ptr, self.h_in_slab.ptr, 494 * 4, c.stream)
+            if not self.h_in_slab.mapped:
+                c.shim.cu_memcpy_htod_async(self.d_in_slab.ptr, self.h_in_slab.ptr, 494 * 4, c.stream)
             c.shim.cu_memcpy_htod_async(self.d_mem_in.ptr, self.h_mem.ptr, self.h_mem.nbytes, c.stream)
             c.shim.cu_graph_launch(self._graph_nchw, c.stream)
             c.shim.cu_stream_synchronize(c.stream)
@@ -1986,7 +2008,8 @@ class ChronoOmniBodyV3Engine:
             if not use_gru_memory:
                 self.h_mem.arr.fill(0.0)
                 c.shim.cu_memcpy_htod_async(self.d_mem_in.ptr, self.h_mem.ptr, self.h_mem.nbytes, c.stream)
-            c.shim.cu_memcpy_htod_async(self.d_in_slab.ptr, self.h_in_slab.ptr, 494 * 4, c.stream)
+            if not self.h_in_slab.mapped:
+                c.shim.cu_memcpy_htod_async(self.d_in_slab.ptr, self.h_in_slab.ptr, 494 * 4, c.stream)
             c.shim.cu_graph_launch(self._graph_vram if has_rgb else self._graph_vram_dark, c.stream)
             c.shim.cu_stream_synchronize(c.stream)
             o = self.h_out121.arr.copy()
