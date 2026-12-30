@@ -1276,7 +1276,7 @@ class JointKalman6D:
             px = float(x[ax, 0])
             innov = float(meas_pos[ax]) - px
             abs_in = -innov if innov < 0.0 else innov
-            sgn = 1 if innov > 0.035 else (-1 if innov < -0.035 else 0)
+            sgn = 1 if innov > 0.022 else (-1 if innov < -0.022 else 0)
             confirmed_motion = (sgn != 0 and sgn == int(psign[ax]))
             psign[ax] = sgn
 
@@ -1304,9 +1304,24 @@ class JointKalman6D:
             p00 = float(p00_l[ax])
             p01 = float(p01_l[ax])
             p11 = float(p11_l[ax])
-            if (is_fast_xy and abs_in > 0.06) or (confirmed_motion and abs_in > 0.10):
-                if p00 < 0.0025:
-                    p00 = 0.0025
+            # Smooth C1 innovation-adaptive breakaway wake from still state (0.0 extra gain on resting noise < 2.2 sigma,
+            # instant Frame-1 XY & confirmed Frame-2 Z position+velocity lock while Huber still rejects >14 cm Z spikes!)
+            can_wake = is_fast_xy or confirmed_motion or (xy_unlock and ax == 2 and abs_in < 0.14)
+            if can_wake:
+                z_in = abs_in / (b_std if b_std > 0.008 else 0.008)
+                z_lo_br = 1.05 if (confirmed_motion and ax == 2) else 2.2
+                z_sp_br = 1.65 if (confirmed_motion and ax == 2) else 2.3
+                t_br = (z_in - z_lo_br) / z_sp_br
+                if t_br > 0.0:
+                    if t_br > 1.0:
+                        t_br = 1.0
+                    w_br = t_br * t_br * (3.0 - 2.0 * t_br)
+                    p00_floor = 0.0005 + 0.0032 * w_br
+                    p01_floor = 0.016 * w_br
+                    if p00 < p00_floor:
+                        p00 = p00_floor
+                    if p01 < p01_floor:
+                        p01 = p01_floor
             s = p00 + r
             k0 = p00 / s
             k1 = p01 / s
@@ -1482,7 +1497,7 @@ def _kf_update_one_njit(
         px = kf_x[j, ax, 0]
         innov = m_val - px
         abs_in = -innov if innov < 0.0 else innov
-        sgn = 1 if innov > 0.035 else (-1 if innov < -0.035 else 0)
+        sgn = 1 if innov > 0.022 else (-1 if innov < -0.022 else 0)
         confirmed_motion = (sgn != 0 and sgn == int(kf_psign[j, ax]))
         kf_psign[j, ax] = sgn
 
@@ -1509,9 +1524,24 @@ def _kf_update_one_njit(
         p00 = kf_p00[j, ax]
         p01 = kf_p01[j, ax]
         p11 = kf_p11[j, ax]
-        if (is_fast_xy and abs_in > 0.06) or (confirmed_motion and abs_in > 0.10):
-            if p00 < 0.0025:
-                p00 = 0.0025
+        # Smooth C1 innovation-adaptive breakaway wake from still state (0.0 extra gain on resting noise < 2.2 sigma,
+        # instant Frame-1 XY & confirmed Frame-2 Z position+velocity lock while Huber still rejects >14 cm Z spikes!)
+        can_wake = is_fast_xy or confirmed_motion or (xy_unlock and ax == 2 and abs_in < 0.14)
+        if can_wake:
+            z_in = abs_in / (b_std if b_std > 0.008 else 0.008)
+            z_lo_br = 1.05 if (confirmed_motion and ax == 2) else 2.2
+            z_sp_br = 1.65 if (confirmed_motion and ax == 2) else 2.3
+            t_br = (z_in - z_lo_br) / z_sp_br
+            if t_br > 0.0:
+                if t_br > 1.0:
+                    t_br = 1.0
+                w_br = t_br * t_br * (3.0 - 2.0 * t_br)
+                p00_floor = 0.0005 + 0.0032 * w_br
+                p01_floor = 0.016 * w_br
+                if p00 < p00_floor:
+                    p00 = p00_floor
+                if p01 < p01_floor:
+                    p01 = p01_floor
         s = p00 + r
         k0 = p00 / s
         k1 = p01 / s
@@ -6876,7 +6906,8 @@ def _predict_120hz_core_v11_njit(
                     zls_x[j, 1] = new_x[j, 1]
                     zls_x[j, 2] = new_x[j, 2]
     else:
-        dt_s = dt if dt > 1e-4 else 1e-4
+        # Use true inter-predict elapsed time `dt_zls` (not post-ingest `dt = t_pub - t_mid`, which halved cutoffs at 30 Hz!)
+        dt_s = _clamp_f(dt_zls, 0.004, 0.12)
         inv_dt = 1.0 / dt_s
         for j in range(NUM_JOINTS):
             if not kf_init[j]:
@@ -6895,12 +6926,24 @@ def _predict_120hz_core_v11_njit(
                 tau_d = 1.0 / (6.283185307179586 * (d_cut if d_cut > 1e-3 else 1e-3))
                 a_d = 1.0 / (1.0 + tau_d * inv_dt)
                 om_ad = 1.0 - a_d
-                dx0 = a_d * ((v0 - flt_x[j, 0]) * inv_dt) + om_ad * flt_dx[j, 0]
-                dx1 = a_d * ((v1 - flt_x[j, 1]) * inv_dt) + om_ad * flt_dx[j, 1]
-                dx2 = a_d * ((v2 - flt_x[j, 2]) * inv_dt) + om_ad * flt_dx[j, 2]
+                raw_dx0 = (v0 - flt_x[j, 0]) * inv_dt
+                raw_dx1 = (v1 - flt_x[j, 1]) * inv_dt
+                raw_dx2 = (v2 - flt_x[j, 2]) * inv_dt
+                dx0 = a_d * raw_dx0 + om_ad * flt_dx[j, 0]
+                dx1 = a_d * raw_dx1 + om_ad * flt_dx[j, 1]
+                dx2 = a_d * raw_dx2 + om_ad * flt_dx[j, 2]
                 flt_dx[j, 0] = dx0; flt_dx[j, 1] = dx1; flt_dx[j, 2] = dx2
                 spd_xy = math.hypot(dx0, dx1)
                 spd_z = -dx2 if dx2 < 0.0 else dx2
+                # Include freshly updated Kalman velocity so still-to-motion breakaway wakes on Frame 1 (0 noise when still!)
+                kf_sxy = math.hypot(float(joints_vel[j, 0]), float(joints_vel[j, 1]))
+                kf_sz = float(joints_vel[j, 2])
+                if kf_sz < 0.0:
+                    kf_sz = -kf_sz
+                if 0.85 * kf_sxy > spd_xy:
+                    spd_xy = 0.85 * kf_sxy
+                if 0.85 * kf_sz > spd_z:
+                    spd_z = 0.85 * kf_sz
                 if is_occ:
                     cut_xy = 3.2 + 0.45 * spd_xy
                     cut_z = 2.4 + 0.25 * spd_z
@@ -6909,12 +6952,14 @@ def _predict_120hz_core_v11_njit(
                     z_m = flt_params[j, 2]
                     if (j == 15 or j == 16) and has_floor:
                         h_fl = abs(v1 - floor_y)
-                        spd_f = math.sqrt(float(joints_vel[j, 0]) ** 2 + float(joints_vel[j, 1]) ** 2 + float(joints_vel[j, 2]) ** 2)
-                        th_h = _clamp_f((0.050 - h_fl) / 0.032, 0.0, 1.0)
-                        th_v = _clamp_f((0.15 - spd_f) / 0.08, 0.0, 1.0)
+                        spd_kf_f = math.sqrt(float(joints_vel[j, 0]) ** 2 + float(joints_vel[j, 1]) ** 2 + float(joints_vel[j, 2]) ** 2)
+                        spd_step_f = math.sqrt(raw_dx0 * raw_dx0 + raw_dx1 * raw_dx1 + raw_dx2 * raw_dx2)
+                        spd_f = spd_kf_f if spd_kf_f >= spd_step_f else spd_step_f
+                        th_h = _clamp_f((0.045 - h_fl) / 0.028, 0.0, 1.0)
+                        th_v = _clamp_f((0.14 - spd_f) / 0.06, 0.0, 1.0)
                         w_pl = (th_h * th_h * (3.0 - 2.0 * th_h)) * (th_v * th_v * (3.0 - 2.0 * th_v))
                         if w_pl > 0.01:
-                            sc_pl = 1.0 - 0.62 * w_pl
+                            sc_pl = 1.0 - 0.48 * w_pl
                             xy_m *= sc_pl
                             z_m *= sc_pl
                     cut_xy = xy_m + flt_params[j, 1] * spd_xy
@@ -7274,12 +7319,12 @@ class OcclusionAwareTracker3D:
         self._last_contact_5: np.ndarray | None = None
         self._kin_one_euro_fk: Any = (
             KinematicOneEuroFK(
-                root_min_cutoff=1.9,
-                dir_min_cutoff_upper=2.1,
-                dir_min_cutoff_lower=1.35,
-                beta_root=0.045,
-                beta_dir=0.048,
-                d_cutoff=1.5,
+                root_min_cutoff=2.6,
+                dir_min_cutoff_upper=2.8,
+                dir_min_cutoff_lower=2.0,
+                beta_root=0.12,
+                beta_dir=0.12,
+                d_cutoff=5.5,
             )
             if (self.use_depth_primary and KinematicOneEuroFK is not None)
             else None
@@ -7381,11 +7426,11 @@ class OcclusionAwareTracker3D:
         for _j in range(NUM_JOINTS):
             _fb = (self._flt_x, self._flt_dx, self._flt_init, self._flt_params, _j)
             if _j in (13, 14, 15, 16):
-                self.filters.append(OneEuroAniso(xy_min=3.0, xy_beta=4.8, z_min=1.6, z_beta=1.6, _backing=_fb))
+                self.filters.append(OneEuroAniso(xy_min=3.2, xy_beta=8.0, z_min=2.0, z_beta=4.5, d_cutoff=7.0, _backing=_fb))
             elif _j in (11, 12, 18):
-                self.filters.append(OneEuroAniso(xy_min=3.4, xy_beta=4.8, z_min=1.8, z_beta=1.6, _backing=_fb))
+                self.filters.append(OneEuroAniso(xy_min=3.6, xy_beta=8.0, z_min=2.2, z_beta=4.5, d_cutoff=7.0, _backing=_fb))
             else:
-                self.filters.append(OneEuroAniso(xy_min=4.2, xy_beta=5.5, z_min=2.2, z_beta=1.8, _backing=_fb))
+                self.filters.append(OneEuroAniso(xy_min=4.4, xy_beta=9.0, z_min=2.8, z_beta=5.2, d_cutoff=7.0, _backing=_fb))
         self.bone_lengths = np.array([b[2] for b in BONES], dtype=np.float32)
         self.bone_samples = np.zeros(len(BONES), dtype=np.int32)
 
@@ -9459,6 +9504,40 @@ class OcclusionAwareTracker3D:
             return None, None
         return pts26, out_cf
 
+    def _reset_temporal_filters_for_reacquire(self) -> None:
+        """Reset transient Kalman/PoseGate/OneEuroFK state after lost skeleton so re-entry locks in <0.1s (never 30s!)."""
+        self._kf_init[:] = False
+        self._kf_x.fill(0.0)
+        self._kf_p_slab.fill(0.0)
+        self._kf_psign.fill(0)
+        self._flt_init[:] = False
+        self._flt_dx.fill(0.0)
+        self._relock_streak = 0
+        self._prev_oof_ik_pts = None
+        self._last_depth_neural_pts = None
+        self._last_depth_neural_conf = None
+        self._last_foot6dof_rel_6 = None
+        self._last_v15_foot_fwd_lr = None
+        self._last_v15_foot_up_lr = None
+        self._last_contact_5 = None
+        self._sil_delta.fill(0.0)
+        self._sil_delta_active = False
+        self._st_valid = False
+        self._st_contact_valid = False
+        self._buf_len = 0
+        self._buf_head = 0
+        self._buf_last_ts = None
+        self._has_prev_ik = False
+        self.rel_valid[:] = False
+        self._prev_joints_quat = None
+        if self._gpu_kin_post is not None and hasattr(self._gpu_kin_post, "reset"):
+            self._gpu_kin_post.reset()
+        vpg = getattr(self, "_valid_pose_gate", None)
+        if vpg is not None and hasattr(vpg, "reset"):
+            vpg.reset()
+        if self._kin_one_euro_fk is not None and hasattr(self._kin_one_euro_fk, "reset"):
+            self._kin_one_euro_fk.reset()
+
     def ingest_measurement(
         self,
         pose: Pose2DResult,
@@ -9482,7 +9561,8 @@ class OcclusionAwareTracker3D:
 
         _has_fresh_gpu_luma = (time.perf_counter() - self._last_gpu_luma_ts) <= 0.25
         _will_run_gpu_fe = (
-            upscaled_depth_m is None
+            (not bool(skip_sync_v20))
+            and upscaled_depth_m is None
             and self._gpu_depth_ctx is not None
             and depth_m is not None
         )
@@ -9586,6 +9666,11 @@ class OcclusionAwareTracker3D:
                 if depth_neural_conf is not None
                 else np.full((self._last_depth_neural_pts.shape[0],), 0.78, dtype=np.float32)
             )
+            self._last_v20_ts = ts
+        elif bool(skip_sync_v20) and self._last_depth_neural_pts is not None and (ts - self._last_v20_ts) > 0.60:
+            # Expire stale async neural depth poses so empty rooms never hold ghost skeletons forever!
+            self._last_depth_neural_pts = None
+            self._last_depth_neural_conf = None
         elif (
             (not _skip_v20_hi_hz)
             and self._depth_primary_runner is not None
@@ -9679,10 +9764,17 @@ class OcclusionAwareTracker3D:
             self.neural_aligned = False
             self._sil_delta.fill(0.0)
             self._sil_delta_active = False
-            if self.use_depth_primary and self._apply_depth_primary_dark_fallback(ts):
+            # Only invoke dark/depth-only takeover in genuine darkness, pure-depth mode (rgb_bgr=None), or a brief
+            # (<0.40s) active-tracking YOLO blink — NEVER hallucinate forever on a brightly lit empty room!
+            _allow_dark_fb = (
+                (rgb_bgr is None)
+                or _is_dark_room
+                or (self.active and (ts - self.last_meas_ts) <= 0.40)
+            )
+            if _allow_dark_fb and self.use_depth_primary and self._apply_depth_primary_dark_fallback(ts):
                 self._prev_states_code[:] = self._states_code
                 return
-            if self.use_silhouette_dark_fallback and depth_m is not None:
+            if _allow_dark_fb and self.use_silhouette_dark_fallback and depth_m is not None:
                 if self._apply_silhouette_dark_fallback(depth_m, dcol, ts):
                     self._prev_states_code[:] = self._states_code
                     return
@@ -9693,6 +9785,9 @@ class OcclusionAwareTracker3D:
                 self._apply_occlusion_kinematics(ts, peek_feet_3d=None)
             return
 
+        if (not self.active) and self.last_meas_ts > 0.0 and (ts - self.last_meas_ts) > 0.80:
+            # Clean instant reacquisition after genuine lost skeleton (zero stale KF/PoseGate/OneEuroFK drag!)
+            self._reset_temporal_filters_for_reacquire()
         self.last_meas_ts = ts
         raw_obs_pos = self._raw_obs_pos
         has_raw_obs = self._has_raw_obs
@@ -9994,8 +10089,9 @@ class OcclusionAwareTracker3D:
         if math.isfinite(now):
             self._last_predict_ts = now
 
-        if self.active and (now - self.last_meas_ts) > 2.5:
+        if self.active and (now - self.last_meas_ts) > 1.5:
             self.active = False
+            self._reset_temporal_filters_for_reacquire()
 
         joints_3d, joints_vel, joints_2d, occ_time, uncert = _predict_120hz_core_v11_njit(
             do_predict,
@@ -10052,7 +10148,7 @@ class OcclusionAwareTracker3D:
             extra_conf = self._extra_conf.copy()
             for k in range(6):
                 if extra_conf[k] >= 0.30:
-                    sm_e = self._extra_filters[k].filter(self._extra_3d[k], dt, occluded=False)
+                    sm_e = self._extra_filters[k].filter(self._extra_3d[k], dt_zls, occluded=False)
                     extra_3d[k] = sm_e
                     extra_2d[k] = project_3d_to_rgb(sm_e)
 
@@ -10066,7 +10162,7 @@ class OcclusionAwareTracker3D:
             feet_conf = self._feet_conf.copy()
             for k in range(6):
                 if feet_conf[k] >= 0.30:
-                    sm_f = self._feet_filters[k].filter(self._feet_3d[k], dt, occluded=False)
+                    sm_f = self._feet_filters[k].filter(self._feet_3d[k], dt_zls, occluded=False)
                     feet_3d[k] = sm_f
                     if self._gpu_kin_post is None:
                         feet_2d[k] = project_3d_to_rgb(sm_f)
@@ -10202,11 +10298,11 @@ class OcclusionAwareTracker3D:
                             float(self._kin_one_euro_fk.d_cutoff),
                         )
                         if _run_oe_fk
-                        else (2.0, 2.2, 1.45, 0.045, 0.050, 1.5)
+                        else (2.6, 2.8, 2.0, 0.12, 0.12, 5.5)
                     )
                     _pts_g, _j2d_g, _q_g, self._last_vel_leg_telemetry = self._gpu_kin_post.step(
                         p26_f,
-                        dt,
+                        dt_zls,
                         obs_valid=obs_ok,
                         obs_conf=_cf26_g,
                         floor_y=self.floor_y,
@@ -10288,7 +10384,7 @@ class OcclusionAwareTracker3D:
                             minimal_mode=bool(getattr(self, "_st_in_dim", 0) == 32 or _has_omni_dp),
                         )
                     p26_f, self._last_vel_leg_telemetry = self._valid_pose_gate.step_validate_and_update(
-                        p26_f, dt, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, floor_plane=_fp_cur_26, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
+                        p26_f, dt_zls, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, floor_plane=_fp_cur_26, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
                     )
                     if _run_oe_fk:
                         _cf26_oe = self._cf26_buf
@@ -10298,7 +10394,7 @@ class OcclusionAwareTracker3D:
                             np.maximum(_cf26_oe, 0.90 * self._last_depth_neural_conf[:26], out=_cf26_oe)
                         p26_f = self._kin_one_euro_fk.step(
                             p26_f,
-                            float(max(dt, 1.0 / 120.0)),
+                            float(max(dt_zls, 1.0 / 120.0)),
                             bone_lengths_19=self.bone_lengths,
                             floor_plane=_fp_cur_26,
                             conf=_cf26_oe,
@@ -10402,7 +10498,7 @@ class OcclusionAwareTracker3D:
                 self._gpu_kin_post.minimal_mode = bool(getattr(self, "_st_in_dim", 0) == 32)
                 _pts20_g, _j2d20_g, _q20_g, self._last_vel_leg_telemetry = self._gpu_kin_post.step(
                     j20_in,
-                    dt,
+                    dt_zls,
                     obs_valid=obs_ok,
                     obs_conf=self.conf[:20],
                     floor_y=self.floor_y,
@@ -10421,7 +10517,7 @@ class OcclusionAwareTracker3D:
                 if not hasattr(self, "_valid_pose_gate"):
                     self._valid_pose_gate = ValidReachablePoseGate(max_coast_hold_s=0.45, minimal_mode=bool(getattr(self, "_st_in_dim", 0) == 32))
                 j20_f, self._last_vel_leg_telemetry = self._valid_pose_gate.step_validate_and_update(
-                    j20_in, dt, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
+                    j20_in, dt_zls, obs_valid=obs_ok, obs_conf=self.conf, floor_y=self.floor_y, bone_lengths_19=self.bone_lengths, seat_prob=seat_p,
                 )
                 joints_3d[:] = j20_f
                 self._prev_oof_ik_pts = j20_f.copy()
@@ -10438,7 +10534,7 @@ class OcclusionAwareTracker3D:
             ultra_conf = self._ultra_conf.copy()
             for k in range(6):
                 if ultra_conf[k] >= 0.30:
-                    sm_u = self._ultra_filters[k].filter(self._ultra_3d[k], dt, occluded=False)
+                    sm_u = self._ultra_filters[k].filter(self._ultra_3d[k], dt_zls, occluded=False)
                     ultra_3d[k] = sm_u
                     ultra_2d[k] = project_3d_to_rgb(sm_u)
             # Chest (32) = midpoint(neck, spine); Chin (33) = anatomical inferior offset from nose toward neck

@@ -1830,7 +1830,11 @@ class ChronoGpuPoseContext:
             except Exception:
                 pass
         self.ensure_device_current()
-        self.stream = int(self.shim.cu_stream_create(0))
+        # Use non-blocking stream (flag=1) so async v20.3/Foot6DoF never implicitly serializes with ViTPose on WDDM!
+        try:
+            self.stream = int(self.shim.cu_stream_create(1))
+        except Exception:
+            self.stream = int(self.shim.cu_stream_create(0))
 
         # Bind ChronoBLAS & ChronoMLOps to the EXACT SAME HIP/CUDA stream!
         self.blas = ChronoBLAS(device_id=self.device_id, arena_bytes=1024 * 1024)

@@ -4083,12 +4083,14 @@ def warmup_silhouette_jit() -> float:
     dummy_d = np.full((480, 640), 3.4, dtype=np.float32)
     dummy_d[70:430, 260:380] = 2.0
     dummy_m = (dummy_d < 2.5).astype(np.uint8) * 255
+    dummy_m240 = dummy_m[::2, ::2].copy()
     bg = DepthBackgroundModel()
     bg.update(dummy_d)
     bg.update(dummy_d)
     est = estimate_skeleton_from_depth_silhouette(dummy_d, person_mask=None)
     estimate_skeleton_from_depth_silhouette(dummy_d, person_mask=dummy_m)
     refine_joints_with_silhouette_volume(est.joints_3d, est.confidence, dummy_d, person_mask=dummy_m)
+    refine_joints_with_silhouette_volume(est.joints_3d, est.confidence, dummy_d, person_mask=dummy_m240)
     _JIT_WARMED = True
     return (time.perf_counter() - t0) * 1000.0
 

@@ -409,12 +409,12 @@ class KinematicOneEuroFK:
     def __init__(
         self,
         *,
-        root_min_cutoff: float = 2.0,
-        dir_min_cutoff_upper: float = 2.2,
-        dir_min_cutoff_lower: float = 1.45,
-        beta_root: float = 0.045,
-        beta_dir: float = 0.050,
-        d_cutoff: float = 1.5,
+        root_min_cutoff: float = 2.6,
+        dir_min_cutoff_upper: float = 2.8,
+        dir_min_cutoff_lower: float = 2.0,
+        beta_root: float = 0.12,
+        beta_dir: float = 0.12,
+        d_cutoff: float = 5.5,
     ) -> None:
         self.root_min_cutoff = float(root_min_cutoff)
         self.dir_min_cutoff_upper = float(dir_min_cutoff_upper)

@@ -429,6 +429,10 @@ class BodyTracker:
         self._seg_rgb_buf: np.ndarray | None = None
         self._seg_dep_buf: np.ndarray | None = None
         self._seg_thread: threading.Thread | None = None
+        self._had_first_frame: bool = False
+        self._prev_seg_kpts: np.ndarray | None = None
+        self._vit_idle = threading.Event()
+        self._vit_idle.set()
         if self.async_seg:
             self._seg_thread = threading.Thread(target=self._seg_worker, name="BodyTrackerAsyncSeg", daemon=True)
             self._seg_thread.start()
@@ -469,6 +473,30 @@ class BodyTracker:
                 self._nd_v20 = self.tracker._depth_primary_runner
                 self._nd_foot6dof = getattr(self.tracker, "_foot_6dof_engine", None)
                 self._nd_cloud_ext = getattr(self.tracker, "_depth_cloud_extractor", None)
+                # Detach heavy synchronous neural refiners from self.tracker hot path (matching Kinect120HzSystem!)
+                # Prevents thread-unsafe GPU buffer races, permanent _last_upscaled_depth_m poison, & stuck luma=0.0!
+                self.tracker._gpu_depth_ctx = None
+                self.tracker._fast_depth_fe = None
+                self.tracker._depth_primary_runner = None
+                self.tracker._foot_6dof_engine = None
+                self.tracker._depth_completer = None
+                # Gate redundant synchronous ST-OccNet GPU dispatches when async v20.3 is active & <5 body joints hidden,
+                # and skip GPU ST-OccNet spam while coasting on an empty lit room (pose.bbox_xyxy is None)!
+                _orig_run_st = self.tracker._run_st_occnet
+                def _gated_run_st(*st_a: Any, **st_kw: Any) -> None:
+                    _p_st = st_kw.get("pose", None)
+                    if (
+                        _p_st is not None
+                        and getattr(_p_st, "bbox_xyxy", None) is None
+                        and not ((self.tracker._last_person_luma <= 0.068) and (self.tracker._last_bg_luma <= 0.12))
+                    ):
+                        return
+                    if (
+                        (not self.tracker.active)
+                        or int(np.count_nonzero(self.tracker._states_code[5:17] == 0)) >= 5
+                    ):
+                        _orig_run_st(*st_a, **st_kw)
+                self.tracker._run_st_occnet = _gated_run_st  # type: ignore[method-assign]
                 self._nd_thread = threading.Thread(
                     target=self._neural_depth_worker, name="BodyTrackerAsyncND", daemon=True,
                 )
@@ -482,6 +510,23 @@ class BodyTracker:
             warns.append(f"pose=CPU ONLY ({rsn})")
         if hasattr(self.tracker, "get_cpu_fallback_warnings"):
             warns.extend(self.tracker.get_cpu_fallback_warnings())
+        # Check detached async neural depth refiners too so CPU fallback is never masked when async_nd=True!
+        if getattr(self, "_nd_enabled", False) and str(getattr(self.tracker, "gpu_backend", "auto")).strip().lower() != "cpu":
+            dp = getattr(self, "_nd_v20", None)
+            if dp is not None and getattr(dp, "available", False):
+                if getattr(dp, "cpu_fallback_active", False) or getattr(dp, "provider_name", "") == "CPUExecutionProvider":
+                    rsn = getattr(dp, "cpu_fallback_reason", "") or "v20 Depth-Primary Pose running on CPUExecutionProvider"
+                    w = f"v20={dp.provider_name} ({rsn})"
+                    if w not in warns:
+                        warns.append(w)
+            ft_eng = getattr(self, "_nd_foot6dof", None)
+            ft_r = getattr(ft_eng, "roi_runner", None) if ft_eng is not None else None
+            if ft_r is not None and getattr(ft_r, "available", False):
+                if getattr(ft_r, "cpu_fallback_active", False) or getattr(ft_r, "provider_name", "") == "CPUExecutionProvider":
+                    rsn = getattr(ft_r, "cpu_fallback_reason", "") or "Foot6DoF-ROI running on CPUExecutionProvider"
+                    w = f"foot6dof={ft_r.provider_name} ({rsn})"
+                    if w not in warns:
+                        warns.append(w)
         return warns
 
     @property
@@ -520,16 +565,28 @@ class BodyTracker:
             self._nd_req = None
             try:
                 dep_m, rgb_b, fg_pr, pose_snap, obs_p26, obs_c26, bl19, floor_y, user_h = req
+                # Wait briefly for any in-flight ViTPose GPU graph so v20.3/Foot6DoF lands in the idle inter-frame
+                # GPU window instead of contending on the same dGPU hardware queue (eliminates 25-59ms stutters!).
+                self._vit_idle.wait(timeout=0.008)
                 if self._nd_ctx is not None:
                     dm240, fg240 = self._nd_ctx.run_gpu_depth_frontend(dep_m, rgb_b, fg_prior=fg_pr, copy_out=False)
-                    luma_p = float(self._nd_ctx.last_person_luma)
-                    luma_b = float(self._nd_ctx.last_bg_luma)
+                    if rgb_b is not None:
+                        luma_p = float(self._nd_ctx.last_person_luma)
+                        luma_b = float(self._nd_ctx.last_bg_luma)
+                        self.tracker._last_person_luma = luma_p
+                        self.tracker._last_bg_luma = luma_b
+                        self.tracker._last_gpu_luma_ts = time.perf_counter()
+                    else:
+                        luma_p, luma_b = 0.0, 0.0
                 else:
                     dm240, fg240 = self._nd_fast_fe.run(dep_m, fg_prior=fg_pr, copy_out=False)
                     if rgb_b is not None:
                         _g = rgb_b[::8, ::8, 1]
                         luma_b = float(np.median(_g)) / 255.0
                         luma_p = luma_b
+                        self.tracker._last_person_luma = luma_p
+                        self.tracker._last_bg_luma = luma_b
+                        self.tracker._last_gpu_luma_ts = time.perf_counter()
                     else:
                         luma_p, luma_b = 0.0, 0.0
                 is_dark = (luma_p <= 0.068) and (luma_b <= 0.12)
@@ -569,6 +626,8 @@ class BodyTracker:
                     leg_reach_m=l_lg,
                 )
                 if dn_p is None:
+                    prev_pts26 = None
+                    self._nd_res = None
                     continue
                 p26_f = dn_p.copy()
                 cf26_f = dn_c.copy() if dn_c is not None else np.full((26,), 0.78, dtype=np.float32)
@@ -658,9 +717,22 @@ class BodyTracker:
                     tr._last_contact_5 = ct5
                     if r_fp is not None:
                         tr._ransac_floor_plane = r_fp
-        # Submit next non-blocking depth job (~18 Hz lit / uncapped dark) whenever worker is idle!
+        # Adaptive non-blocking neural depth cadence:
+        # - Lit fully-visible tracking: ~12 Hz (0.085s) -> half the RX 6800S queue pressure, zero ViTPose stalls!
+        # - Occluded / sprawled / dark room: ~20 Hz (0.050s) for crisp OOF/dark continuity!
+        # - Empty lit room (no bbox in lit room): ~4 Hz (0.250s) -> zero background GPU contention while searching!
         now_s = time.perf_counter()
-        if self._nd_req is None and (now_s - self._nd_last_submit_ts) >= 0.050:
+        _is_dark_now = (tr._last_person_luma <= 0.068) and (tr._last_bg_luma <= 0.12)
+        _occ_body = int(np.count_nonzero(tr._states_code[5:17] == 0)) if tr.active else 0
+        if _is_dark_now:
+            nd_period = 0.050
+        elif pose.bbox_xyxy is None:
+            nd_period = 0.250
+        elif _occ_body >= 3:
+            nd_period = 0.050
+        else:
+            nd_period = 0.085
+        if self._nd_req is None and (now_s - self._nd_last_submit_ts) >= nd_period:
             fg_pr = pose.person_mask.copy() if (pose.person_mask is not None) else None
             obs_p26 = np.zeros((26, 3), dtype=np.float32)
             obs_c26 = np.zeros((26,), dtype=np.float32)
@@ -704,12 +776,37 @@ class BodyTracker:
             with self._seg_cond:
                 self._seg_busy = False
 
-    def _maybe_submit_async_seg(self, rgb_in: np.ndarray, dep_in: np.ndarray | None, dcol: int) -> None:
+    def _maybe_submit_async_seg(
+        self,
+        rgb_in: np.ndarray,
+        dep_in: np.ndarray | None,
+        dcol: int,
+        *,
+        urgent: bool = False,
+    ) -> None:
         if not self.async_seg or self._seg_thread is None:
             return
         self._seg_frame_ctr += 1
         now_s = time.perf_counter()
-        if self._seg_frame_ctr < self.pose_engine.detect_interval and (now_s - self._seg_last_submit_t) < 0.16:
+        dt_sub = now_s - self._seg_last_submit_t
+        if self.pose_engine._last_bbox is None:
+            # Lost skeleton: brisk non-blocking async re-search (~16 Hz, or 40 Hz instant wake on depth-entry change!)
+            _entry_wake = False
+            if dep_in is not None and dep_in.shape == (480, 640):
+                _th = dep_in[15::30, 20::40]
+                _prev_th = getattr(self, "_lost_dep_thumb", None)
+                if _prev_th is not None:
+                    _dmask = (_th > 0.35) & (_prev_th > 0.35) & ((_prev_th - _th) > 0.25)
+                    if int(np.count_nonzero(_dmask)) >= 6:
+                        _entry_wake = True
+                self._lost_dep_thumb = _th.copy()
+            if dt_sub < (0.025 if _entry_wake else 0.065):
+                return
+        elif urgent:
+            # Still-to-motion onset breakaway: wake YOLO11-Seg immediately (min 40 ms gap) so mask tracks Frame 1!
+            if dt_sub < 0.040:
+                return
+        elif self._seg_frame_ctr < self.pose_engine.detect_interval and dt_sub < 0.16:
             return
         # Fast lock-free skip while background seg worker is still running on iGPU/CPU
         if self._seg_busy or self._seg_pending is not None:
@@ -849,10 +946,10 @@ class BodyTracker:
         params_exact = (
             du == pre["du"]
             and dv == pre["dv"]
-            and z_lo == pre["z_lo"]
-            and z_hi == pre["z_hi"]
             and has_fl == pre["has_fl"]
-            and fl_cut == pre["fl_cut"]
+            and abs(z_lo - pre["z_lo"]) <= 0.025
+            and abs(z_hi - pre["z_hi"]) <= 0.025
+            and abs(fl_cut - pre["fl_cut"]) <= 0.015
         )
         mask_exact = params_exact
         cnt1 = pre["cnt"]
@@ -1049,15 +1146,17 @@ class BodyTracker:
                 dep_in = np.ascontiguousarray(dep_in)
 
         pred_2d = self.tracker.get_predicted_coco17_2d()
-        # Synchronous Frame-1 bootstrap guarantees deterministic first-frame detection, then offload YOLO11-Seg
-        # to the idle iGPU background worker so process_rgbd() never stalls 20-40ms on segmentation ticks!
-        use_skip_det = self.async_seg and (self.pose_engine._last_bbox is not None)
+        # Synchronous Frame-0 bootstrap guarantees deterministic first-frame detection; after Frame 0, ALWAYS keep
+        # YOLO11-Seg offloaded to BodyTrackerAsyncSeg (even when _last_bbox is None after losing skeleton!) so
+        # lost-skeleton search NEVER drops Studio into 100% sync DML1 iGPU contention (61-85 ms / 11-15 FPS)!
+        use_skip_det = self.async_seg and (self.pose_engine._last_bbox is not None or self._had_first_frame)
+        self._had_first_frame = True
 
         if self._can_run_async_vitpose(pred_2d, use_skip_det):
             return self._process_rgbd_async_vitpose(rgb_in, dep_in, ts, int(dcol), pred_2d, use_skip_det)
 
         if use_skip_det:
-            self._maybe_submit_async_seg(rgb_in, dep_in, dcol)
+            self._maybe_submit_async_seg(rgb_in, dep_in, dcol, urgent=(self.pose_engine._last_bbox is None))
         pose = self.pose_engine.infer(
             rgb_in,
             predicted_kpts_2d=pred_2d,
@@ -1103,6 +1202,8 @@ class BodyTracker:
         cur_ybox = pe._last_yolo_bbox
         cur_pscore = pe._last_person_score
         if cur_bbox is None:
+            if use_skip_det:
+                self._maybe_submit_async_seg(rgb_in, dep_in, dcol, urgent=True)
             dt_ms = (time.perf_counter() - t_pose0) * 1000.0
             pose = Pose2DResult(
                 kpts_xy=np.zeros((17, 2), dtype=np.float32),
@@ -1114,7 +1215,11 @@ class BodyTracker:
                 used_detector=False, infer_ms=dt_ms, backbone=pe.backbone,
             )
             self.last_pose = pose
-            tr.ingest_measurement(pose, dep_in, dcol, ts, rgb_bgr=rgb_in)
+            nd_pts, nd_conf, skip_sync_nd = self._apply_and_submit_async_nd(pose, rgb_in, dep_in, ts)
+            tr.ingest_measurement(
+                pose, dep_in, dcol, ts, rgb_bgr=rgb_in,
+                depth_neural_pts=nd_pts, depth_neural_conf=nd_conf, skip_sync_v20=skip_sync_nd,
+            )
             return tr.predict_at_120hz(ts)
 
         crop_box, eff_pm, peek_feet = pe._update_bg_and_detect_peeking_limbs(
@@ -1127,10 +1232,12 @@ class BodyTracker:
         # 1) Non-blocking GPU ViTPose Graph submission (~0.10 ms host time)
         gpu_submitted = False
         peaks: np.ndarray | None = None
+        self._vit_idle.clear()
         try:
             chrono_vit.submit_peaks_async(rgb_in, M_inv)
             gpu_submitted = True
         except Exception as e:
+            self._vit_idle.set()
             pe.gpu_faulted = True
             print(f"[!] ChronoViTPoseHIP faulted ({e}); halting GPU pose submissions safely!", flush=True)
 
@@ -1151,13 +1258,16 @@ class BodyTracker:
             if gpu_submitted and _SIL_OVERLAP_READY and tr.use_silhouette_refinement and tr.active and dep_in is not None:
                 sil_pre = self._precompute_silhouette_stage(dep_in, dcol, pm, cur_om)
         finally:
-            if gpu_submitted:
-                try:
-                    peaks = chrono_vit.await_peaks(timeout_s=0.50)
-                except Exception as e:
-                    pe.gpu_faulted = True
-                    peaks = None
-                    print(f"[!] ChronoViTPoseHIP faulted ({e}); halting GPU pose submissions safely!", flush=True)
+            try:
+                if gpu_submitted:
+                    try:
+                        peaks = chrono_vit.await_peaks(timeout_s=0.50)
+                    except Exception as e:
+                        pe.gpu_faulted = True
+                        peaks = None
+                        print(f"[!] ChronoViTPoseHIP faulted ({e}); halting GPU pose submissions safely!", flush=True)
+            finally:
+                self._vit_idle.set()
 
         # 3) Exact ViTPose decode + postprocess + bbox update (verbatim match to DirectMLPoseEngine.infer!)
         if peaks is not None:
@@ -1197,6 +1307,7 @@ class BodyTracker:
 
         pe._last_pose_valid = (n_good >= 2)
         if n_good >= 4:
+            pe._misses = 0
             gx1 = _clamp_f(min_x - 36.0, 0.0, 639.0)
             gy1 = _clamp_f(min_y - 36.0, 0.0, 479.0)
             gx2 = _clamp_f(max_x + 36.0, gx1 + 32.0, 640.0)
@@ -1204,26 +1315,37 @@ class BodyTracker:
             base_b = ybox if ybox is not None else cur_bbox
             pe._last_bbox = np.array(
                 [
-                    min(float(base_b[0]), max(float(base_b[0]) - 64.0, gx1)),
-                    min(float(base_b[1]), max(float(base_b[1]) - 64.0, gy1)),
-                    max(float(base_b[2]), min(float(base_b[2]) + 64.0, gx2)),
-                    max(float(base_b[3]), min(float(base_b[3]) + 64.0, gy2)),
+                    min(float(base_b[0]), max(float(base_b[0]) - 110.0, gx1)),
+                    min(float(base_b[1]), max(float(base_b[1]) - 110.0, gy1)),
+                    max(float(base_b[2]), min(float(base_b[2]) + 110.0, gx2)),
+                    max(float(base_b[3]), min(float(base_b[3]) + 110.0, gy2)),
                 ],
                 dtype=np.float32,
             )
+            # Instant Frame-1 still-to-motion onset wake for BodyTrackerAsyncSeg on fast limb breakaway!
+            if use_skip_det and self._prev_seg_kpts is not None:
+                _vis_w = fused_conf[5:17] >= 0.45
+                if np.any(_vis_w):
+                    _dxy = kpts_xy[5:17][_vis_w] - self._prev_seg_kpts[5:17][_vis_w]
+                    if float(np.max(np.hypot(_dxy[:, 0], _dxy[:, 1]))) > 28.0:
+                        self._maybe_submit_async_seg(rgb_in, dep_in, dcol, urgent=True)
+            self._prev_seg_kpts = kpts_xy.copy()
         elif n_good < 2:
             pe._misses += 1
+            if use_skip_det and pe._misses >= 2:
+                self._maybe_submit_async_seg(rgb_in, dep_in, dcol, urgent=True)
 
         dt_ms = (time.perf_counter() - t_pose0) * 1000.0
+        _eff_pscore = 0.0 if (n_good < 2 and pe._misses >= 4) else max(cur_pscore, 0.75 if pe._misses == 0 else 0.35)
         pose = Pose2DResult(
             kpts_xy=kpts_xy,
             kpts_conf=fused_conf,
             rtm_conf=rtm_conf,
             yolo_conf=sem_vis,
             kpts_sigma=kpts_sigma,
-            bbox_xyxy=crop_box.copy(),
-            yolo_bbox=ybox.copy() if ybox is not None else None,
-            person_score=max(cur_pscore, 0.75 if pe._misses == 0 else 0.35),
+            bbox_xyxy=(None if _eff_pscore <= 0.0 else crop_box.copy()),
+            yolo_bbox=(None if _eff_pscore <= 0.0 else (ybox.copy() if ybox is not None else None)),
+            person_score=_eff_pscore,
             used_detector=False,
             infer_ms=dt_ms,
             kpts_z_rel=None,

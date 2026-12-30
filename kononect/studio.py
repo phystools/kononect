@@ -1715,14 +1715,16 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
         if hasattr(tracker, "get_cpu_fallback_warnings")
         else []
     )
-    _v20_prov = getattr(getattr(tracker.tracker, "_depth_primary_runner", None), "provider_name", "NONE")
-    _ft_prov = getattr(getattr(getattr(tracker.tracker, "_foot_6dof_engine", None), "roi_runner", None), "provider_name", "NONE")
+    _v20_obj = getattr(tracker, "_nd_v20", None) or getattr(tracker.tracker, "_depth_primary_runner", None)
+    _ft_obj = getattr(tracker, "_nd_foot6dof", None) or getattr(tracker.tracker, "_foot_6dof_engine", None)
+    _v20_prov = getattr(_v20_obj, "provider_name", "NONE")
+    _ft_prov = getattr(getattr(_ft_obj, "roi_runner", None), "provider_name", "NONE")
     _up_tag = (
         "ChronoGPU"
-        if getattr(tracker.tracker, "_gpu_depth_ctx", None) is not None
+        if (getattr(tracker, "_nd_ctx", None) is not None or getattr(tracker.tracker, "_gpu_depth_ctx", None) is not None)
         else (
             "FastCPU240"
-            if getattr(tracker.tracker, "_fast_depth_fe", None) is not None
+            if (getattr(tracker, "_nd_fast_fe", None) is not None or getattr(tracker.tracker, "_fast_depth_fe", None) is not None)
             else getattr(getattr(tracker.tracker, "_depth_completer", None), "_ort_provider_tag", "NONE")
         )
     )

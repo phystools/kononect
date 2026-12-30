@@ -63,17 +63,59 @@ def precompile_runtime(
     # 3) 3D Tracker, Silhouette, SimpleDepthPose & DepthPoseExtractor Numba kernels
     if include_tracker:
         try:
+            import numpy as np
             import occlusion_tracker_3d as _ot
-            if hasattr(_ot, "OcclusionAwareTracker3D") and hasattr(_ot.OcclusionAwareTracker3D, "_warmup_jit_once"):
-                # Warm all @njit kernels into disk .nbc/.nbi cache without opening any camera or heavy ONNX session
-                _ot.OcclusionAwareTracker3D(
+            from pose_estimator_dml import Pose2DResult as _Pose2DResult
+            if hasattr(_ot, "OcclusionAwareTracker3D"):
+                # Warm ALL @njit kernels (including visible, occluded, ST-ring, & silhouette-overlap paths!) into
+                # disk .nbc/.nbi cache so losing/resuming a skeleton NEVER triggers an 800-980ms live JIT stall!
+                _trk_w = _ot.OcclusionAwareTracker3D(
                     use_st_occnet=False,
                     use_chrono_gpu=False,
                     use_depth_primary=False,
                     use_depth_upscaler=False,
-                    use_silhouette_refinement=False,
+                    use_silhouette_refinement=True,
                     use_silhouette_dark_fallback=False,
                 )
+                _rgb_w = np.full((480, 640, 3), 128, dtype=np.uint8)
+                _dep_w = np.full((480, 640), 2.0, dtype=np.float32)
+                _pm_w = np.zeros((120, 160), dtype=np.bool_)
+                _pm_w[20:105, 60:100] = True
+                _om_w = np.zeros((120, 160), dtype=np.bool_)
+                _kxy_w = np.tile(np.array([[320.0, 240.0]], dtype=np.float32), (17, 1))
+                _p_vis = _Pose2DResult(
+                    kpts_xy=_kxy_w, kpts_conf=np.full(17, 0.9, dtype=np.float32),
+                    rtm_conf=np.full(17, 0.9, dtype=np.float32), yolo_conf=np.full(17, 0.9, dtype=np.float32),
+                    kpts_sigma=np.full(17, 2.0, dtype=np.float32),
+                    bbox_xyxy=np.array([220.0, 60.0, 420.0, 440.0], dtype=np.float32),
+                    yolo_bbox=np.array([220.0, 60.0, 420.0, 440.0], dtype=np.float32),
+                    person_score=0.9, used_detector=True, infer_ms=1.0,
+                    person_mask=_pm_w, occluder_mask=_om_w, occluder_mask_dil=_om_w,
+                )
+                _p_lost = _Pose2DResult(
+                    kpts_xy=np.zeros((17, 2), dtype=np.float32), kpts_conf=np.zeros(17, dtype=np.float32),
+                    rtm_conf=np.zeros(17, dtype=np.float32), yolo_conf=np.zeros(17, dtype=np.float32),
+                    kpts_sigma=np.full(17, 50.0, dtype=np.float32),
+                    bbox_xyxy=None, yolo_bbox=None, person_score=0.0, used_detector=True, infer_ms=1.0,
+                )
+                _trk_w.ingest_measurement(_p_vis, _dep_w, 0, 1.00, rgb_bgr=_rgb_w, skip_sync_v20=True)
+                _trk_w.predict_at_120hz(1.01)
+                _trk_w.ingest_measurement(_p_lost, _dep_w, 0, 1.04, rgb_bgr=_rgb_w, skip_sync_v20=True)
+                _trk_w.predict_at_120hz(1.05)
+                # Warm ST-OccNet 32-ch Numba ring/cue packers directly (zero ONNX session needed!)
+                if getattr(_ot, "_USE_NUMBA_ST_RING", False):
+                    _ot._sample_all_occluder_cues_njit(
+                        _dep_w, True, _kxy_w, True, False, 2.0, 2.0, 0, True,
+                        _pm_w, True, _om_w, True,
+                        _trk_w._kf_x, _trk_w._kf_init, _trk_w._states_code,
+                        _trk_w._fg_occ_flag, _trk_w._self_occ_flag,
+                        _trk_w._cur_scalar_slab, _trk_w._cur_fg_st, _trk_w._cur_so_st,
+                    )
+                    _ot._sample_v11_depth_cues_njit(
+                        _dep_w, True, _kxy_w, True, False, 2.0, 0, True,
+                        _trk_w._kf_x, _trk_w._kf_init, _trk_w._states_code,
+                        _trk_w._cur_depth_dz, _trk_w._cur_depth_bimod,
+                    )
         except Exception:
             pass
         try:
@@ -102,14 +144,14 @@ def precompile_runtime(
         try:
             import numpy as np
             import pose_estimator_dml as _ped
-            _pk = np.zeros((17, 4), dtype=np.float32)
+            _pk = np.zeros((17, 3, 4), dtype=np.float32)
             _dm = np.zeros((120, 160), dtype=np.bool_)
             _pr = np.full((17, 2), np.nan, dtype=np.float32)
             _rgb_z = np.zeros((480, 640, 3), dtype=np.uint8)
             _xy, _cf, _ = _ped._decode_vitpose_peaks_njit(_pk, 1.0, _pr, False, _dm, False, _dm, False, 1.8, _ped.FX_RGB)
             _ped._pose_postprocess_17_njit(_rgb_z, _xy, _cf, _dm, _dm, _dm, False, False)
             if hasattr(_ped, "_person_mask_bounds_and_zref_njit"):
-                _ped._person_mask_bounds_and_zref_njit(_dm, _dm, False)
+                _ped._person_mask_bounds_and_zref_njit(_dm, np.zeros((120, 160), dtype=np.float32), False)
         except Exception:
             pass
 

@@ -267,8 +267,8 @@ def _slerp_adaptive_unit(
         t_spd = (2.0 * theta) * hz_scale
         if t_spd > 1.0:
             t_spd = 1.0
-        # Responsive realtime-sync rotational SLERP (~14 ms rest -> ~3 ms fast swing at 120 Hz; 2.5x lower lag!)
-        t_120 = 0.44 + 0.48 * (t_spd * t_spd * (3.0 - 2.0 * t_spd))
+        # Responsive realtime-sync rotational SLERP (~8 ms rest -> ~2 ms swing at 120 Hz, zero onset drag!)
+        t_120 = 0.56 + 0.38 * (t_spd * t_spd * (3.0 - 2.0 * t_spd))
     else:
         t_120 = 0.18
     t = 1.0 - ((1.0 - t_120) ** dt_ratio_120)
@@ -814,7 +814,7 @@ class AmethystSharedMemoryBridge:
         eff_hz = out_hz if out_hz >= 5.0 else 30.0
         if eff_hz > 240.0:
             eff_hz = 240.0
-        hz_scale = eff_hz * (1.0 / 3.2)
+        hz_scale = eff_hz * (1.0 / 2.2)
         dt_ratio_120 = 120.0 / eff_hz
         pack_joint = JOINT_STRUCT.pack_into
         roles = AMETHYST_JOINT_ROLES

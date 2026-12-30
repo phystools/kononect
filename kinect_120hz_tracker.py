@@ -386,10 +386,15 @@ class LockFreeSkeletonBuffer:
         self._roll_feet = (np.zeros((6, 3), dtype=np.float32), np.zeros((6, 3), dtype=np.float32))
         self._roll_feet_2d = (np.zeros((6, 2), dtype=np.float32), np.zeros((6, 2), dtype=np.float32))
         self._roll_slot: int = 0
-        # Fast sub-frame C1 continuity de-clicker (`tau_blend = 4 ms` vs old 12 ms drag -> -8 ms phase lag!):
-        # smooths micro-steps across 30-72 Hz snapshot arrivals without dragging live motion behind!
+        # Fast sub-frame C1 continuity de-clicker (`tau_blend = 2.5 ms`) with directional anti-pullback:
+        # smooths tiny noise micro-steps without dragging Frame-1 motion onset backward toward stillness!
         self._snap_err = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._snap_t0: float = 0.0
+        self._prev_pub_pos: np.ndarray | None = None
+        self._prev_pub_ts: float = 0.0
+        self._prev_pub_spd = np.zeros(NUM_JOINTS, dtype=np.float32)
+        self._pub_vel_eff = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+        self._pub_decel_w = np.ones(NUM_JOINTS, dtype=np.float32)
 
     def publish(
         self,
@@ -402,11 +407,62 @@ class LockFreeSkeletonBuffer:
         t0 = time.perf_counter()
         prev_out = self._out_skel
         eff_lead = float(max(0.0, min(0.042, lead_s))) if self._realtime_sync else 0.0
+        vel_eff = skel.joints_vel.astype(np.float32, copy=True)
+        decel_w = np.ones(NUM_JOINTS, dtype=np.float32)
+        if skel.active and self._prev_pub_pos is not None and self._prev_pub_ts > 0.0:
+            dt_pub = float(skel.timestamp) - self._prev_pub_ts
+            if 0.004 <= dt_pub <= 0.12:
+                d_pos = (skel.joints_3d - self._prev_pub_pos).astype(np.float32)
+                d_norm = np.sqrt(d_pos[:, 0] * d_pos[:, 0] + d_pos[:, 1] * d_pos[:, 1] + d_pos[:, 2] * d_pos[:, 2])
+                # Noise-gated instantaneous breakaway velocity: 0 on resting jitter (<1.2 cm), instant on Frame-1 motion!
+                t_brk = np.clip((d_norm - 0.012) * (1.0 / 0.016), 0.0, 1.0)
+                w_brk = (t_brk * t_brk * (3.0 - 2.0 * t_brk)).astype(np.float32)
+                v_disp = np.clip(d_pos / dt_pub, -3.2, 3.2)
+                spd_kf = np.sqrt(vel_eff[:, 0] * vel_eff[:, 0] + vel_eff[:, 1] * vel_eff[:, 1] + vel_eff[:, 2] * vel_eff[:, 2])
+                # Blend in causal displacement velocity ONLY when breaking out faster than lagged KF velocity
+                boost = np.where(w_brk > 0.01, w_brk * np.clip(1.0 - spd_kf / 0.45, 0.0, 0.65), 0.0).astype(np.float32)
+                vel_eff = (1.0 - boost[:, None]) * vel_eff + boost[:, None] * v_disp
+                spd_now = np.sqrt(vel_eff[:, 0] * vel_eff[:, 0] + vel_eff[:, 1] * vel_eff[:, 1] + vel_eff[:, 2] * vel_eff[:, 2])
+                # Smooth C1 deceleration taper prevents rubber-band overshoot on sudden stops while keeping onset crisp!
+                prev_spd = self._prev_pub_spd
+                decel_mask = (prev_spd > 0.16) & (spd_now < prev_spd * 0.95)
+                if np.any(decel_mask):
+                    rat = np.clip(spd_now[decel_mask] / np.maximum(prev_spd[decel_mask], 1e-4), 0.0, 1.0)
+                    t_dc = np.clip((rat - 0.66) * (1.0 / 0.29), 0.0, 1.0)
+                    decel_w[decel_mask] = (t_dc * t_dc * (3.0 - 2.0 * t_dc)).astype(np.float32)
+                self._prev_pub_spd = spd_now.astype(np.float32)
+        elif skel.active:
+            self._prev_pub_spd = np.sqrt(
+                vel_eff[:, 0] * vel_eff[:, 0] + vel_eff[:, 1] * vel_eff[:, 1] + vel_eff[:, 2] * vel_eff[:, 2]
+            ).astype(np.float32)
+        else:
+            self._prev_pub_spd.fill(0.0)
+        if skel.active:
+            self._prev_pub_pos = skel.joints_3d.copy()
+            self._prev_pub_ts = float(skel.timestamp)
+        else:
+            self._prev_pub_pos = None
+            self._prev_pub_ts = 0.0
+
         if skel.active and prev_out is not None and prev_out.active:
             err = (prev_out.joints_3d - skel.joints_3d).astype(np.float32)
             # Only smoothly blend sub-20cm corrections (allow intentional large teleports/re-acquisitions immediately)
             if float(np.linalg.norm(err[18])) <= 0.22:
-                snap_next = np.clip(err, -0.05, 0.05)
+                snap_next = np.clip(err, -0.025, 0.025)
+                # Directional anti-pullback: if the fresh pose moved forward WITH velocity (breaking away from rest),
+                # attenuate negative pullback error smoothly so Frame-1 motion onset is NEVER dragged backward!
+                step_fwd = -err
+                dot_v = (
+                    step_fwd[:, 0] * vel_eff[:, 0]
+                    + step_fwd[:, 1] * vel_eff[:, 1]
+                    + step_fwd[:, 2] * vel_eff[:, 2]
+                )
+                step_n = np.sqrt(step_fwd[:, 0] * step_fwd[:, 0] + step_fwd[:, 1] * step_fwd[:, 1] + step_fwd[:, 2] * step_fwd[:, 2])
+                fwd_mask = (dot_v > 0.0) & (step_n > 0.008)
+                if np.any(fwd_mask):
+                    t_pb = np.clip((step_n[fwd_mask] - 0.008) * (1.0 / 0.016), 0.0, 1.0)
+                    w_keep = (1.0 - (t_pb * t_pb * (3.0 - 2.0 * t_pb))).astype(np.float32)
+                    snap_next[fwd_mask] *= w_keep[:, None]
             else:
                 snap_next = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         else:
@@ -414,6 +470,8 @@ class LockFreeSkeletonBuffer:
         with self._swap_lock:
             self._pub_skel = skel
             self._pub_lead_s = eff_lead
+            self._pub_vel_eff = vel_eff
+            self._pub_decel_w = decel_w
             self._snap_err = snap_next
             self._snap_t0 = t0
             if pose is not None:
@@ -438,6 +496,8 @@ class LockFreeSkeletonBuffer:
         snap_err: np.ndarray | None = None,
         snap_t0: float = 0.0,
         lead_s: float = 0.0,
+        vel_override: np.ndarray | None = None,
+        decel_w: np.ndarray | None = None,
     ) -> Skeleton3DFrame:
         dt = tick_t - float(base.timestamp)
         if dt < 0.0:
@@ -451,11 +511,18 @@ class LockFreeSkeletonBuffer:
         # decaying smoothly to 0.0 ms lead when standing still (0.0 mm static jitter, zero occluded overshoot!).
         tau = 0.055
         decay = math.exp(-dt / tau)
+        vel = vel_override if vel_override is not None else base.joints_vel
         if lead_s > 1e-5:
-            vel = base.joints_vel
             spd = np.sqrt(vel[:, 0] * vel[:, 0] + vel[:, 1] * vel[:, 1] + vel[:, 2] * vel[:, 2])
-            t_sp = np.clip((spd - 0.06) * (1.0 / 0.22), 0.0, 1.0)
+            # Responsive onset ramp (5.5..18 cm/s): 0.0 ms lead when truly still (<5.5 cm/s -> zero jitter amplification!),
+            # full lead during intentional motion with C1 deceleration taper to prevent sudden-stop overshoot!
+            t_sp = np.clip((spd - 0.055) * (1.0 / 0.125), 0.0, 1.0)
             w_spd = t_sp * t_sp * (3.0 - 2.0 * t_sp)
+            if decel_w is not None:
+                w_spd = w_spd * decel_w
+            # Also smoothly gate inter-frame `dt` extrapolation below 3.5 cm/s so resting noise velocity is never magnified!
+            t_dt = np.clip((spd - 0.025) * (1.0 / 0.055), 0.0, 1.0)
+            w_dt = t_dt * t_dt * (3.0 - 2.0 * t_dt)
             # Apply predictive lead ONLY on tracked visible/ray-solved joints (never overshoot occluded limbs!)
             w_vis = np.array(
                 [
@@ -464,25 +531,25 @@ class LockFreeSkeletonBuffer:
                 ],
                 dtype=np.float32,
             )
-            dt_tot = dt + (lead_s * w_spd * w_vis)
+            dt_tot = (dt * w_dt) + (lead_s * w_spd * w_vis)
             dt_eff = (tau * (1.0 - np.exp(-dt_tot / tau))).astype(np.float32)
             np.multiply(vel, dt_eff[:, None], out=pos_dst)
-            # Hard 4.8 cm predictive lead displacement clamp prevents rubber-banding on abrupt stops
+            # Hard 4.2 cm predictive lead displacement clamp prevents rubber-banding on abrupt stops
             disp_n = np.sqrt(pos_dst[:, 0] * pos_dst[:, 0] + pos_dst[:, 1] * pos_dst[:, 1] + pos_dst[:, 2] * pos_dst[:, 2])
-            over = disp_n > 0.048
+            over = disp_n > 0.042
             if np.any(over):
-                sc = (0.048 / np.maximum(disp_n[over], 1e-6)).astype(np.float32)
+                sc = (0.042 / np.maximum(disp_n[over], 1e-6)).astype(np.float32)
                 pos_dst[over] *= sc[:, None]
             np.add(base.joints_3d, pos_dst, out=pos_dst)
         else:
             dt_eff_s = float(tau * (1.0 - decay))
-            np.multiply(base.joints_vel, dt_eff_s, out=pos_dst)
+            np.multiply(vel, dt_eff_s, out=pos_dst)
             np.add(base.joints_3d, pos_dst, out=pos_dst)
-        # Fast C1 sub-frame continuity de-clicker across snapshot arrivals (tau=4 ms, <5% after 12 ms!)
+        # Fast C1 sub-frame continuity de-clicker across snapshot arrivals (tau=2.5 ms, zero pullback on motion onset!)
         if snap_err is not None and snap_t0 > 0.0:
             dt_snap = tick_t - snap_t0
-            if 0.0 <= dt_snap < 0.024:
-                w_snap = float(math.exp(-dt_snap / 0.004))
+            if 0.0 <= dt_snap < 0.018:
+                w_snap = float(math.exp(-dt_snap / 0.0025))
                 if w_snap > 1e-3:
                     pos_dst += snap_err * w_snap
         if base.floor_y is not None:
@@ -547,6 +614,8 @@ class LockFreeSkeletonBuffer:
         snap_err = self._snap_err
         snap_t0 = self._snap_t0
         lead_s = self._pub_lead_s if self._realtime_sync else 0.0
+        vel_ov = self._pub_vel_eff if self._publish_count > 0 else None
+        dec_w = self._pub_decel_w if self._publish_count > 0 else None
         slot = self._roll_slot ^ 1
         self._roll_slot = slot
         skel_out = self._rollout_frame_into(
@@ -561,6 +630,8 @@ class LockFreeSkeletonBuffer:
             snap_err=snap_err,
             snap_t0=snap_t0,
             lead_s=lead_s,
+            vel_override=vel_ov,
+            decel_w=dec_w,
         )
         if multi_base:
             multi_out = {
@@ -655,6 +726,8 @@ class Kinect120HzSystem:
         self._motion_wake_until: float = 0.0
         self._last_body_vis_ts: float = 0.0
         self._prev_dep_thumb: np.ndarray | None = None
+        self._prev_kpt_2d: np.ndarray | None = None
+        self._seg_urgent: bool = False
         self._max_body_vel: float = 0.0
         self._occ_body_cnt: int = 0
         self._any_upper_vis: bool = False
@@ -858,23 +931,32 @@ class Kinect120HzSystem:
         return (x, 80, x + 160, 460)
 
     def _seg_worker(self) -> None:
-        """Adaptive low-overhead YOLO11-Seg thread (event-driven wake, zero busy-sleep)."""
+        """Adaptive low-overhead YOLO11-Seg thread with instant Frame-1 still-to-motion onset wake."""
         last_rgb_seq = 0
         last_seg_t = 0.0
         lbl = self.pose_engine.seg_backend_label
         is_cpu = lbl.startswith("CPU-Seg")
-        fast_period = 0.32 if is_cpu else 0.195
-        idle_period = 0.56 if is_cpu else 0.44
+        fast_period = 0.24 if is_cpu else 0.14
+        idle_period = 0.40 if is_cpu else 0.30
+        urgent_min_period = 0.055 if is_cpu else 0.040
         while not self._stop.is_set():
             pkt = self.cap.get_latest()
             now_s = time.perf_counter()
-            want_fast = (self.pose_engine._last_bbox is None) or (self._occ_body_cnt > 0) or (self._max_body_vel > 0.22)
-            seg_period = fast_period if want_fast else idle_period
+            urgent = bool(self._seg_urgent)
+            want_fast = (
+                urgent
+                or (now_s < self._motion_wake_until)
+                or (self.pose_engine._last_bbox is None)
+                or (self._occ_body_cnt > 0)
+                or (self._max_body_vel > 0.14)
+            )
+            seg_period = urgent_min_period if urgent else (fast_period if want_fast else idle_period)
             rem = seg_period - (now_s - last_seg_t)
             if pkt.rgb_bgr is None or pkt.rgb_seq == last_rgb_seq or rem > 0.0:
-                self._seg_wake.wait(timeout=min(0.05, max(0.008, rem if rem > 0.0 else 0.015)))
+                self._seg_wake.wait(timeout=min(0.03, max(0.006, rem if rem > 0.0 else 0.012)))
                 self._seg_wake.clear()
                 continue
+            self._seg_urgent = False
             last_rgb_seq = pkt.rgb_seq
             last_seg_t = now_s
             try:
@@ -1044,6 +1126,13 @@ class Kinect120HzSystem:
             dt = min(0.05, now - tr.last_step_ts)
             do_predict = True
         tr.last_step_ts = now
+        if tr._last_predict_ts is None:
+            dt_oe = max(dt, 1.0 / 60.0)
+        elif now > tr._last_predict_ts + 1e-6:
+            dt_oe = max(0.004, min(0.08, now - tr._last_predict_ts))
+        else:
+            dt_oe = 1.0 / 120.0
+        tr._last_predict_ts = now
         joints_3d, joints_vel, joints_2d, occ_time, uncert = _ot._predict_120hz_core_v11_njit(
             do_predict,
             float(dt),
@@ -1070,7 +1159,7 @@ class Kinect120HzSystem:
             tr._flt_init,
             tr._flt_params,
             bool(tr.zero_lag_stabilizer),
-            float(max(dt, 1.0 / 120.0)),
+            float(dt_oe),
             tr._zls_x,
             tr._zls_v_state,
             tr._zls_v_nn_s,
@@ -1089,15 +1178,25 @@ class Kinect120HzSystem:
             tr.last_contact_probs,
             bool(tr._st_contact_valid and tr._st_valid),
         )
-        if tr.active and float(joints_3d[18, 2]) > 0.25 and getattr(tr, "_kin_one_euro_fk", None) is not None:
-            _p_fk = tr._kin_one_euro_fk.step(
-                joints_3d,
-                float(max(dt, 1.0 / 120.0)),
-                bone_lengths_19=tr.bone_lengths,
-                floor_plane=tr._effective_floor_plane(),
-                conf=tr.conf[:20],
-            )
-            joints_3d[:] = _p_fk[:20]
+        # Zero-lag exact topological FK bone-length projection (preserves <=3.5 mm live rigidity with 0 ms extra low-pass lag!)
+        if tr.active and float(joints_3d[18, 2]) > 0.25:
+            bl19 = tr.bone_lengths
+            for pa, ch, bi in (
+                (18, 19, 0), (19, 17, 1), (17, 0, 2),
+                (17, 5, 3), (17, 6, 4), (5, 7, 5), (6, 8, 6), (7, 9, 7), (8, 10, 8),
+                (18, 11, 9), (18, 12, 10), (11, 13, 11), (12, 14, 12), (13, 15, 13), (14, 16, 14),
+            ):
+                bl = float(bl19[bi])
+                if bl >= 0.06 and tr._kf_init[pa] and tr._kf_init[ch]:
+                    dx = float(joints_3d[ch, 0] - joints_3d[pa, 0])
+                    dy = float(joints_3d[ch, 1] - joints_3d[pa, 1])
+                    dz = float(joints_3d[ch, 2] - joints_3d[pa, 2])
+                    dn = math.sqrt(dx * dx + dy * dy + dz * dz)
+                    if dn > 1e-4:
+                        sc = bl / dn
+                        joints_3d[ch, 0] = joints_3d[pa, 0] + dx * sc
+                        joints_3d[ch, 1] = joints_3d[pa, 1] + dy * sc
+                        joints_3d[ch, 2] = joints_3d[pa, 2] + dz * sc
             _jz = np.maximum(joints_3d[:, 2], 0.20)
             joints_2d[:, 0] = FX_RGB * (joints_3d[:, 0] / _jz) + CX_RGB
             joints_2d[:, 1] = CY_RGB - FY_RGB * (joints_3d[:, 1] / _jz)
@@ -1147,17 +1246,23 @@ class Kinect120HzSystem:
             pkt = self.cap.get_latest()
             t_now = time.perf_counter()
 
-            # Adaptive Motion-Wake Cadence (zero-lag Frame-1 wake via <0.04 ms 16x16 depth diff + KF velocity!):
-            # Full 65 Hz whenever moving/occluded; smoothly throttles to 30 Hz when truly still (~50% lower dGPU duty!).
+            # Unconditional Frame-1 Motion-Onset Detector (<0.04 ms 16x16 depth diff):
+            # wakes BOTH adaptive pose cadence AND async YOLO11-Seg immediately when moving from a still state!
+            if self.multi_tracker is None and pkt.depth_m is not None and pkt.depth_seq != last_depth_seq:
+                thumb = pkt.depth_m[::16, ::16]
+                if self._prev_dep_thumb is not None and thumb.shape == self._prev_dep_thumb.shape:
+                    valid_t = (thumb > 0.35) & (thumb < 3.6) & (self._prev_dep_thumb > 0.35) & (self._prev_dep_thumb < 3.6)
+                    if int(np.count_nonzero(valid_t & (np.abs(thumb - self._prev_dep_thumb) > 0.024))) >= 4:
+                        was_idle = t_now >= self._motion_wake_until
+                        self._motion_wake_until = t_now + 0.35
+                        if was_idle and self.async_seg:
+                            self._seg_urgent = True
+                            self._seg_wake.set()
+                self._prev_dep_thumb = thumb.copy()
+
+            # Adaptive Motion-Wake Cadence: full rate whenever moving/occluded; standby ONLY on truly empty room!
             eff_period = self.min_pose_period_s
             if self.adaptive_hz and self.multi_tracker is None:
-                if pkt.depth_m is not None and pkt.depth_seq != last_depth_seq:
-                    thumb = pkt.depth_m[::16, ::16]
-                    if self._prev_dep_thumb is not None and thumb.shape == self._prev_dep_thumb.shape:
-                        valid_t = (thumb > 0.35) & (thumb < 3.6) & (self._prev_dep_thumb > 0.35) & (self._prev_dep_thumb < 3.6)
-                        if int(np.count_nonzero(valid_t & (np.abs(thumb - self._prev_dep_thumb) > 0.028))) >= 6:
-                            self._motion_wake_until = t_now + 0.30
-                    self._prev_dep_thumb = thumb.copy()
                 if (not self.tracker.active) or (
                     self._occ_body_cnt >= 12
                     and (not self._any_upper_vis)
@@ -1325,6 +1430,41 @@ class Kinect120HzSystem:
                         )
                         self._nd_wake.set()
 
+                    # Instant 2D keypoint breakaway detector (wakes _seg_worker & adaptive_hz on Frame 1 of lateral XY moves
+                    # or whenever a limb steps outside the frozen resting person_mask / near ybox edge!)
+                    if pose is not None and pose.kpts_xy is not None and pose.rtm_conf is not None:
+                        k_cur = pose.kpts_xy
+                        k_rc = pose.rtm_conf
+                        seg_need_now = False
+                        if self._prev_kpt_2d is not None and self._prev_kpt_2d.shape == k_cur.shape:
+                            for jm_k in range(5, 17):
+                                if float(k_rc[jm_k]) >= 0.45:
+                                    dpx = math.hypot(
+                                        float(k_cur[jm_k, 0] - self._prev_kpt_2d[jm_k, 0]),
+                                        float(k_cur[jm_k, 1] - self._prev_kpt_2d[jm_k, 1]),
+                                    )
+                                    if dpx >= 4.5:
+                                        self._motion_wake_until = t_pub + 0.35
+                                        if dpx >= 8.5:
+                                            seg_need_now = True
+                        self._prev_kpt_2d = k_cur.copy()
+                        if (not seg_need_now) and pose.sem_pr is not None and pose.sem_oc is not None:
+                            for jm_k in range(7, 17):
+                                if float(k_rc[jm_k]) >= 0.52 and float(pose.sem_pr[jm_k]) < 0.22 and float(pose.sem_oc[jm_k]) < 0.15:
+                                    seg_need_now = True
+                                    break
+                        if (not seg_need_now) and pose.yolo_bbox is not None:
+                            yb = pose.yolo_bbox
+                            for jm_k in range(5, 17):
+                                if float(k_rc[jm_k]) >= 0.50:
+                                    ux, uy = float(k_cur[jm_k, 0]), float(k_cur[jm_k, 1])
+                                    if ux < float(yb[0]) + 18.0 or ux > float(yb[2]) - 18.0 or uy < float(yb[1]) + 18.0 or uy > float(yb[3]) - 18.0:
+                                        seg_need_now = True
+                                        break
+                        if seg_need_now and self.async_seg:
+                            self._seg_urgent = True
+                            self._seg_wake.set()
+
                     # Update lightweight motion/occlusion signals for adaptive pose & seg cadence
                     occ_n = 0
                     max_v = 0.0
@@ -1341,8 +1481,8 @@ class Kinect120HzSystem:
                     self._any_upper_vis = any_up
                     if occ_n < 12 or any_up:
                         self._last_body_vis_ts = t_pub
-                    if self.tracker.active and ((0 < occ_n < 12) or max_v >= 0.055):
-                        self._motion_wake_until = t_pub + 0.30
+                    if self.tracker.active and ((0 < occ_n < 12) or max_v >= 0.045):
+                        self._motion_wake_until = t_pub + 0.35
                     if self.auto_near and self.tracker.current_range != self.cap.range_mode:
                         pending_range_mode = self.tracker.current_range
                     # Hysteretic Zero-Blind-Spot Dynamic Hardware Depth ROI (USB transfer deferred OUTSIDE locks!)

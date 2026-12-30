@@ -1987,7 +1987,8 @@ class DirectMLPoseEngine:
             fg &= ~(has_mem & (np.abs(ds - self._occ_mem_z) < 0.15))
         if occ_mask is not None and np.any(occ_mask):
             fg &= ~occ_mask
-        if int(np.count_nonzero(fg)) < 50:
+        min_fg_px = 120 if self._last_bbox is None else 50
+        if int(np.count_nonzero(fg)) < min_fg_px:
             return None, 0.0, None
 
         n_lbl, lbls, stats, centroids = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
@@ -2000,7 +2001,7 @@ class DirectMLPoseEngine:
 
         for cid in range(1, n_lbl):
             area = int(stats[cid, cv2.CC_STAT_AREA])
-            if area < 50:
+            if area < min_fg_px:
                 continue
             cm = (lbls == cid)
             cz_vals = ds[cm]
@@ -2264,7 +2265,10 @@ class DirectMLPoseEngine:
                                     fg_r = float(np.count_nonzero(fg_m)) / float(n_known)
                             if n_known >= 20:
                                 bg_fg_ratios[i] = fg_r
-                                if fg_r < 0.05 and float(sc[i]) < 0.68:
+                                # When reacquiring after lost skeleton (_last_bbox is None), never penalize genuine
+                                # YOLO detections (sc >= 0.30) whose depth spot was absorbed into _bg_depth!
+                                _sc_pen_thr = 0.30 if self._last_bbox is None else 0.68
+                                if fg_r < 0.05 and float(sc[i]) < _sc_pen_thr:
                                     ranks[i] -= 2.4
                                 else:
                                     ranks[i] += 0.90 * min(1.0, fg_r / 0.22)
@@ -2283,7 +2287,9 @@ class DirectMLPoseEngine:
             bi = int(np.argmax(ranks))
             # If the sole winning detection is a weak static-background false positive (<4% moving/dark-IR foreground),
             # reject it so _propose_person_from_bg_depth rescues the real person in dark clothing!
-            if not (float(sc[bi]) < 0.48 and float(bg_fg_ratios[bi]) < 0.04 and self._bg_frames >= 16):
+            # When reacquiring (_last_bbox is None), lower rejection ceiling to 0.30 so returning users lock Frame 1!
+            _sc_rej_thr = 0.30 if self._last_bbox is None else 0.48
+            if not (float(sc[bi]) < _sc_rej_thr and float(bg_fg_ratios[bi]) < 0.04 and self._bg_frames >= 16):
                 pbox = np.clip(boxes[bi], [0, 0, 16, 16], [w - 1, h - 1, w, h]).astype(np.float32)
                 p_score = float(sc[bi])
                 person_mask = decode_masks_batch(cd[84:116, bi : bi + 1], pbox[None, :], thr=0.42)[0]
@@ -3144,7 +3150,7 @@ class DirectMLPoseEngine:
                 self._frames_since_seg = 0
             else:
                 self._misses += 1
-                if self._misses > 10:
+                if self._misses > 5:
                     self._last_bbox = None
                     self._last_yolo_bbox = None
                     self._last_person_mask = None
@@ -3453,10 +3459,10 @@ class DirectMLPoseEngine:
             base_b = ybox if ybox is not None else cur_bbox
             self._last_bbox = np.array(
                 [
-                    min(float(base_b[0]), max(float(base_b[0]) - 64.0, gx1)),
-                    min(float(base_b[1]), max(float(base_b[1]) - 64.0, gy1)),
-                    max(float(base_b[2]), min(float(base_b[2]) + 64.0, gx2)),
-                    max(float(base_b[3]), min(float(base_b[3]) + 64.0, gy2)),
+                    min(float(base_b[0]), max(float(base_b[0]) - 110.0, gx1)),
+                    min(float(base_b[1]), max(float(base_b[1]) - 110.0, gy1)),
+                    max(float(base_b[2]), min(float(base_b[2]) + 110.0, gx2)),
+                    max(float(base_b[3]), min(float(base_b[3]) + 110.0, gy2)),
                 ],
                 dtype=np.float32,
             )

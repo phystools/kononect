@@ -2306,7 +2306,7 @@ class ChronoGpuKinematicsPostEngine:
         bone_lengths_19: np.ndarray | None = None,
         seat_prob: float = 0.0,
         run_one_euro_fk: bool = False,
-        one_euro_params: tuple[float, float, float, float, float, float] = (2.0, 2.2, 1.45, 0.045, 0.050, 1.5),
+        one_euro_params: tuple[float, float, float, float, float, float] = (2.6, 2.8, 2.0, 0.12, 0.12, 5.5),
         cached_foot_rel_6: np.ndarray | None = None,
         active: bool = True,
         slerp_alpha: float = 0.55,
