@@ -1385,6 +1385,74 @@ class BodyTracker:
             )
         return tr.predict_at_120hz(ts)
 
+    def refine_with_multiview_depth_cloud(
+        self,
+        skel: Skeleton3DFrame,
+        observations: dict[str, Any],
+        *,
+        depth_clean_mask: dict[str, bool] | None = None,
+        cam_weights: dict[str, float] | None = None,
+    ) -> Skeleton3DFrame:
+        """Refine a `BodyTracker` 3D skeleton against a combined multi-Kinect world foreground point cloud (<0.6 ms).
+
+        Allows single-primary `BodyTracker` pipelines to leverage auxiliary calibrated Kinect depth streams
+        (snapping occluded/sprawled/kicking limbs & expressive 6-DoF feet onto the unified 3D body surface).
+        """
+        if not skel.active or not observations:
+            return skel
+        from .depth_cloud_fit import fit_skeleton_to_world_point_cloud
+        from .multikonnect.cloud_fusion import (
+            refine_feet_6dof_from_world_cloud,
+            sample_multiview_person_fg_cloud,
+        )
+        from .multikonnect.rig import _bones19_to_cloud17
+
+        fg_pts, _ = sample_multiview_person_fg_cloud(
+            observations,
+            skel.joints_3d,
+            valid_mask=(skel.confidence > 0.15),
+            depth_clean_mask=depth_clean_mask,
+            cam_weights=cam_weights,
+            max_pts=1024,
+            floor_y=skel.floor_y,
+        )
+        if fg_pts.shape[0] < 32:
+            return skel
+
+        feet_6, feet_c = refine_feet_6dof_from_world_cloud(
+            skel.joints_3d,
+            skel.confidence,
+            fg_pts,
+            floor_y=skel.floor_y,
+            prev_feet_6=skel.feet_3d,
+        )
+        j26 = np.empty((26, 3), dtype=np.float32)
+        j26[:20] = skel.joints_3d[:20]
+        j26[20:26] = feet_6
+
+        sig = np.full((26, 3), 0.055, dtype=np.float32)
+        for j in range(20):
+            if skel.states[j] != "VISIBLE" or float(skel.confidence[j]) < 0.45:
+                sig[j, :] = 0.18
+            elif float(skel.confidence[j]) >= 0.78:
+                sig[j, :] = 0.028
+        sig[20:26, :] = 0.15
+
+        bl19 = np.asarray(getattr(self.tracker, "bone_lengths", np.full(19, 0.30)), dtype=np.float32)
+        b17 = _bones19_to_cloud17(bl19)
+        j26_fit, rep = fit_skeleton_to_world_point_cloud(j26, sig, fg_pts, b17, n_iters=3, max_disp_m=0.14)
+        if rep.n_fg_points < 32 or not bool(np.all(np.isfinite(j26_fit))):
+            return skel
+
+        j20_new = skel.joints_3d.copy()
+        for j in range(20):
+            w = 0.65 if skel.states[j] != "VISIBLE" else 0.28
+            j20_new[j] = (1.0 - w) * j20_new[j] + w * j26_fit[j]
+        skel.joints_3d = j20_new
+        skel.feet_3d = j26_fit[20:26].copy()
+        skel.feet_conf = feet_c
+        return skel
+
     def step(self, packet: FramePacket, camera: Any = None) -> Skeleton3DFrame:
         """Process a `FramePacket` from `KinectCamera` (and optionally drive auto Near Mode on `camera`)."""
         if packet.rgb_bgr is None:

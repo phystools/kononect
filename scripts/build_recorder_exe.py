@@ -93,6 +93,10 @@ def main() -> int:
         "kononect.silhouette_skeleton",
         "--hidden-import",
         "kononect.vr_augment",
+        "--hidden-import",
+        "kononect.multikonnect.cloud_fusion",
+        "--hidden-import",
+        "kononect.multikonnect.kinect_sync",
     ]
     if haar_xml.exists():
         cmd.extend(["--add-data", f"{haar_xml}{sep}cv2/data"])

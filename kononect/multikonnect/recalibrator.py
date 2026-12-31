@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from .calibration import _solve_pnp_robust, bundle_adjust_rig_poses, calibrate_cam_essential_metric
+from .cloud_fusion import solve_rigid_kabsch_se3
 from .solver import _sample_kinect_rgbd_3d_cam
 from .types import (
     CameraExtrinsics,
@@ -93,6 +94,8 @@ class AutoRecalibrator:
         self._pts_uv: dict[str, list[np.ndarray]] = {cid: [] for cid in self._status}
         self._ref_uv: dict[str, list[np.ndarray]] = {cid: [] for cid in self._status}
         self._ref_z: dict[str, list[float]] = {cid: [] for cid in self._status}
+        self._sec_cam3d: dict[str, list[np.ndarray]] = {cid: [] for cid in self._status}
+        self._sec_cam3d_idx: dict[str, list[int]] = {cid: [] for cid in self._status}
         self._last_sample_t: dict[str, float] = {cid: 0.0 for cid in self._status}
         self._solving: set[str] = set()
         self._bumped_err_ref: dict[str, float] = {}
@@ -110,6 +113,8 @@ class AutoRecalibrator:
                 self._pts_uv[cid].clear()
                 self._ref_uv[cid].clear()
                 self._ref_z[cid].clear()
+                self._sec_cam3d[cid].clear()
+                self._sec_cam3d_idx[cid].clear()
                 st = self._status[cid]
                 st.state = "COLLECTING"
                 st.collected_pts = 0
@@ -178,7 +183,20 @@ class AutoRecalibrator:
             return
 
         now = time.perf_counter()
-        to_solve: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, CameraObservation, CameraObservation, bool]] = []
+        to_solve: list[
+            tuple[
+                str,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray | None,
+                np.ndarray | None,
+                CameraObservation,
+                CameraObservation,
+                bool,
+            ]
+        ] = []
 
         with self._lock:
             for cid, st in self._status.items():
@@ -251,6 +269,8 @@ class AutoRecalibrator:
                         self._pts_uv[cid].clear()
                         self._ref_uv[cid].clear()
                         self._ref_z[cid].clear()
+                        self._sec_cam3d[cid].clear()
+                        self._sec_cam3d_idx[cid].clear()
                         st.collected_pts = 0
                         self._bumped_err_ref[cid] = med_err
                         print(
@@ -264,6 +284,8 @@ class AutoRecalibrator:
                         self._pts_uv[cid].clear()
                         self._ref_uv[cid].clear()
                         self._ref_z[cid].clear()
+                        self._sec_cam3d[cid].clear()
+                        self._sec_cam3d_idx[cid].clear()
                         st.collected_pts = 0
                         self._bumped_err_ref[cid] = med_err
                         print(
@@ -278,21 +300,41 @@ class AutoRecalibrator:
                         st.state = "COLLECTING"
                     if (now - self._last_sample_t[cid]) >= 0.09 or sync:
                         self._last_sample_t[cid] = now
-                        for pw, uv, ruv, rz in zip(matched_w, matched_uv, matched_ruv, matched_rz):
+                        for pw, uv, ruv, rz, j_idx in zip(matched_w, matched_uv, matched_ruv, matched_rz, matched_j):
                             if (not sync) and self._pts_w[cid]:
                                 recent = self._pts_w[cid][-12:]
                                 if min(float(np.linalg.norm(pw - r)) for r in recent) < 0.025:
                                     continue
+                            pt_pos = len(self._pts_w[cid])
                             self._pts_w[cid].append(pw)
                             self._pts_uv[cid].append(uv)
                             self._ref_uv[cid].append(ruv)
                             self._ref_z[cid].append(rz)
+                            if obs.modality == CameraModality.RGBD and obs.depth_m is not None:
+                                z_sec = _sample_kinect_rgbd_3d_cam(
+                                    obs, float(uv[0]), float(uv[1]), joint_idx=j_idx, apply_joint_radius=True
+                                )
+                                if z_sec is not None and 0.45 <= z_sec <= 3.8:
+                                    xs, ys = obs.intrinsics.undistort_point(float(uv[0]), float(uv[1]))
+                                    self._sec_cam3d[cid].append(
+                                        np.array([xs * z_sec, ys * z_sec, z_sec], dtype=np.float64)
+                                    )
+                                    self._sec_cam3d_idx[cid].append(pt_pos)
                         if len(self._pts_w[cid]) > self.min_solve_pts * 3:
                             keep_n = self.min_solve_pts * 2
-                            del self._pts_w[cid][:-keep_n]
-                            del self._pts_uv[cid][:-keep_n]
-                            del self._ref_uv[cid][:-keep_n]
-                            del self._ref_z[cid][:-keep_n]
+                            drop_n = len(self._pts_w[cid]) - keep_n
+                            del self._pts_w[cid][:drop_n]
+                            del self._pts_uv[cid][:drop_n]
+                            del self._ref_uv[cid][:drop_n]
+                            del self._ref_z[cid][:drop_n]
+                            if self._sec_cam3d_idx[cid]:
+                                kept_3d = [
+                                    (p3, idx3 - drop_n)
+                                    for p3, idx3 in zip(self._sec_cam3d[cid], self._sec_cam3d_idx[cid])
+                                    if idx3 >= drop_n
+                                ]
+                                self._sec_cam3d[cid] = [x[0] for x in kept_3d]
+                                self._sec_cam3d_idx[cid] = [x[1] for x in kept_3d]
                         st.collected_pts = len(self._pts_w[cid])
 
                     if st.collected_pts >= self.min_solve_pts:
@@ -300,21 +342,31 @@ class AutoRecalibrator:
                         uv_arr = np.asarray(self._pts_uv[cid], dtype=np.float64)
                         ruv_arr = np.asarray(self._ref_uv[cid], dtype=np.float64)
                         rz_arr = np.asarray(self._ref_z[cid], dtype=np.float64)
+                        s3_arr = (
+                            np.asarray(self._sec_cam3d[cid], dtype=np.float64)
+                            if len(self._sec_cam3d[cid]) >= 8
+                            else None
+                        )
+                        s3_idx = (
+                            np.asarray(self._sec_cam3d_idx[cid], dtype=np.int32)
+                            if s3_arr is not None
+                            else None
+                        )
                         spread = float(np.linalg.norm(np.ptp(pw_arr, axis=0)))
                         min_spread = 0.25 if sync else 0.52
                         if spread >= min_spread:
                             st.state = "SOLVING"
                             self._solving.add(cid)
                             is_manual = cid in self._manual_force
-                            to_solve.append((cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, ref_obs, is_manual))
+                            to_solve.append((cid, pw_arr, uv_arr, ruv_arr, rz_arr, s3_arr, s3_idx, obs, ref_obs, is_manual))
 
-        for cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, r_obs, is_manual in to_solve:
+        for cid, pw_arr, uv_arr, ruv_arr, rz_arr, s3_arr, s3_idx, obs, r_obs, is_manual in to_solve:
             if sync:
-                self._solve_worker(cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, r_obs, is_manual)
+                self._solve_worker(cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, r_obs, is_manual, s3_arr, s3_idx)
             else:
                 threading.Thread(
                     target=self._solve_worker,
-                    args=(cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, r_obs, is_manual),
+                    args=(cid, pw_arr, uv_arr, ruv_arr, rz_arr, obs, r_obs, is_manual, s3_arr, s3_idx),
                     name=f"AutoRecal-{cid}",
                     daemon=True,
                 ).start()
@@ -329,6 +381,8 @@ class AutoRecalibrator:
         obs: CameraObservation,
         ref_obs: CameraObservation,
         is_manual: bool,
+        sec_cam3d_arr: np.ndarray | None = None,
+        sec_cam3d_idx: np.ndarray | None = None,
     ) -> None:
         try:
             # Test current intrinsics; for PS3 Eye VGA auto-test BOTH blue-dot (554px) & red-dot (772px) rings,
@@ -386,6 +440,25 @@ class AutoRecalibrator:
                 except Exception:
                     pass
 
+                # Hypothesis 3 (Multi-Kinect RGB-D): Direct 3D-3D metric Kabsch SE(3) + LM polish (handles 90-180 deg angles!)
+                if sec_cam3d_arr is not None and sec_cam3d_idx is not None and sec_cam3d_arr.shape[0] >= 8:
+                    try:
+                        ext_k, rmse_m, inl_r = solve_rigid_kabsch_se3(pw_arr[sec_cam3d_idx], sec_cam3d_arr)
+                        if inl_r >= 0.45:
+                            ref_k, rmse_k = bundle_adjust_rig_poses(
+                                world_points=pw_arr,
+                                observations_2d={cid: (idxs, uv_arr)},
+                                intrinsics={cid: intr_try},
+                                init_extrinsics={cid: ext_k},
+                                fixed_cam_ids=(),
+                                iters=12,
+                                huber_px=6.0,
+                            )
+                            cand_exts.append((ext_k, rmse_k, min(0.15, rmse_m)))
+                            cand_exts.append((ref_k[cid], rmse_k, min(0.15, rmse_m)))
+                    except Exception:
+                        pass
+
                 for cand_ext, inl_rmse, z_mad in cand_exts:
                     proj_uv, proj_z = cand_ext.project_world(pw_arr, intr_try)
                     errs = np.where(proj_z > 0.15, np.linalg.norm(proj_uv - uv_arr, axis=1), 999.0)
@@ -403,7 +476,8 @@ class AutoRecalibrator:
 
             old_ref = self._bumped_err_ref.get(cid, 35.0)
             good_geom = (0.12 <= dist_from_ref <= 8.0) and (inlier_frac >= 0.58)
-            good_err = (new_med <= self.max_accept_rmse_px) and (is_manual or new_med < 0.65 * old_ref)
+            eff_max_err = max(self.max_accept_rmse_px, 24.0) if (is_manual and sec_cam3d_arr is not None and sec_cam3d_arr.shape[0] >= 12) else self.max_accept_rmse_px
+            good_err = (new_med <= eff_max_err) and (is_manual or new_med < 0.65 * old_ref)
 
             if good_geom and good_err:
                 # Atomically commit healed pose (& auto-detected lens FOV!) to live MultikonnectRig!
@@ -429,6 +503,8 @@ class AutoRecalibrator:
                     self._pts_uv[cid].clear()
                     self._ref_uv[cid].clear()
                     self._ref_z[cid].clear()
+                    self._sec_cam3d[cid].clear()
+                    self._sec_cam3d_idx[cid].clear()
                     self._manual_force.discard(cid)
                 print(
                     f"[AutoRecal] HEALED {cid} (fx={best_intr.fx:.1f})! New pos=({cc[0]:+.2f}m, {cc[1]:+.2f}m, {cc[2]:+.2f}m) | "
@@ -445,6 +521,14 @@ class AutoRecalibrator:
                         del self._pts_uv[cid][:half]
                         del self._ref_uv[cid][:half]
                         del self._ref_z[cid][:half]
+                        if self._sec_cam3d_idx[cid]:
+                            kept_3d = [
+                                (p3, idx3 - half)
+                                for p3, idx3 in zip(self._sec_cam3d[cid], self._sec_cam3d_idx[cid])
+                                if idx3 >= half
+                            ]
+                            self._sec_cam3d[cid] = [x[0] for x in kept_3d]
+                            self._sec_cam3d_idx[cid] = [x[1] for x in kept_3d]
                     st.collected_pts = len(self._pts_w[cid])
                 print(
                     f"[AutoRecal] {cid} candidate rejected (med={new_med:.1f}px, inliers={inlier_frac*100:.0f}%, "
@@ -459,6 +543,8 @@ class AutoRecalibrator:
                 self._pts_uv[cid].clear()
                 self._ref_uv[cid].clear()
                 self._ref_z[cid].clear()
+                self._sec_cam3d[cid].clear()
+                self._sec_cam3d_idx[cid].clear()
                 st.collected_pts = 0
             print(f"[AutoRecal] Solve attempt failed for {cid} ({exc}); retrying...", flush=True)
         finally:

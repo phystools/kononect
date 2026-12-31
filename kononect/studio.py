@@ -40,8 +40,36 @@ except ImportError:
 
 from kinect_turbo_capture import CX_IR, CX_RGB, CY_IR, CY_RGB, FX_IR, FX_RGB, FY_IR, FY_RGB, T_IR_TO_RGB, project_3d_to_rgb
 from .kinect_errors import KinectError
-from .multikonnect.sources import CameraNode, KinectNode, discover_all_cameras
-from .multikonnect.types import MultiViewFrame
+from .multikonnect.cloud_fusion import (
+    MULTIKINECT_CAM_COLORS_BGR,
+    CloudAlignmentResult,
+    FloorPlaneEstimate,
+    ForegroundMotionAutoAligner,
+    TdmCleanDepthHold,
+    align_multikinect_clouds_floor_icp,
+    backproject_depth_to_world,
+    build_floor_level_transform,
+    estimate_floor_plane_from_depth,
+    get_camera_accent_color_bgr,
+    level_secondary_extrinsics_to_floor,
+)
+from .multikonnect.kinect_sync import MultiKinectSyncCoordinator, recommend_single_hub_profile
+from .multikonnect.sources import (
+    CameraNode,
+    KinectNode,
+    discover_all_cameras,
+    recommend_ps3_eye_mode,
+    validate_multikonnect_rig_nodes,
+)
+from .multikonnect.types import (
+    CameraExtrinsics,
+    CameraIntrinsics,
+    CameraModality,
+    CameraObservation,
+    MultiViewFrame,
+    RigCalibration,
+    RigCameraEntry,
+)
 from .recorder import (
     KononectBundlePlayer,
     KononectDatasetRecorder,
@@ -77,7 +105,91 @@ STUDIO_LAYOUTS: tuple[str, ...] = (
     "RGB-D Alignment Overlay",
     "RGB Only",
     "Depth Only",
+    "Multi-Kinect Combined (Depths | 3D Cloud)",
+    "Multi-Kinect Grid (RGB + Depths | 3D Cloud)",
 )
+
+STUDIO_CLOUD_COLOR_MODES: tuple[tuple[str, str], ...] = (
+    ("True RGB", "rgb"),
+    ("Per-Kinect Color", "camera"),
+    ("Metric Depth", "depth"),
+)
+
+STUDIO_DEPTH_ENGINES: tuple[tuple[str, str], ...] = (
+    ("Hole-Free Black-Surface (Chrono GPU)", "chrono_gpu"),
+    ("PS1080 Silicon-Tuned (Raw ASIC)", "raw_silicon"),
+)
+
+STUDIO_3D_RENDER_MODES: tuple[tuple[str, str], ...] = (
+    ("3D Gaussian Splats (Chrono GPU)", "gaussian_splat"),
+    ("Point Cloud (Classic Dots)", "point_cloud"),
+)
+
+STUDIO_IR_EXPOSURE_MODES: tuple[tuple[str, str], ...] = (
+    ("Max-Signal 30 Hz (Best Black Surfaces)", "max_signal"),
+    ("Balanced 43 Hz (High-SNR + Smooth)", "balanced"),
+    ("Turbo 55 Hz (High-FPS VR Tracking)", "turbo"),
+    ("Ultra-SNR 22 Hz (Extreme Black/Dark)", "ultra_snr"),
+)
+
+STUDIO_SYNC_MODES: tuple[str, ...] = (
+    "auto",
+    "fw_tdm",
+    "opposite",
+    "wireless_optical",
+    "laser_gate",
+    "none",
+)
+
+STUDIO_RIG_PLACEMENTS: tuple[str, ...] = (
+    "Auto-Detect 360° (No Setup)",
+    "Opposite (Facing 180°)",
+    "Angled (90° Corner)",
+    "Side-by-Side (Parallel)",
+)
+
+
+def default_multikinect_extrinsics(
+    num_cams: int,
+    placement: str = STUDIO_RIG_PLACEMENTS[0],
+) -> list[CameraExtrinsics]:
+    """Build clean default room extrinsics for uncalibrated multi-camera live previews (scales cleanly to ANY N cameras!)."""
+    n = max(1, int(num_cams))
+    exts: list[CameraExtrinsics] = [CameraExtrinsics.identity_kononect_world()]
+    if n == 1:
+        return exts
+    p_low = str(placement or "").lower()
+    if "auto" in p_low or "opposite" in p_low or "180" in p_low:
+        # Cam 1 directly opposite across the room (~3.6 m); cameras 2..N-1 spaced evenly around the 360° room ring!
+        exts.append(CameraExtrinsics.look_at((0.0, 0.0, 3.60), (0.0, 0.0, 1.80)))
+        rem = n - 2
+        if rem == 1:
+            exts.append(CameraExtrinsics.look_at((1.80, 0.0, 1.80), (0.0, 0.0, 1.80)))
+        elif rem == 2:
+            exts.append(CameraExtrinsics.look_at((1.80, 0.0, 1.80), (0.0, 0.0, 1.80)))
+            exts.append(CameraExtrinsics.look_at((-1.80, 0.0, 1.80), (0.0, 0.0, 1.80)))
+        else:
+            # Place extra cameras evenly on the left & right arcs around room center (0, 0, 1.80)
+            for k in range(rem):
+                ang = math.radians(360.0 * (k + 1) / float(rem + 2))
+                if abs(math.sin(ang)) < 0.08:
+                    ang += math.radians(22.0)
+                cx = 1.85 * math.sin(ang)
+                cz = 1.80 - 1.85 * math.cos(ang)
+                exts.append(CameraExtrinsics.look_at((cx, 0.0, cz), (0.0, 0.0, 1.80)))
+    elif "90" in p_low or "angled" in p_low or "corner" in p_low:
+        step_deg = 90.0 if n <= 4 else (360.0 / float(n))
+        for i in range(1, n):
+            ang = math.radians(step_deg * i)
+            cx = 1.80 * math.sin(ang)
+            cz = 1.80 - 1.80 * math.cos(ang)
+            exts.append(CameraExtrinsics.look_at((cx, 0.0, cz), (0.0, 0.0, 1.80)))
+    else:
+        for i in range(1, n):
+            side = 1.0 if (i % 2 == 1) else -1.0
+            rank = (i + 1) // 2
+            exts.append(CameraExtrinsics.look_at((0.85 * side * rank, 0.0, 0.25), (0.0, 0.0, 2.00)))
+    return exts
 
 # Core-20 edges (17) + expressive 6-DoF feet (20..25) + ultra-detailed hands/chest/chin (26..33).
 # Renderers guard `a < n_j and b < n_j`, so 20-joint, 26-joint, and 34-joint frames all draw cleanly!
@@ -87,6 +199,192 @@ STUDIO_ULTRA_SKELETON_EDGES: tuple[tuple[int, int], ...] = ULTRA_EXTRA_EDGES
 STUDIO_SKELETON_EDGES: tuple[tuple[int, int], ...] = WB34_SKELETON_EDGES
 _LEFT_JOINTS = WB34_LEFT_JOINTS
 _RIGHT_JOINTS = WB34_RIGHT_JOINTS
+
+
+@dataclass
+class StudioCameraView:
+    """Per-camera live RGB-D snapshot & extrinsics for Kononect Studio multi-Kinect combined views."""
+
+    cam_id: str
+    rgb_bgr: np.ndarray | None
+    depth_m: np.ndarray | None
+    dcol: int = 0
+    extrinsics: CameraExtrinsics | None = None
+    intrinsics: CameraIntrinsics | None = None
+    depth_intrinsics: CameraIntrinsics | None = None
+    flip_depth_x: bool = False
+    depth_is_kinect_ir: bool = True
+    color_bgr: tuple[int, int, int] = (168, 220, 92)
+    rgb_fps: float = 0.0
+    depth_fps: float = 0.0
+    rgb_lost: int = 0
+    depth_lost: int = 0
+    depth_clean: bool = True
+    sync_tag: str = ""
+    model_tag: str = ""
+
+
+def build_studio_camera_entries(
+    found: dict[str, Any],
+) -> tuple[list[tuple[str, list[str]]], str, list[str]]:
+    """Build Studio camera dropdown entries with automatic Multi-Kinect & Mixed Kinect+Webcam detection.
+
+    Enforces the Multikonnect minimum-1-Kinect rule:
+      - When `>= 1` Kinect + `>= 1` PS3 Eye / USB Webcam are connected, offers a one-click Mixed Multikonnect entry
+        combining ALL Kinects + ALL Webcams/PS3 Eyes (scales cleanly to arbitrary device counts!).
+      - When `>= 2` Kinects are connected, offers `"All N Kinects (Multi-Kinect Auto-Sync...)"` (at index 0 when
+        no auxiliary webcams are present, or right beside the Mixed entry when webcams are present).
+      - Standalone USB Webcams / PS3 Eyes are clearly labeled as RGB Preview Only (pair with >= 1 Kinect for 3D!).
+    """
+    entries: list[tuple[str, list[str]]] = []
+    diag_lines: list[str] = []
+    hint_txt = ""
+
+    kinects = list(found.get("kinects", []))
+    ps3_eyes = list(found.get("ps3_eyes", []))
+    webcams = list(found.get("webcams", []))
+    ignored_webcams = list(found.get("ignored_webcams", []))
+    ready_k_idxs: list[int] = []
+    ready_k_buses: list[int] = []
+    for idx, k in enumerate(kinects):
+        st = str(k.get("status", "ready"))
+        if st == "ready":
+            ready_k_idxs.append(idx)
+            if k.get("bus") is not None:
+                ready_k_buses.append(int(k["bus"]))
+
+    ps3_bus_counts: dict[int, int] = {}
+    for p in ps3_eyes:
+        pb = p.get("bus")
+        if pb is not None:
+            ps3_bus_counts[int(pb)] = ps3_bus_counts.get(int(pb), 0) + 1
+
+    aux_specs: list[str] = []
+    ps3_specs_by_idx: list[tuple[str, str]] = []
+    for idx, p in enumerate(ps3_eyes):
+        pb = p.get("bus")
+        n_on_bus = ps3_bus_counts.get(int(pb), 1) if pb is not None else len(ps3_eyes)
+        pw, ph, pfps = recommend_ps3_eye_mode(p, kinects, total_ps3_eyes_on_bus=n_on_bus)
+        sp_p = f"ps3eye:{idx}:{pw}x{ph}@{pfps}"
+        aux_specs.append(sp_p)
+        ps3_specs_by_idx.append((sp_p, f"{pw}x{ph}@{pfps}"))
+    for w in webcams:
+        aux_specs.append(str(w["spec"]))
+
+    multi_k_specs = [f"kinect:{idx}:rgbd:__PROF__" for idx in ready_k_idxs]
+    hub_tag = ""
+    if len(ready_k_idxs) >= 2:
+        n_k = len(ready_k_idxs)
+        bus_counts: dict[int, int] = {}
+        for b in ready_k_buses:
+            bus_counts[b] = bus_counts.get(b, 0) + 1
+        max_shared = max(bus_counts.values()) if bus_counts else 1
+        if max_shared >= 2:
+            prof_rec, rdiv_rec = recommend_single_hub_profile(max_shared, kinect_model="1473", tdm_active=True)
+            shared_bus = next((b for b, c in bus_counts.items() if c == max_shared), 0)
+            hub_tag = f" · Hub {prof_rec}"
+            multi_lbl = f"All {n_k} Kinects (Multi-Kinect Auto-Sync{hub_tag})"
+            hint_txt = (
+                f"Multi-Kinect autodetected ({n_k} Kinects on shared USB bus {shared_bus}) — "
+                f"auto-selects `{prof_rec}` (rgb_div={rdiv_rec}) + fw_tdm sync for 0-loss combined depth & 3D cloud!"
+            )
+            diag_lines.append(
+                f"[Multi-Kinect] AUTODETECTED {n_k} ready Kinects (shared bus={shared_bus}, max_per_bus={max_shared}) "
+                f"-> recommended profile `{prof_rec}` (rgb_div={rdiv_rec}) + fw_tdm!"
+            )
+        else:
+            multi_lbl = f"All {n_k} Kinects (Multi-Kinect Auto-Sync)"
+            hint_txt = (
+                f"Multi-Kinect autodetected ({n_k} Kinects on independent USB buses) — "
+                f"full-speed fw_tdm sync + combined live depth & 3D point cloud ready!"
+            )
+            diag_lines.append(
+                f"[Multi-Kinect] AUTODETECTED {n_k} ready Kinects on independent USB buses -> full-rate fw_tdm ready!"
+            )
+        entries.append((multi_lbl, multi_k_specs))
+
+    # One-click Mixed Multikonnect entry whenever >= 1 Kinect AND >= 1 USB Webcam / PS3 Eye are connected!
+    if len(ready_k_idxs) >= 1 and len(aux_specs) >= 1:
+        n_k = len(ready_k_idxs)
+        n_aux = len(aux_specs)
+        n_tot = n_k + n_aux
+        k_word = "Kinect" if n_k == 1 else "Kinects"
+        aux_parts: list[str] = []
+        if ps3_eyes:
+            aux_parts.append(f"{len(ps3_eyes)} PS3 Eye" + ("" if len(ps3_eyes) == 1 else "s"))
+        if webcams:
+            aux_parts.append(f"{len(webcams)} Webcam" + ("" if len(webcams) == 1 else "s"))
+        aux_desc = " + ".join(aux_parts)
+        mix_lbl = f"Mixed Multikonnect: {n_k} {k_word} + {aux_desc} ({n_tot} Cams{hub_tag})"
+        mix_specs = multi_k_specs + aux_specs
+        # Put Mixed Multikonnect right at index 0 when 1 Kinect + webcams (or right after All N Kinects when 2+ Kinects!)
+        if len(ready_k_idxs) == 1:
+            entries.insert(0, (mix_lbl, mix_specs))
+        else:
+            entries.insert(1, (mix_lbl, mix_specs))
+        diag_lines.append(
+            f"[Multikonnect Mixed] Ready: {n_k} {k_word} + {aux_desc} = {n_tot} cameras (click 'Mix Cams' for custom subsets)!"
+        )
+        if not hint_txt:
+            hint_txt = (
+                f"Mixed Multikonnect ready ({n_k} {k_word} + {aux_desc}) — Kinect provides metric 3D depth scale, "
+                f"auxiliary cameras auto-calibrate & boost 360° tracking!"
+            )
+
+    for idx, k in enumerate(kinects):
+        st = str(k.get("status", "ready"))
+        tag = "READY" if st == "ready" else st.upper()
+        lbl = f"Xbox 360 Kinect #{idx} (bus {k.get('bus')}:{k.get('address')}) [{tag}]"
+        entries.append((lbl, [f"kinect:{idx}:rgbd:__PROF__"]))
+        diag_lines.append(
+            f"[Kinect #{idx}] PID=0x{int(k.get('pid', 0x02AE)):04X} bus={k.get('bus')} addr={k.get('address')} "
+            f"serial={k.get('serial') or 'n/a'} -> {tag}"
+        )
+        if st == "needs_winusb" and not hint_txt:
+            hint_txt = "Kinect found, but needs WinUSB driver — open the Setup tab!"
+        elif st == "busy" and not hint_txt:
+            hint_txt = "Kinect is busy — close Amethyst / Kinect Studio / other apps."
+        elif not hint_txt:
+            hint_txt = "Kinect ready (Stock ISO & Modded BULK supported — add any USB webcams via Mix Cams!)"
+
+    for idx, p in enumerate(ps3_eyes):
+        sp_p, mode_lbl = ps3_specs_by_idx[idx]
+        lbl = f"PS3 Eye #{idx} ({mode_lbl}, bus {p.get('bus')}) [RGB Preview — Pair w/ Kinect]"
+        entries.append((lbl, [sp_p]))
+        diag_lines.append(f"[PS3 Eye #{idx}] bus={p.get('bus')} addr={p.get('address')} mode={mode_lbl} -> READY (WinUSB RGB aux)")
+
+    for w in webcams:
+        wname = str(w.get("name") or f"USB Webcam #{w['device_index']}")
+        lbl = f"{wname} ({w['width']}x{w['height']}@{w['fps']:.0f}) [RGB Preview — Pair w/ Kinect]"
+        entries.append((lbl, [w["spec"]]))
+        diag_lines.append(
+            f"[Webcam #{w['device_index']}] {wname} {w['width']}x{w['height']}@{w['fps']:.0f}fps ({w['backend']}) -> READY (RGB aux)"
+        )
+
+    if ignored_webcams:
+        ign_names = ", ".join(f"{iw.get('name', '?')} ({iw.get('reason', 'filtered')})" for iw in ignored_webcams[:5])
+        diag_lines.append(f"[Auto-Ignored] {len(ignored_webcams)} built-in/virtual/duplicate DirectShow cam(s): {ign_names}")
+
+    if len(ready_k_idxs) == 0 and aux_specs:
+        hint_txt = (
+            "RGB Webcam/PS3 Eye detected, but Multikonnect 3D tracking requires at least 1 Xbox 360 Kinect "
+            "(metric depth anchor). Connect a Kinect to unlock mixed multi-camera tracking!"
+        )
+
+    if not entries:
+        if found.get("kinect_aux_no_power"):
+            hint_txt = "Kinect Motor (045E:02B0) seen, Camera missing -> plug in 12V wall power!"
+            diag_lines.append(
+                "[WARNING] KINECT_NO_12V_POWER: Xbox NUI Motor (045E:02B0) detected on 5V USB, "
+                "but Xbox NUI Camera (045E:02AE) is NOT present! Plug in the external 12V wall power brick."
+            )
+        else:
+            hint_txt = "No cameras found — plug in Kinect (12V + WinUSB) or open a .zip clip."
+            diag_lines.append(
+                "[INFO] 0 Kinects, 0 PS3 Eyes, 0 Webcams detected. Check 12V wall power + WinUSB driver in Zadig."
+            )
+
+    return entries, hint_txt, diag_lines
 
 
 @dataclass(frozen=True)
@@ -171,12 +469,13 @@ _CLOUD_AXIS_EDGES: tuple[tuple[int, tuple[int, int, int, int]], ...] = (
 def _build_cloud_static_pts() -> np.ndarray:
     floor_y = -0.85
     pts: list[tuple[float, float, float]] = []
-    for gx in np.linspace(-2.0, 2.0, 9):
-        pts.append((float(gx), floor_y, 0.5))
-        pts.append((float(gx), floor_y, 4.0))
-    for gz in np.linspace(0.5, 4.0, 8):
-        pts.append((-2.0, floor_y, float(gz)))
-        pts.append((2.0, floor_y, float(gz)))
+    # Wide 6.0 m x 6.0 m floor grid (0.5 m spacing) covering full opposite-facing multi-Kinect rooms!
+    for gx in np.linspace(-3.0, 3.0, 13):
+        pts.append((float(gx), floor_y, -0.5))
+        pts.append((float(gx), floor_y, 5.5))
+    for gz in np.linspace(-0.5, 5.5, 13):
+        pts.append((-3.0, floor_y, float(gz)))
+        pts.append((3.0, floor_y, float(gz)))
     pts.extend([
         (0.0, 0.0, 0.0),
         (-0.28, 0.21, 0.50),
@@ -191,7 +490,7 @@ def _build_cloud_static_pts() -> np.ndarray:
 
 
 _CLOUD_STATIC_PTS: np.ndarray = _build_cloud_static_pts()
-_CLOUD_GRID_SEGS: int = 17  # first 34 vertices = 17 floor grid segments; last 8 = frustum + axes
+_CLOUD_GRID_SEGS: int = 26  # first 52 vertices = 26 floor grid segments; last 8 = frustum + axes
 
 
 def _get_depth_lut_cv(cmap: int) -> np.ndarray:
@@ -383,6 +682,51 @@ def draw_skeleton_2d_overlay(
         cv2.circle(out, pt, rad + 1, (16, 20, 26), -1, cv2.LINE_AA)
         cv2.circle(out, pt, rad, col, -1, cv2.LINE_AA)
     return out
+
+
+def draw_skeleton_reprojected_2d(
+    img_bgr: np.ndarray,
+    skeleton: StudioSkeletonOverlay | None,
+    extrinsics: CameraExtrinsics | None,
+    intrinsics: CameraIntrinsics | None,
+    *,
+    mirror: bool = False,
+    in_place: bool = False,
+) -> np.ndarray:
+    """Reproject a World 3D `StudioSkeletonOverlay` through any Kinect's `(extrinsics, intrinsics)` onto its 2D view."""
+    if skeleton is None or not skeleton.active:
+        return img_bgr
+    if extrinsics is None or intrinsics is None:
+        return draw_skeleton_2d_overlay(img_bgr, skeleton, mirror=mirror, in_place=in_place)
+    j3 = np.asarray(skeleton.joints_3d, dtype=np.float32)
+    if j3.ndim != 2 or j3.shape[1] != 3 or j3.shape[0] < 17:
+        return img_bgr
+    uv, zc = extrinsics.project_world(j3.astype(np.float64), intrinsics)
+    sx_n = 640.0 / float(max(intrinsics.width, 1))
+    sy_n = 480.0 / float(max(intrinsics.height, 1))
+    j2 = np.empty((j3.shape[0], 2), dtype=np.float32)
+    j2[:, 0] = uv[:, 0].astype(np.float32) * sx_n
+    j2[:, 1] = uv[:, 1].astype(np.float32) * sy_n
+    st_list = list(skeleton.states)
+    for i in range(j3.shape[0]):
+        if float(zc[i]) <= 0.15 or not (math.isfinite(float(j2[i, 0])) and math.isfinite(float(j2[i, 1]))):
+            if i < len(st_list):
+                st_list[i] = "UNSEEN"
+            j2[i, 0] = float("nan")
+            j2[i, 1] = float("nan")
+    proj_ov = StudioSkeletonOverlay(
+        joints_3d=j3,
+        joints_2d=j2,
+        states=tuple(st_list),
+        active=skeleton.active,
+        torso_z=skeleton.torso_z,
+        infer_ms=skeleton.infer_ms,
+        backend=skeleton.backend,
+        fps=skeleton.fps,
+        conf=skeleton.conf,
+        tracking_detail=skeleton.tracking_detail,
+    )
+    return draw_skeleton_2d_overlay(img_bgr, proj_ov, mirror=mirror, in_place=in_place)
 
 
 def draw_calibration_overlay(
@@ -673,6 +1017,11 @@ def render_point_cloud_view(
     stride: int = 3,
     skeleton: StudioSkeletonOverlay | None = None,
     mirror: bool = False,
+    floor_level: tuple[np.ndarray, np.ndarray] | None = None,
+    gaussian_splat_adapter: Any = None,
+    cloud_render_mode: str = "point_cloud",
+    persist_bg_splats: bool = True,
+    frame_gen: int = 0,
     _dst: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fast pure-NumPy/OpenCV interactive 3D Point Cloud + optional 3D Skeleton renderer with floor grid & frustum."""
@@ -681,8 +1030,8 @@ def render_point_cloud_view(
     canvas_u32 = canvas_bgra.view(np.uint32).ravel()
     canvas_u32.fill(_CLOUD_BG_U32)
 
-    target = np.array([0.0, -0.02, 1.95], dtype=np.float32)
-    dist = float(np.clip(2.85 / max(zoom, 0.25), 0.7, 9.0))
+    target = np.array([0.0, -0.15, 2.05], dtype=np.float32)
+    dist = float(np.clip(2.95 / max(zoom, 0.25), 0.7, 11.0))
     yr = math.radians(yaw_deg)
     pr = math.radians(np.clip(pitch_deg, -80.0, 80.0))
     cos_p = math.cos(pr)
@@ -701,10 +1050,13 @@ def render_point_cloud_view(
     rn = float(np.linalg.norm(right))
     right = (right / rn) if rn > 1e-5 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
     up = np.cross(right, fwd)
-    f_px = float(min(out_w, out_h)) * 1.05
+    # Wider 3D explorer virtual lens (~66 deg) so room corners and full depth FOV stay in frame!
+    f_px = float(min(out_w, out_h)) * 0.78
     cx_o, cy_o = out_w * 0.5, out_h * 0.5
 
     r_cam = np.stack([right, up, fwd], axis=0)  # (3, 3) float32
+    fl_R = np.asarray(floor_level[0], dtype=np.float32) if floor_level is not None else None
+    fl_t = np.asarray(floor_level[1], dtype=np.float32) if floor_level is not None else None
 
     def project_small(pts_w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         cam_c = (pts_w - cam_pos[None, :]) @ r_cam.T
@@ -714,22 +1066,25 @@ def render_point_cloud_view(
         v = (-cam_c[:, 1] * inv_z + cy_o).astype(np.int32)
         return u, v, zc
 
-    # 1 & 2) Vectorized single-pass projection of 3D floor grid (17 segs) + sensor frustum & XYZ axes
-    su_all, sv_all, sz_all = project_small(_CLOUD_STATIC_PTS)
+    # 1 & 2) Vectorized single-pass projection of 3D floor grid (level at y=-0.85) + sensor frustum & XYZ axes
+    f_off = _CLOUD_GRID_SEGS * 2
+    su_g, sv_g, sz_g = project_small(_CLOUD_STATIC_PTS[:f_off])
     for si in range(_CLOUD_GRID_SEGS):
         i0 = si * 2
         i1 = i0 + 1
-        if sz_all[i0] > 0.15 and sz_all[i1] > 0.15:
+        if sz_g[i0] > 0.15 and sz_g[i1] > 0.15:
             cv2.line(
                 canvas_bgra,
-                (int(su_all[i0]), int(sv_all[i0])),
-                (int(su_all[i1]), int(sv_all[i1])),
+                (int(su_g[i0]), int(sv_g[i0])),
+                (int(su_g[i1]), int(sv_g[i1])),
                 (52, 46, 40, 255),
                 1,
                 cv2.LINE_AA,
             )
-    f_off = _CLOUD_GRID_SEGS * 2
-    fu, fv, fz = su_all[f_off:], sv_all[f_off:], sz_all[f_off:]
+    frust_pts = _CLOUD_STATIC_PTS[f_off:]
+    if fl_R is not None and fl_t is not None:
+        frust_pts = (frust_pts @ fl_R.T) + fl_t[None, :]
+    fu, fv, fz = project_small(frust_pts)
     for a, b in _CLOUD_FRUST_EDGES:
         if fz[a] > 0.12 and fz[b] > 0.12:
             cv2.line(canvas_bgra, (int(fu[a]), int(fv[a])), (int(fu[b]), int(fv[b])), (165, 130, 82, 255), 1, cv2.LINE_AA)
@@ -737,9 +1092,66 @@ def render_point_cloud_view(
         if fz[0] > 0.12 and fz[idx_ax] > 0.12:
             cv2.line(canvas_bgra, (int(fu[0]), int(fv[0])), (int(fu[idx_ax]), int(fv[idx_ax])), col_ax, 2, cv2.LINE_AA)
 
-    # 3) Back-project and paint far-to-near colored 3D point cloud
+    # 3) Back-project and paint 3D scene (Live Chrono GPU 3D Gaussian Splats OR Classic CPU Point Cloud)
     n_pts = 0
-    if depth_m is not None and depth_m.size > 0:
+    gs_stats = None
+    if (
+        depth_m is not None
+        and depth_m.size > 0
+        and cloud_render_mode == "gaussian_splat"
+        and gaussian_splat_adapter is not None
+        and getattr(gaussian_splat_adapter, "is_ready", False)
+    ):
+        single_vw = StudioCameraView(
+            cam_id="primary",
+            rgb_bgr=rgb_bgr,
+            depth_m=depth_m,
+            dcol=int(dcol),
+            extrinsics=CameraExtrinsics.identity_kononect_world(),
+            intrinsics=CameraIntrinsics.kinect_rgb_vga(),
+            depth_intrinsics=CameraIntrinsics.kinect_depth_vga(),
+            flip_depth_x=False,
+            depth_is_kinect_ir=True,
+        )
+        p_box_1: tuple[np.ndarray, np.ndarray] | None = None
+        if skeleton is not None and skeleton.active and skeleton.joints_3d is not None and skeleton.joints_3d.shape[0] >= 10:
+            j3_s = np.asarray(skeleton.joints_3d[:20], dtype=np.float32)
+            v_s = np.isfinite(j3_s).all(axis=1) & (j3_s[:, 2] > 0.25) & (j3_s[:, 2] < 6.0)
+            if int(np.count_nonzero(v_s)) >= 4:
+                jp = j3_s[v_s].copy()
+                if mirror:
+                    jp[:, 0] *= -1.0
+                p_box_1 = (
+                    np.min(jp, axis=0) - np.array([0.40, 0.22, 0.40], dtype=np.float32),
+                    np.max(jp, axis=0) + np.array([0.40, 0.30, 0.40], dtype=np.float32),
+                )
+        gs_stats = gaussian_splat_adapter.render_views_into_bgra(
+            frame_gen=frame_gen,
+            views=[single_vw],
+            canvas_bgra=canvas_bgra,
+            cam_pos=cam_pos,
+            right=right,
+            up=up,
+            fwd=fwd,
+            f_px=f_px,
+            cx_o=cx_o,
+            cy_o=cy_o,
+            z_min=z_min,
+            z_max=z_max,
+            stride=2 if (out_w >= 480) else 3,
+            color_mode="rgb" if (rgb_bgr is not None and rgb_bgr.size > 0) else "depth",
+            mirror_world_x=mirror,
+            rig_calibrated=False,
+            enable_mv_rgb=False,
+            floor_level=floor_level,
+            persist_background=bool(persist_bg_splats),
+            enable_gap_fill=bool(persist_bg_splats),
+            person_box=p_box_1,
+        )
+        if gs_stats is not None:
+            n_pts = int(gs_stats.total_gaussians)
+
+    if gs_stats is None and depth_m is not None and depth_m.size > 0:
         dh, dw = depth_m.shape[:2]
         st = max(1, int(stride))
         d_sub = np.ascontiguousarray(depth_m[::st, ::st], dtype=np.float32)
@@ -750,6 +1162,14 @@ def render_point_cloud_view(
             z = d_sub[vy, vx]
             x = u_ray[vx] * z
             y = -v_ray_dn[vy] * z
+            if fl_R is not None and fl_t is not None:
+                x_raw, y_raw, z_raw = x, y, z
+                x = x_raw * float(fl_R[0, 0]) + y_raw * float(fl_R[0, 1]) + z_raw * float(fl_R[0, 2]) + float(fl_t[0])
+                y = x_raw * float(fl_R[1, 0]) + y_raw * float(fl_R[1, 1]) + z_raw * float(fl_R[1, 2]) + float(fl_t[1])
+                z_d = x_raw * float(fl_R[2, 0]) + y_raw * float(fl_R[2, 1]) + z_raw * float(fl_R[2, 2]) + float(fl_t[2])
+            else:
+                x_raw, y_raw, z_raw = x, y, z
+                z_d = z
 
             r0, r1, r2 = float(right[0]), float(right[1]), float(right[2])
             u0, u1, u2 = float(up[0]), float(up[1]), float(up[2])
@@ -758,9 +1178,9 @@ def render_point_cloud_view(
             cam_u = float(cam_pos[0]) * u0 + float(cam_pos[1]) * u1 + float(cam_pos[2]) * u2
             cam_f = float(cam_pos[0]) * f0 + float(cam_pos[1]) * f1 + float(cam_pos[2]) * f2
 
-            pz = x * f0 + y * f1 + z * f2 - cam_f
-            xc = x * r0 + y * r1 + z * r2 - cam_r
-            yc = x * u0 + y * u1 + z * u2 - cam_u
+            pz = x * f0 + y * f1 + z_d * f2 - cam_f
+            xc = x * r0 + y * r1 + z_d * r2 - cam_r
+            yc = x * u0 + y * u1 + z_d * u2 - cam_u
             inv_z = f_px / np.maximum(pz, 0.12)
             pu = (xc * inv_z + cx_o).astype(np.int32)
             pv = (-yc * inv_z + cy_o).astype(np.int32)
@@ -770,12 +1190,12 @@ def render_point_cloud_view(
                 pu_i = pu[inb]
                 pv_i = pv[inb]
                 pz_i = pz[inb]
-                z_i = z[inb]
+                z_i = z_raw[inb]
 
                 if rgb_bgr is not None and rgb_bgr.size > 0:
                     rh, rw = rgb_bgr.shape[:2]
-                    x_i = x[inb]
-                    y_i = y[inb]
+                    x_i = x_raw[inb]
+                    y_i = y_raw[inb]
                     inv_zr = 1.0 / np.maximum(z_i + float(T_IR_TO_RGB[2]), 0.25)
                     sx_r = float(rw) / 640.0
                     sy_r = float(rh) / 480.0
@@ -823,6 +1243,8 @@ def render_point_cloud_view(
         j3 = skeleton.joints_3d[:n_j].astype(np.float32).copy()
         if mirror:
             j3[:, 0] *= -1.0
+        if fl_R is not None and fl_t is not None:
+            j3 = (j3 @ fl_R.T) + fl_t[None, :]
         su, sv, sz = project_small(j3)
         st_s = skeleton.states
         valid_j = [
@@ -850,9 +1272,14 @@ def render_point_cloud_view(
                 cv2.circle(canvas_bgra, pt, r_i, (*col, 255), -1, cv2.LINE_AA)
 
     cv2.rectangle(canvas_bgra, (0, out_h - 24), (out_w, out_h), (20, 22, 28, 255), -1)
-    footer = f"3D Cloud ({n_pts:,} pts) | drag: orbit  wheel: zoom  2x: reset | yaw {yaw_deg:+.0f} pitch {pitch_deg:+.0f}"
-    if out_w < 540:
-        footer = f"{n_pts:,} pts | drag: orbit  wheel: zoom | {yaw_deg:+.0f}/{pitch_deg:+.0f}"
+    if gs_stats is not None:
+        footer = f"3D Gaussian Splats ({n_pts:,} splats, {gs_stats.total_ms:.1f}ms) | drag: orbit  wheel: zoom | yaw {yaw_deg:+.0f} pitch {pitch_deg:+.0f}"
+        if out_w < 540:
+            footer = f"3DGS {n_pts:,} ({gs_stats.total_ms:.1f}ms) | {yaw_deg:+.0f}/{pitch_deg:+.0f}"
+    else:
+        footer = f"3D Cloud ({n_pts:,} pts) | drag: orbit  wheel: zoom  2x: reset | yaw {yaw_deg:+.0f} pitch {pitch_deg:+.0f}"
+        if out_w < 540:
+            footer = f"{n_pts:,} pts | drag: orbit  wheel: zoom | {yaw_deg:+.0f}/{pitch_deg:+.0f}"
     cv2.putText(
         canvas_bgra,
         footer,
@@ -867,6 +1294,437 @@ def render_point_cloud_view(
         cv2.cvtColor(canvas_bgra, cv2.COLOR_BGRA2BGR, dst=_dst)
         return _dst
     return cv2.cvtColor(canvas_bgra, cv2.COLOR_BGRA2BGR)
+
+
+def render_combined_point_cloud_view(
+    views: list[StudioCameraView] | tuple[StudioCameraView, ...],
+    *,
+    yaw_deg: float = -22.0,
+    pitch_deg: float = 16.0,
+    zoom: float = 1.0,
+    out_w: int = 640,
+    out_h: int = 400,
+    z_min: float = 0.35,
+    z_max: float = 4.50,
+    cmap: int = cv2.COLORMAP_TURBO,
+    stride: int = 4,
+    color_mode: str = "rgb",
+    skeleton: StudioSkeletonOverlay | None = None,
+    mirror: bool = False,
+    rig_calibrated: bool = True,
+    floor_level: tuple[np.ndarray, np.ndarray] | None = None,
+    gaussian_splat_adapter: Any = None,
+    cloud_render_mode: str = "point_cloud",
+    enable_mv_rgb_splats: bool = True,
+    persist_bg_splats: bool = True,
+    frame_gen: int = 0,
+    _dst: np.ndarray | None = None,
+) -> np.ndarray:
+    """Fast O(N) Z-buffered interactive 3D combined multi-Kinect point cloud + frustums + fused 3D skeleton!"""
+    canvas_bgra = _tls_buf("mcloud_bgra", (out_h, out_w, 4), np.uint8)
+    canvas_u32 = canvas_bgra.view(np.uint32).ravel()
+    canvas_u32.fill(_CLOUD_BG_U32)
+
+    target = np.array([0.0, -0.12, 1.95], dtype=np.float32)
+    dist = float(np.clip(3.45 / max(zoom, 0.25), 0.75, 13.0))
+    yr = math.radians(yaw_deg)
+    pr = math.radians(np.clip(pitch_deg, -80.0, 80.0))
+    cos_p = math.cos(pr)
+    cam_pos = target + np.array(
+        [
+            dist * cos_p * math.sin(yr),
+            dist * math.sin(pr),
+            -dist * cos_p * math.cos(yr),
+        ],
+        dtype=np.float32,
+    )
+    fwd = target - cam_pos
+    fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
+    up_w = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    right = np.cross(fwd, up_w)
+    rn = float(np.linalg.norm(right))
+    right = (right / rn) if rn > 1e-5 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    up = np.cross(right, fwd)
+    # Wide ~68 deg 3D explorer virtual lens so opposite-facing multi-Kinect rooms fit cleanly without FOV clipping!
+    f_px = float(min(out_w, out_h)) * 0.74
+    cx_o, cy_o = out_w * 0.5, out_h * 0.5
+    r_cam = np.stack([right, up, fwd], axis=0)
+    fl_R = np.asarray(floor_level[0], dtype=np.float32) if floor_level is not None else None
+    fl_t = np.asarray(floor_level[1], dtype=np.float32) if floor_level is not None else None
+
+    def project_small(pts_w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cam_c = (pts_w - cam_pos[None, :]) @ r_cam.T
+        zc = cam_c[:, 2]
+        inv_z = np.where(zc > 0.12, f_px / np.maximum(zc, 0.12), 0.0)
+        u = (cam_c[:, 0] * inv_z + cx_o).astype(np.int32)
+        v = (-cam_c[:, 1] * inv_z + cy_o).astype(np.int32)
+        return u, v, zc
+
+    # 1) World floor grid
+    su_all, sv_all, sz_all = project_small(_CLOUD_STATIC_PTS[: _CLOUD_GRID_SEGS * 2])
+    for si in range(_CLOUD_GRID_SEGS):
+        i0 = si * 2
+        i1 = i0 + 1
+        if sz_all[i0] > 0.15 and sz_all[i1] > 0.15:
+            cv2.line(
+                canvas_bgra,
+                (int(su_all[i0]), int(sv_all[i0])),
+                (int(su_all[i1]), int(sv_all[i1])),
+                (52, 46, 40, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+    # 2) Per-Kinect 3D camera frustums in World coordinates (color-coded!)
+    frust_local_cv = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [-0.24, -0.18, 0.42],
+            [0.24, -0.18, 0.42],
+            [0.24, 0.18, 0.42],
+            [-0.24, 0.18, 0.42],
+        ],
+        dtype=np.float64,
+    )
+    for vi, vw in enumerate(views):
+        col = vw.color_bgr if vw.color_bgr else get_camera_accent_color_bgr(vi)
+        if vw.extrinsics is not None:
+            pts_f = vw.extrinsics.cam_to_world(frust_local_cv).astype(np.float32)
+        else:
+            pts_f = np.column_stack([frust_local_cv[:, 0], -frust_local_cv[:, 1], frust_local_cv[:, 2]]).astype(np.float32)
+        if mirror:
+            pts_f[:, 0] *= -1.0
+        if fl_R is not None and fl_t is not None:
+            pts_f = (pts_f @ fl_R.T) + fl_t[None, :]
+        fu, fv, fz = project_small(pts_f)
+        for a, b in _CLOUD_FRUST_EDGES:
+            if fz[a] > 0.12 and fz[b] > 0.12:
+                cv2.line(canvas_bgra, (int(fu[a]), int(fv[a])), (int(fu[b]), int(fv[b])), (*col, 255), 2, cv2.LINE_AA)
+        if fz[0] > 0.15 and 4 <= int(fu[0]) < out_w - 60 and 24 <= int(fv[0]) < out_h - 28:
+            cv2.circle(canvas_bgra, (int(fu[0]), int(fv[0])), 4, (*col, 255), -1, cv2.LINE_AA)
+            is_rgb_only = vw.depth_m is None or vw.depth_m.size == 0
+            flbl = f"{vw.cam_id} (RGB)" if is_rgb_only else vw.cam_id
+            cv2.putText(
+                canvas_bgra,
+                flbl,
+                (int(fu[0]) + 7, int(fv[0]) - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (*col, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+    # 3) Render unified multi-camera 3D scene: Live Chrono GPU 3D Gaussian Splats (default!) OR Classic CPU Point Cloud
+    n_pts = 0
+    active_cams = sum(1 for v in views if (v.depth_m is not None and v.depth_m.size > 0))
+    gs_stats = None
+    if (
+        active_cams >= 1
+        and cloud_render_mode == "gaussian_splat"
+        and gaussian_splat_adapter is not None
+        and getattr(gaussian_splat_adapter, "is_ready", False)
+    ):
+        gs_stride = 2 if active_cams <= 2 else 3
+        p_box_m: tuple[np.ndarray, np.ndarray] | None = None
+        if skeleton is not None and skeleton.active and skeleton.joints_3d is not None and skeleton.joints_3d.shape[0] >= 10:
+            j3_s = np.asarray(skeleton.joints_3d[:20], dtype=np.float32)
+            v_s = np.isfinite(j3_s).all(axis=1) & (j3_s[:, 2] > 0.25) & (j3_s[:, 2] < 6.0)
+            if int(np.count_nonzero(v_s)) >= 4:
+                jp = j3_s[v_s].copy()
+                if mirror:
+                    jp[:, 0] *= -1.0
+                p_box_m = (
+                    np.min(jp, axis=0) - np.array([0.42, 0.22, 0.42], dtype=np.float32),
+                    np.max(jp, axis=0) + np.array([0.42, 0.30, 0.42], dtype=np.float32),
+                )
+        gs_stats = gaussian_splat_adapter.render_views_into_bgra(
+            frame_gen=frame_gen,
+            views=views,
+            canvas_bgra=canvas_bgra,
+            cam_pos=cam_pos,
+            right=right,
+            up=up,
+            fwd=fwd,
+            f_px=f_px,
+            cx_o=cx_o,
+            cy_o=cy_o,
+            z_min=z_min,
+            z_max=z_max,
+            stride=gs_stride,
+            color_mode=str(color_mode or "rgb").lower(),
+            mirror_world_x=mirror,
+            rig_calibrated=rig_calibrated,
+            enable_mv_rgb=enable_mv_rgb_splats,
+            floor_level=floor_level,
+            persist_background=bool(persist_bg_splats),
+            enable_gap_fill=bool(persist_bg_splats),
+            person_box=p_box_m,
+        )
+        if gs_stats is not None:
+            n_pts = int(gs_stats.total_gaussians)
+
+    if gs_stats is None:
+        zbuf = _tls_buf("mcloud_zbuf_u16", (out_h * out_w,), np.uint16)
+        zbuf.fill(65535)
+        active_cams = 0
+        r0, r1, r2 = float(right[0]), float(right[1]), float(right[2])
+        u0, u1, u2 = float(up[0]), float(up[1]), float(up[2])
+        f0, f1, f2 = float(fwd[0]), float(fwd[1]), float(fwd[2])
+        cam_r = float(cam_pos[0]) * r0 + float(cam_pos[1]) * r1 + float(cam_pos[2]) * r2
+        cam_u = float(cam_pos[0]) * u0 + float(cam_pos[1]) * u1 + float(cam_pos[2]) * u2
+        cam_f = float(cam_pos[0]) * f0 + float(cam_pos[1]) * f1 + float(cam_pos[2]) * f2
+        depth_lut = _get_depth_lut_u32(cmap)
+        span = max(float(z_max) - float(z_min), 0.1)
+        cmode = str(color_mode or "rgb").lower()
+
+        for vi, vw in enumerate(views):
+            if vw.depth_m is None or vw.depth_m.size == 0:
+                continue
+            use_rgb = (cmode == "rgb") and (vw.rgb_bgr is not None) and (vw.rgb_bgr.size > 0)
+            pts_w, cols_bgr = backproject_depth_to_world(
+                vw.depth_m,
+                vw.extrinsics,
+                rgb_bgr=vw.rgb_bgr if use_rgb else None,
+                depth_intrinsics=vw.depth_intrinsics,
+                dcol=int(vw.dcol),
+                flip_depth_x=bool(vw.flip_depth_x),
+                depth_is_kinect_ir=bool(vw.depth_is_kinect_ir),
+                z_min=z_min,
+                z_max=z_max,
+                stride=max(2, int(stride)),
+                mirror_world_x=mirror,
+            )
+            if pts_w.shape[0] == 0:
+                continue
+            active_cams += 1
+            if fl_R is not None and fl_t is not None:
+                pts_disp = (pts_w @ fl_R.T) + fl_t[None, :]
+            else:
+                pts_disp = pts_w
+            x = pts_disp[:, 0]
+            y = pts_disp[:, 1]
+            z = pts_disp[:, 2]
+            pz = x * f0 + y * f1 + z * f2 - cam_f
+            xc = x * r0 + y * r1 + z * r2 - cam_r
+            yc = x * u0 + y * u1 + z * u2 - cam_u
+            inv_z = f_px / np.maximum(pz, 0.12)
+            pu = (xc * inv_z + cx_o).astype(np.int32)
+            pv = (-yc * inv_z + cy_o).astype(np.int32)
+
+            inb = (pz > 0.15) & (pu >= 1) & (pu < out_w - 1) & (pv >= 1) & (pv < out_h - 1)
+            if not np.any(inb):
+                continue
+            pu_i = pu[inb]
+            pv_i = pv[inb]
+            pz_i = pz[inb]
+
+            if cmode == "camera":
+                cb = vw.color_bgr if vw.color_bgr else get_camera_accent_color_bgr(vi)
+                # Shade per-camera accent color gently by distance for crisp 3D depth perception
+                shade = np.clip(1.15 - 0.18 * pz_i, 0.45, 1.05).astype(np.float32)
+                bgra_c = np.empty((pu_i.size, 4), dtype=np.uint8)
+                bgra_c[:, 0] = np.clip(float(cb[0]) * shade, 0, 255).astype(np.uint8)
+                bgra_c[:, 1] = np.clip(float(cb[1]) * shade, 0, 255).astype(np.uint8)
+                bgra_c[:, 2] = np.clip(float(cb[2]) * shade, 0, 255).astype(np.uint8)
+                bgra_c[:, 3] = 255
+                cols_u32 = bgra_c.view(np.uint32).ravel()
+            elif use_rgb and cols_bgr is not None and cols_bgr.shape[0] == pts_w.shape[0]:
+                c_in = cols_bgr[inb]
+                bgra_c = np.empty((c_in.shape[0], 4), dtype=np.uint8)
+                bgra_c[:, :3] = c_in
+                bgra_c[:, 3] = 255
+                cols_u32 = bgra_c.view(np.uint32).ravel()
+            else:
+                d_dist = np.linalg.norm(pts_w[inb], axis=1)
+                idx_c = np.clip(((float(z_max) - d_dist) * (254.0 / span) + 1.5).astype(np.int32), 1, 255)
+                cols_u32 = depth_lut[idx_c]
+
+            z_key = np.clip(pz_i * 5000.0, 0.0, 65534.0).astype(np.uint16)
+            flat_idx = pv_i * out_w + pu_i
+            np.minimum.at(zbuf, flat_idx, z_key)
+            win0 = z_key == zbuf[flat_idx]
+            w_idx = flat_idx[win0]
+            w_col = cols_u32[win0]
+            w_zk = z_key[win0]
+            canvas_u32[w_idx] = w_col
+            m_r = w_zk < zbuf[w_idx + 1]
+            canvas_u32[w_idx[m_r] + 1] = w_col[m_r]
+            m_d = w_zk < zbuf[w_idx + out_w]
+            canvas_u32[w_idx[m_d] + out_w] = w_col[m_d]
+            n_pts += int(flat_idx.size)
+
+    # 4) Fused 3D skeleton orbiting right inside the combined multi-Kinect cloud!
+    if skeleton is not None and skeleton.active and skeleton.joints_3d.ndim == 2 and skeleton.joints_3d.shape[1] == 3 and skeleton.joints_3d.shape[0] >= 20:
+        det = getattr(skeleton, "tracking_detail", "feet")
+        max_j = 20 if det == "basic" else (34 if det == "ultradetailed" else 26)
+        n_j = min(int(skeleton.joints_3d.shape[0]), max_j)
+        j3 = skeleton.joints_3d[:n_j].astype(np.float32).copy()
+        if mirror:
+            j3[:, 0] *= -1.0
+        if fl_R is not None and fl_t is not None:
+            j3 = (j3 @ fl_R.T) + fl_t[None, :]
+        su, sv, sz = project_small(j3)
+        st_s = skeleton.states
+        valid_j = [
+            ((i >= len(st_s) or st_s[i] != "UNSEEN") and float(np.linalg.norm(j3[i])) > 0.15 and float(sz[i]) > 0.12)
+            for i in range(n_j)
+        ]
+        for a, b in STUDIO_SKELETON_EDGES:
+            if a < n_j and b < n_j and valid_j[a] and valid_j[b]:
+                pa = (int(su[a]), int(sv[a]))
+                pb = (int(su[b]), int(sv[b]))
+                sa = st_s[a] if a < len(st_s) else "VISIBLE"
+                sb = st_s[b] if b < len(st_s) else "VISIBLE"
+                occ = (sa != "VISIBLE" or sb != "VISIBLE")
+                col_e = (65, 200, 255) if occ else _joint_state_bgr(b, sb)
+                cv2.line(canvas_bgra, pa, pb, (12, 16, 22, 255), 5 if b < 20 else 3, cv2.LINE_AA)
+                cv2.line(canvas_bgra, pa, pb, (*col_e, 255), 3 if b < 20 else 2, cv2.LINE_AA)
+        for i in range(n_j):
+            if valid_j[i]:
+                pt = (int(su[i]), int(sv[i]))
+                si = st_s[i] if i < len(st_s) else "VISIBLE"
+                col_j = _joint_state_bgr(i, si)
+                cv2.circle(canvas_bgra, pt, 6 if i < 20 else 4, (12, 16, 22, 255), -1, cv2.LINE_AA)
+                cv2.circle(canvas_bgra, pt, 4 if i < 20 else 3, (*col_j, 255), -1, cv2.LINE_AA)
+
+    # Legend chips in top-right corner when 2+ cameras are combined
+    if len(views) >= 2 and out_w >= 340:
+        lx = out_w - 10
+        ly = 42
+        for vi in range(len(views) - 1, -1, -1):
+            vw = views[vi]
+            col_c = vw.color_bgr if vw.color_bgr else get_camera_accent_color_bgr(vi)
+            chip_txt = f"{vw.cam_id}"
+            (tw, _), _ = cv2.getTextSize(chip_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+            cw = tw + 18
+            lx -= cw
+            if lx < 12:
+                break
+            cv2.rectangle(canvas_bgra, (lx, ly - 11), (lx + cw - 4, ly + 4), (24, 28, 36, 255), -1)
+            cv2.circle(canvas_bgra, (lx + 6, ly - 3), 3, (*col_c, 255), -1, cv2.LINE_AA)
+            cv2.putText(canvas_bgra, chip_txt, (lx + 12, ly + 1), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (230, 238, 248, 255), 1, cv2.LINE_AA)
+
+    cv2.rectangle(canvas_bgra, (0, out_h - 24), (out_w, out_h), (20, 22, 28, 255), -1)
+    cal_tag = "ALIGNED" if rig_calibrated else "AUTO-ALIGNING"
+    fl_tag = " | FLOOR LVL" if fl_R is not None else ""
+    n_rgb_aux = sum(1 for v in views if (v.depth_m is None or v.depth_m.size == 0))
+    if n_rgb_aux > 0:
+        cam_desc = f"{active_cams} Depth + {n_rgb_aux} RGB = {len(views)} Cams"
+    else:
+        cam_desc = f"{active_cams}/{len(views)} Kinects"
+    if gs_stats is not None:
+        extras = []
+        if getattr(gs_stats, "persistent_bg_gaussians", 0) > 0:
+            extras.append(f"+{gs_stats.persistent_bg_gaussians:,} BG")
+        if gs_stats.multiview_rgb_gaussians > 0:
+            extras.append(f"+{gs_stats.multiview_rgb_gaussians:,} RGB")
+        mv_part = f" ({', '.join(extras)})" if extras else ""
+        footer = f"3D Gaussian Splats: {n_pts:,}{mv_part} ({cam_desc}) | {cal_tag}{fl_tag} | {gs_stats.total_ms:.1f}ms | {yaw_deg:+.0f}/{pitch_deg:+.0f}"
+        if out_w < 620:
+            footer = f"3DGS {n_pts:,}{mv_part} ({gs_stats.total_ms:.1f}ms) | {yaw_deg:+.0f}/{pitch_deg:+.0f}"
+    else:
+        footer = f"Combined 3D Cloud: {n_pts:,} pts ({cam_desc}) | {cal_tag}{fl_tag} | {yaw_deg:+.0f}/{pitch_deg:+.0f}"
+        if out_w < 620:
+            footer = f"{n_pts:,} pts ({len(views)} cams) | {'ALN' if rig_calibrated else 'AUTO'}{fl_tag} | {yaw_deg:+.0f}/{pitch_deg:+.0f}"
+    cv2.putText(
+        canvas_bgra,
+        footer,
+        (10, out_h - 8),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.37,
+        (205, 225, 238, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    if _dst is not None and _dst.shape == (out_h, out_w, 3) and _dst.dtype == np.uint8:
+        cv2.cvtColor(canvas_bgra, cv2.COLOR_BGRA2BGR, dst=_dst)
+        return _dst
+    return cv2.cvtColor(canvas_bgra, cv2.COLOR_BGRA2BGR)
+
+
+def export_combined_point_cloud_ply(
+    out_path: str | Path,
+    views: list[StudioCameraView] | tuple[StudioCameraView, ...],
+    *,
+    z_min: float = 0.30,
+    z_max: float = 5.00,
+    stride: int = 2,
+    binary: bool = False,
+) -> int:
+    """Export a merged multi-Kinect colored `.ply` 3D point cloud in unified World meters."""
+    all_pts: list[np.ndarray] = []
+    all_rgb: list[np.ndarray] = []
+    for vi, vw in enumerate(views):
+        if vw.depth_m is None or vw.depth_m.size == 0:
+            continue
+        pts_w, cols_bgr = backproject_depth_to_world(
+            vw.depth_m,
+            vw.extrinsics,
+            rgb_bgr=vw.rgb_bgr,
+            depth_intrinsics=vw.depth_intrinsics,
+            dcol=int(vw.dcol),
+            flip_depth_x=bool(vw.flip_depth_x),
+            depth_is_kinect_ir=bool(vw.depth_is_kinect_ir),
+            z_min=z_min,
+            z_max=z_max,
+            stride=stride,
+        )
+        if pts_w.shape[0] == 0:
+            continue
+        all_pts.append(pts_w)
+        if cols_bgr is not None and cols_bgr.shape[0] == pts_w.shape[0]:
+            all_rgb.append(cols_bgr[:, ::-1])  # BGR -> RGB
+        else:
+            cb = vw.color_bgr if vw.color_bgr else get_camera_accent_color_bgr(vi)
+            all_rgb.append(np.tile(np.array([cb[2], cb[1], cb[0]], dtype=np.uint8), (pts_w.shape[0], 1)))
+
+    fmt_tag = "binary_little_endian 1.0" if binary else "ascii 1.0"
+    if not all_pts:
+        Path(out_path).write_bytes(f"ply\nformat {fmt_tag}\nelement vertex 0\nend_header\n".encode("ascii"))
+        return 0
+
+    pts = np.vstack(all_pts).astype(np.float32, copy=False)
+    rgb = np.vstack(all_rgb).astype(np.uint8, copy=False)
+    n = int(pts.shape[0])
+    hdr = (
+        "ply\n"
+        f"format {fmt_tag}\n"
+        f"comment Exported by Kononect Studio Multi-Kinect ({len(all_pts)} cameras)\n"
+        f"element vertex {n}\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+        "end_header\n"
+    )
+    if binary:
+        ply_dt = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("red", "u1"), ("green", "u1"), ("blue", "u1")])
+        verts = np.empty(n, dtype=ply_dt)
+        verts["x"] = pts[:, 0]
+        verts["y"] = pts[:, 1]
+        verts["z"] = pts[:, 2]
+        verts["red"] = rgb[:, 0]
+        verts["green"] = rgb[:, 1]
+        verts["blue"] = rgb[:, 2]
+        with open(out_path, "wb") as fp:
+            fp.write(hdr.encode("ascii"))
+            verts.tofile(fp)
+    else:
+        fmt_row = "%.4f %.4f %.4f %d %d %d\n".__mod__
+        rows = map(
+            fmt_row,
+            zip(
+                pts[:, 0].tolist(),
+                pts[:, 1].tolist(),
+                pts[:, 2].tolist(),
+                rgb[:, 0].tolist(),
+                rgb[:, 1].tolist(),
+                rgb[:, 2].tolist(),
+            ),
+        )
+        with open(out_path, "w", encoding="ascii", newline="\n") as fp:
+            fp.write(hdr)
+            fp.writelines(rows)
+    return n
 
 
 def export_point_cloud_ply(
@@ -984,12 +1842,40 @@ def compose_studio_canvas(
     canvas_w: int = 960,
     canvas_h: int = 680,
     out_buf: np.ndarray | None = None,
+    multi_views: list[StudioCameraView] | tuple[StudioCameraView, ...] | None = None,
+    cloud_color_mode: str = "rgb",
+    rig_calibrated: bool = True,
+    floor_level: tuple[np.ndarray, np.ndarray] | None = None,
+    gaussian_splat_adapter: Any = None,
+    cloud_render_mode: str = "point_cloud",
+    enable_mv_rgb_splats: bool = True,
+    persist_bg_splats: bool = True,
+    frame_gen: int = 0,
 ) -> tuple[np.ndarray, dict[str, tuple[int, int, int, int]]]:
     """Compose the active Kononect Studio viewport image + pane hit-boxes (`rgb`, `depth`, `cloud`, `align`).
 
     Pass a preallocated contiguous `(canvas_h, canvas_w, 3)` uint8 `out_buf` to render all panes directly into
     the destination buffer with zero per-frame full-canvas heap allocations!
+    When `multi_views` has `>= 2` views (or a Multi-Kinect layout is active), renders combined live depth
+    streams and a unified multi-Kinect 3D point cloud with per-camera frustums and reprojected 3D skeleton!
     """
+    is_multi_layout = layout in (STUDIO_LAYOUTS[6], STUDIO_LAYOUTS[7])
+    active_views: list[StudioCameraView] = list(multi_views) if (multi_views is not None and len(multi_views) > 0) else []
+    if is_multi_layout and not active_views:
+        active_views = [
+            StudioCameraView(
+                cam_id=cam_label or "kinect0",
+                rgb_bgr=rgb_bgr,
+                depth_m=depth_m,
+                dcol=dcol,
+                extrinsics=CameraExtrinsics.identity_kononect_world(),
+                intrinsics=CameraIntrinsics.kinect_rgb_vga(),
+                depth_intrinsics=CameraIntrinsics.kinect_depth_vga(),
+                color_bgr=MULTIKINECT_CAM_COLORS_BGR[0],
+            )
+        ]
+    has_multi = len(active_views) >= 2
+
     # Only prepare/flip streams actually consumed by the active layout!
     need_rgb = layout != STUDIO_LAYOUTS[5]
     need_depth = layout != STUDIO_LAYOUTS[4]
@@ -1023,7 +1909,140 @@ def compose_studio_canvas(
             return out_buf
         return np.empty((oh, ow, 3), dtype=np.uint8)
 
+    def _render_view_depth_tile(dst: np.ndarray, vw: StudioCameraView, idx_v: int) -> None:
+        ph, pw = dst.shape[:2]
+        col = vw.color_bgr if vw.color_bgr else get_camera_accent_color_bgr(idx_v)
+        dm = vw.depth_m[:, ::-1] if (mirror and vw.depth_m is not None) else vw.depth_m
+        if dm is not None and dm.size > 0:
+            _, pct = _fast_depth_colormap_bgr(dm, cmap=cmap, z_min=z_min, z_max=z_max, out_w=pw, out_h=ph, dst=dst)
+            if skel_on:
+                draw_skeleton_reprojected_2d(
+                    dst, skeleton, vw.extrinsics, vw.depth_intrinsics or vw.intrinsics, mirror=mirror, in_place=True
+                )
+            if show_hist and pw >= 260 and ph >= 140:
+                render_depth_histogram_overlay(dst, dm, z_min=z_min, z_max=z_max, in_place=True)
+            ch, cw = dm.shape[0] // 2, dm.shape[1] // 2
+            patch = dm[max(0, ch - 3) : ch + 4, max(0, cw - 3) : cw + 4]
+            p_ok = patch[(patch >= 0.25) & (patch <= 6.5)]
+            cz = float(np.median(p_ok)) if p_ok.size > 0 else 0.0
+            cv2.rectangle(dst, (0, ph - 22), (pw, ph), (20, 22, 28), -1)
+            cz_txt = f"{cz:.2f}m" if cz > 0.15 else "---"
+            fps_s = f" | {vw.depth_fps:.0f}Hz" if vw.depth_fps > 0.5 else ""
+            tdm_s = f" | {vw.sync_tag}" if vw.sync_tag else ""
+            cv2.putText(
+                dst,
+                f"Valid: {pct:4.1f}% | Z:{cz_txt}{fps_s}{tdm_s}",
+                (8, ph - 7),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                (215, 232, 225),
+                1,
+                cv2.LINE_AA,
+            )
+            hdr = f"DEPTH · {vw.cam_id}" + (f" ({vw.model_tag})" if vw.model_tag else "")
+            _stamp_pane_header(dst, hdr, col, in_place=True)
+        elif vw.rgb_bgr is not None and vw.rgb_bgr.size > 0:
+            # RGB-only auxiliary camera (USB Webcam / PS3 Eye / IP Cam) inside Mixed Multikonnect rig!
+            rb = vw.rgb_bgr
+            if mirror:
+                tmp_r = cv2.flip(rb, 1)
+                cv2.resize(tmp_r, (pw, ph), dst=dst, interpolation=cv2.INTER_LINEAR)
+            else:
+                cv2.resize(rb, (pw, ph), dst=dst, interpolation=cv2.INTER_LINEAR)
+            if skel_on:
+                draw_skeleton_reprojected_2d(dst, skeleton, vw.extrinsics, vw.intrinsics, mirror=mirror, in_place=True)
+            cv2.rectangle(dst, (0, ph - 22), (pw, ph), (20, 22, 28), -1)
+            fps_s = f"{vw.rgb_fps:.0f}Hz" if vw.rgb_fps > 0.5 else "LIVE"
+            cv2.putText(
+                dst,
+                f"RGB AUX RAY VIEW | {fps_s} | Auto-Calib via Kinect",
+                (8, ph - 7),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.34,
+                (215, 228, 245),
+                1,
+                cv2.LINE_AA,
+            )
+            _stamp_pane_header(dst, f"RGB AUX · {vw.cam_id}", col, in_place=True)
+        else:
+            dst.fill(26)
+            cv2.putText(dst, f"{vw.cam_id}: Waiting...", (16, ph // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (150, 170, 195), 1, cv2.LINE_AA)
+            hdr = f"CAM · {vw.cam_id}" + (f" ({vw.model_tag})" if vw.model_tag else "")
+            _stamp_pane_header(dst, hdr, col, in_place=True)
+
+    def _render_view_rgb_tile(dst: np.ndarray, vw: StudioCameraView, idx_v: int) -> None:
+        ph, pw = dst.shape[:2]
+        col = vw.color_bgr if vw.color_bgr else get_camera_accent_color_bgr(idx_v)
+        rb = vw.rgb_bgr
+        if rb is not None and rb.size > 0:
+            if mirror:
+                tmp_r = cv2.flip(rb, 1)
+                cv2.resize(tmp_r, (pw, ph), dst=dst, interpolation=cv2.INTER_LINEAR)
+            else:
+                cv2.resize(rb, (pw, ph), dst=dst, interpolation=cv2.INTER_LINEAR)
+            if skel_on:
+                draw_skeleton_reprojected_2d(dst, skeleton, vw.extrinsics, vw.intrinsics, mirror=mirror, in_place=True)
+        else:
+            dst.fill(26)
+            cv2.putText(dst, f"{vw.cam_id}: No RGB", (16, ph // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (150, 170, 195), 1, cv2.LINE_AA)
+        fps_s = f" · {vw.rgb_fps:.0f}Hz" if vw.rgb_fps > 0.5 else ""
+        _stamp_pane_header(dst, f"RGB · {vw.cam_id}{fps_s}", col, in_place=True)
+
+    def _render_multi_strip(dst: np.ndarray, mode: str, base_x: int, base_y: int) -> None:
+        sh, sw = dst.shape[:2]
+        dst.fill(18)
+        n_v = len(active_views)
+        if n_v == 0:
+            return
+        g_in = 3
+        if mode == "rgb_depth" and n_v <= 4:
+            # 2 rows (top=RGB, bottom=Depth/Aux) x N columns for <= 4 cams (for 5+ cams, falls through to scalable 2D grid!)
+            r_h1 = max(80, (sh - g_in) // 2)
+            r_h2 = max(80, sh - g_in - r_h1)
+            col_w = max(80, (sw - g_in * (n_v - 1)) // n_v)
+            for i, vw in enumerate(active_views):
+                x0 = i * (col_w + g_in)
+                cw = (sw - x0) if i == n_v - 1 else col_w
+                if cw < 40:
+                    continue
+                _render_view_rgb_tile(dst[0:r_h1, x0 : x0 + cw], vw, i)
+                _render_view_depth_tile(dst[r_h1 + g_in : r_h1 + g_in + r_h2, x0 : x0 + cw], vw, i)
+                rects[f"rgb:{vw.cam_id}"] = (base_x + x0, base_y, cw, r_h1)
+                rects[f"depth:{vw.cam_id}"] = (base_x + x0, base_y + r_h1 + g_in, cw, r_h2)
+                if i == 0:
+                    rects["rgb"] = (base_x + x0, base_y, cw, r_h1)
+                    rects["depth"] = (base_x + x0, base_y + r_h1 + g_in, cw, r_h2)
+            return
+
+        # Single row for <= 3 cams, 2x2 grid for >= 4 cams
+        n_cols = n_v if n_v <= 3 else int(math.ceil(math.sqrt(n_v)))
+        n_rows = int(math.ceil(n_v / float(n_cols)))
+        tile_w = max(80, (sw - g_in * (n_cols - 1)) // n_cols)
+        tile_h = max(80, (sh - g_in * (n_rows - 1)) // n_rows)
+        for i, vw in enumerate(active_views):
+            rr, cc = divmod(i, n_cols)
+            x0 = cc * (tile_w + g_in)
+            y0 = rr * (tile_h + g_in)
+            cw = (sw - x0) if cc == n_cols - 1 else tile_w
+            ch = (sh - y0) if rr == n_rows - 1 else tile_h
+            if cw < 40 or ch < 40:
+                continue
+            roi = dst[y0 : y0 + ch, x0 : x0 + cw]
+            if mode == "rgb":
+                _render_view_rgb_tile(roi, vw, i)
+                rects[f"rgb:{vw.cam_id}"] = (base_x + x0, base_y + y0, cw, ch)
+                if i == 0:
+                    rects["rgb"] = (base_x + x0, base_y + y0, cw, ch)
+            else:
+                _render_view_depth_tile(roi, vw, i)
+                rects[f"depth:{vw.cam_id}"] = (base_x + x0, base_y + y0, cw, ch)
+                if i == 0:
+                    rects["depth"] = (base_x + x0, base_y + y0, cw, ch)
+
     def render_rgb_into(dst: np.ndarray, *, already_resized: bool = False) -> None:
+        if has_multi:
+            _render_multi_strip(dst, "rgb", 0, 0)
+            return
         ph, pw = dst.shape[:2]
         if already_resized:
             if skel_on:
@@ -1045,7 +2064,10 @@ def compose_studio_canvas(
             draw_calibration_overlay(dst, calibration, in_place=True)
         _stamp_pane_header(dst, f"COLOR RGB  |  {cam_label}{sk_tag}", (255, 190, 100), in_place=True)
 
-    def render_depth_into(dst: np.ndarray) -> None:
+    def render_depth_into(dst: np.ndarray, *, base_x: int = 0, base_y: int = 0) -> None:
+        if has_multi:
+            _render_multi_strip(dst, "depth", base_x, base_y)
+            return
         ph, pw = dst.shape[:2]
         if d_in is not None and d_in.size > 0:
             _, pct = _fast_depth_colormap_bgr(d_in, cmap=cmap, z_min=z_min, z_max=z_max, out_w=pw, out_h=ph, dst=dst)
@@ -1078,15 +2100,56 @@ def compose_studio_canvas(
 
     def render_cloud_into(dst: np.ndarray) -> None:
         ph, pw = dst.shape[:2]
+        use_3dgs = (
+            cloud_render_mode == "gaussian_splat"
+            and gaussian_splat_adapter is not None
+            and getattr(gaussian_splat_adapter, "is_ready", False)
+        )
+        if has_multi or is_multi_layout:
+            pc_stride = 4 if (len(active_views) <= 2 and pw >= 560) else 5
+            render_combined_point_cloud_view(
+                active_views,
+                yaw_deg=yaw_deg,
+                pitch_deg=pitch_deg,
+                zoom=zoom,
+                out_w=pw,
+                out_h=ph,
+                z_min=z_min,
+                z_max=z_max,
+                cmap=cmap,
+                stride=pc_stride,
+                color_mode=cloud_color_mode,
+                skeleton=skeleton,
+                mirror=mirror,
+                rig_calibrated=rig_calibrated,
+                floor_level=floor_level,
+                gaussian_splat_adapter=gaussian_splat_adapter,
+                cloud_render_mode=cloud_render_mode,
+                enable_mv_rgb_splats=enable_mv_rgb_splats,
+                persist_bg_splats=persist_bg_splats,
+                frame_gen=frame_gen,
+                _dst=dst,
+            )
+            mode_tag = "3D GAUSSIAN SPLATS (CHRONO GPU)" if use_3dgs else "3D POINT CLOUD"
+            hdr_c = (
+                f"COMBINED {len(active_views)}-CAM {mode_tag} + 3D SKELETON"
+                if skel_on
+                else f"COMBINED {len(active_views)}-CAM {mode_tag}{sk_tag}"
+            )
+            _stamp_pane_header(dst, hdr_c, (85, 235, 195) if use_3dgs else (85, 205, 255), in_place=True)
+            return
         # Dense stride=4 in small Quad panes (still ~16k 2x2 splatted points in 504x353 -> 2x faster); stride=3 full-pane!
         pc_stride = 4 if (pw <= 560 and d_in is not None and d_in.shape[1] >= 640) else 3
         render_point_cloud_view(
             d_in, r_in, yaw_deg=yaw_deg, pitch_deg=pitch_deg, zoom=zoom,
             out_w=pw, out_h=ph, z_min=z_min, z_max=z_max, dcol=dcol, cmap=cmap,
-            stride=pc_stride, skeleton=skeleton, mirror=mirror, _dst=dst,
+            stride=pc_stride, skeleton=skeleton, mirror=mirror, floor_level=floor_level,
+            gaussian_splat_adapter=gaussian_splat_adapter, cloud_render_mode=cloud_render_mode,
+            persist_bg_splats=persist_bg_splats, frame_gen=frame_gen, _dst=dst,
         )
-        hdr_c = "3D POINT CLOUD + 3D SKELETON" if skel_on else "3D POINT CLOUD (Interactive Orbit)"
-        _stamp_pane_header(dst, hdr_c, (85, 185, 255), in_place=True)
+        mode_tag = "3D GAUSSIAN SPLATS (CHRONO GPU)" if use_3dgs else "3D POINT CLOUD"
+        hdr_c = f"{mode_tag} + 3D SKELETON" if skel_on else f"{mode_tag} (Interactive Orbit)"
+        _stamp_pane_header(dst, hdr_c, (85, 235, 195) if use_3dgs else (85, 185, 255), in_place=True)
 
     def render_align_into(dst: np.ndarray, *, rgb_in_dst: bool = False) -> None:
         ph, pw = dst.shape[:2]
@@ -1100,7 +2163,25 @@ def compose_studio_canvas(
         _stamp_pane_header(dst, "RGB-D STEREO ALIGNMENT OVERLAY", (255, 130, 200), in_place=True)
 
     gap = 4
-    if layout == STUDIO_LAYOUTS[0]:  # 2x2 Quad View (direct ROI renders into single preallocated canvas!)
+    if layout == STUDIO_LAYOUTS[6]:  # Multi-Kinect Combined: Top = Combined Depth Streams | Bottom = Combined 3D Point Cloud
+        ph_top = max(140, int((canvas_h - gap) * 0.44))
+        ph_bot = max(160, canvas_h - gap - ph_top)
+        out = _acquire_out(ph_top + gap + ph_bot, canvas_w)
+        out[ph_top : ph_top + gap, :] = 18
+        _render_multi_strip(out[0:ph_top, 0:canvas_w], "depth", 0, 0)
+        render_cloud_into(out[ph_top + gap : ph_top + gap + ph_bot, 0:canvas_w])
+        rects["cloud"] = (0, ph_top + gap, canvas_w, ph_bot)
+        if "depth" not in rects:
+            rects["depth"] = (0, 0, canvas_w, ph_top)
+    elif layout == STUDIO_LAYOUTS[7]:  # Multi-Kinect Grid: Top = RGB + Depth pairs | Bottom = Combined 3D Point Cloud
+        ph_top = max(180, int((canvas_h - gap) * 0.50))
+        ph_bot = max(160, canvas_h - gap - ph_top)
+        out = _acquire_out(ph_top + gap + ph_bot, canvas_w)
+        out[ph_top : ph_top + gap, :] = 18
+        _render_multi_strip(out[0:ph_top, 0:canvas_w], "rgb_depth", 0, 0)
+        render_cloud_into(out[ph_top + gap : ph_top + gap + ph_bot, 0:canvas_w])
+        rects["cloud"] = (0, ph_top + gap, canvas_w, ph_bot)
+    elif layout == STUDIO_LAYOUTS[0]:  # 2x2 Quad View (direct ROI renders into single preallocated canvas!)
         pw1 = max(160, (canvas_w - gap) // 2)
         pw2 = max(160, canvas_w - gap - pw1)
         ph1 = max(120, (canvas_h - gap) // 2)
@@ -1118,7 +2199,7 @@ def compose_studio_canvas(
 
         rgb_pre = False
         aln_pre = False
-        if r_in is not None and r_in.size > 0:
+        if (not has_multi) and r_in is not None and r_in.size > 0:
             cv2.resize(r_in, (pw1, ph1), dst=rgb_roi, interpolation=cv2.INTER_LINEAR)
             rgb_pre = True
             if pw2 == pw1 and ph2 == ph1:
@@ -1126,15 +2207,15 @@ def compose_studio_canvas(
                 aln_pre = True
 
         render_rgb_into(rgb_roi, already_resized=rgb_pre)
-        render_depth_into(dep_roi)
+        render_depth_into(dep_roi, base_x=pw1 + gap, base_y=0)
         render_cloud_into(cld_roi)
         render_align_into(aln_roi, rgb_in_dst=aln_pre)
-        rects = {
+        rects.update({
             "rgb": (0, 0, pw1, ph1),
             "depth": (pw1 + gap, 0, pw2, ph1),
             "cloud": (0, ph1 + gap, pw1, ph2),
             "align": (pw1 + gap, ph1 + gap, pw2, ph2),
-        }
+        })
     elif layout == STUDIO_LAYOUTS[1]:  # Split RGB | Depth (direct ROI renders, exact canvas_w x canvas_h)
         pw1 = max(160, (canvas_w - gap) // 2)
         pw2 = max(160, canvas_w - gap - pw1)
@@ -1143,8 +2224,8 @@ def compose_studio_canvas(
         out = _acquire_out(ph, out_w)
         out[:, pw1 : pw1 + gap] = 18
         render_rgb_into(out[:, 0:pw1])
-        render_depth_into(out[:, pw1 + gap : out_w])
-        rects = {"rgb": (0, 0, pw1, ph), "depth": (pw1 + gap, 0, pw2, ph)}
+        render_depth_into(out[:, pw1 + gap : out_w], base_x=pw1 + gap, base_y=0)
+        rects.update({"rgb": (0, 0, pw1, ph), "depth": (pw1 + gap, 0, pw2, ph)})
     elif layout == STUDIO_LAYOUTS[2]:
         out = _acquire_out(canvas_h, canvas_w)
         render_cloud_into(out)
@@ -1160,11 +2241,11 @@ def compose_studio_canvas(
     elif layout == STUDIO_LAYOUTS[4]:
         out = _acquire_out(canvas_h, canvas_w)
         render_rgb_into(out)
-        rects = {"rgb": (0, 0, canvas_w, canvas_h)}
+        rects.setdefault("rgb", (0, 0, canvas_w, canvas_h))
     else:
         out = _acquire_out(canvas_h, canvas_w)
         render_depth_into(out)
-        rects = {"depth": (0, 0, canvas_w, canvas_h)}
+        rects.setdefault("depth", (0, 0, canvas_w, canvas_h))
 
     if error_banner:
         cv2.rectangle(out, (12, out.shape[0] - 58), (out.shape[1] - 12, out.shape[0] - 12), (28, 28, 165), -1)
@@ -2364,6 +3445,641 @@ class _StudioSkeletonRunner:
                     pass
 
 
+_MULTI_SKEL_SLOT_BYTES = _SKEL_SHM_RGB_BYTES + _SKEL_SHM_DEP_BYTES  # 1,536,000 B per camera slot (640x480 RGB + uint16 mm Depth)
+
+
+def _run_multikinect_skeleton_worker_stdio(
+    shm_name: str,
+    num_cams: int = 2,
+    rig_calibration: str = "",
+    cams_json: str = "",
+) -> int:
+    """Isolated zero-GIL Heterogeneous Multi-Camera (N Kinects + M Webcams/PS3 Eyes) Skeleton + Cloud worker."""
+    proto_out = sys.stdout.buffer
+    orig_stderr = sys.stderr
+    sys.stdout = orig_stderr
+
+    _log_fh = None
+    _log_path = _get_studio_log_path()
+    try:
+        import faulthandler
+
+        _log_fh = open(_log_path, "a", encoding="utf-8", buffering=1)
+        _log_fh.write(f"\n=== Kononect Studio Multikonnect Skeleton Worker start (N={num_cams}, {time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n")
+        faulthandler.enable(file=_log_fh, all_threads=True)
+    except Exception:
+        _log_fh = None
+
+    def _wlog(msg: str) -> None:
+        if _log_fh is not None:
+            try:
+                _log_fh.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+                _log_fh.flush()
+            except Exception:
+                pass
+
+    try:
+        from kononect.precompile import precompile_runtime
+        precompile_runtime(include_capture=False, include_tracker=True, announce_launch=False, verbose=False)
+    except Exception:
+        pass
+
+    from kononect.multikonnect.rig import MultikonnectRig, MultikonnectTracker
+    from kononect.multikonnect.sources import CallbackCameraNode
+    try:
+        from kononect.gpu_runtime import GpuInitializationError
+    except Exception:
+        GpuInitializationError = RuntimeError  # type: ignore[misc,assignment]
+
+    # Support ANY number of mixed devices (N >= 1 Kinects + M >= 0 Webcams/PS3 Eyes — zero hardcoded 8-cam cap!)
+    parsed_descs: list[dict[str, Any]] = []
+    if cams_json and str(cams_json).strip():
+        try:
+            raw_d = json.loads(cams_json)
+            if isinstance(raw_d, list) and len(raw_d) >= 2:
+                parsed_descs = [d for d in raw_d if isinstance(d, dict)]
+        except Exception:
+            parsed_descs = []
+    n_slots = max(2, len(parsed_descs) if parsed_descs else int(num_cams))
+    if not parsed_descs:
+        parsed_descs = [
+            {"cam_id": f"kinect{i}", "modality": "rgbd", "label": f"Kinect(kinect{i})"}
+            for i in range(n_slots)
+        ]
+    cam_ids = [str(d.get("cam_id", f"cam{i}")) for i, d in enumerate(parsed_descs)]
+    calib_path = Path(rig_calibration) if (rig_calibration and str(rig_calibration).strip()) else None
+    loaded_cal: RigCalibration | None = None
+    if calib_path is not None and calib_path.is_file():
+        try:
+            cand = RigCalibration.load(calib_path)
+            if all(cid in cand.cameras for cid in cam_ids):
+                loaded_cal = cand
+        except Exception:
+            loaded_cal = None
+
+    # Build lightweight CallbackCameraNodes matching the live Kinects, PS3 Eyes, and USB Webcams
+    default_exts = default_multikinect_extrinsics(n_slots, STUDIO_RIG_PLACEMENTS[0])
+    nodes: list[CallbackCameraNode] = []
+    for i, desc in enumerate(parsed_descs):
+        cid = cam_ids[i]
+        mod = CameraModality(str(desc.get("modality", "rgbd")).lower())
+        if loaded_cal is not None and cid in loaded_cal.cameras:
+            intr = loaded_cal.cameras[cid].intrinsics
+            ext = loaded_cal.cameras[cid].extrinsics
+        else:
+            if all(k in desc for k in ("width", "height", "fx", "fy", "cx", "cy")):
+                intr = CameraIntrinsics(
+                    width=int(desc["width"]),
+                    height=int(desc["height"]),
+                    fx=float(desc["fx"]),
+                    fy=float(desc["fy"]),
+                    cx=float(desc["cx"]),
+                    cy=float(desc["cy"]),
+                )
+            elif mod == CameraModality.RGB:
+                intr = CameraIntrinsics.default_pinhole(640, 480, hfov_deg=68.0)
+            else:
+                intr = CameraIntrinsics.kinect_rgb_vga()
+            ext = CameraExtrinsics.identity_kononect_world() if i == 0 else default_exts[i]
+        nodes.append(
+            CallbackCameraNode(
+                cam_id=cid,
+                modality=mod,
+                intrinsics=intr,
+                extrinsics=ext,
+                provider=None,
+                label=str(desc.get("label", cid)),
+            )
+        )
+    rig = MultikonnectRig(nodes, calibration=loaded_cal, require_depth_anchor=True)
+    try:
+        tracker = MultikonnectTracker(
+            rig,
+            quality="balanced",
+            gpu="auto",
+            use_cloud_fusion=True,
+            tracking_detail="feet",
+            allow_cpu_fallback=False,
+            auto_recalibrate=True,
+            calibration_save_path=str(calib_path) if calib_path is not None else None,
+        )
+    except GpuInitializationError as gpu_exc:
+        _wlog(f"[ERROR] Multi-Kinect GPU INITIALIZATION FAILED — CPU ONLY: {gpu_exc}")
+        proto_out.write(
+            (
+                json.dumps({
+                    "ready": False,
+                    "gpu_error": str(gpu_exc),
+                    "cpu_only": True,
+                    "backend": "CPU ONLY (GPU INIT FAILED)",
+                    "log_path": str(_log_path),
+                }) + "\n"
+            ).encode("utf-8")
+        )
+        proto_out.flush()
+        return 3
+
+    if loaded_cal is None:
+        # Automatically arm zero-prop background self-calibration on secondary Kinects so moving for ~2-3s aligns clouds!
+        tracker.trigger_recalibrate()
+
+    backend = str(getattr(tracker, "active_backend_display", "MK-GPU"))
+    cpu_warnings = list(tracker.get_cpu_fallback_warnings()) if hasattr(tracker, "get_cpu_fallback_warnings") else []
+    _wlog(f"Multi-Kinect worker ready: cams={cam_ids} backend={backend} loaded_cal={loaded_cal is not None}")
+    proto_out.write(
+        (
+            json.dumps({
+                "ready": True,
+                "backend": backend,
+                "rig_calibrated": loaded_cal is not None,
+                "cpu_warnings": cpu_warnings,
+                "log_path": str(_log_path),
+            }) + "\n"
+        ).encode("utf-8")
+    )
+    proto_out.flush()
+
+    from multiprocessing.shared_memory import SharedMemory
+
+    shm = SharedMemory(name=shm_name, create=False)
+    slot_rgbs = [
+        np.ndarray((480, 640, 3), dtype=np.uint8, buffer=shm.buf, offset=i * _MULTI_SKEL_SLOT_BYTES)
+        for i in range(n_slots)
+    ]
+    slot_deps_u16 = [
+        np.ndarray((480, 640), dtype=np.uint16, buffer=shm.buf, offset=i * _MULTI_SKEL_SLOT_BYTES + _SKEL_SHM_RGB_BYTES)
+        for i in range(n_slots)
+    ]
+    deps_f32 = [np.empty((480, 640), dtype=np.float32) for _ in range(n_slots)]
+    last_recal_counts: dict[str, int] = {cid: 0 for cid in cam_ids}
+    dep_intr = CameraIntrinsics.kinect_depth_vga()
+    stdin_b = sys.stdin.buffer
+    try:
+        while True:
+            raw_line = stdin_b.readline()
+            if not raw_line:
+                break
+            req = json.loads(raw_line.decode("utf-8", errors="replace"))
+            cmd = req.get("cmd", "step")
+            if cmd == "stop":
+                break
+            if cmd == "recalibrate":
+                tracker.trigger_recalibrate()
+                proto_out.write((json.dumps({"recal_ack": True}) + "\n").encode("utf-8"))
+                proto_out.flush()
+                continue
+            if cmd == "reset_bg":
+                if hasattr(tracker, "reset_splat_background"):
+                    tracker.reset_splat_background()
+                proto_out.write((json.dumps({"reset_bg_ack": True}) + "\n").encode("utf-8"))
+                proto_out.flush()
+                continue
+
+            cams_meta = req.get("cams", [])
+            obs_map: dict[str, CameraObservation] = {}
+            now_ts = float(req.get("ts", time.perf_counter()))
+            for cm in cams_meta:
+                si = int(cm["slot"])
+                if not (0 <= si < n_slots):
+                    continue
+                cid = str(cm.get("cam_id", cam_ids[si]))
+                node = rig.nodes.get(cid)
+                if node is None:
+                    continue
+                has_rgb = bool(cm.get("has_rgb", True))
+                has_dep = bool(cm.get("has_depth", False)) and node.modality != CameraModality.RGB
+                dep_arr: np.ndarray | None = None
+                if has_dep:
+                    cv2.multiply(slot_deps_u16[si], 0.001, dst=deps_f32[si], dtype=cv2.CV_32F)
+                    dep_arr = deps_f32[si]
+                obs_map[cid] = CameraObservation(
+                    cam_id=cid,
+                    modality=CameraModality.RGBD if (has_rgb and has_dep) else (CameraModality.DEPTH if has_dep else CameraModality.RGB),
+                    timestamp=now_ts,
+                    intrinsics=node.intrinsics,
+                    extrinsics=node.extrinsics,
+                    rgb_bgr=slot_rgbs[si] if has_rgb else None,
+                    depth_m=dep_arr,
+                    depth_intrinsics=dep_intr if has_dep else None,
+                    dcol=int(cm.get("dcol", 0)),
+                    flip_depth_x=False,
+                    fps=float(cm.get("fps", 40.0)),
+                    seq=int(cm.get("seq", 0)),
+                    depth_is_kinect_ir=bool(has_dep and "kinect" in cid.lower()),
+                )
+
+            mv = MultiViewFrame(timestamp=now_ts, observations=obs_map, max_skew_ms=0.0)
+            t0 = time.perf_counter()
+            skel = tracker.step(mv)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+
+            # Build 26-joint (20 core + 6 cloud-fitted feet) World 3D payload!
+            if skel.feet_3d is not None and skel.feet_2d is not None and skel.feet_conf is not None and skel.feet_3d.shape == (6, 3):
+                j3_out = np.vstack([skel.joints_3d[:20], skel.feet_3d[:6]]).astype(np.float32)
+                j2_out = np.vstack([skel.joints_2d[:20], skel.feet_2d[:6]]).astype(np.float32)
+                st_out = list(skel.states[:20]) + [
+                    "VISIBLE" if float(skel.feet_conf[k]) >= 0.30 else "OCCLUDED" for k in range(6)
+                ]
+                cf_out = np.concatenate([skel.confidence[:20], skel.feet_conf[:6]]).astype(np.float32)
+            else:
+                j3_out = skel.joints_3d[:20].astype(np.float32)
+                j2_out = skel.joints_2d[:20].astype(np.float32)
+                st_out = list(skel.states[:20])
+                cf_out = skel.confidence[:20].astype(np.float32)
+
+            # Check if AutoRecalibrator solved/healed any camera extrinsics -> stream live back to Studio!
+            health = tracker.get_camera_health()
+            updated_exts: dict[str, dict[str, Any]] = {}
+            recal_summary: dict[str, dict[str, Any]] = {}
+            for cid_h, hst in health.items():
+                recal_summary[cid_h] = {
+                    "state": hst.state,
+                    "collected": int(hst.collected_pts),
+                    "target": int(hst.target_pts),
+                    "rmse": round(float(hst.last_healed_rmse_px), 2),
+                }
+                if int(hst.recal_count) > last_recal_counts.get(cid_h, 0):
+                    last_recal_counts[cid_h] = int(hst.recal_count)
+                    nd_h = rig.nodes.get(cid_h)
+                    if nd_h is not None:
+                        updated_exts[cid_h] = nd_h.extrinsics.to_dict()
+
+            rep_cf = tracker.last_cloud_fit_report
+            payload: dict[str, Any] = {
+                "active": bool(skel.active),
+                "torso_z": round(float(skel.torso_z), 3),
+                "infer_ms": round(dt_ms, 2),
+                "backend": str(getattr(tracker, "active_backend_display", backend)),
+                "states": st_out,
+                "j3": np.round(j3_out, 4).tolist(),
+                "j2": np.round(j2_out, 1).tolist(),
+                "conf": np.round(cf_out, 3).tolist(),
+                "cloud_pts": int(rep_cf.n_fg_points) if rep_cf is not None else 0,
+                "cloud_cams": dict(tracker.last_cloud_cam_counts),
+                "recal": recal_summary,
+            }
+            if updated_exts:
+                payload["updated_extrinsics"] = updated_exts
+            proto_out.write((json.dumps(payload) + "\n").encode("utf-8"))
+            proto_out.flush()
+    finally:
+        del slot_rgbs, slot_deps_u16
+        try:
+            shm.close()
+        except Exception:
+            pass
+        tracker.close()
+        if _log_fh is not None:
+            try:
+                import faulthandler
+                faulthandler.disable()
+            except Exception:
+                pass
+            try:
+                _log_fh.close()
+            except Exception:
+                pass
+    return 0
+
+
+class _StudioMultiSkeletonRunner:
+    """Async isolated Heterogeneous Multi-Camera (N Kinects + M Webcams/PS3 Eyes) skeleton + cloud worker."""
+
+    def __init__(
+        self,
+        num_cams: int,
+        rig_calibration_path: Path | None = None,
+        preferred_install_dir: Path | None = None,
+        cam_descriptors: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self._cam_descriptors: list[dict[str, Any]] = list(cam_descriptors) if cam_descriptors else []
+        self._num_cams = max(2, len(self._cam_descriptors) if self._cam_descriptors else int(num_cams))
+        self._rig_calib_path = rig_calibration_path
+        self._preferred = preferred_install_dir
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._stop = False
+        self._pending_views: list[StudioCameraView] | None = None
+        self._pending_recal: bool = False
+        self._pending_reset_bg: bool = False
+        self._latest: StudioSkeletonOverlay | None = None
+        self._latest_gen: int = 0
+        self._latest_cloud_pts: int = 0
+        self._latest_recal_info: dict[str, dict[str, Any]] = {}
+        self._pending_extrinsics: dict[str, CameraExtrinsics] = {}
+        self._ready: bool = False
+        self._start_ts: float = 0.0
+        self._status: str = "Loading Multi-Kinect GPU tracker..."
+        self._error: str = ""
+        self._cpu_warning: str = ""
+        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+
+    @property
+    def calib_loaded(self) -> bool:
+        return False
+
+    @property
+    def cpu_warning(self) -> str:
+        with self._lock:
+            return self._cpu_warning
+
+    def start(self) -> tuple[bool, str]:
+        worker_env: tuple[Path, Path] | None = None
+        repo_root = Path(__file__).resolve().parent.parent
+        if not getattr(sys, "frozen", False):
+            try:
+                import importlib.util
+                if importlib.util.find_spec("onnxruntime") is not None and _has_pose_models(repo_root / "models"):
+                    worker_env = (Path(sys.executable), repo_root)
+            except Exception:
+                worker_env = None
+        if worker_env is None:
+            worker_env = _discover_external_sdk_worker(self._preferred)
+        if worker_env is None:
+            return (
+                False,
+                "Multi-Kinect skeleton tracking requires the Kononect SDK & FP16 ONNX models.\n\n"
+                "Click 'Open Install Tab' to run One-Click Install automatically!",
+            )
+        self._stop = False
+        self._error = ""
+        self._cpu_warning = ""
+        self._ready = False
+        self._start_ts = time.perf_counter()
+        self._status = f"Loading {self._num_cams}-Kinect GPU tracker..."
+        self._thread = threading.Thread(
+            target=self._run_worker,
+            args=worker_env,
+            name="StudioMultiSkeletonWorker",
+            daemon=True,
+        )
+        self._thread.start()
+        return True, f"multikinect:{self._num_cams}"
+
+    def submit_views(self, views: list[StudioCameraView]) -> None:
+        with self._cond:
+            self._pending_views = list(views[: self._num_cams])
+            self._cond.notify()
+
+    def trigger_recalibrate(self) -> None:
+        with self._cond:
+            self._pending_recal = True
+            self._cond.notify()
+
+    def reset_splat_background(self) -> None:
+        with self._cond:
+            self._pending_reset_bg = True
+            self._cond.notify()
+
+    def pop_updated_extrinsics(self) -> dict[str, CameraExtrinsics]:
+        with self._lock:
+            out = dict(self._pending_extrinsics)
+            self._pending_extrinsics.clear()
+            return out
+
+    def get_latest_with_gen(self) -> tuple[StudioSkeletonOverlay | None, int, str, str]:
+        with self._lock:
+            st = self._status
+            if (not self._ready) and (not self._error) and self._start_ts > 0.0:
+                el = time.perf_counter() - self._start_ts
+                st = f"Loading {self._num_cams}-Kinect GPU tracker ({el:.1f}s)..."
+            return self._latest, self._latest_gen, st, self._error
+
+    def get_cloud_and_recal_status(self) -> tuple[int, dict[str, dict[str, Any]]]:
+        with self._lock:
+            return self._latest_cloud_pts, {k: dict(v) for k, v in self._latest_recal_info.items()}
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._pending_views = None
+            self._cond.notify_all()
+        proc = self._proc
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(b'{"cmd":"stop"}\n')
+                    proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.2)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.5)
+            self._thread = None
+        self._proc = None
+
+    def _run_worker(self, py_exe: Path, repo_root: Path) -> None:
+        from multiprocessing.shared_memory import SharedMemory
+
+        shm: SharedMemory | None = None
+        proc: subprocess.Popen[bytes] | None = None
+        stderr_tail: list[str] = []
+        try:
+            shm = SharedMemory(create=True, size=self._num_cams * _MULTI_SKEL_SLOT_BYTES)
+            slot_rgbs = [
+                np.ndarray((480, 640, 3), dtype=np.uint8, buffer=shm.buf, offset=i * _MULTI_SKEL_SLOT_BYTES)
+                for i in range(self._num_cams)
+            ]
+            slot_deps_u16 = [
+                np.ndarray((480, 640), dtype=np.uint16, buffer=shm.buf, offset=i * _MULTI_SKEL_SLOT_BYTES + _SKEL_SHM_RGB_BYTES)
+                for i in range(self._num_cams)
+            ]
+            cmd = [
+                str(py_exe),
+                "-W", "ignore:'kononect.studio' found in sys.modules:RuntimeWarning",
+                "-m", "kononect.studio",
+                "--multikinect-skeleton-worker",
+                "--multikinect-shm", shm.name,
+                "--multikinect-cams", str(self._num_cams),
+            ]
+            if self._cam_descriptors:
+                cmd.extend(["--multikinect-cams-json", json.dumps(self._cam_descriptors)])
+            if self._rig_calib_path is not None:
+                cmd.extend(["--rig-calibration", str(self._rig_calib_path)])
+            env = os.environ.copy()
+            old_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{old_pp}" if old_pp else str(repo_root)
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(repo_root),
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=creation_flags,
+            )
+            self._proc = proc
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+            def _drain(pipe: Any) -> None:
+                try:
+                    for raw_ln in pipe:
+                        txt = raw_ln.decode("utf-8", errors="replace").strip()
+                        if txt:
+                            stderr_tail.append(txt)
+                            if len(stderr_tail) > 12:
+                                del stderr_tail[:-12]
+                except Exception:
+                    pass
+
+            threading.Thread(target=_drain, args=(proc.stderr,), name="MultiSkelStderr", daemon=True).start()
+            ready_line = proc.stdout.readline()
+            if not ready_line:
+                raise RuntimeError("Multi-Kinect worker failed to start: " + " | ".join(stderr_tail[-2:]))
+            info = json.loads(ready_line.decode("utf-8", errors="replace"))
+            if not info.get("ready", True) or info.get("gpu_error"):
+                g_err = str(info.get("gpu_error") or "GPU init failed")
+                with self._lock:
+                    self._status = "CPU ONLY — GPU Init Failed"
+                    self._cpu_warning = f"CPU ONLY — GPU Init Failed: {g_err}"
+                raise RuntimeError(f"GPU Init Failed (CPU ONLY): {g_err}")
+            backend = str(info.get("backend", "MK-GPU"))
+            cpu_warns = [str(w) for w in (info.get("cpu_warnings") or []) if str(w).strip()]
+            with self._lock:
+                self._ready = True
+                if cpu_warns:
+                    self._cpu_warning = f"GPU fallback to CPU active: {'; '.join(cpu_warns)}"
+                self._status = f"Ready ({backend}) — fusing {self._num_cams} Kinects..."
+
+            last_done_t = 0.0
+            fps_ewma = 0.0
+            frame_seq = 0
+            while True:
+                with self._cond:
+                    while not self._stop and self._pending_views is None and not self._pending_recal and not self._pending_reset_bg:
+                        self._cond.wait(timeout=0.10)
+                    if self._stop:
+                        break
+                    do_recal = self._pending_recal
+                    self._pending_recal = False
+                    do_reset_bg = self._pending_reset_bg
+                    self._pending_reset_bg = False
+                    views_job = None if (do_recal or do_reset_bg) else self._pending_views
+                    if views_job is not None:
+                        self._pending_views = None
+
+                if do_reset_bg:
+                    proc.stdin.write(b'{"cmd":"reset_bg"}\n')
+                    proc.stdin.flush()
+                    proc.stdout.readline()
+                    if not do_recal:
+                        continue
+                if do_recal:
+                    proc.stdin.write(b'{"cmd":"recalibrate"}\n')
+                    proc.stdin.flush()
+                    proc.stdout.readline()
+                    continue
+                if not views_job:
+                    continue
+
+                cams_meta: list[dict[str, Any]] = []
+                frame_seq += 1
+                for si, vw in enumerate(views_job[: self._num_cams]):
+                    has_r = vw.rgb_bgr is not None and vw.rgb_bgr.size > 0
+                    has_d = vw.depth_m is not None and vw.depth_m.size > 0
+                    if has_r:
+                        assert vw.rgb_bgr is not None
+                        _pack_skel_shm_input(
+                            vw.rgb_bgr,
+                            vw.depth_m if has_d else None,
+                            slot_rgbs[si],
+                            slot_deps_u16[si],
+                            flip_x=False,
+                        )
+                    elif has_d:
+                        assert vw.depth_m is not None
+                        d_f = vw.depth_m if vw.depth_m.dtype == np.float32 else vw.depth_m.astype(np.float32, copy=False)
+                        d640 = cv2.resize(d_f, (640, 480), interpolation=cv2.INTER_NEAREST) if d_f.shape[:2] != (480, 640) else d_f
+                        cv2.multiply(d640, 1000.0, dst=slot_deps_u16[si], dtype=cv2.CV_16U)
+                        cv2.threshold(slot_deps_u16[si], 65534, 0, cv2.THRESH_TOZERO_INV, dst=slot_deps_u16[si])
+                    cams_meta.append({
+                        "slot": si,
+                        "cam_id": vw.cam_id,
+                        "has_rgb": has_r,
+                        "has_depth": has_d,
+                        "dcol": int(vw.dcol),
+                        "fps": float(max(vw.rgb_fps, vw.depth_fps, 30.0)),
+                        "seq": frame_seq,
+                    })
+
+                req_b = (json.dumps({"cmd": "step", "ts": time.perf_counter(), "cams": cams_meta}) + "\n").encode("utf-8")
+                proc.stdin.write(req_b)
+                proc.stdin.flush()
+                res_line = proc.stdout.readline()
+                if not res_line:
+                    if not self._stop:
+                        raise RuntimeError("Multi-Kinect worker exited: " + " | ".join(stderr_tail[-2:]))
+                    break
+                t_done = time.perf_counter()
+                if last_done_t > 0.0:
+                    dt_c = t_done - last_done_t
+                    if 0.001 <= dt_c <= 1.0:
+                        inst = 1.0 / dt_c
+                        fps_ewma = inst if fps_ewma <= 0.0 else (0.8 * fps_ewma + 0.2 * inst)
+                last_done_t = t_done
+
+                res = json.loads(res_line.decode("utf-8", errors="replace"))
+                j3_a = np.asarray(res["j3"], dtype=np.float32)
+                j2_a = np.asarray(res["j2"], dtype=np.float32)
+                cf_a = np.asarray(res.get("conf", [0.0] * len(j3_a)), dtype=np.float32)
+                ov = StudioSkeletonOverlay(
+                    joints_3d=j3_a,
+                    joints_2d=j2_a,
+                    states=tuple(res["states"]),
+                    active=bool(res["active"]),
+                    torso_z=float(res["torso_z"]),
+                    infer_ms=float(res["infer_ms"]),
+                    backend=str(res.get("backend", backend)),
+                    fps=fps_ewma,
+                    conf=cf_a,
+                    tracking_detail="feet" if j3_a.shape[0] >= 26 else "basic",
+                )
+                upd_exts = res.get("updated_extrinsics") or {}
+                c_pts = int(res.get("cloud_pts", 0))
+                rec_info = res.get("recal") or {}
+                with self._lock:
+                    self._latest = ov
+                    self._latest_gen += 1
+                    self._latest_cloud_pts = c_pts
+                    self._latest_recal_info = rec_info
+                    for cid_u, ext_d in upd_exts.items():
+                        try:
+                            self._pending_extrinsics[cid_u] = CameraExtrinsics.from_dict(ext_d)
+                        except Exception:
+                            pass
+                    if ov.active:
+                        self._status = f"{ov.backend} ({ov.infer_ms:.1f}ms · {c_pts} cloud pts)"
+                    else:
+                        self._status = f"{ov.backend} (searching {self._num_cams} Kinects...)"
+        except Exception as exc:
+            with self._lock:
+                self._error = str(exc)
+                self._status = "Multi-Kinect worker error"
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            self._proc = None
+            del slot_rgbs, slot_deps_u16
+            if shm is not None:
+                try:
+                    shm.close()
+                    shm.unlink()
+                except Exception:
+                    pass
+
+
 class _StudioCalibratorWorker:
     """Background 360-degree TurnaroundBodyCalibrator worker (keeps GUI _tick <0.5ms even during Numba JIT / pure-Python!)."""
 
@@ -2507,14 +4223,352 @@ class _StudioCalibratorWorker:
             self._emit_update()
 
 
+class _StudioDepthEngineAdapter:
+    """Zero-startup-cost background wrapper around `ChronoGpuHoleFreeDepthEngine` (preserves STUDIO_LIGHTWEIGHT_PURITY_OK!).
+
+    Lazy-compiles / loads the single-graph HIP/CUDA black-surface depth engine on a daemon thread so the
+    Studio window opens instantly, caches completed 640x480 metric depth by `(frame_gen, cam_id, mode)` so
+    3D orbiting is 0.0 ms, and fails loudly if HIP/CUDA init is unavailable (zero silent CPU downgrades!).
+    """
+
+    def __init__(self, on_ready: Any = None) -> None:
+        self._lock = threading.Lock()
+        self._on_ready = on_ready
+        self._engine: Any = None
+        self._init_started = False
+        self._init_done = False
+        self._failed_reason: str = ""
+        self._backend_label: str = "Compiling Chrono GPU Depth..."
+        self._last_ms: float = 0.0
+        self._cache: dict[str, tuple[int, str, np.ndarray]] = {}
+        self._latest_by_cam: dict[str, np.ndarray] = {}
+        self._closed = False
+
+    def ensure_started(self) -> None:
+        with self._lock:
+            if self._init_started or self._closed:
+                return
+            self._init_started = True
+        threading.Thread(target=self._init_bg, name="StudioDepthEngineInit", daemon=True).start()
+
+    def _init_bg(self) -> None:
+        try:
+            from kononect.chrono_gpu_depth_engine import ChronoGpuHoleFreeDepthEngine
+            eng = ChronoGpuHoleFreeDepthEngine(width=640, height=480, iters=12, device_id=0)
+            with self._lock:
+                if self._closed:
+                    eng.close()
+                    return
+                self._engine = eng
+                self._backend_label = eng.backend_label
+                self._init_done = True
+            if self._on_ready is not None:
+                try:
+                    self._on_ready()
+                except Exception:
+                    pass
+        except Exception as exc:
+            err_s = f"CPU ONLY — GPU Depth Init Failed: {exc}"
+            print(f"[Kononect Studio] [ERROR] {err_s}", file=sys.stderr)
+            with self._lock:
+                self._engine = None
+                self._failed_reason = str(exc)
+                self._backend_label = err_s
+                self._init_done = True
+            if self._on_ready is not None:
+                try:
+                    self._on_ready()
+                except Exception:
+                    pass
+
+    @property
+    def is_ready(self) -> bool:
+        with self._lock:
+            return self._engine is not None
+
+    @property
+    def status_line(self) -> str:
+        with self._lock:
+            if self._engine is not None:
+                ms_s = f" ({self._last_ms:.1f}ms)" if self._last_ms > 0.0 else ""
+                return f"Depth Engine: {self._backend_label}{ms_s}"
+            if self._failed_reason:
+                return f"Depth Engine: {self._backend_label}"
+            if self._init_started:
+                return "Depth Engine: Compiling Chrono GPU Graph..."
+            return "Depth Engine: PS1080 Silicon-Tuned (Raw ASIC)"
+
+    def reset_temporal(self) -> None:
+        with self._lock:
+            self._cache.clear()
+            self._latest_by_cam.clear()
+            eng = self._engine
+        if eng is not None:
+            try:
+                eng.reset()
+            except Exception:
+                pass
+
+    def get_latest_depth(self, cam_id: str, fallback: np.ndarray | None) -> np.ndarray | None:
+        with self._lock:
+            cached = self._latest_by_cam.get(cam_id)
+        return cached if cached is not None else fallback
+
+    def complete_cached(
+        self,
+        frame_gen: int,
+        cam_id: str,
+        depth_m: np.ndarray | None,
+        rgb_bgr: np.ndarray | None,
+        *,
+        mode: str = "chrono_gpu",
+        temporal: bool = True,
+    ) -> np.ndarray | None:
+        if depth_m is None or depth_m.size == 0 or mode != "chrono_gpu":
+            return depth_m
+        self.ensure_started()
+        with self._lock:
+            hit = self._cache.get(cam_id)
+            if hit is not None and hit[0] == frame_gen and hit[1] == mode:
+                return hit[2]
+            eng = self._engine
+        if eng is None:
+            return depth_m
+        try:
+            out = eng.complete(
+                depth_m,
+                rgb_bgr,
+                flip_x=False,
+                rgb_already_aligned=False,
+                temporal=bool(temporal),
+                copy_out=True,
+                cam_key=str(cam_id),
+            )
+            ms = float(eng.last_ms)
+            with self._lock:
+                self._last_ms = ms if self._last_ms <= 0.0 else (0.8 * self._last_ms + 0.2 * ms)
+                self._cache[cam_id] = (int(frame_gen), mode, out)
+                self._latest_by_cam[cam_id] = out
+            return out
+        except Exception:
+            return depth_m
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            eng = self._engine
+            self._engine = None
+            self._cache.clear()
+            self._latest_by_cam.clear()
+        if eng is not None:
+            try:
+                eng.close()
+            except Exception:
+                pass
+
+
+class _StudioGaussianSplatAdapter:
+    """Zero-startup-cost background wrapper around `ChronoGpuGaussianSplatEngine` (preserves STUDIO_LIGHTWEIGHT_PURITY_OK!).
+
+    Lazy-compiles / loads the HIP/CUDA 3D Gaussian Splatting engine on a daemon thread, caches `build_scene()`
+    per frame generation so orbiting the 3D Explorer runs ONLY GPU EWA splatting (`~1.4 ms`, `700 Hz`!), and fuses
+    calibrated PS3 Eye / USB Webcam RGB streams directly into the live 3D Gaussian cloud!
+    """
+
+    def __init__(self, on_ready: Any = None) -> None:
+        self._lock = threading.Lock()
+        self._on_ready = on_ready
+        self._engine: Any = None
+        self._init_started = False
+        self._failed_reason: str = ""
+        self._backend_label: str = "Compiling Chrono GPU 3DGS..."
+        self._last_build_key: tuple[Any, ...] | None = None
+        self._last_stats: Any = None
+        self._closed = False
+
+    def ensure_started(self) -> None:
+        with self._lock:
+            if self._init_started or self._closed:
+                return
+            self._init_started = True
+        threading.Thread(target=self._init_bg, name="StudioGaussianSplatInit", daemon=True).start()
+
+    def _init_bg(self) -> None:
+        try:
+            from kononect.chrono_gpu_gaussian_splat import ChronoGpuGaussianSplatEngine
+            eng = ChronoGpuGaussianSplatEngine(max_gaussians=262_144, max_fb_w=1280, max_fb_h=800, device_id=0)
+            with self._lock:
+                if self._closed:
+                    eng.close()
+                    return
+                self._engine = eng
+                self._backend_label = eng.backend_label
+            if self._on_ready is not None:
+                try:
+                    self._on_ready()
+                except Exception:
+                    pass
+        except Exception as exc:
+            err_s = f"3DGS GPU Init Failed: {exc}"
+            print(f"[Kononect Studio] [WARNING] {err_s}", file=sys.stderr)
+            with self._lock:
+                self._engine = None
+                self._failed_reason = str(exc)
+                self._backend_label = err_s
+            if self._on_ready is not None:
+                try:
+                    self._on_ready()
+                except Exception:
+                    pass
+
+    @property
+    def is_ready(self) -> bool:
+        with self._lock:
+            return self._engine is not None
+
+    @property
+    def status_line(self) -> str:
+        with self._lock:
+            if self._engine is not None:
+                st = self._last_stats
+                if st is not None and st.total_gaussians > 0:
+                    tags: list[str] = []
+                    if getattr(st, "persistent_bg_gaussians", 0) > 0:
+                        tags.append(f"+{st.persistent_bg_gaussians // 1000}k BG")
+                    if st.multiview_rgb_gaussians > 0:
+                        tags.append(f"+{st.multiview_rgb_gaussians:,} RGB")
+                    tag_s = ", ".join(tags) if tags else "Kinect"
+                    return f"3DGS: {st.total_gaussians // 1000}k splats ({tag_s}) · {st.total_ms:.1f}ms"
+                return f"3DGS: {self._backend_label} ready"
+            if self._failed_reason:
+                return f"3DGS: Fallback Point Cloud ({self._failed_reason[:40]})"
+            if self._init_started:
+                return "3DGS: Compiling Chrono GPU Kernels..."
+            return "3DGS: Classic Point Cloud Mode"
+
+    def invalidate_scene(self) -> None:
+        with self._lock:
+            self._last_build_key = None
+
+    def reset_background(self) -> None:
+        with self._lock:
+            self._last_build_key = None
+            eng = self._engine
+        if eng is not None and hasattr(eng, "reset_background"):
+            try:
+                eng.reset_background()
+            except Exception:
+                pass
+
+    def render_views_into_bgra(
+        self,
+        *,
+        frame_gen: int,
+        views: list[StudioCameraView] | tuple[StudioCameraView, ...],
+        canvas_bgra: np.ndarray,
+        cam_pos: np.ndarray,
+        right: np.ndarray,
+        up: np.ndarray,
+        fwd: np.ndarray,
+        f_px: float,
+        cx_o: float,
+        cy_o: float,
+        z_min: float,
+        z_max: float,
+        stride: int,
+        color_mode: str,
+        mirror_world_x: bool,
+        rig_calibrated: bool,
+        enable_mv_rgb: bool,
+        floor_level: tuple[np.ndarray, np.ndarray] | None,
+        persist_background: bool = True,
+        enable_gap_fill: bool = True,
+        person_box: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> Any:
+        self.ensure_started()
+        with self._lock:
+            eng = self._engine
+            last_bk = self._last_build_key
+        if eng is None:
+            return None
+        build_key = (
+            int(frame_gen),
+            len(views),
+            int(stride),
+            str(color_mode),
+            bool(mirror_world_x),
+            bool(rig_calibrated),
+            bool(enable_mv_rgb),
+            bool(persist_background),
+            round(float(z_min), 3),
+            round(float(z_max), 3),
+        )
+        try:
+            if build_key != last_bk:
+                eng.build_scene(
+                    views,
+                    z_min=z_min,
+                    z_max=z_max,
+                    stride=stride,
+                    color_mode=color_mode,
+                    mirror_world_x=mirror_world_x,
+                    rig_calibrated=rig_calibrated,
+                    enable_multiview_rgb=enable_mv_rgb,
+                    enable_plane_sweep_stereo=enable_mv_rgb,
+                    persist_background=bool(persist_background),
+                    person_box=person_box,
+                )
+                with self._lock:
+                    self._last_build_key = build_key
+            eng.render_splats_into_bgra(
+                canvas_bgra,
+                cam_pos=cam_pos,
+                right=right,
+                up=up,
+                fwd=fwd,
+                f_px=f_px,
+                cx_o=cx_o,
+                cy_o=cy_o,
+                floor_level=floor_level,
+                backface_cull=True,
+                enable_gap_fill=bool(enable_gap_fill),
+                return_depth=False,
+            )
+            st = eng.last_stats
+            with self._lock:
+                self._last_stats = st
+            return st
+        except Exception:
+            return None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            eng = self._engine
+            self._engine = None
+            self._last_build_key = None
+        if eng is not None:
+            try:
+                eng.close()
+            except Exception:
+                pass
+
+
 class _StudioRenderWorker:
     """Triple-buffered zero-extra-copy BGR compositor so heavy Quad/3D rendering NEVER blocks the Qt GUI thread!"""
 
-    def __init__(self, on_ready: Any = None) -> None:
+    def __init__(
+        self,
+        on_ready: Any = None,
+        depth_engine: _StudioDepthEngineAdapter | None = None,
+        gsplat_engine: _StudioGaussianSplatAdapter | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._stop = False
         self._on_ready = on_ready
+        self._depth_engine = depth_engine
+        self._gsplat_engine = gsplat_engine
         self._pending: tuple[tuple[Any, ...], dict[str, Any]] | None = None
         self._bgr_slots: list[np.ndarray | None] = [None, None, None]
         self._front_idx: int = -1  # Currently referenced by Qt QImage(Format_BGR888) paintEvent
@@ -2570,6 +4624,31 @@ class _StudioRenderWorker:
             vh = int(kw["canvas_h"])
             try:
                 t0 = time.perf_counter()
+                d_mode = str(kw.pop("_depth_engine_mode", "raw_silicon"))
+                f_gen = int(kw.pop("_frame_gen", 0))
+                if self._gsplat_engine is not None and kw.get("cloud_render_mode") == "gaussian_splat":
+                    kw["gaussian_splat_adapter"] = self._gsplat_engine
+                    kw["frame_gen"] = f_gen
+                if d_mode == "chrono_gpu" and self._depth_engine is not None:
+                    mvs = kw.get("multi_views")
+                    if mvs is not None and len(mvs) >= 2:
+                        from dataclasses import replace as _dc_replace
+                        new_mvs = []
+                        for vw_i in mvs:
+                            if vw_i.depth_m is not None and vw_i.depth_m.size > 0:
+                                d_comp = self._depth_engine.complete_cached(
+                                    f_gen, vw_i.cam_id, vw_i.depth_m, vw_i.rgb_bgr, mode=d_mode, temporal=False
+                                )
+                                new_mvs.append(_dc_replace(vw_i, depth_m=d_comp))
+                            else:
+                                new_mvs.append(vw_i)
+                        kw["multi_views"] = new_mvs
+                        if new_mvs and new_mvs[0].depth_m is not None:
+                            kw["depth_m"] = new_mvs[0].depth_m
+                    elif kw.get("depth_m") is not None:
+                        kw["depth_m"] = self._depth_engine.complete_cached(
+                            f_gen, "primary", kw.get("depth_m"), kw.get("rgb_bgr"), mode=d_mode, temporal=True
+                        )
                 slot = self._bgr_slots[write_idx]
                 if slot is None or slot.shape != (vh, vw, 3):
                     slot = np.empty((vh, vw, 3), dtype=np.uint8)
@@ -2653,6 +4732,7 @@ def launch_fluent_studio(
     from PySide6.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QMouseEvent, QPainter, QPixmap, QShortcut, QWheelEvent
     from PySide6.QtWidgets import (
         QApplication,
+        QDialog,
         QFileDialog,
         QHBoxLayout,
         QLabel,
@@ -2811,6 +4891,9 @@ def launch_fluent_studio(
     class KononectStudioWindow(MSFluentWindow):
         _render_ready_sig = Signal()
         _calib_update_sig = Signal()
+        _depth_ready_sig = Signal()
+        _gsplat_ready_sig = Signal()
+        _connect_done_sig = Signal(object)
 
         def __init__(self) -> None:
             super().__init__()
@@ -2836,6 +4919,9 @@ def launch_fluent_studio(
 
             self._rig: _LightweightCaptureRig | None = None
             self._nodes: list[CameraNode] = []
+            self._connecting_live: bool = False
+            self._connect_req_id: int = 0
+            self._connect_done_sig.connect(self._on_connect_live_done, Qt.ConnectionType.QueuedConnection)
             self._recorder: KononectDatasetRecorder | None = None
             self._rec_zip_target: Path | None = None
             self._rec_t0: float = 0.0
@@ -2878,7 +4964,15 @@ def launch_fluent_studio(
             self._cached_blur_rgb: np.ndarray | None = None
             self._render_ready_sig.connect(self._present_ready_frame, Qt.ConnectionType.QueuedConnection)
             self._calib_update_sig.connect(self._on_calib_worker_update, Qt.ConnectionType.QueuedConnection)
-            self._render_worker: _StudioRenderWorker = _StudioRenderWorker(on_ready=self._render_ready_sig.emit)
+            self._depth_ready_sig.connect(self._on_depth_engine_ready, Qt.ConnectionType.QueuedConnection)
+            self._gsplat_ready_sig.connect(self._on_gsplat_engine_ready, Qt.ConnectionType.QueuedConnection)
+            self._depth_engine: _StudioDepthEngineAdapter = _StudioDepthEngineAdapter(on_ready=self._depth_ready_sig.emit)
+            self._gsplat_engine: _StudioGaussianSplatAdapter = _StudioGaussianSplatAdapter(on_ready=self._gsplat_ready_sig.emit)
+            self._render_worker: _StudioRenderWorker = _StudioRenderWorker(
+                on_ready=self._render_ready_sig.emit,
+                depth_engine=self._depth_engine,
+                gsplat_engine=self._gsplat_engine,
+            )
             self._last_submitted_render_key: tuple[Any, ...] | None = None
             self._last_render_key: tuple[Any, ...] | None = None
             self._last_valid_pct: float | None = None
@@ -2900,10 +4994,32 @@ def launch_fluent_studio(
             self._pitch_deg: float = 16.0
             self._zoom: float = 1.0
             self._hover_xy: tuple[int, int] = (-1, -1)
-            self._cam_specs: list[tuple[str, str]] = []
+            self._cam_specs: list[tuple[str, list[str]]] = []
+            self._last_found_cameras: dict[str, Any] = {}
+            self._sync_coord: MultiKinectSyncCoordinator | None = None
+            self._last_multi_views: list[StudioCameraView] = []
+            self._multi_kinect_seqs: dict[str, tuple[int, int]] = {}
+            self._tdm_depth_hold = TdmCleanDepthHold(hold_ttl_s=3.0, peak_ratio=0.76)
+            self._multi_rgb_flip_rings: dict[str, list[np.ndarray | None]] = {}
+            self._multi_rgb_flip_idx: dict[str, int] = {}
+            self._multi_skel_runner: _StudioMultiSkeletonRunner | None = None
             self._save_dir = Path.home() / "Documents" / "KononectRecordings"
             self._save_dir.mkdir(parents=True, exist_ok=True)
             self._calib_path = self._save_dir / "body_calibration.json"
+            self._rig_calib_path = self._save_dir / "multikonnect_rig.json"
+            self._rig_calibration: RigCalibration | None = None
+            self._rig_calibrated: bool = False
+            self._floor_est_ref: FloorPlaneEstimate | None = None
+            self._floor_level_xf: tuple[np.ndarray, np.ndarray] | None = None
+            self._floor_est_ts: float = 0.0
+            self._floor_gen: int = 0
+            self._auto_align_pending: bool = False
+            self._auto_align_t0: float = 0.0
+            self._cloud_align_lock = threading.Lock()
+            self._cloud_align_busy: bool = False
+            self._cloud_align_results: list[tuple[str, CloudAlignmentResult, bool]] = []
+            self._fg_motion_aligners: dict[str, ForegroundMotionAutoAligner] = {}
+            self._fg_motion_last_ts: float = 0.0
             self._calib_summary = _inspect_calibration_file(self._calib_path)
             self._install_proc: QProcess | None = None
             local_root = Path(__file__).resolve().parent.parent
@@ -3000,6 +5116,13 @@ def launch_fluent_studio(
             btn_rescan.clicked.connect(self._rescan_cameras)
             top_l.addWidget(btn_rescan)
 
+            btn_mix = PushButton(FIF.ADD_TO, "Mix Cams", top_card)
+            btn_mix.setToolTip(
+                "Build a custom Multikonnect rig combining >= 1 Kinect with ANY number of USB Webcams, PS3 Eyes, or IP/RTSP streams"
+            )
+            btn_mix.clicked.connect(self._on_open_rig_mixer)
+            top_l.addWidget(btn_mix)
+
             self._btn_connect = PrimaryPushButton(FIF.PLAY, "Connect Live", top_card)
             self._btn_connect.clicked.connect(self._toggle_connect)
             top_l.addWidget(self._btn_connect)
@@ -3031,6 +5154,14 @@ def launch_fluent_studio(
             self._btn_calibrate.setChecked(self._calib_active)
             self._btn_calibrate.toggled.connect(self._toggle_calibration)
             top_l.addWidget(self._btn_calibrate)
+
+            self._btn_align_rig = PushButton(FIF.ALIGNMENT, "Align Kinects", top_card)
+            self._btn_align_rig.setToolTip(
+                "Zero-prop Multi-Kinect Auto-Alignment — aligns multiple Kinects' depth clouds & 3D skeleton in ~3 seconds"
+            )
+            self._btn_align_rig.setEnabled(False)
+            self._btn_align_rig.clicked.connect(self._on_align_kinects)
+            top_l.addWidget(self._btn_align_rig)
 
             btn_install = PushButton(FIF.DOWNLOAD, "Install", top_card)
             btn_install.setToolTip("One-Click Install Kononect SDK, FP16 GPU Tracking Models & Amethyst VR Plugin")
@@ -3074,14 +5205,38 @@ def launch_fluent_studio(
 
             hw_l.addWidget(CaptionLabel("Kinect Hardware Profile", c_hw))
             self._prof_combo = ComboBox(c_hw)
-            self._prof_combo.addItems(["auto", "stock", "safe", "ultra", "max", "extreme", "worldrecord", "roi120"])
+            self._prof_combo.addItems(["auto", "stock", "safe", "hub3_40hz", "hub3_30hz", "ultra", "max", "extreme", "worldrecord", "roi120"])
             hw_l.addWidget(self._prof_combo)
+
+            hw_l.addWidget(CaptionLabel("Multi-Kinect IR Sync Mode", c_hw))
+            self._sync_combo = ComboBox(c_hw)
+            self._sync_combo.addItems(list(STUDIO_SYNC_MODES))
+            self._sync_combo.setToolTip("auto = Firmware 125 us USB-SOFFN TDM (fw_tdm) on Rev 4 Kinects; 'opposite' keeps both lasers ON continuously for 180-deg facing Kinects")
+            self._sync_combo.currentTextChanged.connect(self._apply_live_sync_mode)
+            hw_l.addWidget(self._sync_combo)
+
+            hw_l.addWidget(CaptionLabel("Multi-Kinect Room Placement", c_hw))
+            self._placement_combo = ComboBox(c_hw)
+            self._placement_combo.addItems(list(STUDIO_RIG_PLACEMENTS))
+            self._placement_combo.setToolTip("Auto-Detect 360° automatically detects any camera angle & distance with zero user setup; pick a preset only to constrain search")
+            self._placement_combo.currentTextChanged.connect(self._apply_live_rig_placement)
+            hw_l.addWidget(self._placement_combo)
 
             hw_l.addWidget(CaptionLabel("Optical Range Mode (Modded Hot-Switch)", c_hw))
             self._range_combo = ComboBox(c_hw)
             self._range_combo.addItems(["normal", "near", "ultra_near"])
             self._range_combo.currentTextChanged.connect(self._apply_live_range)
             hw_l.addWidget(self._range_combo)
+
+            hw_l.addWidget(CaptionLabel("Onboard IR Exposure (Real Silicon SNR)", c_hw))
+            self._ir_exp_combo = ComboBox(c_hw)
+            self._ir_exp_combo.addItems([lbl for lbl, _ in STUDIO_IR_EXPOSURE_MODES])
+            self._ir_exp_combo.setToolTip(
+                "Extends passive MT9M001 IR CMOS shutter integration (zero laser overdrive!) to capture +9,600..+14,600 "
+                "more real physical depth pixels off matte-black surfaces inside the PS1080 ASIC BEFORE Chrono GPU refinement!"
+            )
+            self._ir_exp_combo.currentTextChanged.connect(self._apply_live_ir_exposure)
+            hw_l.addWidget(self._ir_exp_combo)
 
             r_las = QHBoxLayout()
             r_las.addWidget(BodyLabel("IR Laser (830 nm)", c_hw))
@@ -3122,6 +5277,67 @@ def launch_fluent_studio(
             self._cmap_combo.currentTextChanged.connect(lambda _t: self._request_redraw())
             vp_l.addWidget(self._cmap_combo)
 
+            vp_l.addWidget(CaptionLabel("3D Cloud Render Mode", c_vp))
+            self._cloud_mode_combo = ComboBox(c_vp)
+            self._cloud_mode_combo.addItems([lbl for lbl, _ in STUDIO_3D_RENDER_MODES])
+            self._cloud_mode_combo.setToolTip(
+                "3D Gaussian Splats (Chrono GPU): 100% VRAM-resident HIP/CUDA anisotropic EWA 3D Gaussian Splatting "
+                "with live multi-view RGB fusion & stereo Gaussian spawning from calibrated PS3 Eyes/Webcams (~2-4 ms, 0 DirectML!)."
+            )
+            self._cloud_mode_combo.currentTextChanged.connect(self._on_cloud_mode_changed)
+            vp_l.addWidget(self._cloud_mode_combo)
+
+            r_mvgs = QHBoxLayout()
+            r_mvgs.addWidget(BodyLabel("RGB Aux → 3D Splat Fusion", c_vp))
+            r_mvgs.addStretch(1)
+            self._mv_splat_sw = SwitchButton(c_vp)
+            self._mv_splat_sw.setOnText("")
+            self._mv_splat_sw.setOffText("")
+            self._mv_splat_sw.setChecked(True)
+            self._mv_splat_sw.setToolTip(
+                "When enabled on calibrated rigs, PS3 Eyes & external Webcams fuse multi-view albedo and run GPU "
+                "plane-sweep ZNCC stereo to spawn new metric 3D Gaussians inside Kinect blind spots & black voids!"
+            )
+            self._mv_splat_sw.checkedChanged.connect(lambda _c: self._request_redraw())
+            r_mvgs.addWidget(self._mv_splat_sw)
+            vp_l.addLayout(r_mvgs)
+
+            r_pbg = QHBoxLayout()
+            r_pbg.addWidget(BodyLabel("Persist BG & Gap-Fill", c_vp))
+            r_pbg.addStretch(1)
+            self._persist_bg_sw = SwitchButton(c_vp)
+            self._persist_bg_sw.setOnText("")
+            self._persist_bg_sw.setOffText("")
+            self._persist_bg_sw.setChecked(True)
+            self._persist_bg_sw.setToolTip(
+                "Maintains a GPU 4 cm spatial-hashed persistent room background map (fills occlusion voids behind "
+                "moving users & separates clean 3D foreground human for Full-Splat Skeleton tracking) + GPU interior crack closure."
+            )
+            self._persist_bg_sw.checkedChanged.connect(lambda _c: self._request_redraw())
+            r_pbg.addWidget(self._persist_bg_sw)
+            vp_l.addLayout(r_pbg)
+
+            btn_reset_bg = PushButton(FIF.SYNC, "Reset Persisted BG Map", c_vp)
+            btn_reset_bg.setToolTip("Clear persisted static background 3D Gaussians if you move furniture or cameras")
+            btn_reset_bg.clicked.connect(self._on_reset_splat_bg)
+            vp_l.addWidget(btn_reset_bg)
+
+            vp_l.addWidget(CaptionLabel("Combined 3D Cloud Coloring", c_vp))
+            self._cloud_color_combo = ComboBox(c_vp)
+            self._cloud_color_combo.addItems([lbl for lbl, _ in STUDIO_CLOUD_COLOR_MODES])
+            self._cloud_color_combo.currentTextChanged.connect(lambda _t: self._request_redraw())
+            vp_l.addWidget(self._cloud_color_combo)
+
+            vp_l.addWidget(CaptionLabel("Depth Engine (Black-Surface Fix)", c_vp))
+            self._depth_engine_combo = ComboBox(c_vp)
+            self._depth_engine_combo.addItems([lbl for lbl, _ in STUDIO_DEPTH_ENGINES])
+            self._depth_engine_combo.setToolTip(
+                "Hole-Free Black-Surface (Chrono GPU): Pass 112 PS1080 silicon tuning + 100% GPU-resident "
+                "Chrono HIP/CUDA Graph anisotropic diffusion (~2.6 ms, 0.00% holes on black surfaces, 0-lux safe, zero DirectML)."
+            )
+            self._depth_engine_combo.currentTextChanged.connect(self._on_depth_engine_changed)
+            vp_l.addWidget(self._depth_engine_combo)
+
             r_z = QHBoxLayout()
             self._zmin_spin = DoubleSpinBox(c_vp)
             self._zmin_spin.setMinimumWidth(84)
@@ -3132,7 +5348,7 @@ def launch_fluent_studio(
             self._zmin_spin.valueChanged.connect(lambda _v: self._request_redraw())
             self._zmax_spin = DoubleSpinBox(c_vp)
             self._zmax_spin.setMinimumWidth(84)
-            self._zmax_spin.setRange(1.0, 6.5)
+            self._zmax_spin.setRange(1.0, 8.0)
             self._zmax_spin.setSingleStep(0.2)
             self._zmax_spin.setValue(4.50)
             self._zmax_spin.setSuffix(" m")
@@ -3161,6 +5377,18 @@ def launch_fluent_studio(
             self._hist_sw.checkedChanged.connect(lambda _c: self._request_redraw())
             r_hst.addWidget(self._hist_sw)
             vp_l.addLayout(r_hst)
+
+            r_fl = QHBoxLayout()
+            r_fl.addWidget(BodyLabel("Level Floor in 3D", c_vp))
+            r_fl.addStretch(1)
+            self._level_floor_sw = SwitchButton(c_vp)
+            self._level_floor_sw.setOnText("")
+            self._level_floor_sw.setOffText("")
+            self._level_floor_sw.setChecked(True)
+            self._level_floor_sw.setToolTip("Automatically aligns the physical room floor flat onto the 3D Explorer grid!")
+            self._level_floor_sw.checkedChanged.connect(lambda _c: self._request_redraw())
+            r_fl.addWidget(self._level_floor_sw)
+            vp_l.addLayout(r_fl)
             insp_l.addWidget(c_vp)
 
             # Card C: Live Telemetry & 3D Cursor Probe
@@ -3517,48 +5745,174 @@ def launch_fluent_studio(
         # ---------- Actions & State ----------
         def _rescan_cameras(self) -> None:
             found = discover_all_cameras(probe_webcams=True)
-            self._cam_specs.clear()
+            self._last_found_cameras = found
+            entries, hint_txt, diag_lines = build_studio_camera_entries(found)
+            self._cam_specs = entries
             self._cam_combo.clear()
-            diag_lines: list[str] = []
-            hint_txt = ""
-
-            for idx, k in enumerate(found.get("kinects", [])):
-                st = str(k.get("status", "ready"))
-                tag = "READY" if st == "ready" else st.upper()
-                lbl = f"Xbox 360 Kinect #{idx} (bus {k.get('bus')}:{k.get('address')}) [{tag}]"
-                self._cam_specs.append((lbl, f"kinect:{idx}:rgbd:__PROF__"))
-                self._cam_combo.addItem(lbl)
-                diag_lines.append(f"[Kinect #{idx}] PID=0x{int(k.get('pid', 0x02AE)):04X} bus={k.get('bus')} addr={k.get('address')} serial={k.get('serial') or 'n/a'} -> {tag}")
-                if st == "needs_winusb":
-                    hint_txt = "Kinect found, but needs WinUSB driver — open the Setup tab!"
-                elif st == "busy":
-                    hint_txt = "Kinect is busy — close Amethyst / Kinect Studio / other apps."
-                elif not hint_txt:
-                    hint_txt = "Kinect ready (Stock ISO & Modded BULK supported — no webcam needed!)"
-
-            for idx, p in enumerate(found.get("ps3_eyes", [])):
-                lbl = f"PS3 Eye #{idx} (640x480@50, bus {p.get('bus')})"
-                self._cam_specs.append((lbl, f"ps3eye:{idx}:640x480@50"))
-                self._cam_combo.addItem(lbl)
-                diag_lines.append(f"[PS3 Eye #{idx}] bus={p.get('bus')} addr={p.get('address')} -> READY")
-
-            for w in found.get("webcams", []):
-                lbl = f"USB Webcam #{w['device_index']} ({w['width']}x{w['height']}@{w['fps']:.0f})"
-                self._cam_specs.append((lbl, w["spec"]))
-                self._cam_combo.addItem(lbl)
-                diag_lines.append(f"[Webcam #{w['device_index']}] {w['width']}x{w['height']}@{w['fps']:.0f}fps ({w['backend']}) -> READY")
-
-            if not self._cam_specs:
+            if entries:
+                for lbl, _ in entries:
+                    self._cam_combo.addItem(lbl)
+                self._cam_combo.setCurrentIndex(0)
+            else:
                 self._cam_combo.addItem("(No cameras detected)")
-                if found.get("kinect_aux_no_power"):
-                    hint_txt = "Kinect Motor (045E:02B0) seen, Camera missing -> plug in 12V wall power!"
-                    diag_lines.append("[WARNING] KINECT_NO_12V_POWER: Xbox NUI Motor (045E:02B0) detected on 5V USB, but Xbox NUI Camera (045E:02AE) is NOT present! Plug in the external 12V wall power brick.")
-                else:
-                    hint_txt = "No cameras found — plug in Kinect (12V + WinUSB) or open a .zip clip."
-                    diag_lines.append("[INFO] 0 Kinects, 0 PS3 Eyes, 0 Webcams detected. Check 12V wall power + WinUSB driver in Zadig.")
-
             self._cam_hint.setText(hint_txt)
             self._diag_report.setText("\n".join(diag_lines))
+
+        def _on_open_rig_mixer(self) -> None:
+            """Interactive Multikonnect Rig Builder: combine >= 1 Kinect with ANY number of external Webcams, PS3 Eyes, or IP cams."""
+            found = self._last_found_cameras or discover_all_cameras(probe_webcams=True)
+
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Multikonnect Rig Builder — Mix Kinects + External Cameras (Unlimited Scaling)")
+            dlg.setMinimumWidth(540)
+            dlg.setStyleSheet("QDialog { background-color: #1c2028; color: #e6edf5; }")
+            lay = QVBoxLayout(dlg)
+            lay.setSpacing(10)
+            lay.addWidget(StrongBodyLabel("Select Cameras for Your Multikonnect Rig", dlg))
+            lay.addWidget(
+                CaptionLabel(
+                    "Mix any number of Xbox 360 Kinects, PlayStation 3 Eyes, external USB Webcams, or RTSP/HTTP cameras "
+                    "(scales until USB/system bandwidth limit). Minimum requirement: at least 1 Xbox 360 Kinect "
+                    "for metric 3D depth scale & floor grounding. Built-in laptop & virtual cameras are hidden by default.",
+                    dlg,
+                )
+            )
+
+            cb_show_builtin = CheckBox("Include built-in laptop & virtual cameras (off by default)", dlg)
+            cb_show_builtin.setChecked(False)
+            lay.addWidget(cb_show_builtin)
+
+            sc = ScrollArea(dlg)
+            sc.setWidgetResizable(True)
+            sc.setMaximumHeight(280)
+            box_w = QWidget()
+            box_l = QVBoxLayout(box_w)
+            box_l.setSpacing(6)
+            sc.setWidget(box_w)
+            lay.addWidget(sc)
+            checks: list[tuple[CheckBox, str, bool]] = []  # (checkbox, spec, is_kinect)
+
+            extra_edit = LineEdit(dlg)
+            extra_edit.setPlaceholderText("Optional extra specs (comma-separated): webcam:4:640x480@30, rtsp://192.168.1.50/stream")
+            lay.addWidget(CaptionLabel("Extra USB Webcam Indices / IP Camera URLs (scales to any count):", dlg))
+            lay.addWidget(extra_edit)
+
+            summary_lbl = CaptionLabel("", dlg)
+            lay.addWidget(summary_lbl)
+
+            btn_row = QHBoxLayout()
+            btn_cancel = PushButton("Cancel", dlg)
+            btn_apply = PrimaryPushButton("Use This Rig", dlg)
+            btn_row.addStretch(1)
+            btn_row.addWidget(btn_cancel)
+            btn_row.addWidget(btn_apply)
+            lay.addLayout(btn_row)
+
+            def _refresh_counts() -> None:
+                n_k = sum(1 for cb, _, is_k in checks if is_k and cb.isChecked())
+                n_a = sum(1 for cb, _, is_k in checks if (not is_k) and cb.isChecked())
+                extras = [s.strip() for s in extra_edit.text().split(",") if s.strip()]
+                n_k_ex = sum(1 for s in extras if s.lower().startswith("kinect:"))
+                n_k_tot = n_k + n_k_ex
+                n_a_tot = n_a + (len(extras) - n_k_ex)
+                if n_k_tot < 1:
+                    summary_lbl.setText(f"Selected: 0 Kinects + {n_a_tot} Aux — at least 1 Kinect is required for 3D tracking!")
+                    summary_lbl.setStyleSheet("color: #ff7b72;")
+                    btn_apply.setEnabled(False)
+                else:
+                    summary_lbl.setText(f"Selected: {n_k_tot} Kinect(s) + {n_a_tot} Webcam/Aux = {n_k_tot + n_a_tot} total cameras (READY)")
+                    summary_lbl.setStyleSheet("color: #58d5a8;")
+                    btn_apply.setEnabled(True)
+
+            def _populate_camera_checks(found_dict: dict[str, Any]) -> None:
+                checks.clear()
+                while box_l.count():
+                    it = box_l.takeAt(0)
+                    w_it = it.widget() if it is not None else None
+                    if w_it is not None:
+                        w_it.deleteLater()
+                kinects_l = list(found_dict.get("kinects", []))
+                ps3_l = list(found_dict.get("ps3_eyes", []))
+                webcams_l = list(found_dict.get("webcams", []))
+                ign_l = list(found_dict.get("ignored_webcams", []))
+                p_bus_cnt: dict[int, int] = {}
+                for p in ps3_l:
+                    pb = p.get("bus")
+                    if pb is not None:
+                        p_bus_cnt[int(pb)] = p_bus_cnt.get(int(pb), 0) + 1
+
+                for idx, k in enumerate(kinects_l):
+                    st = str(k.get("status", "ready"))
+                    cb = CheckBox(f"Xbox 360 Kinect #{idx} (bus {k.get('bus')}:{k.get('address')}) [{st.upper()}]", box_w)
+                    cb.setChecked(st == "ready")
+                    cb.setEnabled(st == "ready")
+                    cb.stateChanged.connect(lambda _s: _refresh_counts())
+                    box_l.addWidget(cb)
+                    checks.append((cb, f"kinect:{idx}:rgbd:__PROF__", True))
+
+                for idx, p in enumerate(ps3_l):
+                    pb = p.get("bus")
+                    pw, ph, pfps = recommend_ps3_eye_mode(p, kinects_l, total_ps3_eyes_on_bus=p_bus_cnt.get(int(pb), 1) if pb is not None else len(ps3_l))
+                    cb = CheckBox(f"PlayStation 3 Eye #{idx} ({pw}x{ph}@{pfps}, bus {pb}) [WinUSB RGB Aux]", box_w)
+                    cb.setChecked(True)
+                    cb.stateChanged.connect(lambda _s: _refresh_counts())
+                    box_l.addWidget(cb)
+                    checks.append((cb, f"ps3eye:{idx}:{pw}x{ph}@{pfps}", False))
+
+                for w in webcams_l:
+                    wname = str(w.get("name") or f"USB Webcam #{w['device_index']}")
+                    tag = "Built-in" if w.get("is_builtin") else ("Virtual" if w.get("is_virtual") else "External USB")
+                    cb = CheckBox(
+                        f"{wname} (#{w['device_index']}, {w['width']}x{w['height']}@{w['fps']:.0f}fps) [{tag}]",
+                        box_w,
+                    )
+                    cb.setChecked(not bool(w.get("is_builtin") or w.get("is_virtual")))
+                    cb.stateChanged.connect(lambda _s: _refresh_counts())
+                    box_l.addWidget(cb)
+                    checks.append((cb, str(w["spec"]), False))
+
+                if ign_l and not cb_show_builtin.isChecked():
+                    ign_lbl = CaptionLabel(
+                        f"Auto-ignored {len(ign_l)} built-in/virtual cam(s): "
+                        + ", ".join(str(x.get("name", "?")) for x in ign_l[:4]),
+                        box_w,
+                    )
+                    ign_lbl.setStyleSheet("color: #8899aa;")
+                    box_l.addWidget(ign_lbl)
+
+                if not checks:
+                    box_l.addWidget(BodyLabel("No cameras detected yet — plug in >= 1 Kinect + any external webcams, then click Rescan.", box_w))
+                box_l.addStretch(1)
+                _refresh_counts()
+
+            def _on_toggle_builtin(state: int) -> None:
+                inc = bool(cb_show_builtin.isChecked())
+                refound = discover_all_cameras(probe_webcams=True, include_builtin=inc, include_virtual=inc)
+                _populate_camera_checks(refound)
+
+            cb_show_builtin.stateChanged.connect(_on_toggle_builtin)
+            _populate_camera_checks(found)
+            extra_edit.textChanged.connect(lambda _t: _refresh_counts())
+            btn_cancel.clicked.connect(dlg.reject)
+            btn_apply.clicked.connect(dlg.accept)
+
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                chosen_specs = [sp for cb, sp, _ in checks if cb.isChecked()]
+                chosen_specs.extend(s.strip() for s in extra_edit.text().split(",") if s.strip())
+                if not chosen_specs:
+                    return
+                n_k_sel = sum(1 for s in chosen_specs if s.lower().startswith("kinect:"))
+                n_aux_sel = len(chosen_specs) - n_k_sel
+                lbl = f"Custom Mix: {n_k_sel} Kinect{'s' if n_k_sel != 1 else ''} + {n_aux_sel} Aux ({len(chosen_specs)} Cams)"
+                self._cam_specs = [(l, sp) for l, sp in self._cam_specs if not l.startswith("Custom Mix:")]
+                self._cam_specs.insert(0, (lbl, chosen_specs))
+                self._cam_combo.clear()
+                for l, _ in self._cam_specs:
+                    self._cam_combo.addItem(l)
+                self._cam_combo.setCurrentIndex(0)
+                if self._rig is not None:
+                    self._disconnect_live()
+                self._connect_live()
 
         def _refresh_calibration_ui(self) -> None:
             self._calib_summary = _inspect_calibration_file(self._calib_path)
@@ -3767,67 +6121,444 @@ def launch_fluent_studio(
             self._refresh_telemetry_label(time.perf_counter(), force=True)
             self._request_redraw()
 
-        def _toggle_skeleton(self, checked: bool) -> None:
-            if checked:
-                if self._skel_runner is None:
-                    inst_dir = Path(self._inst_dir_edit.text().strip()) if hasattr(self, "_inst_dir_edit") else self._default_install_dir
-                    self._refresh_calibration_ui()
-                    init_calib = (
-                        self._calib_path
-                        if (self._calib_summary is not None and bool(self._calib_summary.get("autoload_ok", False)))
-                        else None
+        def _selected_cloud_color_mode(self) -> str:
+            lbl = self._cloud_color_combo.currentText() if hasattr(self, "_cloud_color_combo") else "True RGB"
+            return next((code for name, code in STUDIO_CLOUD_COLOR_MODES if name == lbl), "rgb")
+
+        def _selected_cloud_render_mode(self) -> str:
+            lbl = self._cloud_mode_combo.currentText() if hasattr(self, "_cloud_mode_combo") else ""
+            return next((code for name, code in STUDIO_3D_RENDER_MODES if name == lbl), "gaussian_splat")
+
+        def _on_cloud_mode_changed(self, _txt: str = "") -> None:
+            if hasattr(self, "_gsplat_engine") and self._gsplat_engine is not None:
+                self._gsplat_engine.invalidate_scene()
+                if self._selected_cloud_render_mode() == "gaussian_splat":
+                    self._gsplat_engine.ensure_started()
+            self._request_redraw()
+
+        def _on_gsplat_engine_ready(self) -> None:
+            self._request_redraw()
+            self._refresh_telemetry_label(time.perf_counter(), force=True)
+
+        def _on_reset_splat_bg(self) -> None:
+            if hasattr(self, "_gsplat_engine") and self._gsplat_engine is not None:
+                self._gsplat_engine.reset_background()
+            if getattr(self, "_multi_skel_runner", None) is not None:
+                self._multi_skel_runner.reset_splat_background()
+            InfoBar.info(
+                "Persisted Background Reset",
+                "Cleared 3D Gaussian background map (Explorer + Splat Skeleton) — re-learning static room geometry automatically.",
+                duration=3500,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            self._request_redraw()
+
+        def _selected_depth_engine_mode(self) -> str:
+            lbl = self._depth_engine_combo.currentText() if hasattr(self, "_depth_engine_combo") else ""
+            return next((code for name, code in STUDIO_DEPTH_ENGINES if name == lbl), "chrono_gpu")
+
+        def _on_depth_engine_changed(self, _txt: str = "") -> None:
+            if hasattr(self, "_depth_engine") and self._depth_engine is not None:
+                self._depth_engine.reset_temporal()
+                if self._selected_depth_engine_mode() == "chrono_gpu":
+                    self._depth_engine.ensure_started()
+            self._valid_pct_gen = -1
+            self._request_redraw()
+
+        def _on_depth_engine_ready(self) -> None:
+            self._valid_pct_gen = -1
+            self._request_redraw()
+            self._refresh_telemetry_label(time.perf_counter(), force=True)
+
+        def _apply_live_sync_mode(self, mode_s: str) -> None:
+            kinect_nodes = [n for n in self._nodes if isinstance(n, KinectNode)]
+            if len(kinect_nodes) < 2:
+                return
+            if self._sync_coord is not None:
+                try:
+                    self._sync_coord.stop()
+                except Exception:
+                    pass
+                self._sync_coord = None
+            self._tdm_depth_hold.reset_peaks()
+            self._sync_coord = MultiKinectSyncCoordinator(
+                kinect_nodes,
+                mode=mode_s,  # type: ignore[arg-type]
+                calibration=self._rig_calibration,
+            )
+            self._sync_coord.start()
+            act = self._sync_coord.active_mode
+            models_s = "+".join(n.kinect_model for n in kinect_nodes)
+            prof_s = getattr(kinect_nodes[0].camera.profile, "name", "bulk")
+            self._status_lbl.setText(f"LIVE: {len(kinect_nodes)}× KINECT ({models_s} · {prof_s} · {act.upper()})")
+            self._request_redraw()
+
+        def _apply_live_rig_placement(self, placement_s: str) -> None:
+            if len(self._nodes) < 2:
+                return
+            exts = default_multikinect_extrinsics(len(self._nodes), placement_s)
+            for i, nd in enumerate(self._nodes):
+                if i < len(exts):
+                    nd.extrinsics = exts[i]
+            for i, vw in enumerate(self._last_multi_views):
+                if i < len(exts):
+                    vw.extrinsics = exts[i]
+            self._rig_calibrated = False
+            self._fg_motion_aligners.clear()
+            self._auto_align_pending = True
+            self._auto_align_t0 = time.perf_counter()
+            self._frame_gen += 1
+            self._request_redraw()
+
+        def _load_matching_rig_calibration(self, cam_ids: list[str]) -> RigCalibration | None:
+            for cand_path in (self._rig_calib_path, Path(__file__).resolve().parent.parent / "multikonnect_rig.json"):
+                if cand_path.is_file():
+                    try:
+                        cal = RigCalibration.load(cand_path)
+                        if all(cid in cal.cameras for cid in cam_ids):
+                            return cal
+                    except Exception:
+                        pass
+            return None
+
+        def _start_cloud_align_async(self, *, auto_triggered: bool = False) -> bool:
+            """Run zero-prior full-360° ORB RGB-D + Floor RANSAC + 8-ch BEV + 3D Trimmed ICP across depth-capable Kinects."""
+            if len(self._last_multi_views) < 2 or len(self._nodes) < 2:
+                return False
+            with self._cloud_align_lock:
+                if self._cloud_align_busy:
+                    return False
+                depth_views = [vw for vw in self._last_multi_views if vw.depth_m is not None and vw.depth_m.size > 0]
+                if len(depth_views) < 2:
+                    return False
+                ref_vw = depth_views[0]
+                jobs: list[tuple[str, np.ndarray, np.ndarray | None, CameraExtrinsics, CameraIntrinsics | None, int, bool]] = []
+                for vw in depth_views[1:]:
+                    if vw.extrinsics is not None:
+                        s_rgb_cp = vw.rgb_bgr.copy() if (vw.rgb_bgr is not None and vw.rgb_bgr.size > 0) else None
+                        jobs.append((
+                            vw.cam_id,
+                            vw.depth_m.copy(),
+                            s_rgb_cp,
+                            vw.extrinsics,
+                            vw.depth_intrinsics,
+                            int(vw.dcol),
+                            bool(vw.flip_depth_x),
+                        ))
+                if not jobs:
+                    return False
+                ref_dep_copy = ref_vw.depth_m.copy()
+                ref_rgb_copy = ref_vw.rgb_bgr.copy() if (ref_vw.rgb_bgr is not None and ref_vw.rgb_bgr.size > 0) else None
+                ref_ext_snap = ref_vw.extrinsics or CameraExtrinsics.identity_kononect_world()
+                ref_intr_snap = ref_vw.depth_intrinsics
+                ref_dcol_snap = int(ref_vw.dcol)
+                ref_flip_snap = bool(ref_vw.flip_depth_x)
+                pl_s = self._placement_combo.currentText() if hasattr(self, "_placement_combo") else STUDIO_RIG_PLACEMENTS[0]
+                full_360 = ("auto" in str(pl_s).lower())
+                self._cloud_align_busy = True
+
+            def _worker() -> None:
+                out_list: list[tuple[str, CloudAlignmentResult, bool]] = []
+                try:
+                    for cid_s, s_dep, s_rgb, s_ext, s_intr, s_dcol, s_flip in jobs:
+                        res = align_multikinect_clouds_floor_icp(
+                            ref_dep_copy,
+                            s_dep,
+                            s_ext,
+                            ref_ext=ref_ext_snap,
+                            ref_rgb_bgr=ref_rgb_copy,
+                            sec_rgb_bgr=s_rgb,
+                            ref_depth_intr=ref_intr_snap,
+                            sec_depth_intr=s_intr,
+                            ref_dcol=ref_dcol_snap,
+                            sec_dcol=s_dcol,
+                            ref_flip_x=ref_flip_snap,
+                            sec_flip_x=s_flip,
+                            depth_is_kinect_ir=True,
+                            search_full_360=full_360,
+                            yaw_search_half_deg=52.0,
+                            yaw_step_deg=4.0,
+                        )
+                        out_list.append((cid_s, res, auto_triggered))
+                finally:
+                    with self._cloud_align_lock:
+                        self._cloud_align_results.extend(out_list)
+                        self._cloud_align_busy = False
+
+            threading.Thread(target=_worker, name="StudioCloudAutoAlign", daemon=True).start()
+            return True
+
+        def _poll_cloud_align_results(self) -> None:
+            with self._cloud_align_lock:
+                if not self._cloud_align_results:
+                    return
+                done_items = list(self._cloud_align_results)
+                self._cloud_align_results.clear()
+
+            any_applied = False
+            any_converged = False
+            summaries: list[str] = []
+            was_auto = True
+            for cid_s, res, is_auto in done_items:
+                was_auto = was_auto and is_auto
+                if res.floor_ref is not None:
+                    self._floor_est_ref = res.floor_ref
+                    self._floor_level_xf = build_floor_level_transform(
+                        res.floor_ref.normal, res.floor_ref.height_m, target_floor_y=-0.85
                     )
-                    runner = _StudioSkeletonRunner(preferred_install_dir=inst_dir, body_calibration_path=init_calib)
-                    ok, msg = runner.start()
-                    if not ok:
-                        self._btn_skeleton.blockSignals(True)
-                        self._btn_skeleton.setChecked(False)
-                        self._btn_skeleton.blockSignals(False)
-                        self._skel_enabled = False
-                        mb = MessageBox("Skeleton Tracking Requires SDK Models", msg, self)
-                        mb.yesButton.setText("Open Install Tab")
-                        mb.cancelButton.setText("Cancel")
-                        if mb.exec():
-                            self.switchTo(self._page_diag)
-                        return
-                    self._skel_runner = runner
-                self._skel_enabled = True
-                self._skel_err_shown = ""
-                self._skel_ready_announced = False
-                self._last_skel_submitted_gen = -1
-                cal_note = (
-                    f" Auto-loading 360° calibration ({self._calib_summary['height_m']:.2f}m, Q={self._calib_summary['calibration_quality'] * 100.0:.0f}%)."
-                    if (self._calib_summary is not None and bool(self._calib_summary.get("autoload_ok", False)))
-                    else ""
-                )
-                InfoBar.info(
-                    "Precompiling Dependencies & Binaries...",
-                    f"Precompiling native JIT binaries & GPU kernels in background (one-time per update so tracking has zero compile stalls). Video stays live!{cal_note}",
+                    self._floor_gen += 1
+                # Apply aligned extrinsics if converged OR if floor leveling itself improved pitch/roll/height!
+                if res.converged or (res.floor_ref is not None and res.floor_sec is not None):
+                    for nd in self._nodes:
+                        if nd.cam_id == cid_s:
+                            nd.extrinsics = res.extrinsics
+                    for vw in self._last_multi_views:
+                        if vw.cam_id == cid_s:
+                            vw.extrinsics = res.extrinsics
+                    any_applied = True
+                    if res.converged:
+                        any_converged = True
+                        summaries.append(
+                            f"{cid_s}: yaw={res.yaw_deg:+.0f}°, d={res.baseline_m:.2f}m, {res.rmse_m * 100.0:.1f}cm RMSE, {res.overlap_frac * 100:.0f}% overlap"
+                        )
+            if any_applied:
+                self._frame_gen += 1
+            if any_converged:
+                self._rig_calibrated = True
+                self._fg_motion_aligners.clear()
+                try:
+                    entries = {
+                        nd.cam_id: RigCameraEntry(
+                            cam_id=nd.cam_id,
+                            modality=nd.modality,
+                            intrinsics=nd.intrinsics,
+                            extrinsics=nd.extrinsics,
+                            label=nd.label,
+                        )
+                        for nd in self._nodes
+                    }
+                    cal = RigCalibration(
+                        cameras=entries,
+                        reproj_rmse_px=0.0,
+                        scale_source="skeleton_free_floor_bev_icp",
+                    )
+                    cal.save(self._rig_calib_path)
+                    self._rig_calibration = cal
+                except Exception:
+                    pass
+                InfoBar.success(
+                    "Multi-Kinect 3D Clouds Aligned (No Skeleton Needed!)",
+                    " | ".join(summaries) + f" — saved to {self._rig_calib_path.name}.",
                     duration=6500,
                     position=InfoBarPosition.TOP,
                     parent=self,
                 )
+            elif any_applied:
+                # Room has low/disjoint static overlap (e.g. opposite walls): floors & room enclosure are leveled
+                # immediately, and zero-skeleton ForegroundMotionAutoAligner arms automatically to lock total alignment
+                # to < 5 cm the moment anyone takes 2 steps in view — zero clicks or skeleton toggle needed!
+                for cid_s, res, _ in done_items:
+                    if not res.converged:
+                        al = ForegroundMotionAutoAligner(min_samples=6, min_span_m=0.55)
+                        if res.floor_ref is not None:
+                            al._floor_ref = res.floor_ref
+                            al._R0, _ = build_floor_level_transform(res.floor_ref.normal, res.floor_ref.height_m, target_floor_y=0.0)
+                            al._h0 = float(res.floor_ref.height_m)
+                        if res.floor_sec is not None:
+                            al._floor_sec = res.floor_sec
+                            al._R1, _ = build_floor_level_transform(res.floor_sec.normal, res.floor_sec.height_m, target_floor_y=0.0)
+                            al._h1 = float(res.floor_sec.height_m)
+                        self._fg_motion_aligners[cid_s] = al
+                if not was_auto:
+                    InfoBar.info(
+                        "Floor Leveled — Live Motion Auto-Align Armed",
+                        "Room walls have minimal static overlap; floors & room bounds are leveled. Take 2 steps in view of both Kinects (~2s) to lock exact 3D alignment automatically (no skeleton needed)!",
+                        duration=7000,
+                        position=InfoBarPosition.TOP,
+                        parent=self,
+                    )
+
+        def _on_align_kinects(self) -> None:
+            if len(self._nodes) < 2:
+                InfoBar.info("Multi-Camera Required", "Connect 2+ cameras (>= 1 Kinect + additional Kinects/Webcams) first to align.", duration=4000, position=InfoBarPosition.TOP, parent=self)
+                return
+            self._rig_calibrated = False
+            self._fg_motion_aligners.clear()
+            has_2_depth = sum(1 for n in self._nodes if isinstance(n, KinectNode)) >= 2
+            started = self._start_cloud_align_async(auto_triggered=False) if has_2_depth else False
+            if started:
+                InfoBar.info(
+                    "Aligning Multi-Kinect 3D Clouds (Skeleton-Free)...",
+                    "Running floor-plane leveling + global 2D/3D room ICP across all connected Kinects...",
+                    duration=3500,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+            elif not has_2_depth:
+                InfoBar.info(
+                    "Aligning Mixed Kinect + Webcam Rig...",
+                    "RGB Webcams auto-calibrate via Kinect metric 3D skeleton — enable Skeleton and move in view of both cameras for ~2-3s!",
+                    duration=5500,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+            if self._skel_enabled and self._multi_skel_runner is not None:
+                self._multi_skel_runner.trigger_recalibrate()
+
+        def _stop_all_skeleton_runners(self) -> None:
+            if self._skel_runner is not None:
+                self._skel_runner.stop()
+                self._skel_runner = None
+            if self._multi_skel_runner is not None:
+                self._multi_skel_runner.stop()
+                self._multi_skel_runner = None
+
+        def _toggle_skeleton(self, checked: bool) -> None:
+            if checked:
+                inst_dir = Path(self._inst_dir_edit.text().strip()) if hasattr(self, "_inst_dir_edit") else self._default_install_dir
+                # Enforce minimum-1-Kinect rule for live skeleton tracking (clip playback already carries Kinect RGB-D!)
+                if self._rig is not None and not any(isinstance(n, KinectNode) for n in self._nodes):
+                    self._btn_skeleton.blockSignals(True)
+                    self._btn_skeleton.setChecked(False)
+                    self._btn_skeleton.blockSignals(False)
+                    self._skel_enabled = False
+                    InfoBar.warning(
+                        "At Least 1 Kinect Required",
+                        "Kononect 3D skeleton tracking requires at least 1 Xbox 360 Kinect for metric depth scale. "
+                        "Use 'Mix Cams' or select a Mixed Kinect + Webcam preset!",
+                        duration=6500,
+                        position=InfoBarPosition.TOP,
+                        parent=self,
+                    )
+                    return
+                use_multi = len(self._nodes) >= 2 or len(self._last_multi_views) >= 2
+                if use_multi:
+                    if self._skel_runner is not None:
+                        self._skel_runner.stop()
+                        self._skel_runner = None
+                    cam_descs: list[dict[str, Any]] = []
+                    for nd in self._nodes:
+                        intr_n = nd.intrinsics
+                        cam_descs.append({
+                            "cam_id": nd.cam_id,
+                            "modality": nd.modality.value,
+                            "width": int(intr_n.width),
+                            "height": int(intr_n.height),
+                            "fx": float(intr_n.fx),
+                            "fy": float(intr_n.fy),
+                            "cx": float(intr_n.cx),
+                            "cy": float(intr_n.cy),
+                            "label": str(nd.label),
+                        })
+                    n_cams = max(len(cam_descs), len(self._last_multi_views), 2)
+                    if self._multi_skel_runner is None:
+                        m_runner = _StudioMultiSkeletonRunner(
+                            num_cams=n_cams,
+                            rig_calibration_path=self._rig_calib_path,
+                            preferred_install_dir=inst_dir,
+                            cam_descriptors=cam_descs if len(cam_descs) >= 2 else None,
+                        )
+                        ok, msg = m_runner.start()
+                        if not ok:
+                            self._btn_skeleton.blockSignals(True)
+                            self._btn_skeleton.setChecked(False)
+                            self._btn_skeleton.blockSignals(False)
+                            self._skel_enabled = False
+                            mb = MessageBox("Skeleton Tracking Requires SDK Models", msg, self)
+                            mb.yesButton.setText("Open Install Tab")
+                            mb.cancelButton.setText("Cancel")
+                            if mb.exec():
+                                self.switchTo(self._page_diag)
+                            return
+                        self._multi_skel_runner = m_runner
+                        if not self._rig_calibrated:
+                            m_runner.trigger_recalibrate()
+                else:
+                    if self._multi_skel_runner is not None:
+                        self._multi_skel_runner.stop()
+                        self._multi_skel_runner = None
+                    if self._skel_runner is None:
+                        self._refresh_calibration_ui()
+                        init_calib = (
+                            self._calib_path
+                            if (self._calib_summary is not None and bool(self._calib_summary.get("autoload_ok", False)))
+                            else None
+                        )
+                        runner = _StudioSkeletonRunner(preferred_install_dir=inst_dir, body_calibration_path=init_calib)
+                        ok, msg = runner.start()
+                        if not ok:
+                            self._btn_skeleton.blockSignals(True)
+                            self._btn_skeleton.setChecked(False)
+                            self._btn_skeleton.blockSignals(False)
+                            self._skel_enabled = False
+                            mb = MessageBox("Skeleton Tracking Requires SDK Models", msg, self)
+                            mb.yesButton.setText("Open Install Tab")
+                            mb.cancelButton.setText("Cancel")
+                            if mb.exec():
+                                self.switchTo(self._page_diag)
+                            return
+                        self._skel_runner = runner
+                self._skel_enabled = True
+                self._skel_err_shown = ""
+                self._skel_ready_announced = False
+                self._last_skel_submitted_gen = -1
+                if use_multi:
+                    al_note = (
+                        " Using saved multikonnect_rig.json."
+                        if self._rig_calibrated
+                        else " Unaligned rig — move in view of all Kinects for ~3s to auto-align 3D clouds!"
+                    )
+                    InfoBar.info(
+                        "Launching Multi-Kinect Fused Cloud Tracker...",
+                        f"Starting batched GPU ViTPose + combined multi-Kinect 3D point-cloud capsule alignment.{al_note}",
+                        duration=6500,
+                        position=InfoBarPosition.TOP,
+                        parent=self,
+                    )
+                else:
+                    cal_note = (
+                        f" Auto-loading 360° calibration ({self._calib_summary['height_m']:.2f}m, Q={self._calib_summary['calibration_quality'] * 100.0:.0f}%)."
+                        if (self._calib_summary is not None and bool(self._calib_summary.get("autoload_ok", False)))
+                        else ""
+                    )
+                    InfoBar.info(
+                        "Precompiling Dependencies & Binaries...",
+                        f"Precompiling native JIT binaries & GPU kernels in background (one-time per update so tracking has zero compile stalls). Video stays live!{cal_note}",
+                        duration=6500,
+                        position=InfoBarPosition.TOP,
+                        parent=self,
+                    )
             else:
                 self._skel_enabled = False
                 self._last_skeleton = None
                 self._last_skel_gen = 0
                 self._skel_ready_announced = False
-                if self._skel_runner is not None:
-                    self._skel_runner.stop()
-                    self._skel_runner = None
+                self._stop_all_skeleton_runners()
             self._request_redraw()
 
         def _toggle_connect(self) -> None:
+            if self._connecting_live:
+                # Cancel in-flight connect cleanly
+                self._connect_req_id += 1
+                self._connecting_live = False
+                self._btn_connect.setEnabled(True)
+                self._btn_connect.setText("Connect Live")
+                self._btn_connect.setIcon(FIF.PLAY)
+                self._status_lbl.setText("DISCONNECTED")
+                return
             if self._rig is not None:
                 self._disconnect_live()
             else:
                 self._connect_live()
 
         def _connect_live(self) -> None:
+            if self._connecting_live:
+                return
             self._close_player()
             cur_lbl = self._cam_combo.currentText()
-            spec = next((sp for lb, sp in self._cam_specs if lb == cur_lbl), "")
-            if not spec:
+            raw_specs = next((sp for lb, sp in self._cam_specs if lb == cur_lbl), [])
+            if not raw_specs:
                 InfoBar.warning(
                     title="No Camera Selected",
                     content="Plug in your Xbox 360 Kinect (12V power + WinUSB) and click Rescan, or click Open Clip to inspect a .zip.",
@@ -3838,85 +6569,264 @@ def launch_fluent_studio(
                     parent=self,
                 )
                 return
-            spec = spec.replace("__PROF__", self._prof_combo.currentText() or "auto")
-            try:
-                node = _parse_recorder_cam_spec(spec, 0)
-                if isinstance(node, KinectNode):
-                    # Sync Studio's selected Optical Range Mode (default: normal = full-room 0.65-5.0 m)
-                    rm_sel = self._range_combo.currentText() or "normal"
-                    node.camera._cap.range_mode = rm_sel  # type: ignore[assignment]
-                rig = _LightweightCaptureRig([node])
-                rig.__enter__()
-                self._nodes = [node]
-                self._rig = rig
-                self._last_kinect_seqs = (-1, -1)
-                self._last_cam_seq = -1
-                self._shown_error_code = ""
-                self._laser_sw.blockSignals(True)
-                self._laser_sw.setChecked(True)
-                self._laser_sw.blockSignals(False)
-                self._btn_connect.setText("Disconnect")
-                self._btn_connect.setIcon(FIF.PAUSE)
-                if isinstance(node, KinectNode):
-                    cap = node.camera._cap
-                    if node.stock_mode:
-                        tr = "STOCK ISO 30+30 Hz"
-                        pill_tip = "Stock untouched Kinect firmware (USB Isochronous: 30 Hz RGB + 30 Hz Depth = 60 Hz combined)."
-                    elif getattr(cap, "_no_numba_clamped", False):
-                        tr = "MODDED RAW 32+38 Hz"
-                        pill_tip = (
-                            "No native fast codec (Rust or Numba) loaded, so lossless Bayer8Z/Depth16Z is off and "
-                            "uncompressed USB 2.0 is clamped to zero-loss raw timing (32-42 Hz RGB + 38 Hz Depth). "
-                            "Ensure kononect_core_rs.dll or Numba is present for full 87-129 Hz compressed capture."
-                        )
-                        InfoBar.info(
-                            title="Raw USB Mode (32-42 RGB + 38 Depth)",
-                            content=(
-                                "Native fast codec unavailable (lossless Bayer8Z/Depth16Z off), so modded capture "
-                                "uses zero-drop raw timing. Reinstall or launch via SDK for full 87-129 Hz compressed mode."
-                            ),
-                            duration=7000,
-                            position=InfoBarPosition.TOP,
-                            parent=self,
-                        )
-                    else:
-                        prof_name = getattr(node.camera.profile, "name", "bulk")
-                        codec_tag = str(cap.capture_diagnostics().get("codec_backend", "fast")).upper()
-                        tr = f"MODDED BULK ({prof_name} · {codec_tag})"
-                        pill_tip = (
-                            f"Modded bulk_3072_v3 profile '{prof_name}' [{codec_tag} codec] "
-                            f"(RGB {'Bayer8Z' if cap.rgb_compressed else 'Raw'} + Depth {'Depth16Z' if cap.depth_compressed else 'Raw'})."
-                        )
-                    self._status_lbl.setText(f"LIVE: KINECT {node.kinect_model} ({tr})")
-                    self._status_lbl.setToolTip(pill_tip)
-                    self._range_combo.blockSignals(True)
-                    self._range_combo.setCurrentText(cap.range_mode)
-                    self._range_combo.blockSignals(False)
-                    self._sync_zmin_for_range(cap.range_mode)
+
+            prof_sel = self._prof_combo.currentText() or "auto"
+            k_specs_n = sum(1 for sp in raw_specs if sp.startswith("kinect:"))
+            eff_prof = prof_sel
+            if k_specs_n >= 2 and prof_sel == "auto":
+                kin_list = list(self._last_found_cameras.get("kinects", []))
+                buses = [int(k["bus"]) for k in kin_list if str(k.get("status", "ready")) == "ready" and k.get("bus") is not None]
+                b_cnt: dict[int, int] = {}
+                for b in buses:
+                    b_cnt[b] = b_cnt.get(b, 0) + 1
+                max_shared = max(b_cnt.values()) if b_cnt else k_specs_n
+                if max_shared >= 2:
+                    eff_prof, _ = recommend_single_hub_profile(max_shared, kinect_model="1473", tdm_active=True)
+
+            specs = [sp.replace("__PROF__", eff_prof) for sp in raw_specs]
+            rm_sel = self._range_combo.currentText() or "normal"
+            pl_s = self._placement_combo.currentText() if hasattr(self, "_placement_combo") else STUDIO_RIG_PLACEMENTS[0]
+            exp_code = self._selected_ir_exposure_mode()
+            sync_mode = self._sync_combo.currentText() or "auto"
+
+            # Non-blocking async camera connect — USB enumeration / firmware init NEVER freezes the Qt GUI thread!
+            self._connecting_live = True
+            self._connect_req_id += 1
+            req_id = self._connect_req_id
+            self._btn_connect.setText("Connecting...")
+            self._btn_connect.setIcon(FIF.SYNC)
+            self._status_lbl.setText(f"CONNECTING {len(specs)} CAM{'S' if len(specs) != 1 else ''}...")
+            self._status_lbl.setStyleSheet(
+                "color: #f0b85a; background: rgba(240,184,90,0.14); border: 1px solid rgba(240,184,90,0.45); "
+                "border-radius: 11px; padding: 3px 12px;"
+            )
+
+            def _bg_connect() -> None:
+                try:
+                    nodes: list[CameraNode] = []
+                    for i, sp in enumerate(specs):
+                        nd = _parse_recorder_cam_spec(sp, i)
+                        if isinstance(nd, KinectNode):
+                            nd.camera._cap.range_mode = rm_sel  # type: ignore[assignment]
+                        nodes.append(nd)
+
+                    kinect_nodes = [n for n in nodes if isinstance(n, KinectNode)]
+                    if len(nodes) >= 2:
+                        validate_multikonnect_rig_nodes(nodes, require_depth_anchor=True)
+                    if len(nodes) >= 2 and not isinstance(nodes[0], KinectNode):
+                        nodes.sort(key=lambda n: 0 if isinstance(n, KinectNode) else 1)
+
+                    cam_ids = [n.cam_id for n in nodes]
+                    cal = self._load_matching_rig_calibration(cam_ids) if len(nodes) >= 2 else None
+                    if cal is not None:
+                        for n in nodes:
+                            if n.cam_id in cal.cameras:
+                                n.intrinsics = cal.cameras[n.cam_id].intrinsics
+                                n.extrinsics = cal.cameras[n.cam_id].extrinsics
+                    elif len(nodes) >= 2:
+                        exts_def = default_multikinect_extrinsics(len(nodes), pl_s)
+                        for i, n in enumerate(nodes):
+                            n.extrinsics = exts_def[i]
+
+                    rig = _LightweightCaptureRig(nodes, skip_failed_aux=True)
+                    rig.__enter__()
+                    # Keep only live-started nodes if any aux camera failed cleanly
+                    live_nodes = [n for n in nodes if n.cam_id in rig.nodes]
+                    skipped = list(rig.skipped_cameras)
+                    self._connect_done_sig.emit({
+                        "req_id": req_id,
+                        "ok": True,
+                        "rig": rig,
+                        "nodes": live_nodes,
+                        "cal": cal,
+                        "eff_prof": eff_prof,
+                        "exp_code": exp_code,
+                        "sync_mode": sync_mode,
+                        "skipped": skipped,
+                    })
+                except Exception as exc:
+                    self._connect_done_sig.emit({
+                        "req_id": req_id,
+                        "ok": False,
+                        "exc": exc,
+                    })
+
+            threading.Thread(target=_bg_connect, name="StudioLiveConnect", daemon=True).start()
+
+        def _on_connect_live_done(self, payload: dict[str, Any]) -> None:
+            req_id = int(payload.get("req_id", -1))
+            if req_id != self._connect_req_id:
+                # Stale/cancelled connect -> clean up any opened rig immediately
+                rig_stale = payload.get("rig")
+                if rig_stale is not None:
+                    try:
+                        rig_stale.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                return
+            self._connecting_live = False
+            if not payload.get("ok"):
+                self._btn_connect.setText("Connect Live")
+                self._btn_connect.setIcon(FIF.PLAY)
+                exc = payload.get("exc")
+                if isinstance(exc, KinectError):
+                    self._status_lbl.setText(f"ERROR: {exc.code}")
+                    self._status_lbl.setStyleSheet(
+                        "color: #ff7b72; background: rgba(255,123,114,0.14); border: 1px solid rgba(255,123,114,0.45); "
+                        "border-radius: 11px; padding: 3px 12px;"
+                    )
+                    MessageBox(exc.title, str(exc), self).exec()
                 else:
-                    self._status_lbl.setText(f"LIVE: {node.cam_id}")
-                    self._status_lbl.setToolTip("")
-                self._status_lbl.setStyleSheet(
-                    "color: #58d5a8; background: rgba(88,213,168,0.14); border: 1px solid rgba(88,213,168,0.45); "
-                    "border-radius: 11px; padding: 3px 12px;"
+                    self._status_lbl.setText("DISCONNECTED")
+                    self._status_lbl.setStyleSheet(
+                        "color: #b0bcc9; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); "
+                        "border-radius: 11px; padding: 3px 12px;"
+                    )
+                    MessageBox("Connection Error", str(exc), self).exec()
+                return
+
+            rig: _LightweightCaptureRig = payload["rig"]
+            nodes: list[CameraNode] = payload["nodes"]
+            cal: RigCalibration | None = payload["cal"]
+            eff_prof: str = str(payload["eff_prof"])
+            exp_code: str = str(payload["exp_code"])
+            sync_mode: str = str(payload["sync_mode"])
+            skipped: list[tuple[str, str]] = list(payload.get("skipped", []))
+
+            kinect_nodes = [n for n in nodes if isinstance(n, KinectNode)]
+            cam_ids = [n.cam_id for n in nodes]
+            self._rig_calibration = cal
+            self._rig_calibrated = cal is not None
+            self._nodes = nodes
+            self._rig = rig
+            self._last_kinect_seqs = (-1, -1)
+            self._multi_kinect_seqs.clear()
+            self._tdm_depth_hold.clear()
+            self._last_multi_views = []
+            self._floor_est_ref = None
+            self._floor_level_xf = None
+            self._floor_est_ts = 0.0
+            self._floor_gen += 1
+            self._fg_motion_aligners.clear()
+            self._auto_align_pending = (len(kinect_nodes) >= 2 and not self._rig_calibrated)
+            self._auto_align_t0 = time.perf_counter()
+            self._last_cam_seq = -1
+            self._shown_error_code = ""
+            self._laser_sw.blockSignals(True)
+            self._laser_sw.setChecked(True)
+            self._laser_sw.blockSignals(False)
+            self._btn_connect.setText("Disconnect")
+            self._btn_connect.setIcon(FIF.PAUSE)
+            self._btn_align_rig.setEnabled(len(nodes) >= 2)
+
+            if skipped:
+                sk_txt = "; ".join(f"{cid}: {err[:90]}" for cid, err in skipped)
+                InfoBar.warning(
+                    title=f"Skipped {len(skipped)} Aux Camera(s)",
+                    content=sk_txt,
+                    duration=8000,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
                 )
-                self._tl_lbl.setText("Live Sensor Stream Active")
-                self._update_timer_pacing()
-                self._request_redraw()
-            except KinectError as exc:
-                self._status_lbl.setText(f"ERROR: {exc.code}")
-                self._status_lbl.setStyleSheet(
-                    "color: #ff7b72; background: rgba(255,123,114,0.14); border: 1px solid rgba(255,123,114,0.45); "
-                    "border-radius: 11px; padding: 3px 12px;"
+
+            # Apply selected Onboard IR Exposure profile to ALL connected Kinects
+            for kn in kinect_nodes:
+                if hasattr(kn.camera._cap, "set_ir_exposure_mode"):
+                    try:
+                        kn.camera._cap.set_ir_exposure_mode(exp_code)  # type: ignore[arg-type]
+                    except Exception:
+                        pass
+
+            if len(nodes) >= 2:
+                act_sync = "SINGLE-IR"
+                if len(kinect_nodes) >= 2:
+                    self._sync_coord = MultiKinectSyncCoordinator(
+                        kinect_nodes,
+                        mode=sync_mode,  # type: ignore[arg-type]
+                        calibration=self._rig_calibration,
+                    )
+                    self._sync_coord.start()
+                    act_sync = self._sync_coord.active_mode.upper()
+                if self._layout_combo.currentText() not in (STUDIO_LAYOUTS[6], STUDIO_LAYOUTS[7]):
+                    self._layout_combo.setCurrentText(STUDIO_LAYOUTS[6])
+                n_aux_live = len(nodes) - len(kinect_nodes)
+                models_s = "+".join(n.kinect_model for n in kinect_nodes)
+                prof_s = getattr(kinect_nodes[0].camera.profile, "name", eff_prof) if kinect_nodes else "rgb"
+                if n_aux_live > 0:
+                    self._status_lbl.setText(
+                        f"LIVE: {len(kinect_nodes)}× KINECT + {n_aux_live}× AUX ({len(nodes)} CAMS · {act_sync})"
+                    )
+                else:
+                    self._status_lbl.setText(f"LIVE: {len(kinect_nodes)}× KINECT ({models_s} · {prof_s} · {act_sync})")
+                self._status_lbl.setToolTip(
+                    f"Multikonnect live rig ({len(kinect_nodes)} Kinects + {n_aux_live} RGB aux cams, "
+                    f"sync={act_sync}, profile={prof_s}, rig_calibrated={self._rig_calibrated})."
                 )
-                MessageBox(exc.title, str(exc), self).exec()
-            except Exception as exc:
-                MessageBox("Connection Error", str(exc), self).exec()
+                if kinect_nodes:
+                    self._sync_zmin_for_range(kinect_nodes[0].camera._cap.range_mode)
+                if self._skel_enabled and self._multi_skel_runner is None:
+                    self._stop_all_skeleton_runners()
+                    self._toggle_skeleton(True)
+            elif len(nodes) == 1 and isinstance(nodes[0], KinectNode):
+                node = nodes[0]
+                cap = node.camera._cap
+                if node.stock_mode:
+                    tr = "STOCK ISO 30+30 Hz"
+                    pill_tip = "Stock untouched Kinect firmware (USB Isochronous: 30 Hz RGB + 30 Hz Depth = 60 Hz combined)."
+                elif getattr(cap, "_no_numba_clamped", False):
+                    tr = "MODDED RAW 32+38 Hz"
+                    pill_tip = (
+                        "No native fast codec (Rust or Numba) loaded, so lossless Bayer8Z/Depth16Z is off and "
+                        "uncompressed USB 2.0 is clamped to zero-loss raw timing (32-42 Hz RGB + 38 Hz Depth). "
+                        "Ensure kononect_core_rs.dll or Numba is present for full 87-129 Hz compressed capture."
+                    )
+                    InfoBar.info(
+                        title="Raw USB Mode (32-42 RGB + 38 Depth)",
+                        content=(
+                            "Native fast codec unavailable (lossless Bayer8Z/Depth16Z off), so modded capture "
+                            "uses zero-drop raw timing. Reinstall or launch via SDK for full 87-129 Hz compressed mode."
+                        ),
+                        duration=7000,
+                        position=InfoBarPosition.TOP,
+                        parent=self,
+                    )
+                else:
+                    prof_name = getattr(node.camera.profile, "name", "bulk")
+                    codec_tag = str(cap.capture_diagnostics().get("codec_backend", "fast")).upper()
+                    tr = f"MODDED BULK ({prof_name} · {codec_tag})"
+                    pill_tip = (
+                        f"Modded bulk_3072_v4 profile '{prof_name}' [{codec_tag} codec] "
+                        f"(RGB {'Bayer8Z' if cap.rgb_compressed else 'Raw'} + Depth {'Depth16Z' if cap.depth_compressed else 'Raw'})."
+                    )
+                self._status_lbl.setText(f"LIVE: KINECT {node.kinect_model} ({tr})")
+                self._status_lbl.setToolTip(pill_tip)
+                self._range_combo.blockSignals(True)
+                self._range_combo.setCurrentText(cap.range_mode)
+                self._range_combo.blockSignals(False)
+                self._sync_zmin_for_range(cap.range_mode)
+            else:
+                self._status_lbl.setText(f"LIVE: {', '.join(cam_ids)}")
+                self._status_lbl.setToolTip("")
+            self._status_lbl.setStyleSheet(
+                "color: #58d5a8; background: rgba(88,213,168,0.14); border: 1px solid rgba(88,213,168,0.45); "
+                "border-radius: 11px; padding: 3px 12px;"
+            )
+            self._tl_lbl.setText(
+                f"Multi-Kinect Live ({len(nodes)} cameras synced)" if len(nodes) >= 2 else "Live Sensor Stream Active"
+            )
+            self._update_timer_pacing()
+            self._request_redraw()
 
         def _disconnect_live(self) -> None:
             self._abort_active_calibration()
             if self._recorder is not None:
                 self._stop_recording()
+            if self._sync_coord is not None:
+                try:
+                    self._sync_coord.stop()
+                except Exception:
+                    pass
+                self._sync_coord = None
             if self._rig is not None:
                 try:
                     self._rig.__exit__(None, None, None)
@@ -3925,7 +6835,12 @@ def launch_fluent_studio(
                 self._rig = None
                 self._nodes = []
             self._last_kinect_seqs = (-1, -1)
+            self._multi_kinect_seqs.clear()
+            self._tdm_depth_hold.clear()
+            self._last_multi_views = []
             self._last_cam_seq = -1
+            if hasattr(self, "_btn_align_rig"):
+                self._btn_align_rig.setEnabled(False)
             self._btn_connect.setText("Connect Live")
             self._btn_connect.setIcon(FIF.PLAY)
             if self._player is None:
@@ -3945,6 +6860,22 @@ def launch_fluent_studio(
                 self._zmin_spin.blockSignals(True)
                 self._zmin_spin.setValue(target_zmin)
                 self._zmin_spin.blockSignals(False)
+
+        def _selected_ir_exposure_mode(self) -> str:
+            lbl = self._ir_exp_combo.currentText() if hasattr(self, "_ir_exp_combo") else ""
+            return next((code for name, code in STUDIO_IR_EXPOSURE_MODES if name == lbl), "max_signal")
+
+        def _apply_live_ir_exposure(self, _txt: str = "") -> None:
+            exp_code = self._selected_ir_exposure_mode()
+            for n in self._nodes:
+                if isinstance(n, KinectNode):
+                    cap = n.camera._cap
+                    if hasattr(cap, "set_ir_exposure_mode"):
+                        cap.set_ir_exposure_mode(exp_code)  # type: ignore[arg-type]
+            if hasattr(self, "_depth_engine") and self._depth_engine is not None:
+                self._depth_engine.reset_temporal()
+            self._valid_pct_gen = -1
+            self._request_redraw()
 
         def _apply_live_range(self, mode_s: str) -> None:
             for n in self._nodes:
@@ -4026,25 +6957,58 @@ def launch_fluent_studio(
             )
 
         def _on_snapshot(self) -> None:
+            if len(self._last_multi_views) >= 2:
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                saved: list[str] = []
+                d_mode = self._selected_depth_engine_mode()
+                from dataclasses import replace as _dc_replace
+                export_views = []
+                for vw in self._last_multi_views:
+                    d_use = (
+                        self._depth_engine.get_latest_depth(vw.cam_id, vw.depth_m)
+                        if (d_mode == "chrono_gpu" and self._depth_engine is not None)
+                        else vw.depth_m
+                    )
+                    export_views.append(_dc_replace(vw, depth_m=d_use))
+                    if vw.rgb_bgr is not None:
+                        p = self._save_dir / f"studio_{stamp}_{vw.cam_id}_rgb.png"
+                        cv2.imwrite(str(p), vw.rgb_bgr)
+                        saved.append(p.name)
+                    if d_use is not None:
+                        p16 = self._save_dir / f"studio_{stamp}_{vw.cam_id}_depth_mm16.png"
+                        dmm = np.clip(np.rint(d_use * 1000.0), 0.0, 65535.0).astype(np.uint16)
+                        cv2.imwrite(str(p16), dmm)
+                        saved.append(p16.name)
+                pply = self._save_dir / f"studio_{stamp}_combined_cloud.ply"
+                nv = export_combined_point_cloud_ply(pply, export_views)
+                saved.append(f"{pply.name} ({nv:,} pts)")
+                InfoBar.success("Combined Multi-Kinect .PLY Saved!", f"Saved {', '.join(saved)} in {self._save_dir}", duration=6000, position=InfoBarPosition.TOP, parent=self)
+                return
             if self._last_rgb is None and self._last_depth is None:
                 InfoBar.info("No Frame Yet", "Connect live or open a .zip clip before saving a snapshot.", duration=3000, position=InfoBarPosition.TOP, parent=self)
                 return
             stamp = time.strftime("%Y%m%d_%H%M%S")
             saved: list[str] = []
+            d_mode = self._selected_depth_engine_mode()
+            d_snap = (
+                self._depth_engine.get_latest_depth("primary", self._last_depth)
+                if (d_mode == "chrono_gpu" and self._depth_engine is not None)
+                else self._last_depth
+            )
             if self._last_rgb is not None:
                 p = self._save_dir / f"studio_{stamp}_rgb.png"
                 cv2.imwrite(str(p), self._last_rgb)
                 saved.append(p.name)
-            if self._last_depth is not None:
+            if d_snap is not None:
                 p16 = self._save_dir / f"studio_{stamp}_depth_mm16.png"
-                dmm = np.clip(np.rint(self._last_depth * 1000.0), 0.0, 65535.0).astype(np.uint16)
+                dmm = np.clip(np.rint(d_snap * 1000.0), 0.0, 65535.0).astype(np.uint16)
                 cv2.imwrite(str(p16), dmm)
                 saved.append(p16.name)
                 pvis = self._save_dir / f"studio_{stamp}_depth_vis.png"
-                cv2.imwrite(str(pvis), render_depth_colormap(self._last_depth, cmap=STUDIO_CMAPS.get(self._cmap_combo.currentText(), cv2.COLORMAP_TURBO)))
+                cv2.imwrite(str(pvis), render_depth_colormap(d_snap, cmap=STUDIO_CMAPS.get(self._cmap_combo.currentText(), cv2.COLORMAP_TURBO)))
                 saved.append(pvis.name)
                 pply = self._save_dir / f"studio_{stamp}_cloud.ply"
-                nv = export_point_cloud_ply(pply, self._last_depth, self._last_rgb, dcol=self._last_dcol)
+                nv = export_point_cloud_ply(pply, d_snap, self._last_rgb, dcol=self._last_dcol)
                 saved.append(f"{pply.name} ({nv:,} pts)")
             InfoBar.success("Snapshot + .PLY Saved!", f"Saved {', '.join(saved)} in {self._save_dir}", duration=6000, position=InfoBarPosition.TOP, parent=self)
 
@@ -4230,20 +7194,29 @@ def launch_fluent_studio(
             self._last_telem_push_ts = now
             probe_line = "Cursor: hover RGB, Depth, or Align"
             val_txt = "---"
-            if self._last_depth is not None and self._last_depth.size > 0:
+            d_mode_t = self._selected_depth_engine_mode()
+            dm_active = (
+                self._depth_engine.get_latest_depth(
+                    self._last_multi_views[0].cam_id if len(self._last_multi_views) >= 2 else "primary",
+                    self._last_depth,
+                )
+                if (d_mode_t == "chrono_gpu" and hasattr(self, "_depth_engine") and self._depth_engine is not None)
+                else self._last_depth
+            )
+            if dm_active is not None and dm_active.size > 0:
                 if self._valid_pct_gen != self._frame_gen:
                     d_arr = (
-                        self._last_depth
-                        if (self._last_depth.dtype == np.float32 and self._last_depth.flags.c_contiguous)
-                        else np.ascontiguousarray(self._last_depth, dtype=np.float32)
+                        dm_active
+                        if (dm_active.dtype == np.float32 and dm_active.flags.c_contiguous)
+                        else np.ascontiguousarray(dm_active, dtype=np.float32)
                     )
-                    self._last_valid_pct = 100.0 * float(cv2.countNonZero(cv2.inRange(d_arr, 0.25, 6.5))) / float(max(d_arr.size, 1))
+                    self._last_valid_pct = 100.0 * float(cv2.countNonZero(cv2.inRange(d_arr, 0.25, 7.8))) / float(max(d_arr.size, 1))
                     self._valid_pct_gen = self._frame_gen
                 if self._last_valid_pct is not None:
                     val_txt = f"{self._last_valid_pct:4.1f}%"
                 hx, hy = self._hover_xy
                 if hx >= 0 and hy >= 0 and self._pane_rects:
-                    dm = self._last_depth
+                    dm = dm_active
                     dh, dw = dm.shape[:2]
                     mir = bool(self._mirror_sw.isChecked())
                     for pname in ("depth", "rgb", "align"):
@@ -4278,7 +7251,16 @@ def launch_fluent_studio(
                 live_tag = " [LIVE]" if (self._skel_runner is not None and self._skel_runner.calib_loaded) else ""
                 cal_line = f"\n360° Calib: {h_c:.2f}m | bulk {b_c:.2f}x | Q={q_c:.0f}%{live_tag}"
 
-            txt = f"{self._last_model_line}\n{self._last_fps_line}\n{ui_str} | Valid: {val_txt}{self._last_skel_line}{cal_line}\n{probe_line}"
+            de_line = ""
+            if d_mode_t == "chrono_gpu" and hasattr(self, "_depth_engine") and self._depth_engine is not None:
+                de_line = f"\n{self._depth_engine.status_line}"
+            else:
+                de_line = "\nDepth Engine: PS1080 Silicon-Tuned (Raw ASIC)"
+            gs_line = ""
+            if hasattr(self, "_gsplat_engine") and self._gsplat_engine is not None and self._selected_cloud_render_mode() == "gaussian_splat":
+                gs_line = f"\n{self._gsplat_engine.status_line}"
+
+            txt = f"{self._last_model_line}\n{self._last_fps_line}\n{ui_str} | Valid: {val_txt}{de_line}{gs_line}{self._last_skel_line}{cal_line}\n{probe_line}"
             if txt != self._last_telem_txt:
                 self._last_telem_txt = txt
                 self._telem_lbl.setText(txt)
@@ -4312,7 +7294,124 @@ def launch_fluent_studio(
             # 1) Present any completed triple-buffered BGR888 frame from _StudioRenderWorker immediately (<0.15 ms!)
             self._present_ready_frame()
 
-            if self._rig is not None and self._nodes:
+            if self._rig is not None and len(self._nodes) >= 2:
+                # Multi-Kinect live poll with per-camera TDM clean-depth hold buffer (0 black-frame flicker!)
+                need_rec = (self._recorder is not None) and (now >= self._rec_next_t)
+                mv_rec = self._rig.grab_sync() if need_rec else None
+                sync_mode_s = self._sync_coord.active_mode.upper() if self._sync_coord is not None else ""
+                views_now: list[StudioCameraView] = []
+                any_adv = False
+                fps_parts: list[str] = []
+                for idx_n, nd in enumerate(self._nodes):
+                    err_n_i: KinectError | None = getattr(nd, "last_error", None)
+                    if err_n_i is not None and not err_banner:
+                        err_banner = err_n_i.short_banner()
+                        if err_n_i.code != self._shown_error_code:
+                            self._shown_error_code = err_n_i.code
+                            InfoBar.error(title=err_n_i.title, content=err_n_i.summary, duration=9000, position=InfoBarPosition.TOP, parent=self)
+                    col_i = get_camera_accent_color_bgr(idx_n)
+                    if isinstance(nd, KinectNode):
+                        pkt = nd.camera.get_latest()
+                        seqs_i = (int(pkt.rgb_seq), int(pkt.depth_seq))
+                        prev_seqs_i = self._multi_kinect_seqs.get(nd.cam_id, (-1, -1))
+                        if seqs_i != prev_seqs_i:
+                            self._multi_kinect_seqs[nd.cam_id] = seqs_i
+                        # Unmirror RGB into per-camera 3-slot ping-pong ring
+                        rgb_i: np.ndarray | None = None
+                        if pkt.rgb_bgr is not None:
+                            if nd.unmirror_rgb:
+                                ring = self._multi_rgb_flip_rings.setdefault(nd.cam_id, [None, None, None])
+                                ri = self._multi_rgb_flip_idx.get(nd.cam_id, 0)
+                                if seqs_i[0] != prev_seqs_i[0] or ring[ri] is None:
+                                    ri = (ri + 1) % 3
+                                    self._multi_rgb_flip_idx[nd.cam_id] = ri
+                                    if ring[ri] is None or ring[ri].shape != pkt.rgb_bgr.shape:  # type: ignore[union-attr]
+                                        ring[ri] = np.empty_like(pkt.rgb_bgr)
+                                    cv2.flip(pkt.rgb_bgr, 1, dst=ring[ri])
+                                rgb_i = ring[ri]
+                            else:
+                                rgb_i = pkt.rgb_bgr
+                        # Copy-safe TDM full-ON clean-depth hold buffer: NEVER aliases live capture ping-pong buffer,
+                        # NEVER flashes dark OFF frames or partial rolling-shutter wipes!
+                        tdm_on = self._sync_coord is not None and self._sync_coord.active_mode in (
+                            "fw_tdm", "wireless_optical", "laser_gate", "tdm"
+                        )
+                        held_now = self._tdm_depth_hold.get_held_depth(nd.cam_id)
+                        if seqs_i[1] == prev_seqs_i[1] and held_now is not None:
+                            dep_use, dcol_use, dep_fresh = held_now[0], held_now[1], False
+                        else:
+                            dep_use, dcol_use, dep_fresh = self._tdm_depth_hold.update_depth(
+                                nd.cam_id,
+                                pkt.depth_m,
+                                int(pkt.dcol),
+                                now,
+                                tdm_active=tdm_on,
+                            )
+                        if seqs_i != prev_seqs_i and (seqs_i[0] != prev_seqs_i[0] or dep_fresh):
+                            any_adv = True
+                        dep_clean = bool(dep_fresh or (dep_use is not None))
+                        views_now.append(
+                            StudioCameraView(
+                                cam_id=nd.cam_id,
+                                rgb_bgr=rgb_i,
+                                depth_m=dep_use,
+                                dcol=dcol_use,
+                                extrinsics=nd.extrinsics,
+                                intrinsics=nd.intrinsics,
+                                depth_intrinsics=nd.depth_intrinsics,
+                                flip_depth_x=nd.flip_depth_x,
+                                depth_is_kinect_ir=True,
+                                color_bgr=col_i,
+                                rgb_fps=float(pkt.rgb_fps),
+                                depth_fps=float(pkt.depth_fps),
+                                rgb_lost=int(pkt.rgb_lost),
+                                depth_lost=int(pkt.depth_lost),
+                                depth_clean=dep_clean,
+                                sync_tag=sync_mode_s,
+                                model_tag=nd.kinect_model,
+                            )
+                        )
+                        fps_parts.append(f"{nd.cam_id}:{pkt.rgb_fps:.0f}/{pkt.depth_fps:.0f}Hz({pkt.rgb_lost}/{pkt.depth_lost})")
+                    else:
+                        obs_i = nd.get_latest()
+                        if obs_i is not None:
+                            views_now.append(
+                                StudioCameraView(
+                                    cam_id=nd.cam_id,
+                                    rgb_bgr=obs_i.rgb_bgr,
+                                    depth_m=obs_i.depth_m,
+                                    dcol=int(obs_i.dcol),
+                                    extrinsics=nd.extrinsics,
+                                    intrinsics=nd.intrinsics,
+                                    depth_intrinsics=obs_i.depth_intrinsics,
+                                    flip_depth_x=bool(obs_i.flip_depth_x),
+                                    depth_is_kinect_ir=bool(obs_i.depth_is_kinect_ir),
+                                    color_bgr=col_i,
+                                    rgb_fps=float(obs_i.fps),
+                                    depth_fps=float(obs_i.fps) if obs_i.depth_m is not None else 0.0,
+                                    model_tag=nd.modality.value,
+                                )
+                            )
+                            any_adv = True
+                            fps_parts.append(f"{nd.cam_id}:{obs_i.fps:.0f}Hz")
+                self._last_multi_views = views_now
+                if views_now:
+                    self._last_rgb = views_now[0].rgb_bgr
+                    self._last_depth = views_now[0].depth_m
+                    self._last_dcol = int(views_now[0].dcol)
+                if any_adv:
+                    self._frame_gen += 1
+                cam_label = f"Multi-Kinect ({len(views_now)} cams)"
+                cal_tag = "ALIGNED" if self._rig_calibrated else "AUTO-ALIGNING"
+                model_line = f"Multi-Rig: {len(views_now)} Kinects | {sync_mode_s or 'SYNC'} | {cal_tag}"
+                fps_line = " | ".join(fps_parts[:3])
+                if need_rec and mv_rec is not None and self._recorder is not None:
+                    self._recorder.write_frame(mv_rec)
+                    self._rec_next_t = now + (1.0 / 30.0)
+                    el = now - self._rec_t0
+                    self._set_tl_text(f"REC {len(self._nodes)}× {el:5.1f}s | {self._recorder.frames_written} frames")
+            elif self._rig is not None and self._nodes:
+                self._last_multi_views = []
                 n0 = self._nodes[0]
                 cam_label = n0.cam_id
                 err_n: KinectError | None = getattr(n0, "last_error", None)
@@ -4405,12 +7504,35 @@ def launch_fluent_studio(
                         self._scrubbing_prog = False
                         self._play_last_t = (self._play_last_t + steps * dt_f) if el_p < (dt_f * 5.0) else now
                 cid0 = self._player.cam_ids[0] if self._player.cam_ids else "kinect0"
-                cam_label = f"{cid0} (clip)"
+                cam_label = f"{cid0} (clip)" if len(self._player.cam_ids) <= 1 else f"Multi-Clip ({len(self._player.cam_ids)} cams)"
                 # Decode clip frame ONLY when frame index changed (zero redundant MJPEG/zlib seeks when paused!)
                 if self._play_idx != self._cached_clip_idx:
                     meta, cams = self._player.read_frame(self._play_idx)
                     self._last_rgb, self._last_depth = cams.get(cid0, (None, None))
                     self._last_dcol = int(meta.get("cameras", {}).get(cid0, {}).get("dcol", 0))
+                    if len(self._player.cam_ids) >= 2:
+                        m_views: list[StudioCameraView] = []
+                        cam_meta_all = self._player.manifest.get("cameras", {})
+                        for ci, cid_i in enumerate(self._player.cam_ids):
+                            r_i, d_i = cams.get(cid_i, (None, None))
+                            cm_i = cam_meta_all.get(cid_i, {})
+                            ext_i = CameraExtrinsics.from_dict(cm_i["extrinsics"]) if "extrinsics" in cm_i else CameraExtrinsics.identity_kononect_world()
+                            intr_i = CameraIntrinsics.from_dict(cm_i["intrinsics"]) if "intrinsics" in cm_i else CameraIntrinsics.kinect_rgb_vga()
+                            m_views.append(
+                                StudioCameraView(
+                                    cam_id=cid_i,
+                                    rgb_bgr=r_i,
+                                    depth_m=d_i,
+                                    dcol=int(meta.get("cameras", {}).get(cid_i, {}).get("dcol", 0)),
+                                    extrinsics=ext_i,
+                                    intrinsics=intr_i,
+                                    depth_intrinsics=CameraIntrinsics.kinect_depth_vga(),
+                                    color_bgr=get_camera_accent_color_bgr(ci),
+                                )
+                            )
+                        self._last_multi_views = m_views
+                    else:
+                        self._last_multi_views = []
                     self._cached_clip_t_rel = float(meta.get("t_rel", 0.0))
                     self._cached_clip_idx = self._play_idx
                     self._frame_gen += 1
@@ -4428,7 +7550,61 @@ def launch_fluent_studio(
             skel_line = ""
             skel_badge = ""
             if self._skel_enabled:
-                if self._skel_runner is not None:
+                if self._multi_skel_runner is not None and len(self._last_multi_views) >= 2:
+                    if self._frame_gen != self._last_skel_submitted_gen:
+                        self._multi_skel_runner.submit_views(self._last_multi_views)
+                        self._last_skel_submitted_gen = self._frame_gen
+                    ov, sgen, st_txt, sk_err = self._multi_skel_runner.get_latest_with_gen()
+                    # Apply any freshly solved camera extrinsics LIVE so the Combined 3D Cloud snaps together!
+                    upd_exts = self._multi_skel_runner.pop_updated_extrinsics()
+                    if upd_exts:
+                        for nd in self._nodes:
+                            if nd.cam_id in upd_exts:
+                                nd.extrinsics = upd_exts[nd.cam_id]
+                        for vw_u in self._last_multi_views:
+                            if vw_u.cam_id in upd_exts:
+                                vw_u.extrinsics = upd_exts[vw_u.cam_id]
+                        self._rig_calibrated = True
+                        self._frame_gen += 1
+                        InfoBar.success(
+                            "Multi-Kinect 3D Clouds Aligned!",
+                            f"Solved exact metric extrinsics for {', '.join(upd_exts.keys())} and saved to {self._rig_calib_path.name}!",
+                            duration=6000,
+                            position=InfoBarPosition.TOP,
+                            parent=self,
+                        )
+                    if ov is not None:
+                        self._last_skeleton = ov
+                        self._last_skel_gen = sgen
+                    if sk_err and sk_err != self._skel_err_shown:
+                        self._skel_err_shown = sk_err
+                        InfoBar.error("Multi-Kinect Skeleton Tracker", sk_err[:240], duration=12000, position=InfoBarPosition.TOP, parent=self)
+                    c_pts, rec_map = self._multi_skel_runner.get_cloud_and_recal_status()
+                    rec_hint = ""
+                    for cid_r, r_st in rec_map.items():
+                        if r_st.get("state") in ("COLLECTING", "SOLVING"):
+                            rec_hint = f" | Align {cid_r}: {r_st.get('collected', 0)}/{r_st.get('target', 90)}"
+                            break
+                    if self._last_skeleton is not None and self._last_skeleton.active:
+                        if not self._skel_ready_announced:
+                            self._skel_ready_announced = True
+                            InfoBar.success(
+                                "Multi-Kinect Fused Skeleton Active!",
+                                f"Tracking on {self._last_skeleton.backend} ({self._last_skeleton.infer_ms:.1f} ms) with combined 3D point-cloud fusion.",
+                                duration=4000,
+                                position=InfoBarPosition.TOP,
+                                parent=self,
+                            )
+                        sk_rate = (
+                            f"{self._last_skeleton.fps:4.1f} Hz ({self._last_skeleton.infer_ms:.1f}ms)"
+                            if self._last_skeleton.fps > 0.1
+                            else f"{self._last_skeleton.infer_ms:.1f}ms"
+                        )
+                        skel_line = f"\nSkel(MK): {self._last_skeleton.visible_count}/{len(self._last_skeleton.states)} | {sk_rate} | {c_pts}pts{rec_hint}"
+                    else:
+                        skel_badge = f"Error: {sk_err[:40]}" if sk_err else (st_txt + rec_hint)
+                        skel_line = f"\nSkel(MK): {skel_badge}"
+                elif self._skel_runner is not None:
                     if self._last_rgb is not None and self._frame_gen != self._last_skel_submitted_gen:
                         self._skel_runner.submit(self._last_rgb, self._last_depth, self._last_dcol, unmirror_input=True)
                         self._last_skel_submitted_gen = self._frame_gen
@@ -4513,6 +7689,128 @@ def launch_fluent_studio(
                         self._last_calib_submit_ts = now
                 self._poll_calibration_worker()
 
+            # Poll background skeleton-free multi-Kinect cloud auto-alignment & floor-plane leveling!
+            self._poll_cloud_align_results()
+            depth_multi = [vw for vw in self._last_multi_views if vw.depth_m is not None and vw.depth_m.size > 0]
+            if self._auto_align_pending and len(depth_multi) >= 2 and (now - self._auto_align_t0) >= 0.75:
+                if self._start_cloud_align_async(auto_triggered=True):
+                    self._auto_align_pending = False
+
+            # Continuous zero-skeleton live motion auto-aligner across depth Kinects when static room overlap was disjoint!
+            if (
+                not self._rig_calibrated
+                and not self._cloud_align_busy
+                and not self._auto_align_pending
+                and len(depth_multi) >= 2
+                and (now - self._fg_motion_last_ts) >= 0.090
+            ):
+                ref_vw = depth_multi[0]
+                if ref_vw.depth_m is not None and ref_vw.depth_m.size > 0:
+                    self._fg_motion_last_ts = now
+                    any_motion_solved = False
+                    m_summaries: list[str] = []
+                    for vw_s in depth_multi[1:]:
+                        if vw_s.depth_m is None or vw_s.depth_m.size == 0:
+                            continue
+                        al_m = self._fg_motion_aligners.get(vw_s.cam_id)
+                        if al_m is None:
+                            al_m = ForegroundMotionAutoAligner(min_samples=6, min_span_m=0.55)
+                            self._fg_motion_aligners[vw_s.cam_id] = al_m
+                        if al_m.solved_result is not None:
+                            continue
+                        res_m = al_m.update(
+                            ref_vw.depth_m,
+                            vw_s.depth_m,
+                            floor_ref=self._floor_est_ref,
+                            ref_depth_intr=ref_vw.depth_intrinsics,
+                            sec_depth_intr=vw_s.depth_intrinsics,
+                            ref_dcol=int(ref_vw.dcol),
+                            sec_dcol=int(vw_s.dcol),
+                            ref_flip_x=bool(ref_vw.flip_depth_x),
+                            sec_flip_x=bool(vw_s.flip_depth_x),
+                            depth_is_kinect_ir=bool(ref_vw.depth_is_kinect_ir),
+                        )
+                        if res_m is not None and res_m.converged:
+                            for nd in self._nodes:
+                                if nd.cam_id == vw_s.cam_id:
+                                    nd.extrinsics = res_m.extrinsics
+                            vw_s.extrinsics = res_m.extrinsics
+                            any_motion_solved = True
+                            m_summaries.append(
+                                f"{vw_s.cam_id}: yaw={res_m.yaw_deg:+.0f}°, d={res_m.baseline_m:.2f}m, {res_m.rmse_m * 100.0:.1f}cm RMSE"
+                            )
+                    if any_motion_solved:
+                        self._frame_gen += 1
+                        all_solved = all(
+                            (vw_s.cam_id in self._fg_motion_aligners and self._fg_motion_aligners[vw_s.cam_id].solved_result is not None)
+                            for vw_s in depth_multi[1:]
+                        )
+                        if all_solved:
+                            self._rig_calibrated = True
+                            self._fg_motion_aligners.clear()
+                            try:
+                                entries = {
+                                    nd.cam_id: RigCameraEntry(
+                                        cam_id=nd.cam_id,
+                                        modality=nd.modality,
+                                        intrinsics=nd.intrinsics,
+                                        extrinsics=nd.extrinsics,
+                                        label=nd.label,
+                                    )
+                                    for nd in self._nodes
+                                }
+                                cal = RigCalibration(
+                                    cameras=entries,
+                                    reproj_rmse_px=0.0,
+                                    scale_source="auto_live_motion_3d_kabsch",
+                                )
+                                cal.save(self._rig_calib_path)
+                                self._rig_calibration = cal
+                            except Exception:
+                                pass
+                            InfoBar.success(
+                                "Multi-Kinect Total Alignment Locked (Auto-Motion!)",
+                                " | ".join(m_summaries) + f" — saved to {self._rig_calib_path.name}.",
+                                duration=7000,
+                                position=InfoBarPosition.TOP,
+                                parent=self,
+                            )
+
+            level_floor_on = bool(self._level_floor_sw.isChecked()) if hasattr(self, "_level_floor_sw") else True
+            if level_floor_on and self._last_depth is not None and self._last_depth.size > 0:
+                if self._floor_level_xf is None or (now - self._floor_est_ts) >= 2.0:
+                    self._floor_est_ts = now
+                    fl_new = estimate_floor_plane_from_depth(
+                        self._last_depth,
+                        dcol=int(self._last_dcol),
+                        flip_depth_x=False,
+                        depth_is_kinect_ir=True,
+                        z_min=0.45,
+                        z_max=5.80,
+                    )
+                    if fl_new is not None:
+                        if self._floor_est_ref is not None:
+                            # Smooth EMA normal/height when floor estimate is stable (eliminates 3D view micro-jitter!)
+                            n_blend = 0.75 * self._floor_est_ref.normal + 0.25 * fl_new.normal
+                            n_blend /= max(float(np.linalg.norm(n_blend)), 1e-9)
+                            h_blend = 0.75 * self._floor_est_ref.height_m + 0.25 * fl_new.height_m
+                            self._floor_est_ref = FloorPlaneEstimate(
+                                normal=n_blend,
+                                height_m=h_blend,
+                                inlier_count=fl_new.inlier_count,
+                                inlier_ratio=fl_new.inlier_ratio,
+                                pitch_deg=fl_new.pitch_deg,
+                                roll_deg=fl_new.roll_deg,
+                            )
+                        else:
+                            self._floor_est_ref = fl_new
+                        self._floor_level_xf = build_floor_level_transform(
+                            self._floor_est_ref.normal,
+                            self._floor_est_ref.height_m,
+                            target_floor_y=-0.85,
+                        )
+                        self._floor_gen += 1
+
             # Skip heavy viewport compositing when hidden on Clips/Install tab or when nothing changed!
             vp_visible = force_render or self._viewport.isVisible()
             if vp_visible:
@@ -4543,6 +7841,15 @@ def launch_fluent_studio(
                     if self._cached_blur_rgb is not None:
                         disp_rgb = self._cached_blur_rgb
                     cam_label = f"{cam_label} [FACE BLUR]"
+                cloud_cmode = self._selected_cloud_color_mode()
+                cloud_rmode = self._selected_cloud_render_mode()
+                mv_splat_on = bool(self._mv_splat_sw.isChecked()) if hasattr(self, "_mv_splat_sw") else True
+                persist_bg_on = bool(self._persist_bg_sw.isChecked()) if hasattr(self, "_persist_bg_sw") else True
+                if cloud_rmode == "gaussian_splat" and hasattr(self, "_gsplat_engine") and self._gsplat_engine is not None:
+                    self._gsplat_engine.ensure_started()
+                gs_ready_flag = bool(self._gsplat_engine.is_ready) if (cloud_rmode == "gaussian_splat" and hasattr(self, "_gsplat_engine") and self._gsplat_engine is not None) else False
+                depth_emode = self._selected_depth_engine_mode()
+                de_ready_flag = bool(self._depth_engine.is_ready) if (depth_emode == "chrono_gpu" and self._depth_engine is not None) else False
                 render_key = (
                     self._frame_gen,
                     self._last_skel_gen if self._skel_enabled else -1,
@@ -4553,6 +7860,17 @@ def launch_fluent_studio(
                     blur_preview_on,
                     layout_s,
                     cmap,
+                    cloud_cmode,
+                    cloud_rmode,
+                    mv_splat_on,
+                    persist_bg_on,
+                    gs_ready_flag,
+                    depth_emode,
+                    de_ready_flag,
+                    self._rig_calibrated,
+                    len(self._last_multi_views),
+                    level_floor_on,
+                    self._floor_gen if level_floor_on else -1,
                     round(z_min, 3),
                     round(z_max, 3),
                     mir_on,
@@ -4586,9 +7904,41 @@ def launch_fluent_studio(
                     "calibration": self._last_calib_overlay if self._calib_active else None,
                     "canvas_w": vw,
                     "canvas_h": vh,
+                    "multi_views": list(self._last_multi_views) if len(self._last_multi_views) >= 2 else None,
+                    "cloud_color_mode": cloud_cmode,
+                    "cloud_render_mode": cloud_rmode,
+                    "enable_mv_rgb_splats": mv_splat_on,
+                    "persist_bg_splats": persist_bg_on,
+                    "rig_calibrated": self._rig_calibrated,
+                    "floor_level": self._floor_level_xf if level_floor_on else None,
                 }
                 if force_render:
                     t_ren0 = time.perf_counter()
+                    if cloud_rmode == "gaussian_splat" and hasattr(self, "_gsplat_engine") and self._gsplat_engine is not None:
+                        render_kw["gaussian_splat_adapter"] = self._gsplat_engine
+                        render_kw["frame_gen"] = self._frame_gen
+                    if depth_emode == "chrono_gpu" and self._depth_engine is not None:
+                        mvs_f = render_kw.get("multi_views")
+                        if mvs_f is not None and len(mvs_f) >= 2:
+                            from dataclasses import replace as _dc_replace
+                            new_mvs_f = [
+                                _dc_replace(
+                                    vw_i,
+                                    depth_m=self._depth_engine.complete_cached(
+                                        self._frame_gen, vw_i.cam_id, vw_i.depth_m, vw_i.rgb_bgr, mode=depth_emode, temporal=False
+                                    ),
+                                )
+                                if (vw_i.depth_m is not None and vw_i.depth_m.size > 0)
+                                else vw_i
+                                for vw_i in mvs_f
+                            ]
+                            render_kw["multi_views"] = new_mvs_f
+                            if new_mvs_f and new_mvs_f[0].depth_m is not None:
+                                render_kw["depth_m"] = new_mvs_f[0].depth_m
+                        elif render_kw.get("depth_m") is not None:
+                            render_kw["depth_m"] = self._depth_engine.complete_cached(
+                                self._frame_gen, "primary", render_kw.get("depth_m"), render_kw.get("rgb_bgr"), mode=depth_emode, temporal=True
+                            )
                     if self._canvas_buf is None or self._canvas_buf.shape != (vh, vw, 3):
                         self._canvas_buf = np.empty((vh, vw, 3), dtype=np.uint8)
                     img, rects = compose_studio_canvas(out_buf=self._canvas_buf, **render_kw)
@@ -4602,6 +7952,8 @@ def launch_fluent_studio(
                     self._last_submitted_render_key = render_key
                 elif render_key != self._last_submitted_render_key:
                     self._last_submitted_render_key = render_key
+                    render_kw["_depth_engine_mode"] = depth_emode
+                    render_kw["_frame_gen"] = self._frame_gen
                     self._render_worker.submit(render_key, render_kw)
 
             self._refresh_telemetry_label(now, force=force_render)
@@ -4610,12 +7962,14 @@ def launch_fluent_studio(
             self._timer.stop()
             self._set_win_hi_res_timer(False)
             self._render_worker.stop()
+            if hasattr(self, "_depth_engine") and self._depth_engine is not None:
+                self._depth_engine.close()
+            if hasattr(self, "_gsplat_engine") and self._gsplat_engine is not None:
+                self._gsplat_engine.close()
             if self._calib_worker is not None:
                 self._calib_worker.stop()
                 self._calib_worker = None
-            if self._skel_runner is not None:
-                self._skel_runner.stop()
-                self._skel_runner = None
+            self._stop_all_skeleton_runners()
             self._disconnect_live()
             self._close_player()
             super().closeEvent(evt)
@@ -4670,9 +8024,22 @@ def main() -> int:
     ap.add_argument("--skeleton-worker", action="store_true", help="Internal lightweight BodyTracker worker bridge for Studio")
     ap.add_argument("--skeleton-shm", type=str, default="", help="Internal SharedMemory buffer name for zero-copy skeleton worker IPC")
     ap.add_argument("--body-calibration", type=str, default="", help="Internal optional BodyCalibrationProfile JSON path for skeleton worker")
+    ap.add_argument("--multikinect-skeleton-worker", action="store_true", help="Internal Multi-Kinect fused-cloud skeleton worker for Studio")
+    ap.add_argument("--multikinect-shm", type=str, default="", help="Internal Multi-Kinect SharedMemory buffer name")
+    ap.add_argument("--multikinect-cams", type=int, default=2, help="Number of cameras in Multi-Kinect SharedMemory worker")
+    ap.add_argument("--multikinect-cams-json", type=str, default="", help="Optional JSON list of per-camera descriptors (cam_id, modality, intrinsics) for mixed Kinect+Webcam rigs")
+    ap.add_argument("--rig-calibration", type=str, default="", help="Optional multikonnect_rig.json path for Multi-Kinect worker")
     ap.add_argument("--open", type=Path, default=None, help="Open a recorded kononect_clip_*.zip clip immediately on launch")
     ap.add_argument("--connect", action="store_true", help="Auto-connect to the first detected camera on launch")
     args = ap.parse_args()
+
+    if args.multikinect_skeleton_worker:
+        return _run_multikinect_skeleton_worker_stdio(
+            shm_name=args.multikinect_shm,
+            num_cams=args.multikinect_cams,
+            rig_calibration=args.rig_calibration,
+            cams_json=args.multikinect_cams_json,
+        )
 
     if args.skeleton_worker:
         return _run_skeleton_worker_stdio(shm_name=args.skeleton_shm, body_calibration=args.body_calibration)

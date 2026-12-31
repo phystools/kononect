@@ -142,6 +142,12 @@ def precompile_runtime(
         except Exception:
             pass
         try:
+            from kononect.chrono_gpu_depth_engine import ChronoGpuHoleFreeDepthEngine
+            _de = ChronoGpuHoleFreeDepthEngine(width=640, height=480, iters=20, device_id=0)
+            _de.close()
+        except Exception:
+            pass
+        try:
             import numpy as np
             import pose_estimator_dml as _ped
             _pk = np.zeros((17, 3, 4), dtype=np.float32)

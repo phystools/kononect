@@ -145,6 +145,9 @@ def _init_lib() -> ctypes.CDLL | None:
         if hasattr(lib, "rs_decode_bayer8z"):
             lib.rs_decode_bayer8z.argtypes = [pu8, c_int, pu8, c_int]
             lib.rs_decode_bayer8z.restype = c_int
+        if hasattr(lib, "rs_decode_bayer8z_s2"):
+            lib.rs_decode_bayer8z_s2.argtypes = [pu8, c_int, pu8, c_int, c_int]
+            lib.rs_decode_bayer8z_s2.restype = c_int
         if hasattr(lib, "rs_unpack_11bit_lut"):
             lib.rs_unpack_11bit_lut.argtypes = [pu8, c_int, pf32, c_int, pu16, pf32]
             lib.rs_unpack_11bit_lut.restype = c_int
@@ -600,6 +603,20 @@ def rs_decode_bayer8z(buf: np.ndarray, out_flat: np.ndarray, max_px: int) -> int
         int(b_c.size),
         out_flat.ctypes.data_as(POINTER(c_uint8)),
         int(max_px),
+    ))
+
+
+def rs_decode_bayer8z_s2(buf: np.ndarray, out_flat: np.ndarray, max_px: int, expand_7bit: bool = False) -> int:
+    lib = _init_lib()
+    if lib is None or not hasattr(lib, "rs_decode_bayer8z_s2"):
+        return -1
+    b_c = buf if (buf.dtype == np.uint8 and buf.flags.c_contiguous) else np.ascontiguousarray(buf, dtype=np.uint8)
+    return int(lib.rs_decode_bayer8z_s2(
+        b_c.ctypes.data_as(POINTER(c_uint8)),
+        int(b_c.size),
+        out_flat.ctypes.data_as(POINTER(c_uint8)),
+        int(max_px),
+        1 if expand_7bit else 0,
     ))
 
 

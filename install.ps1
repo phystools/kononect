@@ -177,7 +177,7 @@ if (-not $SkipFirmware) {
         if ($FlashFirmware) {
             $shouldFlash = $true
         } elseif (-not $NonInteractive) {
-            $doFlash = Read-Host "[?] If your Kinect 1414/1473 is still on stock ISO firmware, upgrade Bank B to 129 Hz bulk_3072_v3 now (with automatic 1 MiB backup)? [y/N]"
+            $doFlash = Read-Host "[?] Upgrade Kinect 1414/1473 Bank B to 129 Hz bulk_3072_v4_multisync (multi-Kinect sync ready, with automatic 1 MiB backup)? [y/N]"
             $shouldFlash = ($doFlash.Trim().ToLower() -eq "y")
         }
         if ($shouldFlash) {

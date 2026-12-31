@@ -30,6 +30,8 @@ from .sources import (
     PS3EyeNode,
     UVCCameraNode,
     discover_all_cameras,
+    recommend_ps3_eye_mode,
+    validate_multikonnect_rig_nodes,
 )
 from .types import CameraExtrinsics, CameraIntrinsics, CameraModality, RigCalibration
 
@@ -221,6 +223,58 @@ def _render_topdown_map(
     return canvas
 
 
+def _compose_panel_grid(panels: list[np.ndarray]) -> np.ndarray:
+    """Wrap an arbitrary number of `N` HUD camera panels cleanly into a 2D grid (scales to 6, 8, 12, 16+ cameras!)."""
+    if not panels:
+        return np.zeros((360, 480, 3), dtype=np.uint8)
+    if len(panels) <= 3:
+        return np.hstack(panels)
+    import math as _m
+    n = len(panels)
+    n_cols = int(_m.ceil(_m.sqrt(n)))
+    n_rows = int(_m.ceil(n / float(n_cols)))
+    ph, pw = panels[0].shape[:2]
+    # Scale tiles down gracefully when 5+ cameras are shown so the HUD fits on a standard 1080p monitor
+    scale = 1.0 if n <= 4 else (0.75 if n <= 9 else 0.55)
+    tw, th = max(200, int(round(pw * scale))), max(150, int(round(ph * scale)))
+    grid = np.full((n_rows * th, n_cols * tw, 3), 18, dtype=np.uint8)
+    for i, p in enumerate(panels):
+        r, c = divmod(i, n_cols)
+        tile = p if (p.shape[1] == tw and p.shape[0] == th) else cv2.resize(p, (tw, th), interpolation=cv2.INTER_LINEAR)
+        grid[r * th : (r + 1) * th, c * tw : (c + 1) * tw] = tile
+    return grid
+
+
+def _build_auto_camera_specs(found: dict[str, Any], *, include_webcams: bool = True) -> list[str]:
+    """Build camera spec list from ALL ready Kinects + optional ALL PS3 Eyes & USB Webcams (requires >= 1 Kinect)."""
+    specs: list[str] = []
+    for idx, k in enumerate(found.get("kinects", [])):
+        if str(k.get("status", "ready")) == "ready":
+            specs.append(f"kinect:{idx}:rgbd:auto")
+    if not specs:
+        raise ValueError(
+            "No ready Xbox 360 Kinect detected! Multikonnect requires at least 1 Kinect (RGB-D / Depth anchor) "
+            "and cannot run on webcams alone."
+        )
+    if include_webcams:
+        kinects = list(found.get("kinects", []))
+        ps3s = list(found.get("ps3_eyes", []))
+        p_bus_cnt: dict[int, int] = {}
+        for p in ps3s:
+            pb = p.get("bus")
+            if pb is not None:
+                p_bus_cnt[int(pb)] = p_bus_cnt.get(int(pb), 0) + 1
+        for idx, p in enumerate(ps3s):
+            pb = p.get("bus")
+            pw, ph, pfps = recommend_ps3_eye_mode(
+                p, kinects, total_ps3_eyes_on_bus=p_bus_cnt.get(int(pb), 1) if pb is not None else len(ps3s)
+            )
+            specs.append(f"ps3eye:{idx}:{pw}x{ph}@{pfps}")
+        for w in found.get("webcams", []):
+            specs.append(str(w["spec"]))
+    return specs
+
+
 def main_calibrate() -> int:
     """Interactive visual `kononect-calibrate` CLI for Multikonnect v3.0 rigs.
 
@@ -231,12 +285,17 @@ def main_calibrate() -> int:
       - `checkerboard`: Hold a printed checkerboard visible to both cameras.
     """
     ap = argparse.ArgumentParser(description="Multikonnect v3.0 Interactive Multi-Camera Calibration")
-    ap.add_argument("--list", action="store_true", help="List all connected Kinects (1414/1473) & PlayStation 3 Eyes")
+    ap.add_argument("--list", action="store_true", help="List all connected Kinects (1414/1473), PS3 Eyes & USB Webcams")
+    ap.add_argument(
+        "--auto",
+        action="store_true",
+        help="Auto-detect and combine ALL connected Kinects + PS3 Eyes + USB Webcams (requires >= 1 Kinect)",
+    )
     ap.add_argument(
         "--cam",
         action="append",
         default=[],
-        help="Camera spec (repeatable), e.g. --cam kinect:0:rgbd:ultra --cam ps3eye:0:640x480@50",
+        help="Camera spec (repeatable), e.g. --cam kinect:0:rgbd:ultra --cam webcam:0:640x480@60 --cam ps3eye:0",
     )
     ap.add_argument(
         "--mode",
@@ -253,14 +312,31 @@ def main_calibrate() -> int:
     ap.add_argument("--out", type=Path, default=Path("multikonnect_rig.json"), help="Output calibration JSON path")
     args = ap.parse_args()
 
-    if args.list or not args.cam:
-        found = discover_all_cameras()
+    if args.list or (not args.cam and not args.auto):
+        found = discover_all_cameras(probe_webcams=True)
         print(json.dumps(found, indent=2))
-        if not args.cam:
-            print("\nExample: kononect-calibrate --cam kinect:0:rgbd:ultra --cam ps3eye:0:640x480@50 --out multikonnect_rig.json")
+        if not args.cam and not args.auto:
+            print(
+                "\nExamples:\n"
+                "  kononect-calibrate --auto --out multikonnect_rig.json\n"
+                "  kononect-calibrate --cam kinect:0:rgbd:ultra --cam webcam:0:640x480@60 --out multikonnect_rig.json"
+            )
         return 0
 
-    nodes = [_parse_camera_spec(spec, i) for i, spec in enumerate(args.cam)]
+    cam_specs = list(args.cam)
+    if args.auto:
+        try:
+            cam_specs = _build_auto_camera_specs(discover_all_cameras(probe_webcams=True), include_webcams=True)
+        except ValueError as exc:
+            print(f"[!] {exc}", file=sys.stderr)
+            return 2
+
+    nodes = [_parse_camera_spec(spec, i) for i, spec in enumerate(cam_specs)]
+    try:
+        validate_multikonnect_rig_nodes(nodes, require_depth_anchor=True)
+    except ValueError as exc:
+        print(f"[!] {exc}", file=sys.stderr)
+        return 2
     rig = MultikonnectRig(nodes)
     ref_node = next((n for n in nodes if n.modality == CameraModality.RGBD), nodes[0])
     mode = args.mode
@@ -452,7 +528,7 @@ def main_calibrate() -> int:
                         )
                         panels.append(vis)
 
-                    mosaic = np.hstack(panels)
+                    mosaic = _compose_panel_grid(panels)
                     bar = np.full((64, mosaic.shape[1], 3), 24, dtype=np.uint8)
                     if calibrated is not None:
                         st_txt = f"CALIBRATED! RMSE={calibrated.reproj_rmse_px:.2f}px saved -> {args.out.name} | GREEN = Fused 3D Reproj | [R] Recalibrate  [Q] Done"
@@ -520,12 +596,17 @@ def main_multikonnect() -> int:
 
 def _main_multikonnect_impl() -> int:
     ap = argparse.ArgumentParser(description="Multikonnect v3.0 — Multi-Kinect & Multi-Camera 120 Hz Mocap Tracker")
-    ap.add_argument("--list", action="store_true", help="List connected Kinects & PS3 Eyes and exit")
+    ap.add_argument("--list", action="store_true", help="List connected Kinects, PS3 Eyes & USB Webcams and exit")
+    ap.add_argument(
+        "--auto",
+        action="store_true",
+        help="Auto-detect and combine ALL connected Kinects + PS3 Eyes + USB Webcams (requires >= 1 Kinect)",
+    )
     ap.add_argument(
         "--cam",
         action="append",
         default=[],
-        help="Camera spec (repeatable), e.g. --cam kinect:0:rgbd:ultra --cam ps3eye:0:640x480@50",
+        help="Camera spec (repeatable), e.g. --cam kinect:0:rgbd:ultra --cam webcam:0:640x480@60 --cam ps3eye:0",
     )
     ap.add_argument("--calibration", type=Path, default=None, help="Path to multikonnect_rig.json")
     ap.add_argument("--quality", choices=("auto", "fast", "balanced", "mocap"), default="balanced")
@@ -534,9 +615,9 @@ def _main_multikonnect_impl() -> int:
     ap.add_argument("--no-auto-recalibrate", action="store_true", help="Disable automatic background camera-bump recalibration")
     ap.add_argument(
         "--kinect-sync",
-        choices=("auto", "none", "opposite", "rgb_only_secondary", "laser_gate", "tdm", "shake_n_sense"),
+        choices=("auto", "none", "opposite", "rgb_only_secondary", "laser_gate", "tdm", "fw_tdm", "wireless_optical", "shake_n_sense"),
         default="auto",
-        help="Multi-Kinect 830nm IR structured-light anti-interference sync mode (default: auto)",
+        help="Multi-Kinect 830nm IR structured-light anti-interference sync mode (default: auto; supports fw_tdm & wireless_optical on v4_multisync)",
     )
     ap.add_argument(
         "--max-views",
@@ -550,17 +631,31 @@ def _main_multikonnect_impl() -> int:
     ap.add_argument("--duration", type=float, default=0.0, help="Optional run duration in seconds (0 = run until Q / Ctrl+C)")
     args = ap.parse_args()
 
-    if args.list or not args.cam:
-        found = discover_all_cameras()
+    if args.list or (not args.cam and not args.auto):
+        found = discover_all_cameras(probe_webcams=True)
         print(json.dumps(found, indent=2))
-        if not args.cam:
+        if not args.cam and not args.auto:
             print(
-                "\nExample: kononect-multikonnect --cam kinect:0:rgbd:ultra --cam ps3eye:0:640x480@50 "
-                "--calibration multikonnect_rig.json --viewer --amethyst"
+                "\nExamples:\n"
+                "  kononect-multikonnect --auto --viewer --amethyst\n"
+                "  kononect-multikonnect --cam kinect:0:rgbd:ultra --cam webcam:0:640x480@60 --viewer --amethyst"
             )
         return 0
 
-    nodes = [_parse_camera_spec(spec, i) for i, spec in enumerate(args.cam)]
+    cam_specs = list(args.cam)
+    if args.auto:
+        try:
+            cam_specs = _build_auto_camera_specs(discover_all_cameras(probe_webcams=True), include_webcams=True)
+        except ValueError as exc:
+            print(f"[!] {exc}", file=sys.stderr)
+            return 2
+
+    nodes = [_parse_camera_spec(spec, i) for i, spec in enumerate(cam_specs)]
+    try:
+        validate_multikonnect_rig_nodes(nodes, require_depth_anchor=True)
+    except ValueError as exc:
+        print(f"[!] {exc}", file=sys.stderr)
+        return 2
     rig = MultikonnectRig(nodes, calibration=str(args.calibration) if args.calibration else None)
     kinect_sync = MultiKinectSyncCoordinator(
         kinect_nodes=[n for n in nodes if isinstance(n, KinectNode)],
@@ -700,7 +795,7 @@ def _main_multikonnect_impl() -> int:
                             cv2.putText(vis, badge, (10, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.50, bcol, 1, cv2.LINE_AA)
                         panels.append(vis)
                     topdown = _render_topdown_map(rig, skel, size=360)
-                    hud = np.hstack(panels + [topdown])
+                    hud = _compose_panel_grid(panels + [topdown])
                     sol = tracker.last_solution
                     mean_views = float(np.mean(sol.n_rays_used)) if sol is not None else 0.0
                     reproj = float(np.mean(sol.reproj_err_px[sol.valid_mask])) if (sol is not None and np.any(sol.valid_mask)) else 0.0

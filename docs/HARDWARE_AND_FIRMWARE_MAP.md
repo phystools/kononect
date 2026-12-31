@@ -433,3 +433,48 @@ Used in **Multikonnect v3.0** (`kononect/multikonnect/sources.py`, `PS3EyeNode`)
 - **USB Identity:** `VID 0x1415, PID 0x2000`, Bulk Video IN Endpoint **`0x81`** (`512 B` wMaxPacketSize, `2048 B` UVC payload chunks with 12-byte PTS/FID/EOF headers).
 - **Control & SCCB Protocol:** Vendor control `bmRequestType = 0x40` (write) / `0xC0` (read), `bRequest = 0x01`, `wIndex = reg`; OV534 SCCB bridge registers `0xF1=0x42` (OV7720 slave), `0xF2` (subaddr), `0xF3` (write), `0xF4` (read), `0xF5` (op `0x37`/`0x33`/`0xF9`), `0xF6` (status `0x00=OK`).
 - **RAW8 Processed Bayer Mode (`0x12=0x01` VGA / `0x41` QVGA, `GRBG` → `cv2.COLOR_BAYER_GR2RGB`):** Cuts USB payload in half (`307,200 B` VGA / `76,800 B` QVGA) vs. YUYV, enabling live verified **`70.4 FPS` VGA**, **`187.4 FPS` QVGA**, and **`241.4 Hz` simultaneous Multikonnect** (`Kinect 1473 + PS3 Eye`) on a single shared USB hub!
+
+---
+
+## Section 8: `bulk_3072_v4_multisync` Multi-Kinect Hardware TDM & Wireless Optical Sync Firmware
+
+Layered cleanly on top of `bulk_3072_v3` (**Bank B `0x060000` ONLY**; Factory Bank A `0x010000`, bootloader, and `REF_IMAGE` remain 100% untouched; seamlessly upgradeable from BOTH stock `5.1.4` and existing `bulk_3072_v3`, with 100% backward-compatible `mode = 0` single-Kinect default at boot):
+
+| Model | SoC / Chip ID | Bank B Words | Stock CRC | `bulk_3072_v3` CRC | **`bulk_3072_v4_multisync` CRC** | `SYNC_BLK` RAM (`22w`) | `TDM_CAVE` (`74w`) | `VEC_CAVE` (`126w`) | `ADC_CAVE` (`20w`) |
+|---|---|---:|---|---|---|---|---|---|---|
+| **Model 1473** | `PS1080A6` (`0x00212020`) | `66,064` | `0xC155` | `0x34A6` | **`0x19F8`** | `0x07E9..0x07FE` (`w0x07EB`) | `PC 0x04D6..0x0519` (`68/74w`) | `PC 0x0082..0x00FF` (`126/126w`) | `PC 0x0417..0x0428` (`18/20w`) |
+| **Model 1414** | `PS1080` (`0x00202020`) | `62,526` | `0xF899` | `0x7F80` | **`0xC970`** | `0x064E..0x0663` (`w0x0650`) | `PC 0x0756..0x0799` (`68/74w`) | `PC 0x0082..0x00FF` (`126/894w`) | `PC 0x0697..0x06AA` (`20/20w`) |
+
+### 8.1 Firmware Architecture & Verified Hook Sites
+
+1. **USB `EOPF` Hardware `SOFFN` TDM Engine (`1473 PC 0x03D6..0x03D8` / `1414 PC 0x0656..0x0658`):**
+   - Hooked strictly BEFORE `bulk_3072_v3`'s `FAST_STARTER` kick-cave entry (`0x03D9` / `0x0659`) so ONLY genuine `125 µs` USB 2.0 `EOPF` microframes execute `TDM_CAVE` (`0` overhead on BULK burst turnarounds).
+   - Reads DWC2 `DSTS (0x2800_0808)` `[21:8]` (`SOFFN`, 14-bit `0..16383`, exact `8.000` ticks/ms locked to host xHCI crystal), stores live `cur_soffn`, and in `mode = 2` evaluates:
+     `pos = (SOFFN + phase_offset) & cycle_mask`, enabling the 830 nm IR laser iff `win_start <= pos < win_end`.
+   - Power-of-2 `cycle_mask` (`0x00FF` = 32 ms, `0x01FF` = 64 ms, `0x03FF` = 128 ms, `0x07FF` = 256 ms, `0x0FFF` = 512 ms) divides `16384 = 2^14` cleanly with **0 µs wrap discontinuity** across `16383 -> 0`.
+   - Writes hardware `PWM_ENABLE` (`0x2A00_4400`, AHB word addr `0x1500_2200`) strictly `0` (OFF) or `1` (ON) ONLY on `0 <-> 1` gate transitions via internal `ahb_write32_isr` (`1473: 0x93A4` / `1414: 0x0BA8`), leaving the factory-calibrated eye-safe `PWM_DUTY` (`0x2A00_440C`) **100% untouched in silicon**!
+2. **Periodic APC PID & Photodiode Watchdog Gate (`1473 PC 0x4705..0x4707` / `1414 PC 0x8A7A..0x8A7C`):**
+   - Hooks the periodic APC task (`0x46F6` / `0x8A6E`), suppressing APC PID drift and open-circuit photodiode `0x000D` / `0x000F` watchdog latch ONLY when `mode != 0 && flags != 0`; when `mode == 0`, stock APC runs 100% untouched.
+3. **EP2 Depth SOF Hardware Timestamper (`1473 PC 0x3083..0x3085` / `1414 PC 0x4669..0x466B`):**
+   - Hooks the live hardware streamer `0x7100` Depth SOF packet inspector, latching `cur_soffn -> depth_sof_soffn` and incrementing `depth_frame_cnt` on every real hardware Depth frame start so host software knows the exact `125 µs` timestamp of every `MT9M001` rolling-shutter frame!
+4. **Eye-Safe ADC Under-Limit Blanking Gate (`1473 PC 0x49E5..0x49E7` / `1414 PC 0x8E35..0x8E37`):**
+   - Placed in the proven-dead `20`-word ISO `SetEvenFr/SetOddFr` block (`0x0417..0x042A` / `0x0697..0x06AA`, zero external branches) already bypassed by `bulk_3072_v3`.
+   - When `mode != 0 && flags != 0`, skips **only** the `sample < min` dark-photodiode / low-current branch during intentional blanking while **always** executing the `max < sample` branch so hardware over-power, over-current, and over-temperature safety shutdowns remain **100% active in silicon**. When `mode == 0`, stock under-limit checks run untouched.
+
+### 8.2 Custom Vendor Opcodes (`STD_OP_TBL` `0x1A` & `0x1B`, `unlock_req = 0`)
+
+- **Eye-Safe By Construction:** `OP 0x1B` accepts **NO laser power/duty argument** and `TDM_CAVE` NEVER writes `PWM_DUTY` (`0x2A00_440C`) — it strictly toggles `PWM_ENABLE` (`0x2A00_4400`) between `0` and `1`! On `mode 0 -> nonzero`, firmware reads `0x2A00_440C` via `ahb_read32` (`1473: 0x93B6`, `1414: 0x0BBA`) for live duty telemetry. On `mode nonzero -> 0`, `OP 0x1B` immediately restores `0x2A00_4400 = 1` before stock APC resumes.
+
+| Opcode | Name | Request Payload | Reply (`16 × uint16` = `32 B` `SYNC_BLK`, 4-word aligned) |
+|---|---|---|---|
+| **`0x1A`** | `GET_SYNC_STATUS` | Empty (`0 B`) | `[0] magic=0x4B53 ("KS")`, `[1] version=4`, `[2] mode (0=off,1=manual,2=tdm)`, `[3] cycle_mask`, `[4] win_start`, `[5] win_end`, `[6] phase_offset`, `[7] flags`, `[8] cur_gate_state`, `[9] cur_soffn`, `[10] gate_transitions`, `[11] saved_duty`, `[12] depth_sof_soffn`, `[13] depth_frame_cnt`, `[14] saved_duty_hi (0)`, `[15] applied_mode` |
+| **`0x1B`** | `SET_SYNC_CONFIG` | `6 × uint16`: `(mode, cycle_mask, win_start, win_end, phase_offset, flags)` | Echoes updated 16-word `SYNC_BLK` (identical wire layout to `OP 0x1A`) |
+
+### 8.3 Zero-Wire Wireless Optical Structured-Light Sync (`--kinect-sync wireless_optical`)
+
+Built directly on `bulk_3072_v4_multisync` (`kononect/multikonnect/kinect_sync.py`):
+- **Physics:** Leader Kinect strobes its 830 nm DOE projector in `OP 0x1B mode = 2` (`< 50 µs` sharp PWM edges). Each Follower's `MT9M001` rolling shutter scans 480 rows across `~16–28 ms` (`~33–58 µs/row`), recording a crisp horizontal transition at row `y_edge` directly inside its live `Depth16Z` valid-pixel row profile (or raw IR frame) with zero stream restarts.
+- **Exact Zero-Wire Phase Lock:** Combining `y_edge` with the Follower's local hardware `depth_sof_soffn` (`OP 0x1A`):
+  `leader_edge_soffn = (depth_sof_soffn + round((y_edge / H) * readout_uframes)) & 0x3FFF`
+  locks Follower's `phase_offset` (`OP 0x1B`) to **`±0.25–0.5 ms`** (`±2–4` microframes) even across completely independent PCIe xHCI controllers or separate PCs with ZERO wires!
+- **Continuous Drift Tracking:** Once locked, `compute_depth_band_phase_error()` compares top-band vs. bottom-band `Depth16Z` valid density and nudges `phase_offset` by `±1..4` microframes whenever independent crystals drift (`±20–50 ppm`), maintaining `0.0%` optical overlap indefinitely.

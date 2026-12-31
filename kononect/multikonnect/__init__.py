@@ -9,15 +9,35 @@ Supports arbitrary combinations of:
 
 from __future__ import annotations
 
-try:
-    from .biomechanics import BiomechanicalSanityChecker, PoseSanityReport, estimate_body_forward
-    from .rig import MultikonnectRig, MultikonnectTracker
-except ImportError:  # Lightweight standalone recorder bundle excludes ML runtime
-    BiomechanicalSanityChecker = None  # type: ignore[assignment,misc]
-    PoseSanityReport = None  # type: ignore[assignment,misc]
-    estimate_body_forward = None  # type: ignore[assignment]
-    MultikonnectRig = None  # type: ignore[assignment,misc]
-    MultikonnectTracker = None  # type: ignore[assignment,misc]
+import importlib
+from typing import Any
+
+# Lazy-load heavy ML/tracker submodules (rig, biomechanics) via PEP 562 so importing lightweight
+# kononect.multikonnect.{types,sources,kinect_sync,cloud_fusion} in Kononect Studio NEVER pulls onnxruntime/torch!
+_LAZY_MK_EXPORTS: dict[str, tuple[str, str]] = {
+    "BiomechanicalSanityChecker": ("biomechanics", "BiomechanicalSanityChecker"),
+    "PoseSanityReport": ("biomechanics", "PoseSanityReport"),
+    "estimate_body_forward": ("biomechanics", "estimate_body_forward"),
+    "MultikonnectRig": ("rig", "MultikonnectRig"),
+    "MultikonnectTracker": ("rig", "MultikonnectTracker"),
+    "SplatCanonicalSkeletonEngine": ("splat_skeleton", "SplatCanonicalSkeletonEngine"),
+    "SplatSkeletonDiagnostics": ("splat_skeleton", "SplatSkeletonDiagnostics"),
+    "SplatSkeletonViewResult": ("splat_skeleton", "SplatSkeletonViewResult"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_MK_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    try:
+        mod = importlib.import_module(f".{mod_name}", __name__)
+    except ImportError:
+        return None
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
 
 from .calibration import (
     bundle_adjust_rig_poses,
@@ -27,13 +47,37 @@ from .calibration import (
     detect_bright_led_blob,
     detect_chessboard_corners,
 )
+from .cloud_fusion import (
+    MULTIKINECT_CAM_COLORS_BGR,
+    CloudAlignmentResult,
+    FloorPlaneEstimate,
+    ForegroundMotionAutoAligner,
+    TdmCleanDepthHold,
+    align_multikinect_clouds_floor_icp,
+    backproject_depth_to_world,
+    build_floor_level_transform,
+    estimate_floor_plane_from_depth,
+    get_camera_accent_color_bgr,
+    level_secondary_extrinsics_to_floor,
+    refine_extrinsics_icp_clouds,
+    refine_feet_6dof_from_world_cloud,
+    sample_multiview_person_fg_cloud,
+    solve_rigid_kabsch_se3,
+)
 from .kinect_sync import (
     KinectOverlapReport,
     KinectSyncMode,
     MultiKinectSyncCoordinator,
+    OpticalBeaconSyncController,
+    OpticalEdgeObservation,
     PhaseLockController,
     analyze_kinect_ir_overlap,
+    compute_depth_band_phase_error,
+    compute_tdm_slot_windows,
+    detect_optical_strobe_edge_row,
+    detect_shared_usb_bus_groups,
     estimate_ir_interference_score,
+    recommend_single_hub_profile,
 )
 from .recalibrator import AutoRecalibrator, CameraHealthStatus
 from .solver import MultikonnectSolver3D, MultiViewJointSolution
@@ -43,9 +87,12 @@ from .sources import (
     KinectNode,
     PS3EyeNode,
     UVCCameraNode,
+    classify_uvc_camera,
     discover_all_cameras,
     list_ps3_eye_devices,
     list_uvc_cameras,
+    recommend_ps3_eye_mode,
+    validate_multikonnect_rig_nodes,
 )
 from .types import (
     CameraExtrinsics,
@@ -67,10 +114,15 @@ __all__ = [
     "CameraModality",
     "CameraNode",
     "CameraObservation",
+    "CloudAlignmentResult",
+    "FloorPlaneEstimate",
     "KinectNode",
     "KinectOverlapReport",
     "KinectSyncMode",
+    "MULTIKINECT_CAM_COLORS_BGR",
     "MultiKinectSyncCoordinator",
+    "OpticalBeaconSyncController",
+    "OpticalEdgeObservation",
     "MultiViewFrame",
     "MultiViewJointSolution",
     "MultikonnectRig",
@@ -83,15 +135,25 @@ __all__ = [
     "RigCameraEntry",
     "UVCCameraNode",
     "analyze_kinect_ir_overlap",
+    "backproject_depth_to_world",
     "bundle_adjust_rig_poses",
     "calibrate_cam_essential_metric",
     "calibrate_rgb_pair_essential",
     "calibrate_rig_from_world_anchors",
+    "compute_depth_band_phase_error",
+    "compute_tdm_slot_windows",
     "detect_bright_led_blob",
     "detect_chessboard_corners",
+    "detect_optical_strobe_edge_row",
+    "detect_shared_usb_bus_groups",
     "discover_all_cameras",
     "estimate_body_forward",
     "estimate_ir_interference_score",
     "list_ps3_eye_devices",
     "list_uvc_cameras",
+    "recommend_single_hub_profile",
+    "refine_extrinsics_icp_clouds",
+    "refine_feet_6dof_from_world_cloud",
+    "sample_multiview_person_fg_cloud",
+    "solve_rigid_kabsch_se3",
 ]

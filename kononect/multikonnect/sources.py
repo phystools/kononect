@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import ctypes
 import platform
+import re
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
-from ctypes import POINTER, c_int, c_ubyte, c_uint, c_uint8, c_uint16, c_void_p
-from typing import Any, Callable
+from ctypes import POINTER, Structure, byref, c_int, c_long, c_ubyte, c_uint, c_uint8, c_uint16, c_uint32, c_ulong, c_ushort, c_void_p, c_wchar_p
+from pathlib import Path
+from typing import Any, Callable, Sequence
 
 import cv2
 import numpy as np
@@ -141,6 +144,59 @@ class KinectNode(CameraNode):
     @property
     def last_error(self):
         return self.camera.last_error
+
+    @property
+    def fw_multisync_supported(self) -> bool:
+        return self.camera.fw_multisync_supported
+
+    def get_fw_sync_status(self) -> dict[str, int] | None:
+        return self.camera.get_fw_sync_status()
+
+    def set_fw_sync_config(
+        self,
+        mode: int,
+        cycle_mask: int = 0x03FF,
+        win_start: int = 0,
+        win_end: int = 0,
+        phase_offset: int = 0,
+        suppress_apc: bool = True,
+    ) -> dict[str, int] | None:
+        return self.camera.set_fw_sync_config(
+            mode=mode,
+            cycle_mask=cycle_mask,
+            win_start=win_start,
+            win_end=win_end,
+            phase_offset=phase_offset,
+            suppress_apc=suppress_apc,
+        )
+
+    def configure_fw_tdm_slot(
+        self,
+        slot_id: int,
+        num_slots: int,
+        cycle_uframes: int = 1024,
+        guard_uframes: int = 32,
+        phase_offset: int = 0,
+    ) -> dict[str, int] | None:
+        return self.camera.configure_fw_tdm_slot(
+            slot_id=slot_id,
+            num_slots=num_slots,
+            cycle_uframes=cycle_uframes,
+            guard_uframes=guard_uframes,
+            phase_offset=phase_offset,
+        )
+
+    def update_fw_sync_phase_offset(self, phase_offset: int) -> dict[str, int] | None:
+        return self.camera.update_fw_sync_phase_offset(phase_offset)
+
+    def disable_fw_sync(self) -> bool:
+        return self.camera.disable_fw_sync()
+
+    def set_ir_laser(self, enabled: bool, *, fast_gate: bool = True) -> bool:
+        return self.camera.set_ir_laser(enabled, fast_gate=fast_gate)
+
+    def nudge_ir_phase_lines(self, delta_lines: int) -> bool:
+        return self.camera.nudge_ir_phase_lines(delta_lines)
 
     def set_range_mode(self, mode: RangeMode) -> None:
         self.camera.set_range_mode(mode)
@@ -585,6 +641,7 @@ class PS3EyeNode(CameraNode):
 
     def start(self) -> None:
         self._stop_evt.clear()
+        has_native_ps3 = bool(self.bus is not None or self.address is not None or list_ps3_eye_devices())
         if self.backend in ("auto", "libusb"):
             try:
                 drv = _OV534LibusbDriver(
@@ -604,11 +661,17 @@ class PS3EyeNode(CameraNode):
                 self._thread = threading.Thread(target=self._libusb_loop, name=f"PS3EyeUSB-{self.cam_id}", daemon=True)
                 self._thread.start()
                 return
-            except Exception:
-                if self.backend == "libusb":
-                    raise
+            except Exception as exc:
+                # CRITICAL: When a native WinUSB/libusb PS3 Eye (1415:2000) IS connected on Windows, NEVER silently
+                # fall back to cv2.VideoCapture(device_index) — DirectShow index 0/1 is typically the built-in laptop
+                # webcam or a deadlocking 'PS3 Eye Universal' filter! Surface the real WinUSB error immediately.
+                if self.backend == "libusb" or (platform.system() == "Windows" and has_native_ps3):
+                    raise RuntimeError(
+                        f"PS3 Eye #{self.device_index} WinUSB/libusb open failed: {exc}. "
+                        "Close other apps using the PS3 Eye or verify WinUSB driver in Zadig."
+                    ) from exc
 
-        # Fallback / explicit OpenCV DirectShow / V4L2 / UVC path
+        # Fallback / explicit OpenCV DirectShow / V4L2 / UVC path (Linux gspca_ov534 or CL-Eye when no WinUSB device)
         api = cv2.CAP_DSHOW if (platform.system() == "Windows" and self.backend in ("auto", "dshow", "uvc")) else (
             cv2.CAP_V4L2 if platform.system() == "Linux" else cv2.CAP_ANY
         )
@@ -924,40 +987,444 @@ class UVCCameraNode(CameraNode):
         self.active_backend = "stopped"
 
 
-def list_uvc_cameras(max_index: int = 6) -> list[dict[str, Any]]:
-    """Probe connected standard USB webcams / laptop webcams / capture cards (indices `0..max_index-1`)."""
+_BUILTIN_CAM_NAME_TOKENS: tuple[str, ...] = (
+    "integrated webcam",
+    "integrated camera",
+    "integrated ir",
+    "built-in",
+    "builtin",
+    "internal camera",
+    "laptop camera",
+    "hd user facing",
+    "hp truevision",
+    "hp wide vision",
+    "hp hd camera",
+    "surface camera",
+    "facetime hd",
+    "lenovo easycamera",
+    "acer crystal eye",
+    "asus webcam",
+    "usb2.0 hd uvc webcam",
+    "usb2.0 ir uvc webcam",
+    "ir uvc webcam",
+    "ir camera",
+    "windows hello",
+    "hello ir",
+    "rgb/ir",
+)
+
+_VIRTUAL_CAM_NAME_TOKENS: tuple[str, ...] = (
+    "obs virtual",
+    "obs-camera",
+    "obs camera",
+    "screen-capture-recorder",
+    "screen capture",
+    "snap camera",
+    "virtual camera",
+    "virtual cam",
+    "manycam",
+    "xsplit",
+    "nvidia broadcast",
+    "droidcam",
+    "iriun",
+    "epoccam",
+    "ivcam",
+    "camo",
+    "vcam",
+    "ndi video",
+    "unity video",
+    "logi capture",
+    "streamlabs",
+    "splitcam",
+)
+
+_DUPLICATE_DIRECT_CAM_TOKENS: tuple[str, ...] = (
+    "ps3 eye",
+    "ps3eye",
+    "cl-eye",
+    "cleye",
+    "playstation eye",
+    "kinect",
+    "xbox nui",
+)
+
+
+class _WinGUID(Structure):
+    _fields_ = [
+        ("Data1", c_ulong),
+        ("Data2", c_ushort),
+        ("Data3", c_ushort),
+        ("Data4", c_ubyte * 8),
+    ]
+
+
+class _WinDEVPROPKEY(Structure):
+    _fields_ = [("fmtid", _WinGUID), ("pid", c_ulong)]
+
+
+class _WinVARIANT(Structure):
+    _fields_ = [
+        ("vt", c_ushort),
+        ("wReserved1", c_ushort),
+        ("wReserved2", c_ushort),
+        ("wReserved3", c_ushort),
+        ("val", c_void_p),
+        ("pad", c_void_p),
+    ]
+
+
+def _make_win_guid(s: str) -> _WinGUID:
+    g = _WinGUID()
+    ctypes.memmove(byref(g), uuid.UUID(s).bytes_le, 16)
+    return g
+
+
+def _inspect_win_pnp_internal(device_path: str) -> dict[str, Any]:
+    """Query Win32 CfgMgr32 `DEVPKEY_Device_InLocalMachineContainer` & `Capabilities` in `< 1 ms` (no PowerShell!)."""
+    info: dict[str, Any] = {
+        "instance_id": "",
+        "in_local_machine": None,
+        "removable": None,
+        "parent_in_local_machine": None,
+        "parent_removable": None,
+    }
+    if not device_path or platform.system() != "Windows":
+        return info
+    m = re.match(r"^[\\?]+([a-z0-9_]+#[^#]+#[^#{]+)", device_path, flags=re.IGNORECASE)
+    if not m:
+        return info
+    inst_id = m.group(1).replace("#", "\\").upper()
+    info["instance_id"] = inst_id
+    try:
+        cfg = ctypes.windll.cfgmgr32  # type: ignore[attr-defined]
+        devinst = c_uint32(0)
+        if cfg.CM_Locate_DevNodeW(byref(devinst), c_wchar_p(inst_id), 0) != 0:
+            return info
+        key_local = _WinDEVPROPKEY(_make_win_guid("8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C"), 4)
+        key_caps = _WinDEVPROPKEY(_make_win_guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 17)
+
+        def _query_one(di: c_uint32) -> tuple[bool | None, bool | None]:
+            in_loc: bool | None = None
+            rem: bool | None = None
+            ptype = c_ulong(0)
+            buf = (c_ubyte * 16)()
+            bsz = c_ulong(16)
+            if cfg.CM_Get_DevNode_PropertyW(di, byref(key_local), byref(ptype), buf, byref(bsz), 0) == 0:
+                in_loc = bool(buf[0])
+            cap_v = c_uint32(0)
+            csz = c_ulong(4)
+            if cfg.CM_Get_DevNode_PropertyW(di, byref(key_caps), byref(ptype), byref(cap_v), byref(csz), 0) == 0:
+                rem = bool(cap_v.value & 0x04)  # CM_DEVCAP_REMOVABLE
+            return in_loc, rem
+
+        info["in_local_machine"], info["removable"] = _query_one(devinst)
+        parent = c_uint32(0)
+        if cfg.CM_Get_Parent(byref(parent), devinst, 0) == 0 and parent.value:
+            info["parent_in_local_machine"], info["parent_removable"] = _query_one(parent)
+    except Exception:
+        pass
+    return info
+
+
+def _enumerate_dshow_video_devices_win() -> list[dict[str, Any]] | None:
+    """Fast (`~15-20 ms`) pure-ctypes DirectShow enumerator returning exact `cv2.CAP_DSHOW` indices + PnP metadata."""
+    if platform.system() != "Windows":
+        return None
+    try:
+        ole32 = ctypes.windll.ole32  # type: ignore[attr-defined]
+        oleaut32 = ctypes.windll.oleaut32  # type: ignore[attr-defined]
+        hr_init = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+        need_uninit = hr_init in (0, 1)
+
+        def _vfn(obj_ptr: c_void_p, idx: int, restype: Any, *argtypes: Any) -> Any:
+            vtbl = ctypes.cast(obj_ptr, POINTER(POINTER(c_void_p)))[0]
+            return ctypes.WINFUNCTYPE(restype, c_void_p, *argtypes)(vtbl[idx])
+
+        clsid_sys = _make_win_guid("62BE5D10-60EB-11d0-BD3B-00A0C911CE86")
+        iid_cde = _make_win_guid("29840822-5B84-11D0-BD3B-00A0C911CE86")
+        clsid_vid = _make_win_guid("860BB310-5D01-11d0-BD3B-00A0C911CE86")
+        iid_pbag = _make_win_guid("55272A00-42CB-11CE-8135-00AA004BB851")
+
+        dev_enum = c_void_p()
+        hr = ole32.CoCreateInstance(byref(clsid_sys), None, 1, byref(iid_cde), byref(dev_enum))
+        if hr != 0 or not dev_enum:
+            if need_uninit:
+                ole32.CoUninitialize()
+            return None
+
+        out: list[dict[str, Any]] = []
+        enum_mon = c_void_p()
+        try:
+            fn_create = _vfn(dev_enum, 3, c_long, POINTER(_WinGUID), POINTER(c_void_p), c_uint32)
+            hr = fn_create(dev_enum, byref(clsid_vid), byref(enum_mon), 0)
+            if hr != 0 or not enum_mon:
+                return []
+            fn_next = _vfn(enum_mon, 3, c_long, c_ulong, POINTER(c_void_p), POINTER(c_ulong))
+            idx = 0
+            while True:
+                mon = c_void_p()
+                fetched = c_ulong(0)
+                hr = fn_next(enum_mon, 1, byref(mon), byref(fetched))
+                if hr != 0 or fetched.value == 0 or not mon:
+                    break
+                try:
+                    pbag = c_void_p()
+                    fn_bind = _vfn(mon, 9, c_long, c_void_p, c_void_p, POINTER(_WinGUID), POINTER(c_void_p))
+                    name = ""
+                    dpath = ""
+                    if fn_bind(mon, None, None, byref(iid_pbag), byref(pbag)) == 0 and pbag:
+                        try:
+                            fn_read = _vfn(pbag, 3, c_long, c_wchar_p, POINTER(_WinVARIANT), c_void_p)
+                            for key in ("FriendlyName", "DevicePath"):
+                                v = _WinVARIANT()
+                                oleaut32.VariantInit(byref(v))
+                                if fn_read(pbag, key, byref(v), None) == 0 and v.vt == 8 and v.val:
+                                    s = ctypes.wstring_at(v.val)
+                                    if key == "FriendlyName":
+                                        name = s
+                                    else:
+                                        dpath = s
+                                oleaut32.VariantClear(byref(v))
+                        finally:
+                            _vfn(pbag, 2, c_ulong)(pbag)
+                    pnp = _inspect_win_pnp_internal(dpath)
+                    out.append(
+                        {
+                            "device_index": idx,
+                            "name": name,
+                            "device_path": dpath,
+                            "pnp": pnp,
+                        }
+                    )
+                finally:
+                    _vfn(mon, 2, c_ulong)(mon)
+                idx += 1
+        finally:
+            if enum_mon:
+                _vfn(enum_mon, 2, c_ulong)(enum_mon)
+            _vfn(dev_enum, 2, c_ulong)(dev_enum)
+            if need_uninit:
+                ole32.CoUninitialize()
+        return out
+    except Exception:
+        return None
+
+
+def classify_uvc_camera(
+    friendly_name: str,
+    device_path: str = "",
+    pnp_info: dict[str, Any] | None = None,
+    *,
+    has_native_ps3_eye: bool = False,
+) -> dict[str, Any]:
+    """Classify a UVC / DirectShow camera as external vs built-in laptop, virtual, or duplicate hardware filter."""
+    nm = str(friendly_name or "").strip().lower()
+    dp = str(device_path or "").strip().lower()
+    pnp = pnp_info or {}
+
+    is_virtual = any(tok in nm for tok in _VIRTUAL_CAM_NAME_TOKENS)
+    is_dup_native = any(tok in nm for tok in _DUPLICATE_DIRECT_CAM_TOKENS)
+    if "vid_1415&pid_2000" in dp or "vid_045e&pid_02ae" in dp:
+        is_dup_native = True
+    # Software DirectShow source filters have an empty DevicePath (no physical USB/PCI PnP node!)
+    if platform.system() == "Windows" and not dp and nm:
+        if is_dup_native and has_native_ps3_eye:
+            is_virtual = True
+        elif not any(k in nm for k in ("usb", "uvc", "capture", "cam link", "elgato", "logitech", "razer", "brio", "c920", "c922")):
+            is_virtual = True
+
+    in_loc = pnp.get("in_local_machine")
+    p_in_loc = pnp.get("parent_in_local_machine")
+    p_rem = pnp.get("parent_removable")
+    is_builtin = False
+    reason = "external"
+
+    if in_loc is True or p_in_loc is True:
+        is_builtin = True
+        reason = "builtin_local_machine_container"
+    elif any(tok in nm for tok in _BUILTIN_CAM_NAME_TOKENS):
+        is_builtin = True
+        reason = "builtin_name_match"
+    elif p_rem is False and in_loc is not False and dp.startswith("\\\\?\\usb#"):
+        is_builtin = True
+        reason = "builtin_non_removable_usb"
+    elif is_dup_native and (has_native_ps3_eye or "kinect" in nm or "xbox nui" in nm):
+        reason = "duplicate_native_driver"
+    elif is_virtual:
+        reason = "virtual_camera"
+
+    return {
+        "is_builtin": bool(is_builtin),
+        "is_virtual": bool(is_virtual),
+        "is_duplicate_native": bool(is_dup_native),
+        "reason": reason,
+    }
+
+
+def _linux_v4l2_is_builtin(idx: int) -> tuple[bool, str]:
+    """Inspect Linux `/sys/class/video4linux/video{idx}` to detect built-in laptop cameras."""
+    sys_node = Path(f"/sys/class/video4linux/video{idx}")
+    name = ""
+    try:
+        if (sys_node / "name").is_file():
+            name = (sys_node / "name").read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        pass
+    try:
+        dev_real = (sys_node / "device").resolve()
+        for cand in (dev_real / "removable", dev_real.parent / "removable"):
+            if cand.is_file():
+                val = cand.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                if val == "fixed":
+                    return True, name
+                if val == "removable":
+                    return False, name
+    except Exception:
+        pass
+    cls = classify_uvc_camera(name)
+    return bool(cls["is_builtin"] or cls["is_virtual"]), name
+
+
+def list_uvc_cameras(
+    max_index: int | None = None,
+    *,
+    max_consecutive_misses: int = 4,
+    hard_cap: int = 64,
+    include_builtin: bool = False,
+    include_virtual: bool = False,
+    _filtered_out: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Probe connected external USB webcams / capture cards (scales dynamically to 64+ devices!).
+
+    By default (`include_builtin=False`, `include_virtual=False`), automatically ignores:
+      - Built-in laptop webcams & Windows Hello IR cameras (`DEVPKEY_Device_InLocalMachineContainer`, non-removable USB,
+        Linux sysfs `removable == fixed`, or built-in camera names)
+      - Virtual cameras (`OBS Virtual Camera`, `screen-capture-recorder`, etc.)
+      - Duplicate DirectShow filters for hardware already driven natively via WinUSB (`PS3 Eye Universal`, `CL-Eye`, `Kinect`)
+    On Windows, inspects DirectShow + CfgMgr32 metadata BEFORE opening `cv2.VideoCapture` (`~20 ms`, zero built-in LED
+    blink, zero DirectShow deadlock on WinUSB PS3 Eye filters!).
+    """
     found: list[dict[str, Any]] = []
     sys_name = platform.system()
     api = cv2.CAP_DSHOW if sys_name == "Windows" else (cv2.CAP_V4L2 if sys_name == "Linux" else cv2.CAP_ANY)
+    has_native_ps3 = bool(list_ps3_eye_devices())
+
+    # Fast metadata-first path on Windows: skip built-in laptop, virtual, and duplicate PS3 Eye DirectShow filters
+    # BEFORE cv2.VideoCapture ever touches them!
+    dshow_meta = _enumerate_dshow_video_devices_win() if sys_name == "Windows" else None
+    if dshow_meta is not None:
+        indices_to_probe: list[tuple[int, str, str, dict[str, Any]]] = []
+        limit_n = int(max_index) if max_index is not None else int(hard_cap)
+        for item in dshow_meta[: max(0, limit_n)]:
+            idx = int(item["device_index"])
+            fname = str(item.get("name") or f"USB Webcam #{idx}")
+            dpath = str(item.get("device_path") or "")
+            cls = classify_uvc_camera(fname, dpath, item.get("pnp"), has_native_ps3_eye=has_native_ps3)
+            skip = False
+            if cls["is_duplicate_native"] and (has_native_ps3 or "kinect" in fname.lower() or "xbox nui" in fname.lower()):
+                skip = True
+            elif cls["is_builtin"] and not include_builtin:
+                skip = True
+            elif cls["is_virtual"] and not include_virtual:
+                skip = True
+            if skip:
+                if _filtered_out is not None:
+                    _filtered_out.append({"device_index": idx, "name": fname, "reason": cls["reason"]})
+                continue
+            indices_to_probe.append((idx, fname, dpath, cls))
+
+        if not indices_to_probe:
+            return []
+
+        prev_lvl = None
+        try:
+            prev_lvl = cv2.utils.logging.getLogLevel()
+            cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_SILENT)
+        except Exception:
+            prev_lvl = None
+        try:
+            for idx, fname, dpath, cls in indices_to_probe:
+                cap = cv2.VideoCapture(idx, api)
+                try:
+                    if cap.isOpened():
+                        ok, frame = cap.read()
+                        if ok and frame is not None and frame.size > 0:
+                            h, w = frame.shape[:2]
+                            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+                            found.append(
+                                {
+                                    "device_index": idx,
+                                    "name": fname,
+                                    "device_path": dpath,
+                                    "is_builtin": bool(cls["is_builtin"]),
+                                    "is_virtual": bool(cls["is_virtual"]),
+                                    "width": int(w),
+                                    "height": int(h),
+                                    "fps": round(fps, 1) if fps > 1.0 else 30.0,
+                                    "backend": "dshow",
+                                    "spec": f"webcam:{idx}:{w}x{h}@{int(round(fps)) if fps > 1.0 else 30}",
+                                }
+                            )
+                finally:
+                    cap.release()
+        finally:
+            if prev_lvl is not None:
+                try:
+                    cv2.utils.logging.setLogLevel(prev_lvl)
+                except Exception:
+                    pass
+        return found
+
+    # Cross-platform fallback (Linux V4L2 / macOS AVFoundation / non-COM Windows)
     prev_lvl = None
     try:
         prev_lvl = cv2.utils.logging.getLogLevel()
         cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_SILENT)
     except Exception:
         prev_lvl = None
+    limit = int(max_index) if max_index is not None else int(hard_cap)
+    miss_streak = 0
     try:
-        for idx in range(max_index):
+        for idx in range(max(0, limit)):
+            cam_name = f"USB Webcam #{idx}"
+            if sys_name == "Linux":
+                is_bi, l_name = _linux_v4l2_is_builtin(idx)
+                if l_name:
+                    cam_name = l_name
+                if is_bi and not include_builtin:
+                    if _filtered_out is not None:
+                        _filtered_out.append({"device_index": idx, "name": cam_name, "reason": "builtin_sysfs_fixed"})
+                    continue
             cap = cv2.VideoCapture(idx, api)
+            opened_ok = False
             try:
-                if not cap.isOpened():
-                    continue
-                ok, frame = cap.read()
-                if not ok or frame is None or frame.size == 0:
-                    continue
-                h, w = frame.shape[:2]
-                fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-                found.append(
-                    {
-                        "device_index": idx,
-                        "width": int(w),
-                        "height": int(h),
-                        "fps": round(fps, 1) if fps > 1.0 else 30.0,
-                        "backend": "dshow" if sys_name == "Windows" else ("v4l2" if sys_name == "Linux" else "opencv"),
-                        "spec": f"webcam:{idx}:{w}x{h}@{int(round(fps)) if fps > 1.0 else 30}",
-                    }
-                )
+                if cap.isOpened():
+                    ok, frame = cap.read()
+                    if ok and frame is not None and frame.size > 0:
+                        opened_ok = True
+                        h, w = frame.shape[:2]
+                        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+                        found.append(
+                            {
+                                "device_index": idx,
+                                "name": cam_name,
+                                "is_builtin": False,
+                                "is_virtual": False,
+                                "width": int(w),
+                                "height": int(h),
+                                "fps": round(fps, 1) if fps > 1.0 else 30.0,
+                                "backend": "dshow" if sys_name == "Windows" else ("v4l2" if sys_name == "Linux" else "opencv"),
+                                "spec": f"webcam:{idx}:{w}x{h}@{int(round(fps)) if fps > 1.0 else 30}",
+                            }
+                        )
             finally:
                 cap.release()
+            if opened_ok:
+                miss_streak = 0
+            else:
+                miss_streak += 1
+                if max_index is None and idx >= 4 and miss_streak >= int(max_consecutive_misses):
+                    break
     finally:
         if prev_lvl is not None:
             try:
@@ -965,6 +1432,67 @@ def list_uvc_cameras(max_index: int = 6) -> list[dict[str, Any]]:
             except Exception:
                 pass
     return found
+
+
+def recommend_ps3_eye_mode(
+    ps3_eye: dict[str, Any],
+    kinects: Sequence[dict[str, Any]],
+    total_ps3_eyes_on_bus: int = 1,
+) -> tuple[int, int, int]:
+    """Select USB 2.0 bandwidth-safe `(width, height, fps)` for a PS3 Eye alongside Kinects.
+
+    Verified live on a shared USB 2.0 bus with 2 Kinects (`hub3_40hz`):
+      - `640x480@50` (~15.4 MB/s each) saturates USB 2.0 -> frame stalls / freezes.
+      - `640x480@30` (~9.2 MB/s each) starves 2 PS3 Eyes down to 3-9 Hz on a shared bus.
+      - `320x240@60` (~4.6 MB/s each) streams BOTH Kinects (40/55 Hz, 0 depth lost) + BOTH PS3 Eyes at locked 60.0 Hz!
+    On an independent USB bus (no Kinect sharing its bus), runs full VGA `640x480@50` (or `@30` for 3+ PS3 Eyes).
+    """
+    p_bus = ps3_eye.get("bus")
+    kinects_on_same_bus = 0
+    if p_bus is not None:
+        for k in kinects:
+            if str(k.get("status", "ready")) == "ready" and k.get("bus") == p_bus:
+                kinects_on_same_bus += 1
+    if kinects_on_same_bus >= 2 or (kinects_on_same_bus >= 1 and total_ps3_eyes_on_bus >= 2):
+        return (320, 240, 60)
+    if kinects_on_same_bus == 1:
+        return (640, 480, 30)
+    if total_ps3_eyes_on_bus >= 3:
+        return (320, 240, 60)
+    return (640, 480, 50)
+
+
+def validate_multikonnect_rig_nodes(
+    nodes: Sequence[CameraNode],
+    *,
+    require_depth_anchor: bool = True,
+) -> dict[str, Any]:
+    """Validate a heterogeneous Multikonnect rig (`>= 1` Kinect / metric depth anchor + any number of webcams/PS3 Eyes!).
+
+    Raises `ValueError` when `nodes` is empty or contains zero metric depth anchors (`KinectNode` / `RGBD` / `DEPTH`).
+    Returns a summary dictionary (`num_total`, `num_kinects`, `num_depth`, `num_rgb_only`, `cam_ids`).
+    """
+    node_list = list(nodes)
+    if not node_list:
+        raise ValueError("Multikonnect rig requires at least 1 Xbox 360 Kinect (no cameras provided).")
+    num_kinects = sum(1 for n in node_list if isinstance(n, KinectNode))
+    num_depth = sum(
+        1 for n in node_list if isinstance(n, KinectNode) or n.modality in (CameraModality.RGBD, CameraModality.DEPTH)
+    )
+    num_rgb_only = len(node_list) - num_depth
+    if require_depth_anchor and num_depth < 1:
+        raise ValueError(
+            "Multikonnect requires at least 1 Xbox 360 Kinect (RGB-D / Depth anchor) for metric 3D scale and "
+            "floor grounding — webcam-only rigs are not supported. Combine >= 1 Kinect with any number of "
+            "USB webcams, PS3 Eyes, or additional Kinects!"
+        )
+    return {
+        "num_total": len(node_list),
+        "num_kinects": num_kinects,
+        "num_depth": num_depth,
+        "num_rgb_only": num_rgb_only,
+        "cam_ids": [n.cam_id for n in node_list],
+    }
 
 
 class CallbackCameraNode(CameraNode):
@@ -1025,12 +1553,32 @@ class CallbackCameraNode(CameraNode):
         return self._latest
 
 
-def discover_all_cameras(probe_webcams: bool = True) -> dict[str, Any]:
-    """Discover all connected Xbox 360 Kinects (`1414`/`1473`), PlayStation 3 Eyes (`1415:2000`), & USB webcams."""
+def discover_all_cameras(
+    probe_webcams: bool = True,
+    *,
+    include_builtin: bool = False,
+    include_virtual: bool = False,
+) -> dict[str, Any]:
+    """Discover connected Xbox 360 Kinects (`1414`/`1473`), PlayStation 3 Eyes (`1415:2000`), & external USB webcams.
+
+    Built-in laptop webcams, Windows Hello IR cameras, virtual cameras, and duplicate PS3 Eye DirectShow filters
+    are automatically ignored by default (`include_builtin=False`, `include_virtual=False`).
+    """
     kinects = list_kinect_devices()
+    filtered_cams: list[dict[str, Any]] = []
+    webcams = (
+        list_uvc_cameras(
+            include_builtin=include_builtin,
+            include_virtual=include_virtual,
+            _filtered_out=filtered_cams,
+        )
+        if probe_webcams
+        else []
+    )
     return {
         "kinects": kinects,
         "kinect_aux_no_power": detect_kinect_aux_without_camera() if not kinects else False,
         "ps3_eyes": list_ps3_eye_devices(),
-        "webcams": list_uvc_cameras() if probe_webcams else [],
+        "webcams": webcams,
+        "ignored_webcams": filtered_cams,
     }

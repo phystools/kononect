@@ -36,11 +36,18 @@ try:
     from pose_estimator_dml import _clear_align_depth_cache as _clear_dml_align_depth_cache
 except Exception:
     _clear_dml_align_depth_cache = None  # type: ignore[assignment]
+from ..depth_cloud_fit import DepthCloudFitReport, fit_skeleton_to_world_point_cloud
 from ..gpu_runtime import GpuProfile, detect_gpu_profile
+from ..skeleton_schema import normalize_tracking_detail
 from .biomechanics import BiomechanicalSanityChecker, PoseSanityReport, estimate_body_forward
+from .cloud_fusion import (
+    TdmCleanDepthHold,
+    refine_feet_6dof_from_world_cloud,
+    sample_multiview_person_fg_cloud,
+)
 from .recalibrator import AutoRecalibrator, CameraHealthStatus
 from .solver import MultiViewJointSolution, MultikonnectSolver3D
-from .sources import CameraNode
+from .sources import CameraNode, validate_multikonnect_rig_nodes
 from .types import (
     CameraExtrinsics,
     CameraModality,
@@ -1114,7 +1121,9 @@ class MultikonnectRig:
         nodes: Sequence[CameraNode],
         calibration: RigCalibration | str | None = None,
         max_skew_s: float = 0.040,
+        require_depth_anchor: bool = True,
     ) -> None:
+        validate_multikonnect_rig_nodes(nodes, require_depth_anchor=bool(require_depth_anchor))
         self.nodes: dict[str, CameraNode] = {n.cam_id: n for n in nodes}
         if len(self.nodes) != len(nodes):
             raise ValueError("Duplicate cam_id detected in MultikonnectRig nodes")
@@ -1255,6 +1264,25 @@ def _coco17_to_kononect20(
     return j20, c20, v20
 
 
+def _bones19_to_cloud17(bl19: np.ndarray) -> np.ndarray:
+    """Map Kononect 19-bone vector (`occlusion_tracker_3d.BONES`) to `depth_cloud_fit` 17-slot bone array."""
+    b17 = np.zeros(17, dtype=np.float32)
+    b17[0] = float(bl19[0])                          # pelvis -> spine
+    b17[1] = float(bl19[1])                          # spine -> neck
+    b17[2] = float(bl19[2])                          # neck -> nose
+    b17[3] = 0.5 * (float(bl19[9]) + float(bl19[10]))  # pelvis -> hip half-width
+    b17[4] = 0.5 * (float(bl19[3]) + float(bl19[4]))   # neck -> shoulder half-width
+    b17[5] = float(bl19[5])                          # L upper arm
+    b17[6] = float(bl19[6])                          # R upper arm
+    b17[7] = float(bl19[7])                          # L forearm
+    b17[8] = float(bl19[8])                          # R forearm
+    b17[9] = float(bl19[11])                         # L thigh
+    b17[10] = float(bl19[12])                        # R thigh
+    b17[11] = float(bl19[13])                        # L shin
+    b17[12] = float(bl19[14])                        # R shin
+    return b17
+
+
 class MultikonnectTracker:
     """Real-time Heterogeneous Multi-Camera 3D Body Tracker (`RGB-D` + `Depth-Only` + `RGB-Only` / PS3 Eyes)."""
 
@@ -1275,12 +1303,20 @@ class MultikonnectTracker:
         sync_coordinator: Any | None = None,
         max_views_per_step: int = 0,
         st_model_name: str | None = None,
+        use_cloud_fusion: bool = True,
+        use_splat_skeleton: bool = True,
+        tracking_detail: str = "feet",
+        allow_cpu_fallback: bool = True,
     ) -> None:
         self.rig = rig
         self.solver = solver if solver is not None else MultikonnectSolver3D()
         self.sanity_checker = sanity_checker if sanity_checker is not None else BiomechanicalSanityChecker()
         self.sync_coordinator = sync_coordinator
         self.max_views_per_step = max(0, int(max_views_per_step))
+        self.use_cloud_fusion = bool(use_cloud_fusion)
+        self.use_splat_skeleton = bool(use_splat_skeleton) and (len(rig.nodes) >= 2)
+        self.tracking_detail: str = normalize_tracking_detail(tracking_detail)
+        self.allow_cpu_fallback = bool(allow_cpu_fallback) or (str(gpu or "auto").strip().lower() == "cpu")
         self._custom_pose_fn = pose_fn
         self.detect_interval = max(4, int(detect_interval))
         self.async_seg = bool(async_seg)
@@ -1292,19 +1328,23 @@ class MultikonnectTracker:
             enabled=auto_recalibrate,
         )
 
-        use_chrono = gpu in ("auto", "chrono_rocm", "rocm", "hip", "amd")
+        use_chrono = gpu in (
+            "auto", "chrono_rocm", "chrono_cuda", "rocm", "hip", "amd", "igpu", "amd_igpu", "nvidia",
+        )
         if pose_fn is None:
             try:
                 cv2.setNumThreads(1)
             except Exception:
                 pass
             self.gpu_profile = detect_gpu_profile(preferred_backend=gpu, device_id=device_id)
+            use_chrono = self.gpu_profile.backend in ("chrono_rocm", "chrono_cuda") or use_chrono
             q = self.gpu_profile.recommended_quality if quality == "auto" else quality
             bb = "vitpose-plus-base" if q == "mocap" else "vitpose-plus-small"
             sm = "s" if q == "mocap" else "n"
             seg_use_gpu = (
                 self.gpu_profile.secondary_igpu_id is not None
                 or self.gpu_profile.backend in ("tensorrt", "cuda", "coreml")
+                or (self.gpu_profile.backend == "chrono_cuda" and "CUDAExecutionProvider" in self.gpu_profile.available_ort_providers)
             )
             self.pose_engine = DirectMLPoseEngine(
                 device_id=self.gpu_profile.device_id,
@@ -1316,6 +1356,7 @@ class MultikonnectTracker:
                 seg_model=sm,
                 gpu_sync_mode=self.gpu_profile.recommended_sync_mode,
                 gpu_backend=gpu,
+                allow_cpu_fallback=self.allow_cpu_fallback,
             )
 
         # Smart-gated KinectST-OccNet v7/v8/v10.x causal 48-frame spatio-temporal occlusion recovery (zero-shift ring!)
@@ -1426,6 +1467,188 @@ class MultikonnectTracker:
         self._clean_v20_buf = np.zeros(NUM_JOINTS, dtype=bool)
         self._learned_bones_cache: dict[int, float] = {ch: float(self._bone_lengths[bi]) for ch, bi in _CHILD_TO_BONE_IDX.items()}
         self._dummy_mask_u8 = np.zeros((1, 1), dtype=np.bool_)
+        # Multi-Kinect TDM clean-depth hold cache + combined world point-cloud capsule alignment state
+        self._tdm_depth_hold = TdmCleanDepthHold(hold_ttl_s=3.0, peak_ratio=0.76)
+        self._feet_3d: np.ndarray | None = None
+        self._feet_conf: np.ndarray | None = None
+        self._last_world_fg_pts: np.ndarray = np.empty((0, 3), dtype=np.float32)
+        self.last_cloud_fit_report: DepthCloudFitReport | None = None
+        self.last_cloud_cam_counts: dict[str, int] = {}
+        self._splat_skel: Any = None
+        self.last_splat_diagnostics: Any = None
+        self._splat_fg_pts_step: np.ndarray | None = None
+        if self.use_splat_skeleton and self._custom_pose_fn is None:
+            try:
+                from .splat_skeleton import SplatCanonicalSkeletonEngine
+                dev_s = self.gpu_profile.device_id if self.gpu_profile is not None else device_id
+                self._splat_skel = SplatCanonicalSkeletonEngine(device_id=dev_s)
+            except Exception:
+                self._splat_skel = None
+
+    def reset_splat_background(self) -> None:
+        """Reset the GPU persistent room-background Gaussian map used by Full-Splat 3D Skeleton tracking."""
+        if self._splat_skel is not None:
+            self._splat_skel.reset_background()
+
+    @property
+    def active_backend_display(self) -> str:
+        base = self.gpu_profile.backend if self.gpu_profile is not None else "custom"
+        if self.pose_engine is not None and getattr(self.pose_engine, "is_cpu_only", False):
+            return "CPU ONLY (GPU FALLBACK)" if getattr(self.pose_engine, "cpu_fallback_active", False) else "CPU ONLY"
+        if self.last_splat_diagnostics is not None and getattr(self.last_splat_diagnostics, "active", False):
+            return f"MK-{base}+3DGS-Splat"
+        return f"MK-{base}"
+
+    def get_cpu_fallback_warnings(self) -> list[str]:
+        warns: list[str] = []
+        if self.pose_engine is not None and getattr(self.pose_engine, "cpu_fallback_active", False):
+            warns.append(f"pose=CPU ONLY ({getattr(self.pose_engine, 'cpu_fallback_reason', '')})")
+        return warns
+
+    def _fuse_multiview_world_depth_cloud(
+        self,
+        observations: dict[str, CameraObservation],
+        depth_clean_mask: dict[str, bool] | None,
+        cam_w: dict[str, float],
+        sol: MultiViewJointSolution,
+        now: float,
+    ) -> None:
+        """Align the 26-joint skeleton directly against the merged multi-Kinect 3D foreground point cloud (<0.5 ms)."""
+        # 1) Maintain copy-safe TDM full-ON clean-depth hold cache (rejects dark OFF & rolling-shutter wipes;
+        #    copies into private double-buffered slots so live capture buffers NEVER overwrite held depth!)
+        merged_obs: dict[str, CameraObservation] = {}
+        merged_clean: dict[str, bool] = {}
+        tdm_on = self.sync_coordinator is not None and getattr(self.sync_coordinator, "active_mode", "none") in (
+            "fw_tdm", "wireless_optical", "laser_gate", "tdm"
+        )
+        ref_cid = next(iter(self.rig.nodes.keys()), next(iter(observations.keys()), ""))
+        for cid, obs in observations.items():
+            if obs.depth_m is None or obs.depth_m.size == 0:
+                continue
+            # Never inject uncalibrated / low-weight auxiliary camera depth into the 3D body cloud!
+            if cid != ref_cid and float(cam_w.get(cid, 0.0)) < 0.40:
+                continue
+            d_clean, dcol_clean, _ = self._tdm_depth_hold.update_depth(
+                cid, obs.depth_m, int(obs.dcol), now, tdm_active=tdm_on,
+            )
+            if d_clean is None:
+                continue
+            c_obs = CameraObservation(
+                cam_id=obs.cam_id,
+                modality=obs.modality,
+                timestamp=obs.timestamp,
+                intrinsics=obs.intrinsics,
+                extrinsics=obs.extrinsics,
+                rgb_bgr=obs.rgb_bgr,
+                depth_m=d_clean,
+                depth_intrinsics=obs.depth_intrinsics,
+                dcol=dcol_clean,
+                flip_depth_x=obs.flip_depth_x,
+                fps=obs.fps,
+                seq=obs.seq,
+                exposure_s=obs.exposure_s,
+                depth_is_kinect_ir=obs.depth_is_kinect_ir,
+            )
+            merged_obs[cid] = c_obs
+            merged_clean[cid] = True
+
+        if not merged_obs:
+            self.last_cloud_fit_report = None
+            self.last_cloud_cam_counts = {}
+            return
+
+        person_masks = {
+            cid: st.get("_last_person_mask")
+            for cid, st in self._cam_pose_states.items()
+            if isinstance(st, dict)
+        }
+        if self._splat_fg_pts_step is not None and self._splat_fg_pts_step.shape[0] >= 64:
+            fg_pts = self._splat_fg_pts_step
+            cam_counts = {"splat_3dgs": int(fg_pts.shape[0])}
+        else:
+            fg_pts, cam_counts = sample_multiview_person_fg_cloud(
+                merged_obs,
+                self._pos,
+                valid_mask=(self._conf > 0.15),
+                depth_clean_mask=merged_clean,
+                person_masks=person_masks,
+                cam_weights=cam_w,
+                max_pts=1024,
+                body_pad_m=0.25,
+                floor_y=self._floor_y,
+                stride=6,
+            )
+        self._last_world_fg_pts = fg_pts
+        self.last_cloud_cam_counts = cam_counts
+
+        _, _, fwd_u = estimate_body_forward(self._pos, self._conf > 0.10)
+        feet_6, feet_c = refine_feet_6dof_from_world_cloud(
+            self._pos,
+            self._conf,
+            fg_pts,
+            body_forward_xz=(float(fwd_u[0]), float(fwd_u[2])),
+            floor_y=self._floor_y,
+            prev_feet_6=self._feet_3d,
+        )
+
+        if fg_pts.shape[0] < 32:
+            self._feet_3d = feet_6
+            self._feet_conf = feet_c
+            self.last_cloud_fit_report = None
+            return
+
+        # Assemble 26-joint skeleton + per-joint uncertainty sigma_xyz:
+        #   - Multi-ray confident visible joints: tight 0.025m (preserve crisp optical triangulation!)
+        #   - Single-ray / occluded / low-conf limbs & bare feet: wider 0.09-0.20m (pull strongly onto 360-deg cloud!)
+        j26 = np.empty((26, 3), dtype=np.float32)
+        j26[:NUM_JOINTS] = self._pos
+        j26[NUM_JOINTS:26] = feet_6
+
+        sig = np.full((26, 3), 0.06, dtype=np.float32)
+        for j in range(NUM_JOINTS):
+            nr = int(sol.n_rays_used[j]) if j < 17 else 2
+            cf = float(self._conf[j])
+            st_j = self._states[j]
+            if st_j == "OCCLUDED" or cf < 0.35:
+                s_val = 0.20
+            elif nr >= 2 and cf >= 0.72:
+                s_val = 0.025
+            elif nr >= 2:
+                s_val = 0.045
+            else:
+                s_val = 0.095
+            sig[j, :] = s_val
+        sig[20:26, :] = 0.16
+
+        b17 = _bones19_to_cloud17(self._bone_lengths)
+        j26_fit, rep = fit_skeleton_to_world_point_cloud(
+            j26, sig, fg_pts, b17, n_iters=3, max_disp_m=0.09,
+        )
+        self.last_cloud_fit_report = rep
+
+        # Non-destructive complex-pose cloud refinement:
+        #   - Preserve crisp visible optical joints (`conf >= 0.45`) 100% untouched (prevents nearby chairs/floor
+        #     from pulling kicks, crouches, or sprawls off the true limbs!).
+        #   - Gently anchor truly OCCLUDED or low-confidence (`< 0.40`) joints onto the calibrated 3D body cloud,
+        #     and always update expressive 6-DoF bare feet cleanly BEFORE final biomechanical repair!
+        if rep.n_fg_points >= 32 and bool(np.all(np.isfinite(j26_fit))):
+            n_active_depth_cams = sum(1 for c in cam_counts.values() if c >= 16)
+            for j in range(NUM_JOINTS):
+                st_j = self._states[j]
+                cf_j = float(self._conf[j])
+                if st_j == "OCCLUDED" or cf_j < 0.35:
+                    w_bl = 0.42 if n_active_depth_cams >= 2 else 0.25
+                elif cf_j < 0.45 and n_active_depth_cams >= 2:
+                    w_bl = 0.18
+                else:
+                    w_bl = 0.0
+                if w_bl > 0.0:
+                    self._pos[j] = (1.0 - w_bl) * self._pos[j] + w_bl * j26_fit[j]
+            self._feet_3d = j26_fit[20:26].copy()
+            self._feet_conf = feet_c
+        else:
+            self._feet_3d = feet_6
+            self._feet_conf = feet_c
 
     def _select_active_obs(self, observations: dict[str, CameraObservation]) -> list[CameraObservation]:
         """Select RGB/RGB-D observations for this step (adaptive round-robin when `max_views_per_step > 0`)."""
@@ -1590,14 +1813,28 @@ class MultikonnectTracker:
         if not batch_meta:
             return poses_2d
 
-        # SINGLE BATCHED GPU LAUNCH FOR ALL READY VIEWS (B = 1..8+ in 1 hipGraphLaunch!)
-        batch_outs = pe.infer_vitpose_batch(
-            rgbs_bgr=[m[1] for m in batch_meta],
-            bboxes=[m[2] for m in batch_meta],
-            predicted_kpts_list=[m[3] for m in batch_meta],
-            person_masks=[m[4] for m in batch_meta],
-            occ_masks_dil=[m[6] for m in batch_meta],
-        )
+        # BATCHED GPU LAUNCH FOR ALL READY VIEWS (1 launch for B<=8; auto-chunks by 8 for 9..32+ camera rigs!)
+        if len(batch_meta) <= 8:
+            batch_outs = pe.infer_vitpose_batch(
+                rgbs_bgr=[m[1] for m in batch_meta],
+                bboxes=[m[2] for m in batch_meta],
+                predicted_kpts_list=[m[3] for m in batch_meta],
+                person_masks=[m[4] for m in batch_meta],
+                occ_masks_dil=[m[6] for m in batch_meta],
+            )
+        else:
+            batch_outs = []
+            for cs in range(0, len(batch_meta), 8):
+                chunk = batch_meta[cs : cs + 8]
+                batch_outs.extend(
+                    pe.infer_vitpose_batch(
+                        rgbs_bgr=[m[1] for m in chunk],
+                        bboxes=[m[2] for m in chunk],
+                        predicted_kpts_list=[m[3] for m in chunk],
+                        person_masks=[m[4] for m in chunk],
+                        occ_masks_dil=[m[6] for m in chunk],
+                    )
+                )
 
         fused_conf = self._fuse_conf_buf
         sem_vis = self._fuse_sem_buf
@@ -2302,12 +2539,7 @@ class MultikonnectTracker:
 
         self._step_counter += 1
         cam_w = self.recalibrator.get_camera_weights()
-        poses_2d = self._infer_2d_all_views(frame.observations, cam_w)
-        self.last_poses_2d = poses_2d
-
-        # Non-blocking background camera-bump watchdog & hybrid Essential+Metric self-recalibrator
-        self.recalibrator.observe(frame.observations, poses_2d)
-        cam_w = self.recalibrator.get_camera_weights()
+        self._splat_fg_pts_step = None
 
         # Respect safe OP 0x1F multi-Kinect laser-gating settling windows (if sync coordinator is active!)
         depth_clean_mask: dict[str, bool] | None = None
@@ -2317,15 +2549,103 @@ class MultikonnectTracker:
                 for cid, obs in frame.observations.items()
             }
 
-        prior17 = self._pos[:17] if self._active else None
-        sol = self.solver.fuse(
-            frame.observations,
-            poses_2d,
-            prior_joints_world=prior17,
-            cam_weights=cam_w,
-            bone_lengths=self._learned_bone_dict() if self._active else None,
-            depth_clean_mask=depth_clean_mask,
+        # FULL-SPLAT CANONICAL 3D SKELETON MODE:
+        # When >= 2 calibrated cameras are active (e.g. aligned dual Kinects + PS3 Eyes/Webcams), run pose
+        # tracking directly on the unified persistent-background-subtracted 3D Human Gaussian Splat (3 clean
+        # unoccluded canonical virtual RGB-D views @ exact 0.000 px depth parity) to eliminate 4-feed ambiguity
+        # and jitter! Falls back seamlessly to physical multi-view tracking while cameras are calibrating.
+        sol: MultiViewJointSolution | None = None
+        poses_2d: dict[str, np.ndarray] = {}
+        n_cal_cams = sum(1 for cid in frame.observations if float(cam_w.get(cid, 1.0)) >= 0.45)
+        n_cal_depth = sum(
+            1 for cid, o in frame.observations.items()
+            if float(cam_w.get(cid, 1.0)) >= 0.45 and o.depth_m is not None and o.depth_m.size > 0
         )
+        if self.use_splat_skeleton and self._splat_skel is not None and n_cal_cams >= 2 and n_cal_depth >= 1:
+            # Build clean TDM-held depth observations for the GPU splat builder so no OFF frames enter the splat
+            splat_obs: dict[str, CameraObservation] = {}
+            tdm_on = self.sync_coordinator is not None and getattr(self.sync_coordinator, "active_mode", "none") in (
+                "fw_tdm", "wireless_optical", "laser_gate", "tdm"
+            )
+            for cid, obs in frame.observations.items():
+                if obs.depth_m is not None and obs.depth_m.size > 0:
+                    d_c, dcol_c, _ = self._tdm_depth_hold.update_depth(cid, obs.depth_m, int(obs.dcol), now, tdm_active=tdm_on)
+                    if d_c is not None:
+                        splat_obs[cid] = CameraObservation(
+                            cam_id=obs.cam_id, modality=obs.modality, timestamp=obs.timestamp,
+                            intrinsics=obs.intrinsics, extrinsics=obs.extrinsics,
+                            rgb_bgr=obs.rgb_bgr, depth_m=d_c, depth_intrinsics=obs.depth_intrinsics,
+                            dcol=dcol_c, flip_depth_x=obs.flip_depth_x, fps=obs.fps, seq=obs.seq,
+                            exposure_s=obs.exposure_s, depth_is_kinect_ir=obs.depth_is_kinect_ir,
+                        )
+                        continue
+                splat_obs[cid] = obs
+
+            sol_sp, v_poses, fg_pts_sp, sp_diag = self._splat_skel.solve_from_observations(
+                splat_obs,
+                cam_w,
+                solver=self.solver,
+                pose_engine=self.pose_engine,
+                custom_pose_fn=self._custom_pose_fn,
+                prior_joints_20=self._pos if self._active else None,
+                prior_conf_20=self._conf if self._active else None,
+                bone_lengths=self._learned_bone_dict() if self._active else None,
+                floor_y=self._floor_y,
+                timestamp=now,
+                stride=3,
+            )
+            self.last_splat_diagnostics = sp_diag
+            if sol_sp is not None:
+                sol = sol_sp
+                poses_2d = v_poses
+                self.last_poses_2d = v_poses
+                if fg_pts_sp.shape[0] >= 64:
+                    self._splat_fg_pts_step = fg_pts_sp
+                # If any uncalibrated auxiliary camera (e.g. newly plugged PS3 Eye) still needs AutoRecalibrator
+                # samples, periodically run lightweight 2D detection on ONLY that uncalibrated aux view so it
+                # finishes calibrating in the background and automatically joins the unified 3D Gaussian Splat!
+                uncal_obs = {
+                    cid: obs for cid, obs in frame.observations.items()
+                    if float(cam_w.get(cid, 1.0)) < 0.45 and obs.rgb_bgr is not None
+                }
+                if uncal_obs and (self._step_counter % 4 == 0) and self._active:
+                    ref_obs_0 = next(
+                        (o for cid, o in frame.observations.items() if float(cam_w.get(cid, 1.0)) >= 0.45 and o.depth_m is not None),
+                        None,
+                    )
+                    if ref_obs_0 is not None:
+                        uv_ref, z_ref = ref_obs_0.extrinsics.project_world(self._pos[:17], ref_obs_0.intrinsics)
+                        k_ref = np.zeros((17, 3), dtype=np.float32)
+                        k_ref[:, :2] = uv_ref
+                        k_ref[:, 2] = np.where(z_ref > 0.25, self._conf[:17], 0.0)
+                        rec_poses = {ref_obs_0.cam_id: k_ref}
+                        rec_obs = {ref_obs_0.cam_id: ref_obs_0}
+                        for ucid, uobs in uncal_obs.items():
+                            uk = self._infer_2d_for_obs(uobs, cam_weight=0.0)
+                            if uk is not None:
+                                rec_poses[ucid] = uk
+                                rec_obs[ucid] = uobs
+                        if len(rec_poses) >= 2:
+                            self.recalibrator.observe(rec_obs, rec_poses)
+                            cam_w = self.recalibrator.get_camera_weights()
+
+        if sol is None:
+            poses_2d = self._infer_2d_all_views(frame.observations, cam_w)
+            self.last_poses_2d = poses_2d
+
+            # Non-blocking background camera-bump watchdog & hybrid Essential+Metric self-recalibrator
+            self.recalibrator.observe(frame.observations, poses_2d)
+            cam_w = self.recalibrator.get_camera_weights()
+
+            prior17 = self._pos[:17] if self._active else None
+            sol = self.solver.fuse(
+                frame.observations,
+                poses_2d,
+                prior_joints_world=prior17,
+                cam_weights=cam_w,
+                bone_lengths=self._learned_bone_dict() if self._active else None,
+                depth_clean_mask=depth_clean_mask,
+            )
         self.last_solution = sol
 
         j20, c20, v20 = _coco17_to_kononect20(
@@ -2491,7 +2811,11 @@ class MultikonnectTracker:
                     conf_arr[j] = float(conf_arr[j]) * conf_decay
                     states[j] = "OCCLUDED"
 
-            # Final fast biomechanical pass guarantees output skeleton NEVER violates human anatomy (reuses pre_rep!)
+            # 4.5) Combined Multi-Kinect 3D World Point-Cloud Refinement (strictly BEFORE final biomechanical repair!)
+            if self.use_cloud_fusion:
+                self._fuse_multiview_world_depth_cloud(frame.observations, depth_clean_mask, cam_w, sol, now)
+
+            # 5) Final fast biomechanical pass guarantees output skeleton NEVER violates human anatomy (reuses pre_rep!)
             self._pos, _ = self.sanity_checker.repair_pose(
                 self._pos,
                 conf_20=self._conf,
@@ -2513,6 +2837,7 @@ class MultikonnectTracker:
                         self._floor_y = 0.72 * self._floor_y + 0.28 * est_floor
                     else:
                         self._floor_y = 0.996 * self._floor_y + 0.004 * est_floor
+
             self._last_meas_ts = now
             self._active = True
 
@@ -2634,6 +2959,29 @@ class MultikonnectTracker:
             exp_decay,
         )
         extra_3d, extra_conf = self._compute_extra_feet_and_hands(pos, conf_out)
+        # Expressive 6-point 3D foot triangles (L/R BigToe, SmallToe, Heel) translated cleanly with rollout!
+        if self._feet_3d is not None and self._feet_conf is not None and self._feet_3d.shape == (6, 3):
+            feet_3d_out = self._feet_3d.copy()
+            feet_3d_out[0:3] += (pos[15] - self._pos[15])
+            feet_3d_out[3:6] += (pos[16] - self._pos[16])
+            feet_conf_out = self._feet_conf.copy()
+            # Also sync legacy extra_3d toe/heel slots so downstream viewers see the cloud-aligned feet!
+            extra_3d[0] = feet_3d_out[0]
+            extra_3d[1] = feet_3d_out[2]
+            extra_3d[2] = feet_3d_out[3]
+            extra_3d[3] = feet_3d_out[5]
+        else:
+            feet_3d_out = np.empty((6, 3), dtype=np.float32)
+            feet_3d_out[0] = extra_3d[0]
+            feet_3d_out[1] = extra_3d[0] + np.array([-0.035, 0.0, -0.02], dtype=np.float32)
+            feet_3d_out[2] = extra_3d[1]
+            feet_3d_out[3] = extra_3d[2]
+            feet_3d_out[4] = extra_3d[2] + np.array([0.035, 0.0, -0.02], dtype=np.float32)
+            feet_3d_out[5] = extra_3d[3]
+            feet_conf_out = np.array(
+                [extra_conf[0], extra_conf[0], extra_conf[1], extra_conf[2], extra_conf[2], extra_conf[3]],
+                dtype=np.float32,
+            )
 
         ref_obs = next(iter(observations.values())) if observations else None
         if ref_obs is not None:
@@ -2644,6 +2992,8 @@ class MultikonnectTracker:
             uv26_f32 = uv26.astype(np.float32)
             j20_2d = uv26_f32[:NUM_JOINTS]
             extra_2d = uv26_f32[NUM_JOINTS:]
+            uv_ft, _ = ref_obs.extrinsics.project_world(feet_3d_out, ref_obs.intrinsics)
+            feet_2d_out = uv_ft.astype(np.float32)
         elif self.rig.nodes:
             ref_node = next(iter(self.rig.nodes.values()))
             p26 = self._proj_26_buf
@@ -2653,9 +3003,12 @@ class MultikonnectTracker:
             uv26_f32 = uv26.astype(np.float32)
             j20_2d = uv26_f32[:NUM_JOINTS]
             extra_2d = uv26_f32[NUM_JOINTS:]
+            uv_ft, _ = ref_node.extrinsics.project_world(feet_3d_out, ref_node.intrinsics)
+            feet_2d_out = uv_ft.astype(np.float32)
         else:
             j20_2d = np.zeros((NUM_JOINTS, 2), dtype=np.float32)
             extra_2d = np.zeros((6, 2), dtype=np.float32)
+            feet_2d_out = np.zeros((6, 2), dtype=np.float32)
 
         torso_z = float(pos[18, 2]) if self._active and float(pos[18, 2]) > 0.2 else 1.8
 
@@ -2674,6 +3027,10 @@ class MultikonnectTracker:
             extra_3d=extra_3d,
             extra_2d=extra_2d,
             extra_conf=extra_conf,
+            feet_3d=feet_3d_out,
+            feet_2d=feet_2d_out,
+            feet_conf=feet_conf_out,
+            tracking_detail=self.tracking_detail,
             floor_y=self._floor_y,
             st_occnet_active=bool(self._st_valid),
         )
@@ -2685,6 +3042,12 @@ class MultikonnectTracker:
         if self._async_seg_thread is not None:
             self._async_seg_thread.join(timeout=1.5)
             self._async_seg_thread = None
+        if self._splat_skel is not None:
+            try:
+                self._splat_skel.close()
+            except Exception:
+                pass
+            self._splat_skel = None
         if self.pose_engine is not None:
             self.pose_engine.close()
 

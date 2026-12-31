@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 import sys
 
-__version__ = "4.1.6"
+__version__ = "4.2.0"
 
 # PEP 562 lazy export table: keeps `import kononect` / `python -m kononect.autoinstall` /
 # `python -m kononect.studio` 100% stdlib-only on fresh environments before cv2/numpy/ORT are installed,
@@ -79,6 +79,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "register_ir_depth_to_rgb_mm": ("depth_completer", "register_ir_depth_to_rgb_mm"),
     "DepthCloudFitReport": ("depth_cloud_fit", "DepthCloudFitReport"),
     "fit_skeleton_to_depth_cloud": ("depth_cloud_fit", "fit_skeleton_to_depth_cloud"),
+    "fit_skeleton_to_world_point_cloud": ("depth_cloud_fit", "fit_skeleton_to_world_point_cloud"),
     "KononectV13Tracker": ("v13_rgbd_rig", "KononectV13Tracker"),
     "V13TrackingResult": ("v13_rgbd_rig", "V13TrackingResult"),
     # multikonnect
@@ -114,12 +115,17 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "verify_dataset_bundle": ("recorder", "verify_dataset_bundle"),
     # studio
     "STUDIO_SKELETON_EDGES": ("studio", "STUDIO_SKELETON_EDGES"),
+    "StudioCameraView": ("studio", "StudioCameraView"),
     "StudioSkeletonOverlay": ("studio", "StudioSkeletonOverlay"),
+    "build_studio_camera_entries": ("studio", "build_studio_camera_entries"),
     "compose_studio_canvas": ("studio", "compose_studio_canvas"),
     "draw_skeleton_2d_overlay": ("studio", "draw_skeleton_2d_overlay"),
+    "draw_skeleton_reprojected_2d": ("studio", "draw_skeleton_reprojected_2d"),
+    "export_combined_point_cloud_ply": ("studio", "export_combined_point_cloud_ply"),
     "export_point_cloud_ply": ("studio", "export_point_cloud_ply"),
     "is_fluent_ui_available": ("studio", "is_fluent_ui_available"),
     "pixel_depth_to_world_xyz": ("studio", "pixel_depth_to_world_xyz"),
+    "render_combined_point_cloud_view": ("studio", "render_combined_point_cloud_view"),
     "render_point_cloud_view": ("studio", "render_point_cloud_view"),
     "render_rgbd_alignment_overlay": ("studio", "render_rgbd_alignment_overlay"),
     # vr_augment
@@ -244,6 +250,7 @@ __all__ = [
     "SilhouetteSkeletonEstimate",
     "SilhouetteSkeletonResult",
     "Skeleton3DFrame",
+    "StudioCameraView",
     "StudioSkeletonOverlay",
     "TurnaroundBodyCalibrator",
     "TurnaroundProgress",
@@ -255,8 +262,10 @@ __all__ = [
     "augment_dataset_bundle_with_vr_hmd",
     "benchmark_gpu",
     "build_ort_providers",
+    "build_studio_camera_entries",
     "check_power_and_api_status",
     "fit_skeleton_to_depth_cloud",
+    "fit_skeleton_to_world_point_cloud",
     "register_ir_depth_to_rgb_mm",
     "compose_camera_panel",
     "compose_studio_canvas",
@@ -267,9 +276,11 @@ __all__ = [
     "detect_modded_kinect_camera",
     "discover_all_cameras",
     "draw_skeleton_2d_overlay",
+    "draw_skeleton_reprojected_2d",
     "ensure_kinect_microphone_ready",
     "enumerate_dxgi_adapters",
     "estimate_skeleton_from_depth_silhouette",
+    "export_combined_point_cloud_ply",
     "export_point_cloud_ply",
     "fetch_uac_firmware",
     "find_uac_firmware",
@@ -283,6 +294,7 @@ __all__ = [
     "preview_dataset_bundle",
     "probe_kinect_microphone",
     "refine_joints_with_silhouette_volume",
+    "render_combined_point_cloud_view",
     "render_depth_colormap",
     "render_point_cloud_view",
     "render_rgbd_alignment_overlay",

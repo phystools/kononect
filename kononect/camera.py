@@ -59,6 +59,18 @@ HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         "ultra", 504, 5, 6, 14, 0, 4, 500, 640, 480, True, True, 480,
         "60.9 FPS Bayer8Z + 56.0 FPS Depth16Z = 116.9 Hz Full-VGA (504 MHz PLL, literal 0-loss)",
     ),
+    "hub3_40hz": HardwareProfile(
+        "hub3_40hz", 504, 5, 6, 21, 0, 4, 500, 640, 480, True, True, 480,
+        "40.6 FPS Full-VGA Bayer8Z + 55.5 FPS TDM Depth16Z (~12.1 MB/s -> 3x Kinects on ONE USB hub, 0-loss!)",
+    ),
+    "hub3_30hz": HardwareProfile(
+        "hub3_30hz", 504, 5, 6, 28, 0, 4, 500, 640, 480, True, True, 480,
+        "30.5 FPS Full-VGA Bayer8Z + 55.6 FPS TDM Depth16Z (~9.8 MB/s -> 3x Kinects + audio on ONE USB hub!)",
+    ),
+    "hub_qvga": HardwareProfile(
+        "hub_qvga", 504, 5, 6, 14, 0, 4, 500, 320, 240, False, True, 480,
+        "45+ FPS 320x240 RGB + 55.6 FPS TDM Depth16Z (~6.5 MB/s -> 4-5x Kinects on ONE USB hub!)",
+    ),
     "roi120": HardwareProfile(
         "roi120", 504, 5, 6, 14, 0, 4, 500, 640, 480, True, True, 200,
         "60.9 FPS Full-VGA Bayer8Z + 115-122 FPS 640x200 Depth16Z = ~180 Hz",
@@ -166,6 +178,64 @@ class KinectCamera:
     def near_mode_supported(self) -> bool:
         """True if Optical Near / Ultra Near Mode (MT9M001 I2C ColStart shift) is unlocked on this Kinect."""
         return self._cap.near_mode_supported
+
+    @property
+    def fw_multisync_supported(self) -> bool:
+        """True if `bulk_3072_v4_multisync` (OP 0x1A/0x1B 125 us USB-SOFFN TDM & Wireless Optical Sync) is active."""
+        return bool(self._cap.fw_multisync_supported)
+
+    @property
+    def fw_multisync_version(self) -> int:
+        return int(self._cap.fw_multisync_version)
+
+    def get_fw_sync_status(self) -> dict[str, int] | None:
+        return self._cap.get_fw_sync_status()
+
+    def set_fw_sync_config(
+        self,
+        mode: int,
+        cycle_mask: int = 0x03FF,
+        win_start: int = 0,
+        win_end: int = 0,
+        phase_offset: int = 0,
+        suppress_apc: bool = True,
+    ) -> dict[str, int] | None:
+        return self._cap.set_fw_sync_config(
+            mode=mode,
+            cycle_mask=cycle_mask,
+            win_start=win_start,
+            win_end=win_end,
+            phase_offset=phase_offset,
+            suppress_apc=suppress_apc,
+        )
+
+    def configure_fw_tdm_slot(
+        self,
+        slot_id: int,
+        num_slots: int,
+        cycle_uframes: int = 1024,
+        guard_uframes: int = 32,
+        phase_offset: int = 0,
+    ) -> dict[str, int] | None:
+        return self._cap.configure_fw_tdm_slot(
+            slot_id=slot_id,
+            num_slots=num_slots,
+            cycle_uframes=cycle_uframes,
+            guard_uframes=guard_uframes,
+            phase_offset=phase_offset,
+        )
+
+    def update_fw_sync_phase_offset(self, phase_offset: int) -> dict[str, int] | None:
+        return self._cap.update_fw_sync_phase_offset(phase_offset)
+
+    def disable_fw_sync(self) -> bool:
+        return self._cap.disable_fw_sync()
+
+    def set_ir_laser(self, enabled: bool, *, fast_gate: bool = False) -> bool:
+        return self._cap.set_ir_laser(enabled, fast_gate=fast_gate)
+
+    def nudge_ir_phase_lines(self, delta_lines: int) -> bool:
+        return self._cap.nudge_ir_phase_lines(delta_lines)
 
     @property
     def active_dcol(self) -> int:

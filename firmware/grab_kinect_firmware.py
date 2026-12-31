@@ -9,7 +9,7 @@ Supports ALL Xbox 360 Kinect / Kinect for Windows / PrimeSense PS1080 devices:
 What this tool does (100% READ-ONLY — never writes to flash or modifies registers):
   1. Detects connected Kinect camera USB devices (VID 0x045E / 0x1D27) and inspects descriptors.
   2. Queries PS1080 hardware/firmware version, chip ID, FPGA revision, CMOS presets, and FILE_TABLE.
-  3. Checks whether the device matches a verified Kononect `bulk_3072_v3` patch profile.
+  3. Checks whether the device matches a verified Kononect `bulk_3072_v3` or `bulk_3072_v4_multisync` patch profile.
   4. Safely dumps onboard SPI flash via OPCODE 0x19 (READ_FLASH):
      - Saves a COMPLETE local backup (`<out>/local_backup_<id>.bin`) for your own brick-proof recovery.
      - Packages a compact, privacy-safe Support Bundle (`.zip`, ~150-300 KB) containing `hardware_report.json`
@@ -45,7 +45,6 @@ from probe_ps1080 import NACK_NAMES, PS1080Client, describe_usb, parse_version, 
 SUPPORTED_VIDS_PIDS: list[tuple[int, int, str]] = [
     (0x045E, 0x02AE, "Xbox 360 Kinect Camera (1414 / 1473)"),
     (0x045E, 0x02BF, "Kinect for Windows v1 Camera (1517)"),
-    (0x045E, 0x02C2, "Kinect Camera Variant (02C2)"),
     (0x1D27, 0x0600, "PrimeSense PS1080 / Carmine 1.08"),
     (0x1D27, 0x0601, "PrimeSense PS1080 / Carmine 1.09"),
 ]
@@ -56,11 +55,13 @@ VERIFIED_PROFILES: dict[tuple[str, int, int, int], dict[str, Any]] = {
         "name": "Xbox 360 Kinect Model 1473 (PS1080A6, FW 5.1.4 Stock)",
         "model": "1473",
         "status": "SUPPORTED_STOCK",
-        "patch_mode": "bulk_3072_v3",
+        "patch_mode": "bulk_3072_v4_multisync",
         "stock_crc": 0xC155,
         "modded_crc": 0x34A6,
+        "modded_v4_crc": 0x19F8,
+        "multisync_v4": False,
         "bank_b_words": 66064,
-        "notes": "100% supported! Run `kononect_flasher.py --install` to safely upgrade Bank B to bulk_3072_v3.",
+        "notes": "100% supported! Run `kononect_flasher.py --install` to safely upgrade Bank B to bulk_3072_v4_multisync (CRC 0x19F8).",
     },
     ("0x00212020", 0x060000, 66064, 0x34A6): {
         "name": "Xbox 360 Kinect Model 1473 (Kononect bulk_3072_v3 Modded)",
@@ -69,18 +70,36 @@ VERIFIED_PROFILES: dict[tuple[str, int, int, int], dict[str, Any]] = {
         "patch_mode": "bulk_3072_v3",
         "stock_crc": 0xC155,
         "modded_crc": 0x34A6,
+        "modded_v4_crc": 0x19F8,
+        "multisync_v4": False,
+        "upgradeable_to_v4": True,
         "bank_b_words": 66064,
-        "notes": "Already running Kononect bulk_3072_v3 (Zero-Wait 3072B USB BULK, 121-129 Hz ready)!",
+        "notes": "Running Kononect bulk_3072_v3 (121-129 Hz BULK). Run `kononect_flasher.py --install` to upgrade in-place to bulk_3072_v4_multisync (CRC 0x19F8) for hardware multi-Kinect sync!",
+    },
+    ("0x00212020", 0x060000, 66064, 0x19F8): {
+        "name": "Xbox 360 Kinect Model 1473 (Kononect bulk_3072_v4_multisync Modded)",
+        "model": "1473",
+        "status": "ALREADY_MODDED",
+        "patch_mode": "bulk_3072_v4_multisync",
+        "stock_crc": 0xC155,
+        "modded_crc": 0x19F8,
+        "modded_v3_crc": 0x34A6,
+        "modded_v4_crc": 0x19F8,
+        "multisync_v4": True,
+        "bank_b_words": 66064,
+        "notes": "Already running Kononect bulk_3072_v4_multisync (121-129 Hz BULK + 125 us USB-SOFFN TDM & Wireless Optical Multi-Kinect Sync)!",
     },
     ("0x00202020", 0x060000, 62526, 0xF899): {
         "name": "Xbox 360 Kinect Model 1414 (PS1080, FW 5.1.4 Stock)",
         "model": "1414",
         "status": "SUPPORTED_STOCK",
-        "patch_mode": "bulk_3072_v3",
+        "patch_mode": "bulk_3072_v4_multisync",
         "stock_crc": 0xF899,
         "modded_crc": 0x7F80,
+        "modded_v4_crc": 0xC970,
+        "multisync_v4": False,
         "bank_b_words": 62526,
-        "notes": "100% supported! Run `kononect_flasher.py --install` to safely upgrade Bank B to bulk_3072_v3 (CRC 0x7F80).",
+        "notes": "100% supported! Run `kononect_flasher.py --install` to safely upgrade Bank B to bulk_3072_v4_multisync (CRC 0xC970).",
     },
     ("0x00202020", 0x060000, 62526, 0x7F80): {
         "name": "Xbox 360 Kinect Model 1414 (Kononect bulk_3072_v3 Modded)",
@@ -89,8 +108,52 @@ VERIFIED_PROFILES: dict[tuple[str, int, int, int], dict[str, Any]] = {
         "patch_mode": "bulk_3072_v3",
         "stock_crc": 0xF899,
         "modded_crc": 0x7F80,
+        "modded_v4_crc": 0xC970,
+        "multisync_v4": False,
+        "upgradeable_to_v4": True,
         "bank_b_words": 62526,
-        "notes": "Already running Kononect bulk_3072_v3 (Zero-Wait 3072B USB BULK, MT9M112 + MT9M001 ready)!",
+        "notes": "Running Kononect bulk_3072_v3 (MT9M112 + MT9M001 BULK). Run `kononect_flasher.py --install` to upgrade in-place to bulk_3072_v4_multisync (CRC 0xC970) for hardware multi-Kinect sync!",
+    },
+    ("0x00212020", 0x010000, 66064, 0xC155): {
+        "name": "Xbox 360 Kinect Model 1473 (PS1080A6, Factory FW 5.1.4 Bank A Only)",
+        "model": "1473",
+        "status": "SUPPORTED_STOCK",
+        "patch_mode": "bulk_3072_v4_multisync",
+        "stock_crc": 0xC155,
+        "modded_crc": 0x34A6,
+        "modded_v4_crc": 0x19F8,
+        "multisync_v4": False,
+        "bank_b_empty": True,
+        "source_offset": 0x010000,
+        "bank_b_words": 66064,
+        "notes": "100% supported! Factory Bank A (0x010000) is untouched; `kononect_flasher.py --install` installs bulk_3072_v4_multisync (CRC 0x19F8) into empty Bank B (0x060000).",
+    },
+    ("0x00202020", 0x010000, 62526, 0xF899): {
+        "name": "Xbox 360 Kinect Model 1414 (PS1080, Factory FW 5.1.4 Bank A Only)",
+        "model": "1414",
+        "status": "SUPPORTED_STOCK",
+        "patch_mode": "bulk_3072_v4_multisync",
+        "stock_crc": 0xF899,
+        "modded_crc": 0x7F80,
+        "modded_v4_crc": 0xC970,
+        "multisync_v4": False,
+        "bank_b_empty": True,
+        "source_offset": 0x010000,
+        "bank_b_words": 62526,
+        "notes": "100% supported! Factory Bank A (0x010000) is untouched; `kononect_flasher.py --install` installs bulk_3072_v4_multisync (CRC 0xC970) into empty Bank B (0x060000).",
+    },
+    ("0x00202020", 0x060000, 62526, 0xC970): {
+        "name": "Xbox 360 Kinect Model 1414 (Kononect bulk_3072_v4_multisync Modded)",
+        "model": "1414",
+        "status": "ALREADY_MODDED",
+        "patch_mode": "bulk_3072_v4_multisync",
+        "stock_crc": 0xF899,
+        "modded_crc": 0xC970,
+        "modded_v3_crc": 0x7F80,
+        "modded_v4_crc": 0xC970,
+        "multisync_v4": True,
+        "bank_b_words": 62526,
+        "notes": "Already running Kononect bulk_3072_v4_multisync (Zero-Wait 3072B USB BULK + 125 us USB-SOFFN TDM & Wireless Optical Multi-Kinect Sync)!",
     },
 }
 
@@ -286,7 +349,7 @@ def main() -> int:
 
     dev, dev_desc = detect_kinect_usb(device_index=args.device_index)
     if dev is None:
-        print("\n[!] No libusb-accessible Kinect camera found (VID 0x045E PID 0x02AE/02BF/02C2).")
+        print("\n[!] No libusb-accessible Kinect camera found (VID 0x045E PID 0x02AE/02BF).")
         pnp = probe_windows_pnp_kinect()
         if pnp:
             print("\n[*] Windows Device Manager DOES see Kinect hardware:")

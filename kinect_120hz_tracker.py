@@ -1944,7 +1944,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-chrono-gpu", action="store_true", help="Disable Chrono native RDNA2 ROCm/HIP Graph engine (use DirectML fallback)")
     ap.add_argument("--allow-cpu-fallback", action="store_true", help="Allow running in CPU ONLY mode (with loud warning) if GPU initialization fails")
     ap.add_argument("--no-mic-boot", action="store_true", help="Skip automatic Kinect UAC microphone array RAM boot on startup")
-    ap.add_argument("--hw-profile", choices=("ultra", "max", "extreme", "worldrecord", "roi120", "turbo260", "turbo300", "safe"), default=None, help="Kinect hardware profile: max (588MHz 66+55=121.4Hz zero-loss Bayer8Z+Depth16Z, default in --amethyst), extreme (588MHz 71.1+55.7=126.8Hz), worldrecord (600MHz 72.5+56.7=129.2Hz), ultra (504MHz 116.9Hz), roi120, turbo260, turbo300, safe")
+    ap.add_argument("--hw-profile", choices=("ultra", "max", "extreme", "worldrecord", "roi120", "turbo260", "turbo300", "safe", "hub3_40hz", "hub3_30hz"), default=None, help="Kinect hardware profile: max (588MHz 66+55=121.4Hz zero-loss Bayer8Z+Depth16Z, default in --amethyst), extreme (588MHz 71.1+55.7=126.8Hz), worldrecord (600MHz 72.5+56.7=129.2Hz), ultra (504MHz 116.9Hz), hub3_40hz (2 Kinects on 1 hub), hub3_30hz (3 Kinects on 1 hub), roi120, turbo260, turbo300, safe")
+    ap.add_argument("--multikinect", choices=("auto", "off", "on"), default="auto", help="Multi-Kinect autodetect mode: auto (auto-engages fused multi-Kinect TDM + world point-cloud skeleton when >=2 Kinects are connected), on (require >=2 Kinects), off (single Kinect only)")
+    ap.add_argument("--kinect-sync", choices=("auto", "fw_tdm", "wireless_optical", "laser_gate", "opposite", "none"), default="auto", help="Multi-Kinect 830 nm IR anti-interference sync mode (default: auto -> fw_tdm on Rev 4 firmware)")
+    ap.add_argument("--rig-calib", type=Path, default=None, help="Optional multikonnect_rig.json path for multi-Kinect extrinsics (default: auto-discover & auto-calibrate)")
     ap.add_argument("--max-pose-hz", type=float, default=0.0, help="Optional GPU pose cadence cap in Hz (default 0.0 = uncapped full camera rate; set e.g. 45 to cap VR dGPU budget)")
     ap.add_argument("--min-gpu-gap-ms", type=float, default=0.0, help="Optional inter-launch GPU yield gap in ms (default 0.0)")
     ap.add_argument("--gpu-sync", choices=("fast", "yield"), default=None, help="HIP stream sync mode: yield=low-CPU hipEventQuery sleep (default in --amethyst), fast=hipStreamSynchronize")
@@ -2006,6 +2009,210 @@ def _enable_tracker_crash_log() -> tuple[Any, Path | None]:
     except Exception:
         _DIAG_LOG_FH = None
         return None, None
+
+
+def _run_multikinect_120hz(
+    args: argparse.Namespace,
+    ready_kinects: list[dict[str, Any]],
+    *,
+    quality: str,
+    eff_gpu_arg: str,
+    eff_device_id: int,
+    udp_port: int,
+) -> int:
+    """Auto-detected Multi-Kinect 120 Hz Fused-Cloud Amethyst/UDP daemon (TDM + shared-hub auto-shaping + 26-joint cloud feet)."""
+    from kononect.multikonnect.kinect_sync import MultiKinectSyncCoordinator, recommend_single_hub_profile
+    from kononect.multikonnect.rig import MultikonnectRig, MultikonnectTracker
+    from kononect.multikonnect.sources import KinectNode
+    from kononect.multikonnect.types import CameraExtrinsics, CameraModality, RigCalibration
+
+    n_k = len(ready_kinects)
+    bus_counts: dict[int, int] = {}
+    for k in ready_kinects:
+        if k.get("bus") is not None:
+            b = int(k["bus"])
+            bus_counts[b] = bus_counts.get(b, 0) + 1
+    max_shared = max(bus_counts.values()) if bus_counts else 1
+    if args.hw_profile is not None:
+        eff_prof = str(args.hw_profile)
+    elif max_shared >= 2:
+        eff_prof, _ = recommend_single_hub_profile(max_shared, kinect_model="1473", tdm_active=True)
+    else:
+        eff_prof = "ultra"
+
+    # Discover saved multikonnect_rig.json (explicit --rig-calib -> Documents/KononectRecordings -> repo root)
+    default_save_calib = Path.home() / "Documents" / "KononectRecordings" / "multikonnect_rig.json"
+    default_save_calib.parent.mkdir(parents=True, exist_ok=True)
+    calib_cands = [p for p in (args.rig_calib, default_save_calib, Path(__file__).resolve().parent / "multikonnect_rig.json") if p is not None]
+    cam_ids = [f"kinect{i}" for i in range(n_k)]
+    loaded_cal: RigCalibration | None = None
+    save_cal_path = args.rig_calib if args.rig_calib is not None else default_save_calib
+    for cp in calib_cands:
+        if cp.is_file():
+            try:
+                cand = RigCalibration.load(cp)
+                if all(cid in cand.cameras for cid in cam_ids):
+                    loaded_cal = cand
+                    save_cal_path = cp
+                    break
+            except Exception:
+                pass
+
+    nodes: list[KinectNode] = []
+    for i in range(n_k):
+        cid = f"kinect{i}"
+        ext = (
+            loaded_cal.cameras[cid].extrinsics
+            if (loaded_cal is not None and cid in loaded_cal.cameras)
+            else (
+                CameraExtrinsics.identity_kononect_world()
+                if i == 0
+                else CameraExtrinsics.look_at((0.90 * i, 0.0, 0.25), (0.0, 0.0, 2.0))
+            )
+        )
+        nodes.append(
+            KinectNode(
+                cam_id=cid,
+                device_index=i,
+                modality=CameraModality.RGBD,
+                profile=eff_prof,
+                range_mode=args.range_mode,
+                extrinsics=ext,
+            )
+        )
+
+    rig = MultikonnectRig(nodes, calibration=loaded_cal)
+    sync_coord = MultiKinectSyncCoordinator(nodes, mode=args.kinect_sync, calibration=loaded_cal)
+    tracker = MultikonnectTracker(
+        rig,
+        quality=quality,
+        gpu=eff_gpu_arg,
+        device_id=eff_device_id,
+        use_cloud_fusion=True,
+        tracking_detail=args.detail,
+        allow_cpu_fallback=bool(args.allow_cpu_fallback) or (eff_gpu_arg == "cpu"),
+        sync_coordinator=sync_coord,
+        auto_recalibrate=True,
+        calibration_save_path=str(save_cal_path),
+    )
+    if loaded_cal is None:
+        tracker.trigger_recalibrate()
+
+    shm_bridge = (
+        AmethystSharedMemoryBridge(name=args.shm_name, tracking_detail=args.detail)
+        if args.shm_name
+        else None
+    )
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if udp_port > 0 else None
+    stop_evt = threading.Event()
+    latest_lock = threading.Lock()
+    latest_skel: list[Skeleton3DFrame | None] = [None]
+    stats_mk = {"pose_hz": 0.0, "gpu_ms": 0.0, "cloud_pts": 0, "out_hz": 0.0}
+
+    def _pose_worker() -> None:
+        n_f = 0
+        t0_w = time.perf_counter()
+        while not stop_evt.is_set():
+            t_s = time.perf_counter()
+            mv = rig.grab_sync()
+            if mv is None:
+                time.sleep(0.002)
+                continue
+            sk = tracker.step(mv)
+            dt_ms = (time.perf_counter() - t_s) * 1000.0
+            n_f += 1
+            now_w = time.perf_counter()
+            with latest_lock:
+                latest_skel[0] = sk
+                stats_mk["gpu_ms"] = 0.8 * stats_mk["gpu_ms"] + 0.2 * dt_ms if stats_mk["gpu_ms"] > 0 else dt_ms
+                rep_cf = tracker.last_cloud_fit_report
+                stats_mk["cloud_pts"] = int(rep_cf.n_fg_points) if rep_cf is not None else 0
+                if now_w - t0_w >= 1.0:
+                    stats_mk["pose_hz"] = n_f / max(now_w - t0_w, 1e-3)
+                    n_f = 0
+                    t0_w = now_w
+
+    print(
+        f"[*] Multi-Kinect Autodetect ACTIVE ({n_k} Kinects | Profile={eff_prof} | Sync={sync_coord.active_mode} | "
+        f"CloudFusion=ON | Calib={'LOADED' if loaded_cal else 'AUTO-CALIBRATING'} | Backend={tracker.active_backend_display})",
+        flush=True,
+    )
+    _log_diag(f"Multi-Kinect 120Hz started: n={n_k} prof={eff_prof} sync={sync_coord.active_mode} cal={loaded_cal is not None}")
+
+    try:
+        with rig:
+            sync_coord.start()
+            t_pose = threading.Thread(target=_pose_worker, name="MK120HzPose", daemon=True)
+            t_pose.start()
+            t_end_bench = (time.perf_counter() + float(args.benchmark)) if args.benchmark > 0 else 0.0
+            period = 1.0 / max(float(args.hz), 10.0)
+            next_tick = time.perf_counter()
+            out_cnt = 0
+            out_t0 = next_tick
+            last_log = next_tick
+            while not stop_evt.is_set():
+                now = time.perf_counter()
+                if t_end_bench > 0.0 and now >= t_end_bench:
+                    break
+                if now < next_tick:
+                    time.sleep(min(0.004, next_tick - now))
+                    continue
+                next_tick += period
+                if now - next_tick > period * 3.0:
+                    next_tick = now + period
+                sk_out = tracker.predict(now)
+                out_cnt += 1
+                if now - out_t0 >= 1.0:
+                    stats_mk["out_hz"] = out_cnt / max(now - out_t0, 1e-3)
+                    out_cnt = 0
+                    out_t0 = now
+                if shm_bridge is not None:
+                    pkt0 = nodes[0].camera.get_latest()
+                    shm_bridge.publish(
+                        sk_out,
+                        rgb_fps=float(pkt0.rgb_fps),
+                        depth_fps=float(pkt0.depth_fps),
+                        pose_hz=float(stats_mk["pose_hz"]),
+                        out_hz=float(stats_mk["out_hz"]),
+                        gpu_ms=float(stats_mk["gpu_ms"]),
+                    )
+                if udp_sock is not None:
+                    try:
+                        payload = json.dumps({
+                            "active": bool(sk_out.active),
+                            "joints_3d": np.round(sk_out.joints_3d, 4).tolist(),
+                            "states": list(sk_out.states),
+                            "multikinect": n_k,
+                            "cloud_pts": int(stats_mk["cloud_pts"]),
+                        }).encode("utf-8")
+                        udp_sock.sendto(payload, ("127.0.0.1", int(udp_port)))
+                    except Exception:
+                        pass
+                if now - last_log >= 5.0:
+                    last_log = now
+                    pkt0 = nodes[0].camera.get_latest()
+                    n_vis = sum(1 for s in sk_out.states if s == "VISIBLE")
+                    line = (
+                        f"  [MK-120Hz] {n_k}×Kinect ({sync_coord.active_mode}) | K0={pkt0.rgb_fps:.0f}/{pkt0.depth_fps:.0f}Hz | "
+                        f"Pose={stats_mk['pose_hz']:.1f}Hz ({stats_mk['gpu_ms']:.1f}ms) CloudPts={stats_mk['cloud_pts']} | "
+                        f"Out={stats_mk['out_hz']:.1f}Hz | Tracked={sk_out.active} (VIS={n_vis}/20 Z={sk_out.torso_z:.2f}m)"
+                    )
+                    print(line, flush=True)
+                    _log_diag(line)
+    except KeyboardInterrupt:
+        print("\n[*] Stopping Multi-Kinect 120 Hz daemon cleanly...", flush=True)
+    finally:
+        stop_evt.set()
+        try:
+            sync_coord.stop()
+        except Exception:
+            pass
+        tracker.close()
+        if shm_bridge is not None:
+            shm_bridge.close()
+        if udp_sock is not None:
+            udp_sock.close()
+    return 0
 
 
 def main() -> int:
@@ -2107,6 +2314,34 @@ def main() -> int:
             pass
         print(f"[+] All dependencies, JIT binaries & GPU kernels precompiled ({time.perf_counter() - _t_precompile_start:.2f}s)!", flush=True)
         return 0
+
+    # Auto-detect >= 2 ready Kinects and engage fused Multi-Kinect TDM + World Point-Cloud 120 Hz tracking!
+    if args.multikinect in ("auto", "on"):
+        try:
+            from kononect.multikonnect.sources import discover_all_cameras as _disc_mk
+
+            _found_mk = _disc_mk(probe_webcams=False)
+            _ready_mk = [k for k in _found_mk.get("kinects", []) if str(k.get("status", "ready")) == "ready"]
+        except Exception:
+            _ready_mk = []
+        if len(_ready_mk) >= 2:
+            try:
+                return _run_multikinect_120hz(
+                    args,
+                    _ready_mk,
+                    quality=quality,
+                    eff_gpu_arg=eff_gpu_arg,
+                    eff_device_id=eff_device_id,
+                    udp_port=udp_port,
+                )
+            except Exception as _mk_exc:
+                if args.multikinect == "on":
+                    raise
+                print(f"[!] Multi-Kinect autodetect fallback to single Kinect ({_mk_exc})", file=sys.stderr, flush=True)
+                _log_diag(f"Multi-Kinect autodetect fallback: {_mk_exc}")
+        elif args.multikinect == "on":
+            print(f"[!] --multikinect on requires >=2 ready Kinects, found {len(_ready_mk)}.", file=sys.stderr, flush=True)
+            return 2
 
     try:
         from gpu_autotune import GpuInitializationError

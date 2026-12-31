@@ -294,7 +294,12 @@ def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
     assert err_mm < 20.0, f"End-to-end MultikonnectTracker error too high: {err_mm:.2f} mm"
     roll = tracker.predict(100.0 + 7 * (1.0 / 60.0) + 0.008)
     assert roll.active and roll.joints_3d.shape == (20, 3)
-    assert kononect.__version__ == "4.1.5"
+    import re
+
+    _pyproj_text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    _m_ver = re.search(r'^version\s*=\s*"([^"]+)"', _pyproj_text, re.MULTILINE)
+    assert _m_ver is not None
+    assert kononect.__version__ == _m_ver.group(1)
 
 
 def test_auto_recalibrator_recovers_from_physical_camera_bump(tmp_path: Path) -> None:

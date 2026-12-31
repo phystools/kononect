@@ -1909,7 +1909,15 @@ def _parse_recorder_cam_spec(spec: str, idx: int) -> CameraNode:
             if "x" in res_s:
                 w, h = (int(x) for x in res_s.split("x", 1))
         backend = parts[3].lower() if len(parts) > 3 and parts[3] else "auto"
-        return PS3EyeNode(cam_id=f"ps3eye{dev_idx}", device_index=dev_idx, width=w, height=h, fps=fps, backend=backend)
+        return PS3EyeNode(
+            cam_id=f"ps3eye{dev_idx}",
+            device_index=dev_idx,
+            width=w,
+            height=h,
+            fps=fps,
+            backend=backend,
+            auto_exposure=True,
+        )
     if kind in ("uvc", "webcam", "cam"):
         w, h, fps, hfov, flip_x = 640, 480, 30, 68.0, False
         if len(parts) > 2 and parts[2]:
@@ -1934,16 +1942,30 @@ def _parse_recorder_cam_spec(spec: str, idx: int) -> CameraNode:
 class _LightweightCaptureRig:
     """Zero-ML-dependency multi-camera soft-sync rig used by standalone `KononectRecorder.exe`."""
 
-    def __init__(self, nodes: list[CameraNode], max_skew_s: float = 0.050) -> None:
+    def __init__(self, nodes: list[CameraNode], max_skew_s: float = 0.050, *, skip_failed_aux: bool = False) -> None:
         self.nodes = {n.cam_id: n for n in nodes}
         self.max_skew_s = float(max_skew_s)
+        self.skip_failed_aux = bool(skip_failed_aux)
+        self.skipped_cameras: list[tuple[str, str]] = []
 
     def __enter__(self) -> "_LightweightCaptureRig":
         started: list[CameraNode] = []
+        self.skipped_cameras.clear()
+        failed_ids: list[str] = []
         try:
-            for n in self.nodes.values():
-                n.start()
-                started.append(n)
+            for cid, n in list(self.nodes.items()):
+                try:
+                    n.start()
+                    started.append(n)
+                except Exception as exc:
+                    is_depth_anchor = isinstance(n, KinectNode) or n.modality in (CameraModality.RGBD, CameraModality.DEPTH)
+                    if self.skip_failed_aux and (not is_depth_anchor) and len(self.nodes) >= 2:
+                        failed_ids.append(cid)
+                        self.skipped_cameras.append((cid, str(exc)))
+                        continue
+                    raise
+            for cid in failed_ids:
+                self.nodes.pop(cid, None)
         except Exception:
             for n in reversed(started):
                 try:

@@ -2235,6 +2235,163 @@ pub unsafe extern "C" fn rs_decode_bayer8z(
     oi as i32
 }
 
+/// 15b) Bit-exact PS1080 undocumented Bayer8Z Stride-2 (`0x2A003C14 = 0x0581`, `[0,1,0,1]`) nibble decoder
+/// with optional fused perceptual 7-bit->8-bit expansion (`(v << 1) | (v >> 6)`) for MT9M114 pre-conditioning!
+#[no_mangle]
+pub unsafe extern "C" fn rs_decode_bayer8z_s2(
+    buf_ptr: *const u8,
+    n_bytes_i32: i32,
+    out_ptr: *mut u8,
+    max_px_i32: i32,
+    expand_7bit: i32,
+) -> i32 {
+    if buf_ptr.is_null() || out_ptr.is_null() || n_bytes_i32 <= 0 || max_px_i32 <= 0 {
+        return 0;
+    }
+    let n_bytes = n_bytes_i32 as usize;
+    let lim = max_px_i32 as usize;
+    let buf = slice::from_raw_parts(buf_ptr, n_bytes);
+    let out_flat = slice::from_raw_parts_mut(out_ptr, lim);
+    let exp7 = expand_7bit != 0;
+
+    #[inline(always)]
+    fn map_px(v: i32, exp7: bool) -> u8 {
+        if exp7 {
+            let c = if v > 127 { 127 } else if v < 0 { 0 } else { v };
+            ((c << 1) | (c >> 6)) as u8
+        } else {
+            v as u8
+        }
+    }
+
+    let n_nibs = n_bytes * 2;
+    let mut i: usize = 0;
+    let mut oi: usize = 0;
+    let mut last0: i32 = 0;
+    let mut last1: i32 = 0;
+
+    while i < n_nibs && oi < lim {
+        if (i & 1) == 0 {
+            let mut bi = i >> 1;
+            if (oi & 1) == 0 {
+                if !exp7 {
+                    while bi < n_bytes && oi + 2 <= lim {
+                        let b0 = *buf.get_unchecked(bi) as i32;
+                        if b0 < 0xD0 && (b0 & 0x0F) <= 0x0C {
+                            last0 = (last0 + (b0 >> 4) - 6) & 0xFF;
+                            *out_flat.get_unchecked_mut(oi) = last0 as u8;
+                            last1 = (last1 + (b0 & 0x0F) - 6) & 0xFF;
+                            *out_flat.get_unchecked_mut(oi + 1) = last1 as u8;
+                            bi += 1;
+                            oi += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    while bi < n_bytes && oi + 2 <= lim {
+                        let b0 = *buf.get_unchecked(bi) as i32;
+                        if b0 < 0xD0 && (b0 & 0x0F) <= 0x0C {
+                            last0 = (last0 + (b0 >> 4) - 6) & 0xFF;
+                            *out_flat.get_unchecked_mut(oi) = map_px(last0, true);
+                            last1 = (last1 + (b0 & 0x0F) - 6) & 0xFF;
+                            *out_flat.get_unchecked_mut(oi + 1) = map_px(last1, true);
+                            bi += 1;
+                            oi += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            } else if !exp7 {
+                while bi < n_bytes && oi + 2 <= lim {
+                    let b0 = *buf.get_unchecked(bi) as i32;
+                    if b0 < 0xD0 && (b0 & 0x0F) <= 0x0C {
+                        last1 = (last1 + (b0 >> 4) - 6) & 0xFF;
+                        *out_flat.get_unchecked_mut(oi) = last1 as u8;
+                        last0 = (last0 + (b0 & 0x0F) - 6) & 0xFF;
+                        *out_flat.get_unchecked_mut(oi + 1) = last0 as u8;
+                        bi += 1;
+                        oi += 2;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                while bi < n_bytes && oi + 2 <= lim {
+                    let b0 = *buf.get_unchecked(bi) as i32;
+                    if b0 < 0xD0 && (b0 & 0x0F) <= 0x0C {
+                        last1 = (last1 + (b0 >> 4) - 6) & 0xFF;
+                        *out_flat.get_unchecked_mut(oi) = map_px(last1, true);
+                        last0 = (last0 + (b0 & 0x0F) - 6) & 0xFF;
+                        *out_flat.get_unchecked_mut(oi + 1) = map_px(last0, true);
+                        bi += 1;
+                        oi += 2;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            i = bi << 1;
+            if i >= n_nibs || oi >= lim {
+                break;
+            }
+        }
+        let b = *buf.get_unchecked(i >> 1) as i32;
+        let c = if (i & 1) == 0 { b >> 4 } else { b & 0x0F };
+        i += 1;
+        if c <= 0x0C {
+            let d = c - 6;
+            if (oi & 1) == 0 {
+                last0 = (last0 + d) & 0xFF;
+                *out_flat.get_unchecked_mut(oi) = map_px(last0, exp7);
+            } else {
+                last1 = (last1 + d) & 0xFF;
+                *out_flat.get_unchecked_mut(oi) = map_px(last1, exp7);
+            }
+            oi += 1;
+        } else if c == 0x0E {
+            if i >= n_nibs {
+                break;
+            }
+            let b1 = *buf.get_unchecked(i >> 1) as i32;
+            let mut cnt = (if (i & 1) == 0 { b1 >> 4 } else { b1 & 0x0F } + 1) as usize;
+            i += 1;
+            let rem = lim - oi;
+            if cnt > rem {
+                cnt = rem;
+            }
+            let o0 = map_px(last0, exp7);
+            let o1 = map_px(last1, exp7);
+            let end = oi + cnt;
+            while oi < end {
+                *out_flat.get_unchecked_mut(oi) = if (oi & 1) == 0 { o0 } else { o1 };
+                oi += 1;
+            }
+        } else if c == 0x0F {
+            if i + 2 > n_nibs {
+                break;
+            }
+            let v = if (i & 1) == 0 {
+                *buf.get_unchecked(i >> 1) as i32
+            } else {
+                let b1 = *buf.get_unchecked(i >> 1) as i32;
+                let b2 = *buf.get_unchecked((i + 1) >> 1) as i32;
+                ((b1 & 0x0F) << 4) | (b2 >> 4)
+            };
+            i += 2;
+            if (oi & 1) == 0 {
+                last0 = v;
+            } else {
+                last1 = v;
+            }
+            *out_flat.get_unchecked_mut(oi) = map_px(v, exp7);
+            oi += 1;
+        }
+    }
+    oi as i32
+}
+
 /// 16) Fused 11-bit raw depth unpack + X-flip + meter LUT (~0.18 ms in pure native Rust!).
 #[no_mangle]
 pub unsafe extern "C" fn rs_unpack_11bit_lut(
