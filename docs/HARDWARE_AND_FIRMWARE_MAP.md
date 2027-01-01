@@ -478,3 +478,103 @@ Built directly on `bulk_3072_v4_multisync` (`kononect/multikonnect/kinect_sync.p
   `leader_edge_soffn = (depth_sof_soffn + round((y_edge / H) * readout_uframes)) & 0x3FFF`
   locks Follower's `phase_offset` (`OP 0x1B`) to **`±0.25–0.5 ms`** (`±2–4` microframes) even across completely independent PCIe xHCI controllers or separate PCs with ZERO wires!
 - **Continuous Drift Tracking:** Once locked, `compute_depth_band_phase_error()` compares top-band vs. bottom-band `Depth16Z` valid density and nudges `phase_offset` by `±1..4` microframes whenever independent crystals drift (`±20–50 ppm`), maintaining `0.0%` optical overlap indefinitely.
+
+---
+
+## Section 9: `bulk_3072_v5_pace` PROTOTYPE (Model 1473) and what the sensor can give at most
+
+**Runs on a real Kinect 1473 since 2027-01-01:** first in volatile memory (9.6), then flashed. Since the same evening both Kinects have **revision 1** (9.8). The simulator alone had missed two mistakes (9.7).
+
+### 9.1 What it does
+
+Everything of v4 stays (streams, laser time sharing, commands `0x1A`/`0x1B`). New, both off after power-on:
+
+| | |
+|---|---|
+| **Time stamp in depth pictures** | Bytes 8-11 of a depth picture's first packet: USB frame clock (14 bit, 125 us) and picture number. Stock puts zero there, because the register it reads (`0x2A0018CC`) is never filled |
+| **Exact pace of depth pictures** | Sets the infrared sensor's exposure (`Reg 0x09`) anew for every picture, with a 16-bit fraction. 1809.73 lines = 1809 or 1810 in the right mixture |
+| **Phase shift** | A number of lines added for the next n pictures |
+| **Every n-th picture with another exposure** | For example long ones for dark surfaces among short ones for fast movement |
+
+| Command | Request | Reply: 16 words |
+|---|---|---|
+| `0x12` get | - | magic `0x3550`, stamp, pace, lines, fraction, slew pictures, slew lines, every, other lines, sum, nth, last picture, written lines, writes, errors, spare |
+| `0x18` set | 8 words: stamp .. other lines | the same |
+
+It does not touch the laser or its safety checks. Exposures outside 64..2560 lines are ignored.
+
+### 9.2 Where it sits
+
+- 180 words at `0x3466`, in the body of a **test picture generator** (parameter `0x0300`) that nothing uses; its entrance (`0x3464`) now jumps to its end. Its variables (`0x03AE`) hold the settings;
+  outside the generator they are only read (`0x33EF`, `0x3457`).
+- The stamp goes in at `0x30AF`, where the stock code stores its own, always zero, time in the header. v4's hook at `0x4705` (main loop) leads to the pacing first. The sensor is written from the main
+  loop, never from an interrupt.
+- Checksums: stock `0xC155`, v4 `0x19F8`, **v5 `0x0C4B`**. Model 1414 is not supported.
+
+### 9.3 Trying it, and going back
+
+```powershell
+python firmware\kononect_flasher.py --install --firmware v5_pace
+```
+
+Saves the whole flash and the current Bank B first, replaces Bank B only, and never happens by default. Close Studio before. To try it without flashing: 9.6.
+From reading the code, the new parts run only while depth is streaming. If the Kinect stops answering then: unplug USB *and* power, plug in again, do not start
+depth, and run `--restore` with the backup. That way back was tested on a simulated device only. If a Kinect did not start at all, only a flash programmer would help.
+
+### 9.6 Changing the running program in volatile memory
+
+`firmware/kononect_ram.py`. Nothing is written to flash; unplugging USB and power brings the flash version back.
+
+- **Program memory is on the bus at `0x20020000 + 2 * code address`, data memory at `0x20000000 + 2 * data address`.** Found in the firmware's own overlay loader (`0xA98E`, table at data `0x0000`, count at `0x0018`):
+  word from flash at `0x22000000 + 2 * position`, store at `0x20020000 + 2 * 0xCF54` upward. `READ_AHB` (`0x14`) and `WRITE_AHB` (`0x15`) reach it. On both Kinects all 53,076 words of running code could be compared with the image.
+- The boot loader (48 words at flash word `0xF000`) uses the processor instead: `ADF4` turns stores into program-memory stores, `ACF4` ends that. It is the only place in the whole flash that does.
+- A jump of two words (`movl`, `movh`) in a running loop cannot be changed in one write. In between it must lead somewhere valid: see `plan_v4_to_v5`.
+- `--check` compares, `--load-v5` changes v4 into v5, `--undo` goes back. 94 writes of 32 bits, each checked before and after.
+
+### 9.7 Measured on real hardware (Kinect 0 with v5, Kinect 1 with v4 beside it, `scripts/test_v5_live.py`)
+
+| | Result |
+|---|---|
+| Streams with everything off | same as v4: 33.10 depth and 30.46 color pictures per second, nothing lost |
+| Time stamps | one tick = 125.00 us; 4,569 pictures in 150 s without a gap in their numbers |
+| Exact pace | 1700.5 lines asked, 1701.42 measured by the stamps (one line is overhead); 1809.73 asked, 1810.58 measured |
+| Depth in step with color (`depth_in_step`) | both Kinects, v5 and v4: median 0.2 ms apart over 150 s, 90 % within 1 ms. v5 lost 2 depth and 1 color picture, v4 none and 1 |
+| Laser time sharing | 16 switches per second on both, as v4 |
+| Every n-th picture with another exposure | revision 0: order irregular. Corrected in revision 1 (9.8) |
+| After "pace off" | the last exposure stays. Revision 1 can write the normal one once and stop (pace = 2) |
+
+Two mistakes that only the device showed:
+
+1. The stamp was overwritten a few instructions later by the stock code, at `0x30B1`.
+2. **`movi` and `cmpi` take a signed number.** `movi r4, 9` loads `0xFFF9`. About 600 writes went to sensor register `0xF9` instead of `0x09`, without visible effect. The assembler now refuses 8-15, and the simulator does as the chip.
+
+### 9.8 Revision 1 (checksum `0x0C4B`; revision 0 was `0xD1E9`)
+
+- **Exposure is written 3 ms after a picture starts**, not at once. Revision 0 wrote it within 0.4 ms of the start, which is when the sensor takes it over: chance decided which picture got it.
+- Each other exposure now covers exactly two pictures, so "every 4th" gives long-long-short-short without exception. It is not used: 300 to 900 lines add at most 0.1 % of the picture to 1664 lines,
+  2500 lines 1.3-1.6 %.
+- `pace = 2`: write the exposure once, then stop. The last word of the answer is the revision.
+- On the PC: time stamps are on with v5, and depth is kept in step with color unless `KONONECT_DEPTH_IN_STEP=0`. The control uses the chips' clocks instead of the arrival at the PC and learns the crystal's
+  error: 90 % of depth pictures within 0.24 ms of color after a minute (1 ms before). Studio shows it under each depth picture.
+- Replacing an older v5: `--install --firmware v5_pace --base YOUR_V4_BACKUP.bin`.
+- Seen once: a wrong value when the PC read the exposure register while the Kinect wrote it every picture. The pictures were right.
+
+### 9.4 Corrections to earlier sections
+
+- **11 of v3's 69 words do nothing** in normal use: `w0x3F11..0x3F76` (queue depth, ring stride and wrap, submit lengths) belong to the test picture generator. Harmless.
+  The effective changes are the bulk pipes, the fast path, the kick at the end of the interrupt, the packet sizes and the USB buffers.
+- Commands live in an overlay: code address `0xCF54` is used by three blocks at file positions `0xCF54`, `0xE1DA`, `0xE6D6` (+ `0x098C`). Commands are in the third. Relative calls
+  (`0x1xxx`) count in steps of two words.
+
+### 9.5 The sensor's limits
+
+| | Limit | Why |
+|---|---|---|
+| Full depth picture | **55.6 per second**; reached: 55-57 | 992 lines of 18.14 us at 84 MHz. Above that, the image gets too noisy |
+| 200 / 132 depth rows | 127 / 186 per second; reached: 123 / 173 | the same arithmetic |
+| Age of a depth picture on arrival | 26 ms long exposure, 18 ms short, 7.5 ms with 200 rows | half the read-out plus half the exposure. Firmware cannot change it |
+| Streams | All depth and color leave through a 8 KB buffer that only USB can empty | So firmware cannot skip pictures, and a slow color clock helps several Kinects by spreading traffic out |
+| Larger USB buffers | no gain | one 3072-byte packet is under way at a time, 4096 fit already |
+| Better compression | not in this chip | fixed hardware; the processor is far too slow for 10 MB/s |
+
+So for a single Kinect the earlier versions have reached the hardware's limits. What firmware can still add is exact timing, and that is what v5 does.

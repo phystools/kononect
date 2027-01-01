@@ -300,8 +300,9 @@ class PS1080Asm:
         self.movh(r, (val16 >> 8) & 0xFF)
 
     def movi(self, r: int, imm4: int) -> None:
-        if not (0 <= imm4 <= 15):
-            raise ValueError(f"movi out of range: {imm4}")
+        # The four bits are signed: 9 would load 0xFFF9. Seen on a real Kinect 1473, 2027-01-01
+        if not (-8 <= imm4 <= 7):
+            raise ValueError(f"movi out of range: {imm4}; use mov16")
         self.emit(0xA600 | ((r & 0xF) << 4) | (imm4 & 0xF))
 
     def addi(self, r: int, simm4: int) -> None:
@@ -310,7 +311,7 @@ class PS1080Asm:
         self.emit(0xA000 | ((r & 0xF) << 4) | (simm4 & 0xF))
 
     def cmpi(self, r: int, imm4: int) -> None:
-        if not (0 <= imm4 <= 15):
+        if not (-8 <= imm4 <= 7):                           # signed like movi
             raise ValueError(f"cmpi out of range: {imm4}")
         self.emit(0xA100 | ((r & 0xF) << 4) | (imm4 & 0xF))
 
@@ -322,6 +323,9 @@ class PS1080Asm:
 
     def cmp(self, ra: int, rb: int) -> None:
         self.emit(0x8100 | ((ra & 0xF) << 4) | (rb & 0xF))
+
+    def sub(self, rd: int, rs: int) -> None:
+        self.emit(0x8600 | ((rd & 0xF) << 4) | (rs & 0xF))        # stock code takes the stack size off with it (0x5C94)
 
     def and_(self, rd: int, rs: int) -> None:
         self.emit(0x8800 | ((rd & 0xF) << 4) | (rs & 0xF))
@@ -951,12 +955,13 @@ def main() -> int:
     ap.add_argument("--install", action="store_true", help="Backup & flash Kononect modded firmware onto Bank B")
     ap.add_argument(
         "--firmware",
-        choices=("v4_multisync", "v3"),
+        choices=("v4_multisync", "v3", "v5_pace"),
         default="v4_multisync",
-        help="Target Kononect Bank B firmware profile (default: v4_multisync; use v3 for classic BULK-only)",
+        help="Target Kononect Bank B firmware profile (default: v4_multisync; use v3 for classic BULK-only; v5_pace is a PROTOTYPE for Model 1473; try it in volatile memory first with kononect_ram.py)",
     )
     ap.add_argument("--restore", type=Path, default=None, help="Restore pristine stock Bank B from a backed-up .bin file")
     ap.add_argument("--backup-dir", type=Path, default=Path("firmware_backups"), help="Directory for mandatory pre-flash backups")
+    ap.add_argument("--base", type=Path, default=None, help="Backup of this Kinect's stock, v3 or v4 Bank B; needed to replace an older v5")
     ap.add_argument("--device-index", type=int, default=0, help="Kinect index when multiple Kinects are connected (default: 0)")
     ap.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt")
     args = ap.parse_args()
@@ -1028,6 +1033,24 @@ def main() -> int:
         cur_is_v4 = bool(compat.get("multisync_v4", False))
         can_upgrade_v3_to_v4 = bool(compat.get("upgradeable_to_v4", False)) and target_fw == "v4_multisync"
 
+        want_v5 = target_fw == "v5_pace"
+        if want_v5:
+            source_crcs = {STOCK_BANK_B_CRC: "stock", MODDED_BANK_B_CRC: "v3_bankB", MODDED_V4_BANK_B_CRC: "v4_bankB"}
+            now_crc = int((compat.get("bank_b") or {}).get("crc", -1))
+            from kononect_v5 import OLD_V5_BANK_B_CRCS
+
+            if now_crc in OLD_V5_BANK_B_CRCS:
+                # v5 replaces code that an older v5 no longer contains, so it is built from a backup of this Kinect
+                base = args.base.read_bytes() if args.base else b""
+                if crc16_ps1080(base) not in source_crcs:
+                    print("\n[!] An older v5 is installed. Give the backup of its v4 or stock Bank B with --base. Nothing was changed.")
+                    return 1
+                source_crcs[now_crc] = "v5_old"
+            if model_str != "1473" or bool(compat.get("bank_b_empty", False)) or now_crc not in source_crcs:
+                print(f"\n[!] The v5 prototype is for a Kinect 1473 with stock, v3 or v4 firmware in Bank B. Found: {compat['name']}. Nothing was changed.")
+                return 1
+            can_upgrade_v3_to_v4 = True                     # replaces Bank B in place, like the other upgrades
+
         if compat["status"] == "ALREADY_MODDED" and not can_upgrade_v3_to_v4:
             mcrc = int(compat["modded_crc"])
             cur_mode = str(compat.get("patch_mode", "bulk_3072_v3"))
@@ -1058,10 +1081,16 @@ def main() -> int:
         if target_fw == "v4_multisync":
             target_label = "bulk_3072_v4_multisync"
             target_crc = int(compat["modded_v4_crc"])
+        elif want_v5:
+            from kononect_v5 import V5_BANK_B_CRC
+
+            target_label, target_crc = "bulk_3072_v5_pace", V5_BANK_B_CRC
         else:
             target_label = "bulk_3072_v3"
             target_crc = int(compat["modded_crc"])
         src_kind = "v3" if can_upgrade_v3_to_v4 else ("stock_bankA" if bank_b_empty else "stock")
+        if want_v5:
+            src_kind = source_crcs[cur_bank_crc]
 
         print("\n=== SAFETY SUMMARY ===")
         print(f"  0. Target hardware: {compat['name']}")
@@ -1073,6 +1102,10 @@ def main() -> int:
         print(f"  3. Verified patch: {src_kind} CRC 0x{cur_bank_crc:04X} -> Kononect {target_label} CRC 0x{target_crc:04X}.")
         if target_fw == "v4_multisync":
             print("  4. Single-Kinect default is mode=0 (100% stock pass-through); OP 0x1A/0x1B unlocks 125 us TDM & Wireless Optical Sync.")
+        if want_v5:
+            print("  4. PROTOTYPE: checked in a simulator only. Its new code runs only while depth is streaming. If the Kinect stops")
+            print("     answering then: unplug USB and power, plug in again, do NOT start depth, and run")
+            print(f"     kononect_flasher.py --restore <the {src_kind} backup that is written now>")
         if args.yes:
             print("  [*] --yes confirmed by caller -> proceeding automatically with backup + Bank B upgrade.", flush=True)
         elif not _confirm_or_abort("\n[?] Proceed with backup + Bank B upgrade? [y/N]: ", auto_yes=False):
@@ -1099,6 +1132,11 @@ def main() -> int:
         # Step 2: Build verified modded Bank B image in memory from user's own readback
         if target_fw == "v4_multisync":
             patched_blob, out_crc, _ = patch_bank_b_to_bulk_3072_v4_multisync(cur_bank_b, model=model_str)
+        elif want_v5:
+            from kononect_v5 import patch_bank_b_to_v5
+
+            patched_blob = patch_bank_b_to_v5(args.base.read_bytes() if src_kind == "v5_old" else cur_bank_b)
+            out_crc = crc16_ps1080(patched_blob)
         else:
             patched_blob, out_crc, _ = patch_stock_bank_b_to_bulk_3072_v3(cur_bank_b, model=model_str)
         print(f"[3/4] Patch built & verified cleanly: 0x{cur_bank_crc:04x} -> 0x{out_crc:04x} ({target_label})")

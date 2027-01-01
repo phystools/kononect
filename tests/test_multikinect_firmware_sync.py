@@ -153,6 +153,8 @@ class _PS1080Sim:
                     a, b = self.r[rn] & 0xFFFF, self.r[rm] & 0xFFFF
                     self.flag_z = a == b
                     self.flag_c = a < b
+                elif r == 0x6:
+                    self.r[rn] = (self.r[rn] - self.r[rm]) & 0xFFFF
                 elif r == 0x8:
                     self.r[rn] = (self.r[rn] & self.r[rm]) & 0xFFFF
                 else:
@@ -167,11 +169,11 @@ class _PS1080Sim:
                 if r == 0x0:
                     self.r[rn] = (self.r[rn] + self._s4(rm)) & 0xFFFF
                 elif r == 0x1:
-                    a, b = self.r[rn] & 0xFFFF, rm
+                    a, b = self.r[rn] & 0xFFFF, self._s4(rm) & 0xFFFF      # signed, as on the real chip
                     self.flag_z = a == b
                     self.flag_c = a < b
                 elif r == 0x6:
-                    self.r[rn] = rm
+                    self.r[rn] = self._s4(rm) & 0xFFFF
                 elif r == 0x7:
                     self.lr = nxt
                     nxt = self.r[rn] & 0xFFFF
