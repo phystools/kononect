@@ -360,19 +360,39 @@ def render_hud(
     return np.hstack([rgb, dep_vis, panel3d])
 
 
-class LockFreeSkeletonBuffer:
-    """Double-buffered atomic-reference snapshot publisher & zero-stall 120 Hz damped kinematic rollout.
+# Parent joints of extra_3d (l/r toe+heel, l/r hand) and ultra_3d (l/r palm, hand tip, thumb tip, chest, chin)
+_EXTRA_PARENTS = np.array([15, 15, 16, 16, 9, 10], dtype=np.intp)
+_ULTRA_PARENTS = np.array([9, 9, 9, 10, 10, 10, 19, 0], dtype=np.intp)
 
-    Keeps `_swap_lock` hold time strictly `< 0.1 ms` (pointer swap only, never across GPU/IK/USB calls!),
-    allowing the 120 Hz tick thread to extrapolate continuously even during long pose/ST-OccNet frames.
+
+def _project_rgb(pts: np.ndarray) -> np.ndarray:
+    z = np.maximum(pts[:, 2], 0.25)
+    return np.stack([FX_RGB * (pts[:, 0] / z) + CX_RGB, CY_RGB - FY_RGB * (pts[:, 1] / z)], axis=1).astype(np.float32)
+
+
+class LockFreeSkeletonBuffer:
+    """Turns irregular pose snapshots into a smooth 120 Hz output with a predictive lead.
+
+    Output = snapshot + (velocity x snapshot age) + lead + a short blend from the previously emitted position.
+      - The age term alone carries joints from one pose to the next at full speed, so there is no step at a new pose.
+      - The lead (hides camera + GPU latency) is constant between poses. It uses a lightly smoothed velocity, scaled by
+        how certain that velocity is, and fades out once the next pose is overdue.
+      - Only the prediction is smoothed, never the measured position, so quick small movements pass unchanged.
+    `_swap_lock` is held only to swap or read references (never across GPU/IK/USB calls).
     """
+
+    AGE_TAU_S = 0.055        # velocity decay while coasting on an old snapshot (stretched at low pose rates)
+    LEAD_VEL_TAU_S = 0.030   # smoothing of the velocity used for the lead only
+    CERTAINTY_TAU_S = 0.150  # memory of the velocity-error estimate
+    LEAD_SOFT_CAP_M = 0.042  # smooth limit of the lead displacement: bounds overshoot on abrupt stops
+    LEAD_POSE_DT_S = 0.045   # pose interval at which the lead is halved (~1 at 55 Hz, ~0.8 at 30 Hz, < 0.1 at 12 Hz)
+    BLEND_TAU_S = 0.009      # decay of the correction when a new snapshot disagrees with the last output
 
     def __init__(self, initial_skel: Skeleton3DFrame, *, realtime_sync: bool = True) -> None:
         self._swap_lock = threading.Lock()
         self._pub_skel: Skeleton3DFrame = initial_skel
         self._pub_multi: dict[int, Skeleton3DFrame] = {}
         self._pub_pose: Pose2DResult | None = None
-        self._pub_lead_s: float = 0.0
         self._realtime_sync: bool = bool(realtime_sync)
         self._out_skel: Skeleton3DFrame = initial_skel
         self._out_multi: dict[int, Skeleton3DFrame] = {}
@@ -386,15 +406,70 @@ class LockFreeSkeletonBuffer:
         self._roll_feet = (np.zeros((6, 3), dtype=np.float32), np.zeros((6, 3), dtype=np.float32))
         self._roll_feet_2d = (np.zeros((6, 2), dtype=np.float32), np.zeros((6, 2), dtype=np.float32))
         self._roll_slot: int = 0
-        # Fast sub-frame C1 continuity de-clicker (`tau_blend = 2.5 ms`) with directional anti-pullback:
-        # smooths tiny noise micro-steps without dragging Frame-1 motion onset backward toward stillness!
+        # Prediction belonging to `_pub_skel`
+        self._age_vel: np.ndarray | None = None   # velocity for the age term (None = snapshot velocity)
+        self._lead_disp: np.ndarray | None = None  # lead displacement at age 0
+        self._pose_dt_s: float = 1.0 / 30.0        # running mean interval between snapshots
         self._snap_err = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
         self._snap_t0: float = 0.0
-        self._prev_pub_pos: np.ndarray | None = None
-        self._prev_pub_ts: float = 0.0
-        self._prev_pub_spd = np.zeros(NUM_JOINTS, dtype=np.float32)
-        self._pub_vel_eff = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
-        self._pub_decel_w = np.ones(NUM_JOINTS, dtype=np.float32)
+        # Velocity certainty state (pose thread only)
+        self._hist: deque[tuple[float, np.ndarray, np.ndarray]] = deque(maxlen=8)  # (timestamp, positions, velocities)
+        self._vel_err2 = np.zeros(NUM_JOINTS, dtype=np.float32)  # mean squared error of past velocities, (m/s)^2
+        self._lead_vel = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+
+    def _update_prediction(self, skel: Skeleton3DFrame, lead_s: float) -> tuple[np.ndarray, np.ndarray]:
+        """Return (age velocity, lead displacement) for a fresh snapshot, each scaled by velocity certainty."""
+        ts = float(skel.timestamp)
+        pos = skel.joints_3d.astype(np.float32, copy=True)
+        vel = skel.joints_vel.astype(np.float32, copy=True)
+        hist = self._hist
+        dt = ts - hist[-1][0] if hist else 0.0
+        if not (0.0 < dt <= 0.25):
+            # First snapshot, or a gap too long to learn from: take the tracker's velocity at face value
+            hist.clear()
+            self._vel_err2.fill(0.0)
+            self._lead_vel = vel.copy()
+        else:
+            self._pose_dt_s += 0.15 * (dt - self._pose_dt_s)
+            if 0.004 <= dt <= 0.12:
+                # Breakaway from rest: the Kalman velocity lags the first moving frame, its displacement does not.
+                # Zero on resting jitter (< 1.2 cm per snapshot).
+                d_pos = pos - hist[-1][1]
+                d_norm = np.sqrt(np.einsum("ij,ij->i", d_pos, d_pos))
+                t_brk = np.clip((d_norm - 0.012) * (1.0 / 0.016), 0.0, 1.0)
+                spd_kf = np.sqrt(np.einsum("ij,ij->i", vel, vel))
+                boost = t_brk * t_brk * (3.0 - 2.0 * t_brk) * np.clip(1.0 - spd_kf / 0.45, 0.0, 0.65)
+                vel += boost[:, None] * (np.clip(d_pos / dt, -3.2, 3.2) - vel)
+            # How wrong was an earlier velocity about the motion that followed, over the time span the lead predicts?
+            # At low pose rates that span is a whole pose interval, so the same measurement covers the pose rate.
+            span = max(lead_s, dt)
+            t_i, pos_i, vel_i = min(hist, key=lambda h: abs((ts - h[0]) - span))
+            miss = vel_i - (pos - pos_i) / (ts - t_i)
+            k_err = 1.0 - math.exp(-dt / self.CERTAINTY_TAU_S)
+            self._vel_err2 += k_err * (np.einsum("ij,ij->i", miss, miss) - self._vel_err2)
+            self._lead_vel = self._lead_vel + (1.0 - math.exp(-dt / self.LEAD_VEL_TAU_S)) * (vel - self._lead_vel)
+        hist.append((ts, pos, vel))
+
+        # Certainty = share of the squared speed not explained by velocity error (positive-part James-Stein shrinkage):
+        # ~1 for clear motion, including its very first frame after rest, and 0 when the velocity is only noise.
+        err2 = self._vel_err2
+        spd2 = np.einsum("ij,ij->i", vel, vel)
+        age_vel = vel * np.maximum(0.0, 1.0 - err2 / np.maximum(spd2, 1e-8))[:, None]
+        if lead_s <= 1e-5:
+            return age_vel, np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+        lead_vel = self._lead_vel
+        lspd2 = np.einsum("ij,ij->i", lead_vel, lead_vel)
+        lspd = np.sqrt(np.maximum(lspd2, 1e-8))
+        gain = np.maximum(0.0, 1.0 - err2 / np.maximum(lspd2, 1e-8))
+        # Smoothing must not outlive a stop: follow any slowdown that is larger than the velocity error
+        gain *= np.minimum(1.0, (np.sqrt(spd2) + np.sqrt(err2)) / lspd)
+        # Never lead occluded or low-confidence joints
+        gain *= [1.0 if (st != "OCCLUDED" and c >= 0.40) else 0.0 for st, c in zip(skel.states, skel.confidence.tolist())]
+        # Between rare poses the motion changes more than any velocity can foresee: fade the lead with the pose rate
+        gain *= 1.0 / (1.0 + (self._pose_dt_s / self.LEAD_POSE_DT_S) ** 4)
+        disp = gain * lspd * lead_s
+        gain /= (1.0 + (disp / self.LEAD_SOFT_CAP_M) ** 4) ** 0.25
+        return age_vel, (lead_vel * (gain * lead_s)[:, None]).astype(np.float32)
 
     def publish(
         self,
@@ -404,76 +479,40 @@ class LockFreeSkeletonBuffer:
         lead_s: float = 0.0,
     ) -> None:
         """Atomically publish a freshly ingested snapshot (lock held ONLY for reference swap < 0.01 ms)."""
-        t0 = time.perf_counter()
         prev_out = self._out_skel
         eff_lead = float(max(0.0, min(0.042, lead_s))) if self._realtime_sync else 0.0
-        vel_eff = skel.joints_vel.astype(np.float32, copy=True)
-        decel_w = np.ones(NUM_JOINTS, dtype=np.float32)
-        if skel.active and self._prev_pub_pos is not None and self._prev_pub_ts > 0.0:
-            dt_pub = float(skel.timestamp) - self._prev_pub_ts
-            if 0.004 <= dt_pub <= 0.12:
-                d_pos = (skel.joints_3d - self._prev_pub_pos).astype(np.float32)
-                d_norm = np.sqrt(d_pos[:, 0] * d_pos[:, 0] + d_pos[:, 1] * d_pos[:, 1] + d_pos[:, 2] * d_pos[:, 2])
-                # Noise-gated instantaneous breakaway velocity: 0 on resting jitter (<1.2 cm), instant on Frame-1 motion!
-                t_brk = np.clip((d_norm - 0.012) * (1.0 / 0.016), 0.0, 1.0)
-                w_brk = (t_brk * t_brk * (3.0 - 2.0 * t_brk)).astype(np.float32)
-                v_disp = np.clip(d_pos / dt_pub, -3.2, 3.2)
-                spd_kf = np.sqrt(vel_eff[:, 0] * vel_eff[:, 0] + vel_eff[:, 1] * vel_eff[:, 1] + vel_eff[:, 2] * vel_eff[:, 2])
-                # Blend in causal displacement velocity ONLY when breaking out faster than lagged KF velocity
-                boost = np.where(w_brk > 0.01, w_brk * np.clip(1.0 - spd_kf / 0.45, 0.0, 0.65), 0.0).astype(np.float32)
-                vel_eff = (1.0 - boost[:, None]) * vel_eff + boost[:, None] * v_disp
-                spd_now = np.sqrt(vel_eff[:, 0] * vel_eff[:, 0] + vel_eff[:, 1] * vel_eff[:, 1] + vel_eff[:, 2] * vel_eff[:, 2])
-                # Smooth C1 deceleration taper prevents rubber-band overshoot on sudden stops while keeping onset crisp!
-                prev_spd = self._prev_pub_spd
-                decel_mask = (prev_spd > 0.16) & (spd_now < prev_spd * 0.95)
-                if np.any(decel_mask):
-                    rat = np.clip(spd_now[decel_mask] / np.maximum(prev_spd[decel_mask], 1e-4), 0.0, 1.0)
-                    t_dc = np.clip((rat - 0.66) * (1.0 / 0.29), 0.0, 1.0)
-                    decel_w[decel_mask] = (t_dc * t_dc * (3.0 - 2.0 * t_dc)).astype(np.float32)
-                self._prev_pub_spd = spd_now.astype(np.float32)
-        elif skel.active:
-            self._prev_pub_spd = np.sqrt(
-                vel_eff[:, 0] * vel_eff[:, 0] + vel_eff[:, 1] * vel_eff[:, 1] + vel_eff[:, 2] * vel_eff[:, 2]
-            ).astype(np.float32)
+        snap_next = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+        snap_t0 = 0.0
+        if not skel.active:
+            self._hist.clear()
+            age_vel, lead_disp = None, None
         else:
-            self._prev_pub_spd.fill(0.0)
-        if skel.active:
-            self._prev_pub_pos = skel.joints_3d.copy()
-            self._prev_pub_ts = float(skel.timestamp)
-        else:
-            self._prev_pub_pos = None
-            self._prev_pub_ts = 0.0
-
-        if skel.active and prev_out is not None and prev_out.active:
-            err = (prev_out.joints_3d - skel.joints_3d).astype(np.float32)
-            # Only smoothly blend sub-20cm corrections (allow intentional large teleports/re-acquisitions immediately)
-            if float(np.linalg.norm(err[18])) <= 0.22:
-                snap_next = np.clip(err, -0.025, 0.025)
-                # Directional anti-pullback: if the fresh pose moved forward WITH velocity (breaking away from rest),
-                # attenuate negative pullback error smoothly so Frame-1 motion onset is NEVER dragged backward!
-                step_fwd = -err
-                dot_v = (
-                    step_fwd[:, 0] * vel_eff[:, 0]
-                    + step_fwd[:, 1] * vel_eff[:, 1]
-                    + step_fwd[:, 2] * vel_eff[:, 2]
-                )
-                step_n = np.sqrt(step_fwd[:, 0] * step_fwd[:, 0] + step_fwd[:, 1] * step_fwd[:, 1] + step_fwd[:, 2] * step_fwd[:, 2])
-                fwd_mask = (dot_v > 0.0) & (step_n > 0.008)
-                if np.any(fwd_mask):
-                    t_pb = np.clip((step_n[fwd_mask] - 0.008) * (1.0 / 0.016), 0.0, 1.0)
-                    w_keep = (1.0 - (t_pb * t_pb * (3.0 - 2.0 * t_pb))).astype(np.float32)
-                    snap_next[fwd_mask] *= w_keep[:, None]
-            else:
-                snap_next = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
-        else:
-            snap_next = np.zeros((NUM_JOINTS, 3), dtype=np.float32)
+            age_vel, lead_disp = self._update_prediction(skel, eff_lead)
+            # Continue from the last emitted position if it was recent: compare it with what the new prediction gives
+            # at that same instant (not with the bare snapshot, which would count the lead and the age twice).
+            back = float(skel.timestamp) - float(prev_out.timestamp)
+            if prev_out.active and -0.025 < back < 0.025:
+                new_then = skel.joints_3d + lead_disp - age_vel * back
+                if skel.floor_y is not None:
+                    np.maximum(new_then[:, 1], float(skel.floor_y), out=new_then[:, 1])
+                err = (prev_out.joints_3d - new_then).astype(np.float32)
+                # Large teleports / re-acquisitions are applied at once
+                if float(np.linalg.norm(err[18])) <= 0.22:
+                    snap_t0 = float(prev_out.timestamp)
+                    snap_next = np.clip(err, -0.025, 0.025)
+                    # Directional anti-pullback: a joint breaking away WITH its velocity is never dragged back toward rest
+                    step_n = np.sqrt(np.einsum("ij,ij->i", err, err))
+                    fwd_mask = (np.einsum("ij,ij->i", err, age_vel) < 0.0) & (step_n > 0.008)
+                    if np.any(fwd_mask):
+                        t_pb = np.clip((step_n[fwd_mask] - 0.008) * (1.0 / 0.016), 0.0, 1.0)
+                        snap_next[fwd_mask] *= (1.0 - (t_pb * t_pb * (3.0 - 2.0 * t_pb))).astype(np.float32)[:, None]
+        t0 = time.perf_counter()
         with self._swap_lock:
             self._pub_skel = skel
-            self._pub_lead_s = eff_lead
-            self._pub_vel_eff = vel_eff
-            self._pub_decel_w = decel_w
+            self._age_vel = age_vel
+            self._lead_disp = lead_disp
             self._snap_err = snap_next
-            self._snap_t0 = t0
+            self._snap_t0 = snap_t0
             if pose is not None:
                 self._pub_pose = pose
             if multi_skels is not None:
@@ -483,8 +522,9 @@ class LockFreeSkeletonBuffer:
         if hold_ms > self._max_lock_hold_ms:
             self._max_lock_hold_ms = hold_ms
 
-    @staticmethod
+    @classmethod
     def _rollout_frame_into(
+        cls,
         base: Skeleton3DFrame,
         tick_t: float,
         pos_dst: np.ndarray,
@@ -495,61 +535,28 @@ class LockFreeSkeletonBuffer:
         feet2d_dst: np.ndarray | None = None,
         snap_err: np.ndarray | None = None,
         snap_t0: float = 0.0,
-        lead_s: float = 0.0,
-        vel_override: np.ndarray | None = None,
-        decel_w: np.ndarray | None = None,
+        age_vel: np.ndarray | None = None,
+        lead_disp: np.ndarray | None = None,
+        pose_dt_s: float = 0.0,
     ) -> Skeleton3DFrame:
         dt = tick_t - float(base.timestamp)
         if dt < 0.0:
             dt = 0.0
-        if (dt <= 1e-6 and lead_s <= 1e-6) or (not base.active):
+        if (dt <= 1e-6 and lead_disp is None) or (not base.active):
             return base
-        if dt > 0.05:
-            dt = 0.05
-        # Critically damped exponential velocity integration + C1 velocity-gated Realtime Sync lead!
-        # Compensates camera mid-exposure + USB + GPU + filter phase lag during intentional motion while
-        # decaying smoothly to 0.0 ms lead when standing still (0.0 mm static jitter, zero occluded overshoot!).
-        tau = 0.055
+        # Coast along the velocity, which decays exponentially: nothing freezes, however late the next pose is.
+        # At low pose rates the decay is slower so that joints still reach the next pose instead of stepping to it.
+        tau = max(cls.AGE_TAU_S, 2.5 * pose_dt_s)
         decay = math.exp(-dt / tau)
-        vel = vel_override if vel_override is not None else base.joints_vel
-        if lead_s > 1e-5:
-            spd = np.sqrt(vel[:, 0] * vel[:, 0] + vel[:, 1] * vel[:, 1] + vel[:, 2] * vel[:, 2])
-            # Responsive onset ramp (5.5..18 cm/s): 0.0 ms lead when truly still (<5.5 cm/s -> zero jitter amplification!),
-            # full lead during intentional motion with C1 deceleration taper to prevent sudden-stop overshoot!
-            t_sp = np.clip((spd - 0.055) * (1.0 / 0.125), 0.0, 1.0)
-            w_spd = t_sp * t_sp * (3.0 - 2.0 * t_sp)
-            if decel_w is not None:
-                w_spd = w_spd * decel_w
-            # Also smoothly gate inter-frame `dt` extrapolation below 3.5 cm/s so resting noise velocity is never magnified!
-            t_dt = np.clip((spd - 0.025) * (1.0 / 0.055), 0.0, 1.0)
-            w_dt = t_dt * t_dt * (3.0 - 2.0 * t_dt)
-            # Apply predictive lead ONLY on tracked visible/ray-solved joints (never overshoot occluded limbs!)
-            w_vis = np.array(
-                [
-                    1.0 if (st != "OCCLUDED" and float(base.confidence[j]) >= 0.40) else 0.0
-                    for j, st in enumerate(base.states)
-                ],
-                dtype=np.float32,
-            )
-            dt_tot = (dt * w_dt) + (lead_s * w_spd * w_vis)
-            dt_eff = (tau * (1.0 - np.exp(-dt_tot / tau))).astype(np.float32)
-            np.multiply(vel, dt_eff[:, None], out=pos_dst)
-            # Hard 4.2 cm predictive lead displacement clamp prevents rubber-banding on abrupt stops
-            disp_n = np.sqrt(pos_dst[:, 0] * pos_dst[:, 0] + pos_dst[:, 1] * pos_dst[:, 1] + pos_dst[:, 2] * pos_dst[:, 2])
-            over = disp_n > 0.042
-            if np.any(over):
-                sc = (0.042 / np.maximum(disp_n[over], 1e-6)).astype(np.float32)
-                pos_dst[over] *= sc[:, None]
-            np.add(base.joints_3d, pos_dst, out=pos_dst)
-        else:
-            dt_eff_s = float(tau * (1.0 - decay))
-            np.multiply(vel, dt_eff_s, out=pos_dst)
-            np.add(base.joints_3d, pos_dst, out=pos_dst)
-        # Fast C1 sub-frame continuity de-clicker across snapshot arrivals (tau=2.5 ms, zero pullback on motion onset!)
+        np.multiply(base.joints_vel if age_vel is None else age_vel, tau * (1.0 - decay), out=pos_dst)
+        if lead_disp is not None:
+            # Flat while poses arrive on time, smoothly to zero once the next one is overdue
+            pos_dst += lead_disp * (1.0 / (1.0 + (dt / (3.0 * max(pose_dt_s, 0.020))) ** 4))
+        np.add(base.joints_3d, pos_dst, out=pos_dst)
         if snap_err is not None and snap_t0 > 0.0:
             dt_snap = tick_t - snap_t0
-            if 0.0 <= dt_snap < 0.018:
-                w_snap = float(math.exp(-dt_snap / 0.0025))
+            if dt_snap >= 0.0:
+                w_snap = math.exp(-dt_snap / cls.BLEND_TAU_S)
                 if w_snap > 1e-3:
                     pos_dst += snap_err * w_snap
         if base.floor_y is not None:
@@ -574,6 +581,16 @@ class LockFreeSkeletonBuffer:
             feet2d_dst[:, 1] = CY_RGB - FY_RGB * (feet_dst[:, 1] / fz_safe)
             feet_out = feet_dst
             feet2d_out = feet2d_dst
+        # Toes, hands, palm and face points ride on their parent joint: left behind, they would bend hands and feet
+        delta = pos_dst - base.joints_3d
+        extra_out, extra2d_out = base.extra_3d, base.extra_2d
+        if extra_out is not None:
+            extra_out = extra_out + delta[_EXTRA_PARENTS]
+            extra2d_out = _project_rgb(extra_out)
+        ultra_out, ultra2d_out = base.ultra_3d, base.ultra_2d
+        if ultra_out is not None:
+            ultra_out = ultra_out + delta[_ULTRA_PARENTS]
+            ultra2d_out = _project_rgb(ultra_out)
         np.add(base.occluded_time, float(dt), out=occ_dst)
         for j, st in enumerate(base.states):
             if st != "OCCLUDED":
@@ -590,8 +607,8 @@ class LockFreeSkeletonBuffer:
             torso_z=base.torso_z,
             recommended_range=base.recommended_range,
             active=base.active,
-            extra_3d=base.extra_3d,
-            extra_2d=base.extra_2d,
+            extra_3d=extra_out,
+            extra_2d=extra2d_out,
             extra_conf=base.extra_conf,
             floor_y=base.floor_y,
             z_scale=base.z_scale,
@@ -601,21 +618,22 @@ class LockFreeSkeletonBuffer:
             feet_3d=feet_out,
             feet_2d=feet2d_out,
             feet_conf=base.feet_conf,
-            ultra_3d=base.ultra_3d,
-            ultra_2d=base.ultra_2d,
+            ultra_3d=ultra_out,
+            ultra_2d=ultra2d_out,
             ultra_conf=base.ultra_conf,
             joints_quat=base.joints_quat,
+            source_mirrored=base.source_mirrored,
         )
 
     def rollout_at(self, tick_t: float) -> tuple[Skeleton3DFrame, dict[int, Skeleton3DFrame]]:
-        """Lock-free 120 Hz damped rollout into the inactive double-buffer slot."""
-        base = self._pub_skel
-        multi_base = self._pub_multi
-        snap_err = self._snap_err
-        snap_t0 = self._snap_t0
-        lead_s = self._pub_lead_s if self._realtime_sync else 0.0
-        vel_ov = self._pub_vel_eff if self._publish_count > 0 else None
-        dec_w = self._pub_decel_w if self._publish_count > 0 else None
+        """120 Hz damped rollout into the inactive double-buffer slot."""
+        with self._swap_lock:
+            base = self._pub_skel
+            multi_base = self._pub_multi
+            snap_err = self._snap_err
+            snap_t0 = self._snap_t0
+            age_vel = self._age_vel
+            lead_disp = self._lead_disp
         slot = self._roll_slot ^ 1
         self._roll_slot = slot
         skel_out = self._rollout_frame_into(
@@ -629,9 +647,9 @@ class LockFreeSkeletonBuffer:
             feet2d_dst=self._roll_feet_2d[slot],
             snap_err=snap_err,
             snap_t0=snap_t0,
-            lead_s=lead_s,
-            vel_override=vel_ov,
-            decel_w=dec_w,
+            age_vel=age_vel,
+            lead_disp=lead_disp,
+            pose_dt_s=self._pose_dt_s,
         )
         if multi_base:
             multi_out = {
@@ -1235,6 +1253,7 @@ class Kinect120HzSystem:
             feet_2d=feet_2d,
             feet_conf=feet_conf,
             joints_quat=joints_quat,
+            source_mirrored=tr.source_mirrored,
         )
 
     def _pose_worker(self) -> None:
@@ -1598,6 +1617,7 @@ class Kinect120HzSystem:
 
                 # Emit compact UDP JSON packet at 120 Hz ONLY when UDP is explicitly active (gated off in --amethyst / port<=0!)
                 if skel.active and (self.sock is not None) and (not self.amethyst_mode) and self.udp_port > 0:
+                    skel = skel.unmirrored()
                     payload = {
                         "ts": round(skel.timestamp, 5),
                         "hz": round(self._cached_out_hz, 1),
@@ -1642,7 +1662,7 @@ class Kinect120HzSystem:
                                     for j in range(NUM_JOINTS)
                                 },
                             }
-                            for tid, msk in m_skels.items()
+                            for tid, msk in ((tid, m.unmirrored()) for tid, m in m_skels.items())
                         ]
                     try:
                         self.sock.sendto(json.dumps(payload, separators=(",", ":")).encode("ascii"), self.udp_addr)
@@ -2099,7 +2119,7 @@ def _run_multikinect_120hz(
         tracker.trigger_recalibrate()
 
     shm_bridge = (
-        AmethystSharedMemoryBridge(name=args.shm_name, tracking_detail=args.detail)
+        AmethystSharedMemoryBridge(shm_name=args.shm_name, tracking_detail=args.detail)
         if args.shm_name
         else None
     )

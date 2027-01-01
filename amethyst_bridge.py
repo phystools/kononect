@@ -416,6 +416,10 @@ class AmethystSharedMemoryBridge:
         if mm is None or mm_mv is None or self._closed:
             return
 
+        # Single-Kinect poses come from a mirrored picture. Amethyst fits a pure rotation between them and the headset,
+        # so a reflection would be "solved" by turning the body upside down: undo it before any other math.
+        skel = skel.unmirrored()
+
         # Batch-convert small NumPy arrays to native Python lists ONCE in C (eliminates ~160 NumPy scalar extractions!)
         j3_l = skel.joints_3d.tolist()
         jv_l = skel.joints_vel.tolist()

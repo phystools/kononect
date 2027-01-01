@@ -1129,8 +1129,15 @@ class BodyTracker:
         depth_m: np.ndarray | None = None,
         timestamp: float | None = None,
         dcol: int = 0,
+        source_mirrored: bool = False,
     ) -> Skeleton3DFrame:
-        """Process a single RGB-D (or RGB-only) numpy frame and return a 20-joint metric 3D `Skeleton3DFrame`."""
+        """Process a single RGB-D (or RGB-only) numpy frame and return a 20-joint metric 3D `Skeleton3DFrame`.
+
+        Pass `source_mirrored=True` when the picture is left-right mirrored, as raw Kinect RGB is (`step()` does this
+        for Kinect packets). The joints stay in picture layout; the Amethyst, OSC and UDP sinks un-mirror them, and
+        `skel.unmirrored()` does the same for your own code.
+        """
+        self.tracker.source_mirrored = bool(source_mirrored)
         ts = time.perf_counter() if timestamp is None else float(timestamp)
         if rgb_bgr.shape[0] != 480 or rgb_bgr.shape[1] != 640:
             rgb_in = cv2.resize(rgb_bgr, (640, 480), interpolation=cv2.INTER_LINEAR)
@@ -1458,7 +1465,7 @@ class BodyTracker:
         if packet.rgb_bgr is None:
             return self.tracker.predict_at_120hz(time.perf_counter())
         ts = packet.rgb_ts - (0.5 / max(packet.rgb_fps, 30.0))
-        skel = self.process_rgbd(packet.rgb_bgr, depth_m=packet.depth_m, timestamp=ts, dcol=packet.dcol)
+        skel = self.process_rgbd(packet.rgb_bgr, depth_m=packet.depth_m, timestamp=ts, dcol=packet.dcol, source_mirrored=True)
         if camera is not None and hasattr(camera, "set_range_mode"):
             if self.tracker.current_range != packet.range_mode:
                 camera.set_range_mode(self.tracker.current_range)
