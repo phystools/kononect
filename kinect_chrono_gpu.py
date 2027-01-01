@@ -33,8 +33,12 @@ from typing import Any
 
 import numpy as np
 
+from kononect.cuda_rtc import compile_cuda_ptx, cu_load_module, load_kernels, ptx_cache_path
+
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 HSACO_CACHE_DIR = MODELS_DIR / "chrono_hsaco_cache"
+_CUDA_KERNELS_NAME = "kinect_chrono"
+_CUDA_KERNELS_FLAGS = (b"--fmad=true", b"--std=c++17")
 
 _AMD_APU_PREFIXES = ("gfx1035", "gfx1036", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx90c")
 
@@ -4875,7 +4879,14 @@ class _CudaRuntime:
         self.mod = ctypes.c_void_p()
         self.funcs: dict[str, ctypes.c_void_p] = {}
         self.hip = None  # compatibility attribute
-        self._load_or_compile_ptx()
+        try:
+            self._load_or_compile_ptx()
+        except Exception:
+            # `get()` builds a new runtime on every retry, so hand these back to the driver.
+            cu.cuEventDestroy_v2(self.sync_event)
+            cu.cuStreamDestroy_v2(self.stream)
+            cu.cuDevicePrimaryCtxRelease_v2(dev)
+            raise
 
     def activate(self) -> None:
         """Bind calling thread to this CUDA context (immune to external ORT/PyTorch context switches!)."""
@@ -4939,66 +4950,10 @@ class _CudaRuntime:
 
     def _load_or_compile_ptx(self) -> None:
         self.activate()
-        HSACO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        h_hex = hashlib.sha256((self.arch + "|nvrtc|" + _CHRONO_HIP_SRC).encode("utf-8")).hexdigest()[:12]
-        cache_path = HSACO_CACHE_DIR / f"kinect_chrono_{self.arch}_{h_hex}.ptx"
-        if cache_path.exists():
-            raw = cache_path.read_bytes()
-        else:
-            rtc = None
-            for c in _discover_nvrtc_candidates():
-                if Path(c).exists() or not os.path.isabs(c):
-                    try:
-                        rtc = _load_rtc_dll(c, win_dll=False)
-                        break
-                    except OSError:
-                        continue
-            if rtc is None:
-                raise RuntimeError(f"No nvrtc library found to compile Chrono CUDA kernels for {self.arch}")
-            rtc.nvrtcCreateProgram.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-            rtc.nvrtcCompileProgram.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
-            rtc.nvrtcGetProgramLogSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-            rtc.nvrtcGetProgramLog.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-            rtc.nvrtcGetPTXSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-            rtc.nvrtcGetPTX.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-            rtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-
-            # Try native compute_XX first; gracefully fall back to compute_90..compute_61 PTX if NVRTC is older than GPU (e.g. Blackwell)!
-            arch_try = [f"compute_{self.cc_major}{self.cc_minor}"]
-            for fb in ("compute_90", "compute_89", "compute_80", "compute_75", "compute_61"):
-                if fb not in arch_try:
-                    arch_try.append(fb)
-            raw = b""
-            last_log = ""
-            src_b = _CHRONO_HIP_SRC.encode("utf-8")
-            for comp_arch in arch_try:
-                prog = ctypes.c_void_p()
-                assert rtc.nvrtcCreateProgram(ctypes.byref(prog), src_b, b"kinect_chrono.cu", 0, None, None) == 0
-                flags = [f"--gpu-architecture={comp_arch}".encode("ascii"), b"--fmad=true", b"--std=c++17"]
-                opts = (ctypes.c_char_p * len(flags))(*flags)
-                rc = rtc.nvrtcCompileProgram(prog, len(flags), opts)
-                if rc == 0:
-                    psz = ctypes.c_size_t()
-                    assert rtc.nvrtcGetPTXSize(prog, ctypes.byref(psz)) == 0
-                    pbuf = (ctypes.c_char * psz.value)()
-                    assert rtc.nvrtcGetPTX(prog, pbuf) == 0
-                    raw = bytes(pbuf)
-                    rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-                    break
-                lsz = ctypes.c_size_t()
-                rtc.nvrtcGetProgramLogSize(prog, ctypes.byref(lsz))
-                lbuf = ctypes.create_string_buffer(max(lsz.value, 1))
-                rtc.nvrtcGetProgramLog(prog, lbuf)
-                last_log = lbuf.value.decode("utf-8", "ignore")
-                rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-            if not raw:
-                raise RuntimeError(f"nvrtc compile failed for {self.arch}:\n{last_log}")
-            cache_path.write_bytes(raw)
-
-        # cuModuleLoadData requires NUL-terminated PTX string
-        ptx_z = raw if raw.endswith(b"\x00") else (raw + b"\x00")
-        buf = ctypes.create_string_buffer(ptx_z, len(ptx_z))
-        assert self.cu.cuModuleLoadData(ctypes.byref(self.mod), buf) == 0, "cuModuleLoadData failed"
+        ptx = compile_cuda_ptx(
+            _CHRONO_HIP_SRC, _CUDA_KERNELS_NAME, self.arch, flags=_CUDA_KERNELS_FLAGS, cache_dir=HSACO_CACHE_DIR
+        )
+        self.mod = load_kernels(ptx, lambda image: cu_load_module(self.cu, image))
 
     def fn(self, name: str) -> ctypes.c_void_p:
         if name not in self.funcs:
@@ -5175,7 +5130,17 @@ def probe_chrono_cuda_ready(device_id: int = 0) -> bool:
         cnt = ctypes.c_int(0)
         if cu.cuDeviceGetCount(ctypes.byref(cnt)) != 0 or cnt.value <= int(device_id):
             return False
-        if HSACO_CACHE_DIR.is_dir() and any(HSACO_CACHE_DIR.glob("kinect_chrono_sm_*.ptx")):
+        cu.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        cu.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        dev, major, minor = ctypes.c_int(0), ctypes.c_int(0), ctypes.c_int(0)
+        if (
+            cu.cuDeviceGet(ctypes.byref(dev), int(device_id)) != 0
+            or cu.cuDeviceGetAttribute(ctypes.byref(major), 75, dev) != 0
+            or cu.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev) != 0
+        ):
+            return False
+        arch = f"sm_{major.value}{minor.value}"
+        if ptx_cache_path(_CHRONO_HIP_SRC, _CUDA_KERNELS_NAME, arch, _CUDA_KERNELS_FLAGS, HSACO_CACHE_DIR).is_file():
             return True
         for c_rtc in _discover_nvrtc_candidates():
             if Path(c_rtc).exists() or not os.path.isabs(c_rtc):

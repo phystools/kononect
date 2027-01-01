@@ -29,9 +29,9 @@ import numpy as np
 from kinect_chrono_gpu import (
     HSACO_CACHE_DIR,
     _discover_hiprtc_candidates,
-    _discover_nvrtc_candidates,
     _load_rtc_dll,
 )
+from kononect.cuda_rtc import compile_cuda_ptx, cu_load_module, load_kernels
 
 # Telemetry enum decoders matching Python `ValidReachablePoseGate` strings 1:1
 _REASON_CODES: tuple[str, ...] = (
@@ -2003,6 +2003,10 @@ _GPU_STATE_BYTES = 4096  # >= sizeof(GpuPostState) (~1.6 KB)
 
 def _compile_gpu_kinematics(backend: str, arch_name: str) -> bytes:
     """JIT-compile `_GPU_KINEMATICS_SRC` via hiprtc / nvrtc with content-addressed disk caching."""
+    if backend == "cuda":
+        return compile_cuda_ptx(
+            _GPU_KINEMATICS_SRC, "chrono_gpu_kinematics", arch_name.split(":")[0], cache_dir=HSACO_CACHE_DIR
+        )
     arch_clean = arch_name.split(":")[0].strip() or ("gfx1032" if backend == "rocm" else "sm_86")
     key = hashlib.sha256(f"{backend}|{arch_clean}|{_GPU_KINEMATICS_SRC}".encode("utf-8")).hexdigest()[:20]
     ext = "hsaco" if backend == "rocm" else "ptx"
@@ -2054,56 +2058,7 @@ def _compile_gpu_kinematics(backend: str, arch_name: str) -> bytes:
         rtc.hiprtcDestroyProgram(ctypes.byref(prog))
         code = cbuf.raw
     else:
-        rtc = None
-        for cand in _discover_nvrtc_candidates():
-            try:
-                rtc = _load_rtc_dll(cand, win_dll=False)
-                break
-            except Exception:
-                continue
-        if rtc is None:
-            raise RuntimeError("nvrtc not found for GPU kinematics JIT")
-        rtc.nvrtcCreateProgram.argtypes = [
-            ctypes.POINTER(c_void_p), ctypes.c_char_p, ctypes.c_char_p,
-            c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
-        ]
-        rtc.nvrtcCompileProgram.argtypes = [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p)]
-        rtc.nvrtcGetProgramLogSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        rtc.nvrtcGetProgramLog.argtypes = [c_void_p, ctypes.c_char_p]
-        rtc.nvrtcGetPTXSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        rtc.nvrtcGetPTX.argtypes = [c_void_p, ctypes.c_char_p]
-        rtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(c_void_p)]
-
-        arch_try = [arch_clean.replace("sm_", "compute_")]
-        for fb in ("compute_90", "compute_89", "compute_86", "compute_80", "compute_75", "compute_61"):
-            if fb not in arch_try:
-                arch_try.append(fb)
-        code = b""
-        last_err = ""
-        for comp_arch in arch_try:
-            prog = c_void_p(0)
-            rc = rtc.nvrtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_gpu_kin.cu", 0, None, None)
-            if rc != 0:
-                raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
-            opts = [f"--gpu-architecture={comp_arch}".encode("utf-8")]
-            arr_o = (ctypes.c_char_p * len(opts))(*opts)
-            rc = rtc.nvrtcCompileProgram(prog, len(opts), arr_o)
-            if rc == 0:
-                psz = ctypes.c_size_t(0)
-                rtc.nvrtcGetPTXSize(prog, ctypes.byref(psz))
-                pbuf = ctypes.create_string_buffer(int(psz.value))
-                rtc.nvrtcGetPTX(prog, pbuf)
-                rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-                code = pbuf.raw
-                break
-            lsz = ctypes.c_size_t(0)
-            rtc.nvrtcGetProgramLogSize(prog, ctypes.byref(lsz))
-            lbuf = ctypes.create_string_buffer(max(1, int(lsz.value)))
-            rtc.nvrtcGetProgramLog(prog, lbuf)
-            last_err = lbuf.value.decode("utf-8", "replace")
-            rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-        if not code:
-            raise RuntimeError(f"nvrtc compile failed for {arch_clean}:\n{last_err}")
+        raise ValueError(f"Unknown GPU backend: {backend!r}")
 
     try:
         cache_p.write_bytes(code)
@@ -2147,8 +2102,7 @@ class _SharedGpuKinModule:
                 h.hipHostGetDevicePointer.argtypes = [ctypes.POINTER(c_void_p), c_void_p, ctypes.c_uint]
         else:
             cu = self.rt.cu
-            buf = ctypes.create_string_buffer(code + b"\x00")
-            assert cu.cuModuleLoadData(ctypes.byref(self.mod), buf) == 0, "cuModuleLoadData(gpu_kin) failed"
+            self.mod = load_kernels(code, lambda image: cu_load_module(cu, image))
             assert cu.cuModuleGetFunction(ctypes.byref(self.fn), self.mod, b"k_gpu_tracker_post_w32") == 0
             self._cuHostGetDev = getattr(cu, "cuMemHostGetDevicePointer_v2", None) or getattr(cu, "cuMemHostGetDevicePointer", None)
             self.has_mapped = self._cuHostGetDev is not None

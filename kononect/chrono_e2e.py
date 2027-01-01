@@ -41,6 +41,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from kononect.cuda_rtc import ptx80_target
+
 
 # ============================================================================
 # 1. PORTABLE PURE-PTX 8.0 KONONECT KERNEL EMITTERS (0 COMPILERS REQUIRED!)
@@ -1361,11 +1363,12 @@ class ChronoZeroSdkRuntime:
                 self._modules.append(mod)
                 self._funcs[kname] = self.shim.cu_module_get_function(mod, kname)
         else:
+            target = ptx80_target(self.arch)
             for kname, ptx, bs in (
-                ("kononect_ptx_gemm16_lds_f32", emit_ptx_gemm16_lds_f32("sm_80"), 256),
-                ("kononect_ptx_gemm_lds_f32", emit_ptx_gemm_lds_f32("sm_80"), 256),
-                ("kononect_ptx_rgb_affine_norm_chw_f32", emit_ptx_rgb_affine_norm_chw_f32("sm_80"), 256),
-                ("kononect_ptx_heatmap_dark_peak_f32", emit_ptx_heatmap_dark_peak_f32("sm_80"), 256),
+                ("kononect_ptx_gemm16_lds_f32", emit_ptx_gemm16_lds_f32(target), 256),
+                ("kononect_ptx_gemm_lds_f32", emit_ptx_gemm_lds_f32(target), 256),
+                ("kononect_ptx_rgb_affine_norm_chw_f32", emit_ptx_rgb_affine_norm_chw_f32(target), 256),
+                ("kononect_ptx_heatmap_dark_peak_f32", emit_ptx_heatmap_dark_peak_f32(target), 256),
             ):
                 mod = self.shim.cu_module_load_ptx(ptx, block_size=bs)
                 self._modules.append(mod)

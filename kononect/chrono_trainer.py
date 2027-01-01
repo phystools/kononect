@@ -50,6 +50,8 @@ from typing import Any
 
 import numpy as np
 
+from kononect.cuda_rtc import compile_cuda_ptx, cu_load_module, load_kernels
+
 # ---------------------------------------------------------------------------
 # Public constants (100% NumPy / stdlib safe — zero torch/onnx eager imports)
 # ---------------------------------------------------------------------------
@@ -545,63 +547,17 @@ class ChronoNativeFeaturePacker:
 
     def _init_nvrtc(self, props: Any, cache_dir: Path) -> None:
         drv_cands = ["nvcuda.dll"] if sys.platform == "win32" else ["libcuda.so.1", "libcuda.so"]
-        nvrtc_cands: list[str] = []
-        if sys.platform == "win32":
-            nvrtc_cands.extend(sorted(glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\nvrtc64_*.dll"), reverse=True))
-            nvrtc_cands.extend(["nvrtc64_120_0.dll", "nvrtc64_112_0.dll", "nvrtc.dll"])
-        else:
-            for sp in site.getsitepackages():
-                nvrtc_cands.extend(sorted(glob.glob(str(Path(sp) / "nvidia" / "cuda_nvrtc" / "lib" / "libnvrtc.so*")), reverse=True))
-            nvrtc_cands.extend(sorted(glob.glob("/usr/local/cuda*/lib64/libnvrtc.so*"), reverse=True))
-            nvrtc_cands.extend(["libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so"])
-
         drv = _find_shared_lib(drv_cands)
-        rtc = _find_shared_lib(nvrtc_cands)
-        if drv is None or rtc is None:
+        if drv is None:
             return
 
-        # Clamp NVRTC compute target cleanly for forward PTX compatibility across sm_70..sm_120+
-        cc_num = int(props.major) * 10 + int(props.minor)
-        ptx_arch = f"compute_{min(cc_num, 90)}"
-        h_hex = hashlib.sha256((ptx_arch + "|" + _CHRONO_PACK_KERNEL_SRC).encode("utf-8")).hexdigest()[:12]
-        cache_p = cache_dir / f"pack16_{ptx_arch}_{h_hex}.ptx"
-
-        if cache_p.exists():
-            ptx_bytes = cache_p.read_bytes()
-        else:
-            rtc.nvrtcCreateProgram.argtypes = [
-                ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_char_p,
-                ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
-            ]
-            rtc.nvrtcCompileProgram.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
-            rtc.nvrtcGetPTXSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-            rtc.nvrtcGetPTX.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-            rtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-
-            prog = ctypes.c_void_p()
-            src_b = _CHRONO_PACK_KERNEL_SRC.encode("utf-8")
-            if rtc.nvrtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_pack16.cu", 0, None, None) != 0:
-                return
-            flags = [f"--gpu-architecture={ptx_arch}".encode("ascii"), b"--use_fast_math"]
-            opts = (ctypes.c_char_p * len(flags))(*flags)
-            rc = rtc.nvrtcCompileProgram(prog, len(flags), opts)
-            if rc != 0:
-                rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-                return
-            psz = ctypes.c_size_t()
-            if rtc.nvrtcGetPTXSize(prog, ctypes.byref(psz)) != 0:
-                rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-                return
-            pbuf = (ctypes.c_char * psz.value)()
-            rtc.nvrtcGetPTX(prog, pbuf)
-            rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-            ptx_bytes = bytes(pbuf)
-            try:
-                cache_p.write_bytes(ptx_bytes)
-            except OSError:
-                pass
-
-        drv.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        ptx = compile_cuda_ptx(
+            _CHRONO_PACK_KERNEL_SRC,
+            "pack16",
+            f"sm_{int(props.major)}{int(props.minor)}",
+            flags=(b"--use_fast_math",),
+            cache_dir=cache_dir,
+        )
         drv.cuModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
         drv.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
@@ -609,10 +565,7 @@ class ChronoNativeFeaturePacker:
             ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
             ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
         ]
-        mod = ctypes.c_void_p()
-        buf = ctypes.create_string_buffer(ptx_bytes, len(ptx_bytes))
-        if drv.cuModuleLoadData(ctypes.byref(mod), buf) != 0:
-            return
+        mod = load_kernels(ptx, lambda image: cu_load_module(drv, image))
         fn = ctypes.c_void_p()
         if drv.cuModuleGetFunction(ctypes.byref(fn), mod, b"k_pack_v8_feat16_f32") != 0:
             return

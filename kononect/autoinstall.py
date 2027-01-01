@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 import importlib
 import importlib.metadata
 import importlib.util
+import json
 import os
 from pathlib import Path
 import platform
@@ -96,6 +97,51 @@ def _has_chrono_native_binaries() -> bool:
         return (native_dir / "libchrono_dropin_shim.so").is_file() and (native_dir / "libchrono_engine_host.so").is_file()
     except Exception:
         return False
+
+
+def _version_tuple(text: str) -> tuple[int, ...]:
+    """Return the leading numeric parts of a version (`0.2.0.post1` -> (0, 2, 0))."""
+    m = re.match(r"\d+(?:\.\d+)*", text)
+    return tuple(int(p) for p in m.group(0).split(".")) if m else ()
+
+
+def _chrono_engine_is_outdated() -> bool:
+    """Return True if the installed engine is older than the wheel in `CHRONO_WIN_WHEEL_URL`.
+
+    Editable installs are a developer's own checkout and are never replaced. An engine without
+    package metadata has no known version and is left alone.
+    """
+    wanted = re.search(r"chronologic_engine-(\d+(?:\.\d+)*)", CHRONO_WIN_WHEEL_URL)
+    try:
+        dist = importlib.metadata.distribution("chronologic-engine")
+        origin = json.loads(dist.read_text("direct_url.json") or "{}")
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        return False
+    have = _version_tuple(dist.version)
+    if wanted is None or not have or origin.get("dir_info", {}).get("editable"):
+        return False
+    return have < _version_tuple(wanted.group(1))
+
+
+def _oldest_cuda_arch() -> str | None:
+    """Return the lowest architecture among the NVIDIA cards (`sm_61`), or None if the driver gives no answer."""
+    try:
+        cu = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+        count, dev, major, minor = (ctypes.c_int(0) for _ in range(4))
+        if cu.cuInit(0) != 0 or cu.cuDeviceGetCount(ctypes.byref(count)) != 0:
+            return None
+        found: list[int] = []
+        for i in range(count.value):
+            if (
+                cu.cuDeviceGet(ctypes.byref(dev), i) == 0
+                and cu.cuDeviceGetAttribute(ctypes.byref(major), 75, dev) == 0
+                and cu.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev) == 0
+            ):
+                found.append(major.value * 10 + minor.value)
+        return f"sm_{min(found)}" if found else None
+    except OSError:
+        return None
+
 
 ALL_ORT_DISTS: tuple[str, ...] = (
     "onnxruntime",
@@ -669,33 +715,41 @@ def _ensure_nvidia_chrono_nvrtc() -> None:
         has_nv = Path("/dev/nvidia0").exists()
     if not has_nv:
         return
+    needs_nvrtc12 = False
     try:
-        if importlib.util.find_spec("nvidia.cuda_nvrtc") is not None:
+        from kinect_chrono_gpu import _discover_nvrtc_candidates
+        from kononect.cuda_rtc import cuda_cc, has_nvrtc_for
+        found = [c for c in _discover_nvrtc_candidates() if Path(c).is_file()]
+        if has_nvrtc_for(found, "sm_61"):
+            return  # a 12.x serves every card
+        # CUDA 13 dropped Maxwell, Pascal and Volta, so for those cards an NVRTC 13 alone does not count.
+        arch = _oldest_cuda_arch()
+        needs_nvrtc12 = arch is not None and cuda_cc(arch) < 75
+        if found and not needs_nvrtc12:
             return
     except Exception:
         pass
     try:
-        from kinect_chrono_gpu import _discover_nvrtc_candidates
-        if any(Path(c).is_file() for c in _discover_nvrtc_candidates()):
+        if not needs_nvrtc12 and importlib.util.find_spec("nvidia.cuda_nvrtc") is not None:
             return
     except Exception:
         pass
     # Already have a system CUDA toolkit NVRTC?
     if os.name == "nt":
-        for dll in ("nvrtc64_130_0.dll", "nvrtc64_120_0.dll", "nvrtc64_112_0.dll", "nvrtc.dll"):
+        for dll in (() if needs_nvrtc12 else ("nvrtc64_130_0.dll",)) + ("nvrtc64_120_0.dll", "nvrtc64_112_0.dll", "nvrtc.dll"):
             try:
                 ctypes.CDLL(dll)
                 return
             except OSError:
                 continue
     else:
-        for so in ("libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"):
+        for so in (("libnvrtc.so.12",) if needs_nvrtc12 else ("libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so")):
             try:
                 ctypes.CDLL(so)
                 return
             except OSError:
                 continue
-    print("[*] NVIDIA GPU detected without NVRTC -> auto-installing nvidia-cuda-nvrtc-cu12 for default Chrono-CUDA kernels...", flush=True)
+    print("[*] NVIDIA GPU detected without a matching NVRTC -> auto-installing nvidia-cuda-nvrtc-cu12 for default Chrono-CUDA kernels...", flush=True)
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "--quiet", NVIDIA_CHRONO_NVRTC_DEP[1]],
         capture_output=True,
@@ -724,12 +778,18 @@ def _ensure_chrono_accelerators_ready() -> None:
         has_gpu_driver = Path("/dev/nvidia0").exists() or Path("/dev/kfd").exists()
     if not has_gpu_driver:
         return
-    if _has_chrono_native_binaries():
+    installed = _has_chrono_native_binaries()
+    if installed and not _chrono_engine_is_outdated():
         return
     hw = detect_host_hardware()
     ce_spec = _chrono_engine_pip_spec(hw)
-    print(f"[*] GPU detected without precompiled ChronoLogicEngine binaries -> installing {ce_spec}...", flush=True)
+    if installed and not ce_spec.endswith(".whl"):
+        return  # the version above is that of the Windows wheel; source installs have no such target
+    reason = "an outdated ChronoLogicEngine" if installed else "no precompiled ChronoLogicEngine binaries"
+    print(f"[*] GPU detected with {reason} -> installing {ce_spec}...", flush=True)
     extra = ["--force-reinstall", "--no-deps"] if ce_spec.endswith(".whl") else []
+    if installed:
+        extra += ["--retries", "1", "--timeout", "10"]  # the old version still works, so do not hold up an offline start
     res = subprocess.run(
         [sys.executable, "-m", "pip", "install", *extra, "--quiet", ce_spec],
         capture_output=True,

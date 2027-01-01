@@ -34,6 +34,7 @@ from kononect.chrono_gpu_pose import (
     ZeroCopyGpuArena,
     _compile_pose_kernels,
 )
+from kononect.cuda_rtc import load_kernels
 
 # Exact 25-edge FK parent/child table matching `OmniBodyV20_3Net` 1:1
 _MHR_PAR_25 = np.array([18, 19, 17, 0, 0, 1, 2, 17, 17, 5, 6, 7, 8, 18, 18, 11, 12, 13, 14, 15, 15, 15, 16, 16, 16], dtype=np.int32)
@@ -1146,9 +1147,10 @@ class ChronoOmniBodyV3Engine:
         self.onnx_path = Path(onnx_path)
         self.precision = str(precision).lower()
         self.ctx = ChronoGpuPoseContext.get(device_id)
+        self.ctx.require_chrono_libs("blas", "mlops")
         self.ctx.ensure_device_current()
         code = _compile_v20_kernels(self.ctx.backend, self.ctx.arch_name)
-        self.mod = int(self.ctx.shim.cu_module_load_data(code))
+        self.mod = int(load_kernels(code, self.ctx.shim.cu_module_load_data))
         self.fns: dict[str, int] = {}
         for name in (
             "k_v20_split_nchw14",

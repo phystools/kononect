@@ -21,6 +21,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
@@ -30,9 +31,9 @@ import numpy as np
 from kinect_chrono_gpu import (
     HSACO_CACHE_DIR,
     _discover_hiprtc_candidates,
-    _discover_nvrtc_candidates,
     _load_rtc_dll,
 )
+from kononect.cuda_rtc import compile_cuda_ptx, load_kernels
 
 try:
     from chronologic_engine import ChronoArenaSlice, ChronoBLAS, ChronoDropInShim, ChronoMLOps
@@ -1533,6 +1534,10 @@ extern "C" __global__ void k_foot_cloud_pca_240(
 
 def _compile_pose_kernels(backend: str, arch_name: str) -> bytes:
     """JIT-compile `_CHRONO_POSE_KERNELS_SRC` via hiprtc / nvrtc with content-addressed disk caching."""
+    if backend == "cuda":
+        return compile_cuda_ptx(
+            _CHRONO_POSE_KERNELS_SRC, "chrono_pose_aux", arch_name.split(":")[0], flags=(b"--use_fast_math",), cache_dir=HSACO_CACHE_DIR
+        )
     arch_clean = arch_name.split(":")[0].strip() or ("gfx1032" if backend == "rocm" else "sm_86")
     key = hashlib.sha256(f"{backend}|{arch_clean}|{_CHRONO_POSE_KERNELS_SRC}".encode("utf-8")).hexdigest()[:20]
     ext = "hsaco" if backend == "rocm" else "ptx"
@@ -1584,56 +1589,7 @@ def _compile_pose_kernels(backend: str, arch_name: str) -> bytes:
         rtc.hiprtcDestroyProgram(ctypes.byref(prog))
         code = cbuf.raw
     else:
-        rtc = None
-        for cand in _discover_nvrtc_candidates():
-            try:
-                rtc = _load_rtc_dll(cand, win_dll=False)
-                break
-            except Exception:
-                continue
-        if rtc is None:
-            raise RuntimeError("nvrtc not found for ChronoGpuPose kernel JIT")
-        rtc.nvrtcCreateProgram.argtypes = [
-            ctypes.POINTER(c_void_p), ctypes.c_char_p, ctypes.c_char_p,
-            c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
-        ]
-        rtc.nvrtcCompileProgram.argtypes = [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p)]
-        rtc.nvrtcGetProgramLogSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        rtc.nvrtcGetProgramLog.argtypes = [c_void_p, ctypes.c_char_p]
-        rtc.nvrtcGetPTXSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        rtc.nvrtcGetPTX.argtypes = [c_void_p, ctypes.c_char_p]
-        rtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(c_void_p)]
-
-        arch_try = [arch_clean.replace("sm_", "compute_")]
-        for fb in ("compute_90", "compute_89", "compute_80", "compute_75", "compute_61"):
-            if fb not in arch_try:
-                arch_try.append(fb)
-        code = b""
-        last_err = ""
-        for comp_arch in arch_try:
-            prog = c_void_p(0)
-            rc = rtc.nvrtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_pose_aux.cu", 0, None, None)
-            if rc != 0:
-                raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
-            opts = [f"--gpu-architecture={comp_arch}".encode("utf-8"), b"--use_fast_math"]
-            arr_o = (ctypes.c_char_p * len(opts))(*opts)
-            rc = rtc.nvrtcCompileProgram(prog, len(opts), arr_o)
-            if rc == 0:
-                psz = ctypes.c_size_t(0)
-                rtc.nvrtcGetPTXSize(prog, ctypes.byref(psz))
-                pbuf = ctypes.create_string_buffer(int(psz.value))
-                rtc.nvrtcGetPTX(prog, pbuf)
-                rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-                code = pbuf.raw
-                break
-            lsz = ctypes.c_size_t(0)
-            rtc.nvrtcGetProgramLogSize(prog, ctypes.byref(lsz))
-            lbuf = ctypes.create_string_buffer(max(1, int(lsz.value)))
-            rtc.nvrtcGetProgramLog(prog, lbuf)
-            last_err = lbuf.value.decode("utf-8", "replace")
-            rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-        if not code:
-            raise RuntimeError(f"nvrtc compile failed for {arch_clean}:\n{last_err}")
+        raise ValueError(f"Unknown GPU backend: {backend!r}")
 
     try:
         cache_p.write_bytes(code)
@@ -1801,7 +1757,12 @@ class ChronoGpuPoseContext:
         with cls._lock:
             ctx = cls._instances.get(int(device_id))
             if ctx is None:
-                ctx = cls(device_id=int(device_id))
+                ctx = cls.__new__(cls)
+                try:
+                    ctx.__init__(device_id=int(device_id))
+                except Exception:
+                    ctx._release_partial()
+                    raise
                 cls._instances[int(device_id)] = ctx
             return ctx
 
@@ -1837,17 +1798,17 @@ class ChronoGpuPoseContext:
             self.stream = int(self.shim.cu_stream_create(0))
 
         # Bind ChronoBLAS & ChronoMLOps to the EXACT SAME HIP/CUDA stream!
-        self.blas = ChronoBLAS(device_id=self.device_id, arena_bytes=1024 * 1024)
-        self.blas.set_stream(self.stream)
-        self.blas.reserve_scratch(16 * 1024 * 1024)
-
-        self.mlops = ChronoMLOps(device_id=self.device_id)
-        self.mlops.set_stream(self.stream)
+        # A library that cannot load stays None: only the neural engines need them, the kernels below do not.
+        self.chrono_lib_errors: dict[str, str] = {}
+        self.blas = self._load_chrono_lib("blas", ChronoBLAS, arena_bytes=1024 * 1024)
+        if self.blas is not None:
+            self.blas.reserve_scratch(16 * 1024 * 1024)
+        self.mlops = self._load_chrono_lib("mlops", ChronoMLOps)
         self.ensure_device_current()
 
         # Compile & load shared single-source auxiliary kernel module
         code = _compile_pose_kernels(self.backend, self.arch_name)
-        self.mod = int(self.shim.cu_module_load_data(code))
+        self.mod = int(load_kernels(code, self.shim.cu_module_load_data))
         self.fns: dict[str, int] = {}
         for name in (
             "k_nchw_to_nhwc_f32",
@@ -1947,6 +1908,49 @@ class ChronoGpuPoseContext:
                 mark_chrono_hip_active(self.device_id)
         except Exception:
             pass
+
+    def _load_chrono_lib(self, name: str, factory: Any, **kwargs: Any) -> Any:
+        """Create a ChronoLogic library on the shared stream; on failure record the reason and return None."""
+        lib = None
+        try:
+            lib = factory(device_id=self.device_id, **kwargs)
+            lib.set_stream(self.stream)
+            return lib
+        except Exception as exc:
+            if lib is not None:
+                lib.close()
+            self.chrono_lib_errors[name] = str(exc)
+            print(
+                f"[!] [Kononect] {factory.__name__} did not load on {self.device_name} ({self.arch_name}); "
+                f"its engines fall back to ONNX Runtime: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+
+    def require_chrono_libs(self, *names: str) -> None:
+        """Raise with the recorded reason if an engine needs a library that did not load."""
+        for name in names:
+            if name in self.chrono_lib_errors:
+                raise RuntimeError(f"ChronoLogic {name} is not available: {self.chrono_lib_errors[name]}")
+
+    def _release_partial(self) -> None:
+        """Free what a failed `__init__` created, so that retries do not pile up contexts and streams."""
+        have = self.__dict__
+        self.ensure_device_current()
+        steps = [lib.close for lib in (have.get("blas"), have.get("mlops")) if lib is not None]
+        steps += [v.free for v in have.values() if isinstance(v, (ZeroCopyGpuArena, PinnedHostBuffer, MappedHostBuffer))]
+        if have.get("mod"):
+            steps.append(lambda: self.shim.cu_module_unload(self.mod))
+        if have.get("stream"):
+            steps.append(lambda: self.shim.cu_stream_destroy(self.stream))
+        if have.get("_cu_ctx") and have.get("backend") == "cuda":
+            steps.append(lambda: self.shim.cu_ctx_destroy(self._cu_ctx))
+        for step in steps:
+            try:
+                step()
+            except Exception:
+                pass
 
     def ensure_device_current(self) -> None:
         """Bind calling thread to this context's exact HIP device / CUDA context (safe across dGPU + iGPU!)."""
@@ -2326,6 +2330,7 @@ class ChronoFoot6DoFEngine:
         self.onnx_path = Path(onnx_path)
         self.precision = str(precision).lower()
         self.ctx = ChronoGpuPoseContext.get(device_id)
+        self.ctx.require_chrono_libs("blas")
         self.ctx.ensure_device_current()
         self.fx_240 = float(fx_640) * 0.5
         self.fy_240 = float(fy_640) * 0.5
