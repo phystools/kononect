@@ -166,6 +166,35 @@ def _wrap_angle_rad(a: float) -> float:
     return math.atan2(math.sin(a), math.cos(a))
 
 
+def _covered_view_yaws(
+    heading_rad: float,
+    offsets_deg: Sequence[float],
+    center_w: np.ndarray,
+    depth_cam_centers: Sequence[np.ndarray],
+    max_off_deg: float = 32.0,
+) -> list[float]:
+    """Virtual view directions, kept within `max_off_deg` of a depth camera that really saw that side.
+
+    Depth cameras only produce the surface facing them. From behind, that shell is seen from the inside and looks
+    like a mirrored person, so the pose model swaps left and right.
+    """
+    want = [_wrap_angle_rad(heading_rad + math.radians(d)) for d in offsets_deg]
+    az = [math.atan2(float(c[0] - center_w[0]), -float(c[2] - center_w[2])) for c in depth_cam_centers]
+    if not az:
+        return want
+    lim = math.radians(max_off_deg)
+    out: list[float] = []
+    for y in want:
+        near = min(az, key=lambda a: abs(_wrap_angle_rad(y - a)))
+        out.append(_wrap_angle_rad(near + max(-lim, min(lim, _wrap_angle_rad(y - near)))))
+    # Clamping can stack views on top of each other; spread duplicates over the covered arc instead
+    spread = [_wrap_angle_rad(a + o) for a in az for o in (0.0, -lim, lim)]
+    for i in range(1, len(out)):
+        if min(abs(_wrap_angle_rad(out[i] - o)) for o in out[:i]) < math.radians(12.0):
+            out[i] = max(spread, key=lambda s: min(abs(_wrap_angle_rad(s - o)) for o in out[:i]))
+    return out
+
+
 class SplatCanonicalSkeletonEngine:
     """Full-Splat Canonical Multi-View 3D Skeleton Tracker (Chrono GPU 3DGS + Batched ViTPose++)."""
 
@@ -313,10 +342,14 @@ class SplatCanonicalSkeletonEngine:
         timestamp: float | None = None,
         stride: int = 3,
         enable_multiview_rgb_stereo: bool = True,
+        fuse_fn: Callable[[dict[str, CameraObservation], dict[str, np.ndarray]], MultiViewJointSolution] | None = None,
     ) -> tuple[MultiViewJointSolution | None, dict[str, np.ndarray], np.ndarray, SplatSkeletonDiagnostics]:
         """Fuse ALL calibrated cameras into one persistent-background-subtracted 3D Gaussian Splat and solve 3D skeleton!
 
         Returns `(solution_or_None, virtual_poses_2d, fg_points_world, diagnostics)`.
+        `fuse_fn(virtual_observations, virtual_poses_2d)` replaces the built-in virtual-views-only solve, so the
+        caller can combine the virtual views with the physical cameras.
+
         Returns `solution = None` if fewer than 1 calibrated depth view is ready or GPU 3DGS is unavailable,
         allowing `MultikonnectTracker` to fall back seamlessly to raw multi-view tracking.
         """
@@ -407,8 +440,11 @@ class SplatCanonicalSkeletonEngine:
         v_obs_map: dict[str, CameraObservation] = {}
         now_ts = time.perf_counter() if timestamp is None else float(timestamp)
         cam_specs: list[tuple[CameraExtrinsics, CameraIntrinsics]] = []
-        for dyaw_deg in self.view_yaw_offsets_deg:
-            vyaw = _wrap_angle_rad(yaw_rad + math.radians(dyaw_deg))
+        view_yaws = _covered_view_yaws(
+            yaw_rad, self.view_yaw_offsets_deg, center_w,
+            [o.extrinsics._center_world for o in cal_views if o.depth_m is not None and o.depth_m.size > 0],
+        )
+        for vyaw in view_yaws:
             cam_specs.append(
                 _build_canonical_virtual_camera(
                     center_w, body_h, vyaw, pitch_deg=7.5, out_w=self.virtual_w, out_h=self.virtual_h
@@ -523,16 +559,17 @@ class SplatCanonicalSkeletonEngine:
             return None, {}, pts_fg, diag
 
         # 5) Exact Noise-Free Multi-View Metric 3D Lifting Across All Canonical Splat Views!
-        v_weights = {cid: 1.0 for cid in v_obs_map}
-        prior17 = prior_joints_20[:17] if prior_joints_20 is not None else None
-        sol = solver.fuse(
-            v_obs_map,
-            v_poses_2d,
-            prior_joints_world=prior17,
-            cam_weights=v_weights,
-            bone_lengths=bone_lengths,
-            depth_clean_mask={cid: True for cid in v_obs_map},
-        )
+        if fuse_fn is not None:
+            sol = fuse_fn(v_obs_map, v_poses_2d)
+        else:
+            sol = solver.fuse(
+                v_obs_map,
+                v_poses_2d,
+                prior_joints_world=prior_joints_20[:17] if prior_joints_20 is not None else None,
+                cam_weights={cid: 1.0 for cid in v_obs_map},
+                bone_lengths=bone_lengths,
+                depth_clean_mask={cid: True for cid in v_obs_map},
+            )
         n_valid_j = int(np.count_nonzero(sol.valid_mask[:17]))
         if n_valid_j < 5:
             diag.fallback_reason = f"insufficient_splat_joints({n_valid_j})"

@@ -5724,19 +5724,24 @@ class ChronoViTPoseHIP:
         self.submit_peaks_async(rgb_bgr, M_inv, _flush=False)
         return self.await_peaks(timeout_s=0.50)
 
-    def infer_peaks_batch(self, rgbs_bgr: list[np.ndarray], M_invs: list[np.ndarray]) -> np.ndarray:
+    def infer_peaks_batch(self, rgbs_bgr: list[np.ndarray], M_invs: list[np.ndarray], meanwhile: Any = None) -> np.ndarray:
         """True multi-view batched GPU inference (`B = 1..N`) in ONE Graph launch per <=8 views!
 
         Shares ALL ViT weights across views inside L2 / Infinity Cache -> ~2.0-2.5x higher throughput
         for 2-8+ camera Multikonnect rigs while returning exact `(B, 17, 3, 4)` Top-3 DARK sub-pixel peaks!
+
+        `meanwhile()` is called on this thread while the GPU computes, for CPU work that does not need the result.
         """
         n_total = len(rgbs_bgr)
         if n_total == 0:
             return np.zeros((0, 17, 3, 4), dtype=np.float32)
         if n_total == 1:
-            return self.infer_peaks(rgbs_bgr[0], M_invs[0])[None, :, :, :].copy()
+            self.submit_peaks_async(rgbs_bgr[0], M_invs[0], _flush=meanwhile is not None)
+            if meanwhile is not None:
+                meanwhile()
+            return self.await_peaks(timeout_s=0.50)[None, :, :, :].copy()
         if n_total > 8:
-            chunks = [self.infer_peaks_batch(rgbs_bgr[i : i + 8], M_invs[i : i + 8]) for i in range(0, n_total, 8)]
+            chunks = [self.infer_peaks_batch(rgbs_bgr[i : i + 8], M_invs[i : i + 8], meanwhile if i == 0 else None) for i in range(0, n_total, 8)]
             return np.concatenate(chunks, axis=0)
 
         # Precompute affine params & tight row-band extents outside rt.lock so multi-view prep never blocks GPU lock
@@ -5780,8 +5785,32 @@ class ChronoViTPoseHIP:
                         )
 
             self.rt.graph_launch(gexec, st, f"vitpose_B{n_total}")
-            self.rt.sync_nonstall(st, timeout_s=0.75)
-            return self.h_peaks_all[:n_total].copy()
+            if meanwhile is None:
+                self.rt.sync_nonstall(st, timeout_s=0.75)
+                return self.h_peaks_all[:n_total].copy()
+            self._flush_stream(st)
+            self._async_pending = True
+        try:
+            meanwhile()                                            # without the lock: other networks may use the GPU as well
+        finally:
+            with self.rt.lock:
+                self.rt.activate()
+                if self._async_pending:
+                    try:
+                        self.rt.sync_nonstall(st, timeout_s=0.75)
+                    finally:
+                        self._async_pending = False
+                out = self.h_peaks_all[:n_total].copy()
+        return out
+
+    def _flush_stream(self, st: Any) -> None:
+        """Make the driver send queued work to the GPU now instead of at the next wait."""
+        if self.rt.backend == "rocm" and self.hip is not None:
+            self.hip.hipEventRecord(self.rt.sync_event, st)
+            self.hip.hipEventQuery(self.rt.sync_event)
+        elif self.rt.backend == "cuda" and getattr(self.rt, "cu", None) is not None:
+            self.rt.cu.cuEventRecord(self.rt.sync_event, st)
+            self.rt.cu.cuEventQuery(self.rt.sync_event)
 
     def read_heatmaps(self) -> np.ndarray:
         """Debug/parity helper: read back full (17, 64, 48) FP32 heatmaps from last infer_peaks()."""

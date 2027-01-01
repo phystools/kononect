@@ -18,7 +18,7 @@ import kononect
 def test_gpu_profile_autodetect() -> None:
     prof = kononect.detect_gpu_profile()
     assert prof.vendor in ("nvidia", "amd", "intel", "apple", "qualcomm", "cpu")
-    assert prof.backend in ("chrono_rocm", "tensorrt", "cuda", "rocm", "directml", "openvino", "coreml", "cpu")
+    assert prof.backend in ("chrono_rocm", "chrono_cuda", "tensorrt", "cuda", "rocm", "directml", "openvino", "coreml", "cpu")
     assert prof.recommended_quality in ("mocap", "balanced", "eco")
     s = prof.summary()
     assert len(s) > 20

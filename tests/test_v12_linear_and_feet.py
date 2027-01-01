@@ -959,8 +959,8 @@ def test_depth_ground_feet_and_oof_guard() -> None:
 
     # Synthetic 16-bit depth map with real left-shoe 3D cluster at X~-0.11, Y~-0.90, Z~1.88 (pointing forward-left)
     depth_mm = np.full((480, 640), 3500, dtype=np.uint16)
-    fx_i, fy_i, cx_i, cy_i = 594.2143, 591.0405, 339.3078, 242.7391
-    tx_ir, ty_ir, tz_ir = 0.0254, -0.0007, -0.0040
+    fx_i, fy_i, cx_i, cy_i = 594.2143, 591.0405, 330.0, 242.7391
+    tx_ir, ty_ir, tz_ir = -0.0254, -0.0007, -0.0040
     for zz in np.linspace(1.82, 2.02, 12):
         for xx in np.linspace(-0.15, -0.07, 10):
             for yy in np.linspace(-0.91, -0.86, 6):

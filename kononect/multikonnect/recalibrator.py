@@ -551,9 +551,35 @@ class AutoRecalibrator:
             with self._lock:
                 self._solving.discard(cid)
 
+    def commit_refined(self, cid: str, ext: CameraExtrinsics, err_px: float, note: str = "") -> bool:
+        """Adopt a pose from `RigRefiner` for a camera that is currently trusted."""
+        node = getattr(self.rig, "nodes", {}).get(cid)
+        with self._lock:
+            st = self._status.get(cid)
+            if node is None or st is None or cid in self._solving or st.state not in ("LOCKED", "HEALED"):
+                return False
+            node.extrinsics = ext
+            cal = getattr(self.rig, "calibration", None)
+            if cal is not None and cid in cal.cameras:
+                cal.cameras[cid].extrinsics = ext
+            st.bump_streak = st.drift_streak = 0
+            st.median_err_px = 0.0
+            st.recal_count += 1
+            st.last_healed_ts = time.perf_counter()
+            st.last_healed_rmse_px = err_px
+        self._persist_calibration(err_px)
+        print(f"[RigRefine] {cid} realigned: {note}", flush=True)
+        return True
+
     def _persist_calibration(self, inl_rmse: float) -> None:
         if self.save_path is None:
             return
+        try:
+            backup = self.save_path.with_name(self.save_path.stem + ".before_auto_align" + self.save_path.suffix)
+            if self.save_path.is_file() and not backup.exists():
+                backup.write_bytes(self.save_path.read_bytes())
+        except Exception:
+            pass
         try:
             nodes = getattr(self.rig, "nodes", {})
             entries = {

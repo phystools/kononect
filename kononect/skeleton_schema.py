@@ -991,8 +991,8 @@ def depth_ground_feet_and_oof_guard(
         return pts, cf, vis, oof_mask
 
     fx_r, fy_r, cx_r, cy_r = 529.2151, 525.5639, 328.9427, 236.0
-    fx_i, fy_i, cx_i = 594.2143, 591.0405, 339.3078
-    tx_ir, ty_ir, tz_ir = 0.0254, -0.0007, -0.0040
+    fx_i, fy_i, cx_i = 594.2143, 591.0405, 330.0
+    tx_ir, ty_ir, tz_ir = -0.0254, -0.0007, -0.0040
 
     # 1) Frustum projection OOF detection with smooth C1 border taper (zero false OOF on normal standing at Z=2.0m!)
     z_safe = np.maximum(pts[:, 2], 0.20)
@@ -3529,8 +3529,8 @@ class DepthBodyFallbackTracker:
             self.cy_ir = float(cy_ir)
             self.fx_i = 594.2143
             self.fy_i = 591.0405
-            self.cx_i = 339.3078
-            self.tx_ir = 0.0254
+            self.cx_i = 330.0
+            self.tx_ir = -0.0254
             self.ty_ir = -0.0007
             self.tz_ir = -0.0040
         self._bg_depth: np.ndarray | None = None

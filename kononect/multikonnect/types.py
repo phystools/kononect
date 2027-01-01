@@ -134,7 +134,7 @@ class CameraIntrinsics:
     @classmethod
     def kinect_depth_vga(cls) -> "CameraIntrinsics":
         """Empirically verified Xbox 360 Kinect (1414/1473) 640x480 IR/Depth camera intrinsics."""
-        return cls(width=640, height=480, fx=594.2143, fy=591.0405, cx=339.3078, cy=242.7391)
+        return cls(width=640, height=480, fx=594.2143, fy=591.0405, cx=330.0, cy=242.7391)
 
     @classmethod
     def ps3_eye_vga(cls, wide_fov: bool = True) -> "CameraIntrinsics":
@@ -349,6 +349,11 @@ class CameraObservation:
     exposure_s: float = 0.008
     # Optional Kinect stereo RGB->IR baseline in camera frame meters (when depth is in IR frame, not RGB-aligned)
     depth_is_kinect_ir: bool = False
+    # When the depth picture was taken, if not together with the color picture that `timestamp` belongs to
+    depth_timestamp: float | None = None
+    # From the picture's first row to its last: cameras read their pictures row by row. Time stamps belong to the middle row
+    readout_s: float = 0.0
+    depth_readout_s: float = 0.0
 
 
 @dataclass
@@ -382,6 +387,15 @@ class RigCalibration:
     def save(self, path: str | Path) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
+        # Cameras that are not connected right now keep their place, as long as the camera that defines the world is the same
+        others: dict[str, Any] = {}
+        try:
+            old = json.loads(p.read_text(encoding="utf-8"))["cameras"]
+            first = next(iter(self.cameras), None)
+            if first in old and old[first]["extrinsics"] == json.loads(json.dumps(self.cameras[first].extrinsics.to_dict())):
+                others = {c: e for c, e in old.items() if c not in self.cameras}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
         payload = {
             "schema": self.schema,
             "reproj_rmse_px": float(self.reproj_rmse_px),
@@ -396,7 +410,7 @@ class RigCalibration:
                     "extrinsics": entry.extrinsics.to_dict(),
                 }
                 for cid, entry in self.cameras.items()
-            },
+            } | others,
         }
         p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 

@@ -53,6 +53,7 @@ from .multikonnect.cloud_fusion import (
     get_camera_accent_color_bgr,
     level_secondary_extrinsics_to_floor,
 )
+from .multikonnect.depth_registration import IDENTITY, DepthRegistration
 from .multikonnect.kinect_sync import MultiKinectSyncCoordinator, recommend_single_hub_profile
 from .multikonnect.sources import (
     CameraNode,
@@ -107,6 +108,23 @@ STUDIO_LAYOUTS: tuple[str, ...] = (
     "Depth Only",
     "Multi-Kinect Combined (Depths | 3D Cloud)",
     "Multi-Kinect Grid (RGB + Depths | 3D Cloud)",
+    "Avatar Only (Custom Background)",
+)
+
+STUDIO_AVATAR_BACKGROUNDS: tuple[tuple[str, str], ...] = (
+    ("Solid Color", "color"),
+    ("Green Screen", "green"),
+    ("Image", "image"),
+    ("Video (looped)", "video"),
+    ("Transparent", "transparent"),
+)
+
+STUDIO_AVATAR_VIDEO_SIZES: tuple[tuple[str, tuple[int, int]], ...] = (
+    ("1080p (1920x1080)", (1920, 1080)),
+    ("720p (1280x720)", (1280, 720)),
+    ("Portrait (1080x1920)", (1080, 1920)),
+    ("Square (1080x1080)", (1080, 1080)),
+    ("4K (3840x2160)", (3840, 2160)),
 )
 
 STUDIO_CLOUD_COLOR_MODES: tuple[tuple[str, str], ...] = (
@@ -222,6 +240,11 @@ class StudioCameraView:
     depth_clean: bool = True
     sync_tag: str = ""
     model_tag: str = ""
+    ts: float = 0.0   # perf_counter() time of this picture; 0 = unknown, treated as current
+    depth_ts: float = 0.0   # the same for its depth picture, which the Kinect takes at times of its own
+    readout_s: float = 0.0  # s from the picture's first row to its last
+    depth_readout_s: float = 0.0
+    in_step_ms: float | None = None  # time between its depth and color pictures while the Kinect keeps them in step
 
 
 def build_studio_camera_entries(
@@ -405,6 +428,8 @@ class StudioSkeletonOverlay:
     fps: float = 0.0
     conf: np.ndarray | None = None
     tracking_detail: str = "feet"
+    # True when left/right labels are exchanged: the single-Kinect tracker runs on the mirrored sensor image.
+    lr_swapped: bool = False
 
     @property
     def visible_count(self) -> int:
@@ -725,6 +750,7 @@ def draw_skeleton_reprojected_2d(
         fps=skeleton.fps,
         conf=skeleton.conf,
         tracking_detail=skeleton.tracking_detail,
+        lr_swapped=skeleton.lr_swapped,
     )
     return draw_skeleton_2d_overlay(img_bgr, proj_ov, mirror=mirror, in_place=in_place)
 
@@ -1022,6 +1048,8 @@ def render_point_cloud_view(
     cloud_render_mode: str = "point_cloud",
     persist_bg_splats: bool = True,
     frame_gen: int = 0,
+    avatar: Any = None,
+    avatar_pose: Any = None,
     _dst: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fast pure-NumPy/OpenCV interactive 3D Point Cloud + optional 3D Skeleton renderer with floor grid & frustum."""
@@ -1235,8 +1263,10 @@ def render_point_cloud_view(
                 canvas_u32[w_idx[m_d] + out_w] = w_col[m_d]
                 n_pts = int(flat_idx.size)
 
-    # 4) Optional 3D wireframe skeleton orbiting right inside the 3D point cloud (20/26/34 joints)!
-    if skeleton is not None and skeleton.active and skeleton.joints_3d.ndim == 2 and skeleton.joints_3d.shape[1] == 3 and skeleton.joints_3d.shape[0] >= 20:
+    # 4) Optional 3D avatar, or the 3D wireframe skeleton orbiting right inside the 3D point cloud (20/26/34 joints)!
+    if avatar is not None and avatar_pose is not None and avatar_pose.active:
+        avatar.draw_in_cloud(canvas_bgra, avatar_pose, cam_pos=cam_pos, r_cam=r_cam, f_px=f_px, cx_o=cx_o, cy_o=cy_o)
+    elif skeleton is not None and skeleton.active and skeleton.joints_3d.ndim == 2 and skeleton.joints_3d.shape[1] == 3 and skeleton.joints_3d.shape[0] >= 20:
         det = getattr(skeleton, "tracking_detail", "feet")
         max_j = 20 if det == "basic" else (34 if det == "ultradetailed" else 26)
         n_j = min(int(skeleton.joints_3d.shape[0]), max_j)
@@ -1318,6 +1348,8 @@ def render_combined_point_cloud_view(
     enable_mv_rgb_splats: bool = True,
     persist_bg_splats: bool = True,
     frame_gen: int = 0,
+    avatar: Any = None,
+    avatar_pose: Any = None,
     _dst: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fast O(N) Z-buffered interactive 3D combined multi-Kinect point cloud + frustums + fused 3D skeleton!"""
@@ -1554,8 +1586,10 @@ def render_combined_point_cloud_view(
             canvas_u32[w_idx[m_d] + out_w] = w_col[m_d]
             n_pts += int(flat_idx.size)
 
-    # 4) Fused 3D skeleton orbiting right inside the combined multi-Kinect cloud!
-    if skeleton is not None and skeleton.active and skeleton.joints_3d.ndim == 2 and skeleton.joints_3d.shape[1] == 3 and skeleton.joints_3d.shape[0] >= 20:
+    # 4) Avatar, or the fused 3D skeleton, orbiting right inside the combined multi-Kinect cloud!
+    if avatar is not None and avatar_pose is not None and avatar_pose.active:
+        avatar.draw_in_cloud(canvas_bgra, avatar_pose, cam_pos=cam_pos, r_cam=r_cam, f_px=f_px, cx_o=cx_o, cy_o=cy_o)
+    elif skeleton is not None and skeleton.active and skeleton.joints_3d.ndim == 2 and skeleton.joints_3d.shape[1] == 3 and skeleton.joints_3d.shape[0] >= 20:
         det = getattr(skeleton, "tracking_detail", "feet")
         max_j = 20 if det == "basic" else (34 if det == "ultradetailed" else 26)
         n_j = min(int(skeleton.joints_3d.shape[0]), max_j)
@@ -1806,6 +1840,14 @@ def export_point_cloud_ply(
     return n
 
 
+def _avatar_rest_pose() -> Any:
+    from .avatar_video import AvatarPose
+
+    j = np.zeros((20, 3), dtype=np.float32)
+    j[:, 2] = 2.0
+    return AvatarPose(t=0.0, joints=j, states=("UNSEEN",) * 18 + ("VISIBLE",) * 2)
+
+
 def _stamp_pane_header(
     img: np.ndarray,
     title: str,
@@ -1818,6 +1860,21 @@ def _stamp_pane_header(
     cv2.rectangle(out, (0, 0), (4, 28), accent_bgr, -1)
     cv2.putText(out, title, (12, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (238, 244, 250), 1, cv2.LINE_AA)
     return out
+
+
+def _draw_error_banner(out: np.ndarray, error_banner: str) -> None:
+    cv2.rectangle(out, (12, out.shape[0] - 58), (out.shape[1] - 12, out.shape[0] - 12), (28, 28, 165), -1)
+    cv2.rectangle(out, (12, out.shape[0] - 58), (out.shape[1] - 12, out.shape[0] - 12), (100, 120, 255), 1)
+    cv2.putText(
+        out,
+        f"KINECT ERROR: {error_banner[:105]}",
+        (22, out.shape[0] - 29),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
 
 
 def compose_studio_canvas(
@@ -1851,6 +1908,11 @@ def compose_studio_canvas(
     enable_mv_rgb_splats: bool = True,
     persist_bg_splats: bool = True,
     frame_gen: int = 0,
+    avatar: Any = None,
+    avatar_pose: Any = None,
+    avatar_background: Any = None,
+    avatar_out_size: tuple[int, int] = (1920, 1080),
+    avatar_time_s: float = 0.0,
 ) -> tuple[np.ndarray, dict[str, tuple[int, int, int, int]]]:
     """Compose the active Kononect Studio viewport image + pane hit-boxes (`rgb`, `depth`, `cloud`, `align`).
 
@@ -1858,7 +1920,22 @@ def compose_studio_canvas(
     the destination buffer with zero per-frame full-canvas heap allocations!
     When `multi_views` has `>= 2` views (or a Multi-Kinect layout is active), renders combined live depth
     streams and a unified multi-Kinect 3D point cloud with per-camera frustums and reprojected 3D skeleton!
+    `avatar` is an `avatar_video.AvatarPreview`; with an `avatar_pose` it replaces the wireframe in 3D panes.
     """
+    if layout == STUDIO_LAYOUTS[8]:
+        out_a = out_buf if (out_buf is not None and out_buf.shape == (canvas_h, canvas_w, 3)) else np.empty((canvas_h, canvas_w, 3), np.uint8)
+        if avatar is not None and avatar_background is not None:
+            avatar.render_scene_into(out_a, avatar_pose, avatar_background, out_size=avatar_out_size, t=avatar_time_s)
+            hint = "" if (avatar_pose is not None and avatar_pose.active) else (skel_status or "Waiting for a tracked person")
+        else:
+            out_a.fill(26)
+            hint = "Load an avatar in the '3D Avatar' card"
+        if hint:
+            cv2.putText(out_a, hint[:70], (20, canvas_h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (12, 16, 22), 4, cv2.LINE_AA)
+            cv2.putText(out_a, hint[:70], (20, canvas_h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 238, 248), 1, cv2.LINE_AA)
+        if error_banner:
+            _draw_error_banner(out_a, error_banner)
+        return out_a, {"cloud": (0, 0, canvas_w, canvas_h)}  # "cloud" panes accept orbit and zoom
     is_multi_layout = layout in (STUDIO_LAYOUTS[6], STUDIO_LAYOUTS[7])
     active_views: list[StudioCameraView] = list(multi_views) if (multi_views is not None and len(multi_views) > 0) else []
     if is_multi_layout and not active_views:
@@ -1931,7 +2008,7 @@ def compose_studio_canvas(
             tdm_s = f" | {vw.sync_tag}" if vw.sync_tag else ""
             cv2.putText(
                 dst,
-                f"Valid: {pct:4.1f}% | Z:{cz_txt}{fps_s}{tdm_s}",
+                f"Valid: {pct:4.1f}% | Z:{cz_txt}{fps_s}{tdm_s}" + (f" | RGB-D sync {vw.in_step_ms:.1f} ms" if vw.in_step_ms is not None else ""),
                 (8, ph - 7),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.35,
@@ -2128,6 +2205,8 @@ def compose_studio_canvas(
                 enable_mv_rgb_splats=enable_mv_rgb_splats,
                 persist_bg_splats=persist_bg_splats,
                 frame_gen=frame_gen,
+                avatar=avatar,
+                avatar_pose=avatar_pose,
                 _dst=dst,
             )
             mode_tag = "3D GAUSSIAN SPLATS (CHRONO GPU)" if use_3dgs else "3D POINT CLOUD"
@@ -2145,7 +2224,8 @@ def compose_studio_canvas(
             out_w=pw, out_h=ph, z_min=z_min, z_max=z_max, dcol=dcol, cmap=cmap,
             stride=pc_stride, skeleton=skeleton, mirror=mirror, floor_level=floor_level,
             gaussian_splat_adapter=gaussian_splat_adapter, cloud_render_mode=cloud_render_mode,
-            persist_bg_splats=persist_bg_splats, frame_gen=frame_gen, _dst=dst,
+            persist_bg_splats=persist_bg_splats, frame_gen=frame_gen,
+            avatar=avatar, avatar_pose=avatar_pose, _dst=dst,
         )
         mode_tag = "3D GAUSSIAN SPLATS (CHRONO GPU)" if use_3dgs else "3D POINT CLOUD"
         hdr_c = f"{mode_tag} + 3D SKELETON" if skel_on else f"{mode_tag} (Interactive Orbit)"
@@ -2248,18 +2328,7 @@ def compose_studio_canvas(
         rects.setdefault("depth", (0, 0, canvas_w, canvas_h))
 
     if error_banner:
-        cv2.rectangle(out, (12, out.shape[0] - 58), (out.shape[1] - 12, out.shape[0] - 12), (28, 28, 165), -1)
-        cv2.rectangle(out, (12, out.shape[0] - 58), (out.shape[1] - 12, out.shape[0] - 12), (100, 120, 255), 1)
-        cv2.putText(
-            out,
-            f"KINECT ERROR: {error_banner[:105]}",
-            (22, out.shape[0] - 29),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.48,
-            (255, 255, 255),
-            1,
-            cv2.LINE_AA,
-        )
+        _draw_error_banner(out, error_banner)
     return out, rects
 
 
@@ -2369,6 +2438,7 @@ def _skeleton_frame_to_overlay(
         backend=str(backend),
         fps=float(fps),
         conf=conf_20,
+        lr_swapped=bool(unmirror_x),
     )
 
 
@@ -2575,6 +2645,7 @@ def _read_skel_shm_output(
         backend=backend,
         fps=float(fps),
         conf=out_conf.astype(np.float32),
+        lr_swapped=True,
     )
     return int(seq), int(msg_type), ov, calib_loaded, float(cal_prog), float(cal_yaw)
 
@@ -3406,6 +3477,7 @@ class _StudioSkeletonRunner:
                         infer_ms=float(res["infer_ms"]),
                         backend=str(res.get("backend", backend)),
                         fps=fps_ewma,
+                        lr_swapped=True,
                     )
                     with self._lock:
                         self._latest = ov
@@ -3561,6 +3633,7 @@ def _run_multikinect_skeleton_worker_stdio(
             tracking_detail="feet",
             allow_cpu_fallback=False,
             auto_recalibrate=True,
+            depth_registration=False,  # Studio's main process shifts the depth pictures for display and tracking alike
             calibration_save_path=str(calib_path) if calib_path is not None else None,
         )
     except GpuInitializationError as gpu_exc:
@@ -3612,6 +3685,9 @@ def _run_multikinect_skeleton_worker_stdio(
     ]
     deps_f32 = [np.empty((480, 640), dtype=np.float32) for _ in range(n_slots)]
     last_recal_counts: dict[str, int] = {cid: 0 for cid in cam_ids}
+    from kononect.multikonnect.input_recorder import InputRecorder
+
+    recorder = InputRecorder(calib_path.parent) if calib_path is not None else None
     dep_intr = CameraIntrinsics.kinect_depth_vga()
     stdin_b = sys.stdin.buffer
     try:
@@ -3652,13 +3728,14 @@ def _run_multikinect_skeleton_worker_stdio(
                 if has_dep:
                     cv2.multiply(slot_deps_u16[si], 0.001, dst=deps_f32[si], dtype=cv2.CV_32F)
                     dep_arr = deps_f32[si]
+                cam_ts = float(cm.get("ts", 0.0))
                 obs_map[cid] = CameraObservation(
                     cam_id=cid,
                     modality=CameraModality.RGBD if (has_rgb and has_dep) else (CameraModality.DEPTH if has_dep else CameraModality.RGB),
-                    timestamp=now_ts,
+                    timestamp=min(cam_ts, now_ts) if cam_ts > 0.0 else now_ts,
                     intrinsics=node.intrinsics,
                     extrinsics=node.extrinsics,
-                    rgb_bgr=slot_rgbs[si] if has_rgb else None,
+                    rgb_bgr=None if not has_rgb else slot_rgbs[si].reshape(-1)[: 240 * 320 * 3].reshape(240, 320, 3) if cm.get("small") else slot_rgbs[si],
                     depth_m=dep_arr,
                     depth_intrinsics=dep_intr if has_dep else None,
                     dcol=int(cm.get("dcol", 0)),
@@ -3666,12 +3743,17 @@ def _run_multikinect_skeleton_worker_stdio(
                     fps=float(cm.get("fps", 40.0)),
                     seq=int(cm.get("seq", 0)),
                     depth_is_kinect_ir=bool(has_dep and "kinect" in cid.lower()),
+                    depth_timestamp=min(float(cm.get("depth_ts", 0.0)), now_ts) if has_dep and float(cm.get("depth_ts", 0.0)) > 0.0 else None,
+                    readout_s=float(cm.get("readout", 0.0)),
+                    depth_readout_s=float(cm.get("depth_readout", 0.0)),
                 )
 
             mv = MultiViewFrame(timestamp=now_ts, observations=obs_map, max_skew_ms=0.0)
             t0 = time.perf_counter()
             skel = tracker.step(mv)
             dt_ms = (time.perf_counter() - t0) * 1000.0
+            if recorder is not None:
+                recorder.step(obs_map, now_ts, skel, {"ms": round(dt_ms, 2)})
 
             # Build 26-joint (20 core + 6 cloud-fitted feet) World 3D payload!
             if skel.feet_3d is not None and skel.feet_2d is not None and skel.feet_conf is not None and skel.feet_3d.shape == (6, 3):
@@ -3985,7 +4067,10 @@ class _StudioMultiSkeletonRunner:
                 for si, vw in enumerate(views_job[: self._num_cams]):
                     has_r = vw.rgb_bgr is not None and vw.rgb_bgr.size > 0
                     has_d = vw.depth_m is not None and vw.depth_m.size > 0
-                    if has_r:
+                    small = has_r and not has_d and vw.rgb_bgr is not None and vw.rgb_bgr.shape == (240, 320, 3)
+                    if small:                                     # as it is: the tracker samples it better than an enlarged one
+                        slot_rgbs[si].reshape(-1)[: 240 * 320 * 3] = vw.rgb_bgr.reshape(-1)
+                    elif has_r:
                         assert vw.rgb_bgr is not None
                         _pack_skel_shm_input(
                             vw.rgb_bgr,
@@ -4004,10 +4089,15 @@ class _StudioMultiSkeletonRunner:
                         "slot": si,
                         "cam_id": vw.cam_id,
                         "has_rgb": has_r,
+                        "small": small,
                         "has_depth": has_d,
                         "dcol": int(vw.dcol),
                         "fps": float(max(vw.rgb_fps, vw.depth_fps, 30.0)),
                         "seq": frame_seq,
+                        "ts": float(vw.ts),
+                        "depth_ts": float(vw.depth_ts),
+                        "readout": float(vw.readout_s),
+                        "depth_readout": float(vw.depth_readout_s),
                     })
 
                 req_b = (json.dumps({"cmd": "step", "ts": time.perf_counter(), "cams": cams_meta}) + "\n").encode("utf-8")
@@ -4717,7 +4807,9 @@ def is_fluent_ui_available() -> bool:
 def launch_fluent_studio(
     initial_zip: Path | None = None,
     auto_connect: bool = False,
+    all_cameras: bool = False,
     *,
+    avatar_path: Path | None = None,
     _test_rgb: np.ndarray | None = None,
     _test_depth: np.ndarray | None = None,
     _test_skeleton: StudioSkeletonOverlay | None = None,
@@ -4732,6 +4824,7 @@ def launch_fluent_studio(
     from PySide6.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QMouseEvent, QPainter, QPixmap, QShortcut, QWheelEvent
     from PySide6.QtWidgets import (
         QApplication,
+        QColorDialog,
         QDialog,
         QFileDialog,
         QHBoxLayout,
@@ -4894,6 +4987,7 @@ def launch_fluent_studio(
         _depth_ready_sig = Signal()
         _gsplat_ready_sig = Signal()
         _connect_done_sig = Signal(object)
+        _avatar_loaded_sig = Signal(object, str, str)
 
         def __init__(self) -> None:
             super().__init__()
@@ -4993,12 +5087,27 @@ def launch_fluent_studio(
             self._yaw_deg: float = -22.0
             self._pitch_deg: float = 16.0
             self._zoom: float = 1.0
+            # 3D avatar: loaded on demand so Studio starts without the renderer's imports
+            self._avatar: Any = None                # avatar_video.AvatarPreview
+            self._avatar_pose: Any = None
+            self._avatar_stab: Any = None
+            self._avatar_pose_key: tuple[Any, ...] | None = None
+            self._avatar_loading: bool = False
+            self._avatar_orbit: tuple[float, float, float] = (0.0, 4.0, 1.0)
+            self._avatar_bg_color: tuple[int, int, int] = (46, 32, 24)
+            self._avatar_bg_files: dict[str, str] = {"image": "", "video": ""}
+            self._avatar_rec: Any = None            # recording now
+            self._avatar_rec_t0: float = 0.0
+            self._avatar_finishing: list[Any] = []  # stopped, still rendering their last frames
+            self._avatar_loaded_sig.connect(self._on_avatar_loaded, Qt.ConnectionType.QueuedConnection)
             self._hover_xy: tuple[int, int] = (-1, -1)
             self._cam_specs: list[tuple[str, list[str]]] = []
             self._last_found_cameras: dict[str, Any] = {}
             self._sync_coord: MultiKinectSyncCoordinator | None = None
             self._last_multi_views: list[StudioCameraView] = []
             self._multi_kinect_seqs: dict[str, tuple[int, int]] = {}
+            self._multi_kinect_ts: dict[str, float] = {}
+            self._multi_depth_ts: dict[str, float] = {}
             self._tdm_depth_hold = TdmCleanDepthHold(hold_ttl_s=3.0, peak_ratio=0.76)
             self._multi_rgb_flip_rings: dict[str, list[np.ndarray | None]] = {}
             self._multi_rgb_flip_idx: dict[str, int] = {}
@@ -5007,6 +5116,8 @@ def launch_fluent_studio(
             self._save_dir.mkdir(parents=True, exist_ok=True)
             self._calib_path = self._save_dir / "body_calibration.json"
             self._rig_calib_path = self._save_dir / "multikonnect_rig.json"
+            self._depth_reg = DepthRegistration(self._save_dir / "depth_registration.json", device_id=0)
+            self._registered_depth: dict[str, tuple[Any, tuple[float, ...], np.ndarray]] = {}
             self._rig_calibration: RigCalibration | None = None
             self._rig_calibrated: bool = False
             self._floor_est_ref: FloorPlaneEstimate | None = None
@@ -5049,9 +5160,13 @@ def launch_fluent_studio(
             self._timer = QTimer(self)
             self._timer.timeout.connect(self._tick)
 
+            if avatar_path is not None:
+                self._load_avatar(Path(avatar_path))
             if initial_zip is not None and initial_zip.exists():
                 self._open_clip_path(initial_zip)
             elif auto_connect and self._cam_specs:
+                if all_cameras:
+                    self._cam_combo.setCurrentText(next((lb for lb, _ in self._cam_specs if lb.startswith("Mixed")), self._cam_combo.currentText()))
                 self._connect_live()
 
             self._update_timer_pacing()
@@ -5391,6 +5506,8 @@ def launch_fluent_studio(
             vp_l.addLayout(r_fl)
             insp_l.addWidget(c_vp)
 
+            insp_l.addWidget(self._build_avatar_card(insp))
+
             # Card C: Live Telemetry & 3D Cursor Probe
             c_tel = CardWidget(insp)
             tel_l = QVBoxLayout(c_tel)
@@ -5474,6 +5591,272 @@ def launch_fluent_studio(
             tl_l.addWidget(self._tl_lbl)
             root_l.addWidget(tl_card)
             return page
+
+        # ---------- 3D Avatar card, preview and recording ----------
+        def _build_avatar_card(self, parent: QWidget) -> QWidget:
+            card = CardWidget(parent)
+            av_l = QVBoxLayout(card)
+            av_l.setContentsMargins(12, 10, 12, 10)
+            av_l.setSpacing(8)
+            r_sw = QHBoxLayout()
+            r_sw.addWidget(StrongBodyLabel("3D Avatar", card))
+            r_sw.addStretch(1)
+            self._avatar_sw = SwitchButton(card)
+            self._avatar_sw.setOnText("")
+            self._avatar_sw.setOffText("")
+            self._avatar_sw.setToolTip("Replace the 3D wireframe skeleton with a rigged character that follows you")
+            self._avatar_sw.checkedChanged.connect(self._on_avatar_toggled)
+            r_sw.addWidget(self._avatar_sw)
+            av_l.addLayout(r_sw)
+
+            self._avatar_lbl = CaptionLabel("No avatar loaded", card)
+            self._avatar_lbl.setWordWrap(True)
+            av_l.addWidget(self._avatar_lbl)
+            btn_load = PushButton(FIF.FOLDER, "Load Avatar", card)
+            btn_load.setToolTip("Open a rigged humanoid: .glb, .gltf, .blend, or a Sketchfab .zip")
+            btn_load.clicked.connect(self._on_load_avatar)
+            av_l.addWidget(btn_load)
+
+            av_l.addWidget(CaptionLabel("Background", card))
+            r_bg = QHBoxLayout()
+            self._avatar_bg_combo = ComboBox(card)
+            self._avatar_bg_combo.addItems([lbl for lbl, _ in STUDIO_AVATAR_BACKGROUNDS])
+            self._avatar_bg_combo.currentTextChanged.connect(self._on_avatar_bg_changed)
+            r_bg.addWidget(self._avatar_bg_combo, 1)
+            self._btn_avatar_bg = ToolButton(FIF.EDIT, card)
+            self._btn_avatar_bg.setToolTip("Choose the background color, image, or video")
+            self._btn_avatar_bg.clicked.connect(self._choose_avatar_background)
+            r_bg.addWidget(self._btn_avatar_bg)
+            av_l.addLayout(r_bg)
+
+            av_l.addWidget(CaptionLabel("Video", card))
+            r_out = QHBoxLayout()
+            self._avatar_size_combo = ComboBox(card)
+            self._avatar_size_combo.addItems([lbl for lbl, _ in STUDIO_AVATAR_VIDEO_SIZES])
+            self._avatar_size_combo.currentTextChanged.connect(lambda _t: self._request_redraw())
+            r_out.addWidget(self._avatar_size_combo, 1)
+            self._avatar_fps_combo = ComboBox(card)
+            self._avatar_fps_combo.addItems(["30 fps", "60 fps"])
+            self._avatar_fps_combo.setMinimumWidth(84)
+            r_out.addWidget(self._avatar_fps_combo)
+            av_l.addLayout(r_out)
+
+            self._btn_avatar_rec = PushButton(FIF.VIDEO, "Record Avatar", card)
+            self._btn_avatar_rec.setToolTip("Record a video of only the avatar over the chosen background (no camera image)")
+            self._btn_avatar_rec.clicked.connect(self._toggle_avatar_record)
+            av_l.addWidget(self._btn_avatar_rec)
+            self._avatar_rec_lbl = CaptionLabel("", card)
+            self._avatar_rec_lbl.setWordWrap(True)
+            self._avatar_rec_lbl.hide()
+            av_l.addWidget(self._avatar_rec_lbl)
+            return card
+
+        def _on_avatar_toggled(self, checked: bool) -> None:
+            if checked and self._avatar is None and not self._avatar_loading:
+                from .blend_avatar import find_default_local_avatar
+
+                found = find_default_local_avatar()
+                if found is not None:
+                    self._load_avatar(found)
+                elif not self._on_load_avatar():
+                    self._set_avatar_switch(False)
+                    return
+            if checked and not self._skel_enabled:
+                self._btn_skeleton.setChecked(True)  # the avatar is driven by the tracked skeleton
+            self._request_redraw()
+
+        def _set_avatar_switch(self, on: bool) -> None:
+            self._avatar_sw.blockSignals(True)
+            self._avatar_sw.setChecked(on)
+            self._avatar_sw.blockSignals(False)
+
+        def _on_load_avatar(self) -> bool:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Load 3D Avatar", str(self._save_dir), "Rigged avatars (*.glb *.gltf *.blend *.zip)"
+            )
+            if not path:
+                return False
+            self._load_avatar(Path(path))
+            return True
+
+        def _load_avatar(self, path: Path) -> None:
+            if self._avatar_loading:
+                return
+            self._avatar_loading = True
+            self._avatar_lbl.setText(f"Loading {path.name}...")
+
+            def _work() -> None:
+                try:
+                    from .avatar_video import AvatarPreview
+                    from .blend_avatar import load_avatar
+
+                    pv = AvatarPreview(load_avatar(path))
+                    # First draw compiles the renderer; do it here instead of on the GUI or render thread
+                    pv.draw_in_cloud(
+                        np.zeros((64, 64, 4), dtype=np.uint8), _avatar_rest_pose(), cam_pos=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+                        r_cam=np.eye(3, dtype=np.float32), f_px=60.0, cx_o=32.0, cy_o=32.0,
+                    )
+                    self._avatar_loaded_sig.emit(pv, path.name, "")
+                except Exception as exc:
+                    self._avatar_loaded_sig.emit(None, path.name, f"{type(exc).__name__}: {exc}")
+
+            threading.Thread(target=_work, name="StudioAvatarLoad", daemon=True).start()
+
+        def _on_avatar_loaded(self, preview: Any, name: str, err: str) -> None:
+            self._avatar_loading = False
+            if preview is None:
+                self._avatar_lbl.setText(f"Avatar: {self._avatar.avatar.name}" if self._avatar is not None else "No avatar loaded")
+                if self._avatar is None:
+                    self._set_avatar_switch(False)
+                InfoBar.error("Could Not Load Avatar", f"{name}: {err}"[:240], duration=8000, position=InfoBarPosition.TOP, parent=self)
+                return
+            old, self._avatar = self._avatar, preview
+            if old is not None:
+                old.close()
+            self._avatar_pose_key = None
+            self._avatar_lbl.setText(f"Avatar: {name}")
+            if not self._avatar_sw.isChecked():
+                self._avatar_sw.setChecked(True)
+            self._request_redraw()
+
+        def _avatar_bg_kind(self) -> str:
+            lbl = self._avatar_bg_combo.currentText()
+            return next((k for name, k in STUDIO_AVATAR_BACKGROUNDS if name == lbl), "color")
+
+        def _avatar_background(self) -> Any:
+            """Current `AvatarBackground`, or None when an image/video still has to be chosen."""
+            from .avatar_video import AvatarBackground
+
+            kind = self._avatar_bg_kind()
+            if kind in ("image", "video"):
+                path = self._avatar_bg_files[kind]
+                return AvatarBackground(kind, path=path) if path else None
+            if kind == "green":
+                return AvatarBackground("color", color_bgr=(64, 177, 0))
+            return AvatarBackground(kind, color_bgr=self._avatar_bg_color)
+
+        def _on_avatar_bg_changed(self, _txt: str) -> None:
+            kind = self._avatar_bg_kind()
+            self._btn_avatar_bg.setEnabled(kind in ("color", "image", "video"))
+            if kind in ("image", "video") and not self._avatar_bg_files[kind]:
+                self._choose_avatar_background()
+            self._request_redraw()
+
+        def _choose_avatar_background(self) -> None:
+            kind = self._avatar_bg_kind()
+            if kind == "color":
+                b, g, r = self._avatar_bg_color
+                col = QColorDialog.getColor(QColor(r, g, b), self, "Avatar Background Color")
+                if col.isValid():
+                    self._avatar_bg_color = (col.blue(), col.green(), col.red())
+            elif kind in ("image", "video"):
+                flt = "Images (*.png *.jpg *.jpeg *.bmp *.webp)" if kind == "image" else "Videos (*.mp4 *.mov *.mkv *.avi *.webm)"
+                path, _ = QFileDialog.getOpenFileName(self, f"Avatar Background {kind.title()}", str(Path.home()), flt)
+                if path:
+                    self._avatar_bg_files[kind] = path
+                elif not self._avatar_bg_files[kind]:
+                    self._avatar_bg_combo.setCurrentIndex(0)
+            self._request_redraw()
+
+        def _avatar_out_size(self) -> tuple[int, int]:
+            lbl = self._avatar_size_combo.currentText()
+            return next((sz for name, sz in STUDIO_AVATAR_VIDEO_SIZES if name == lbl), (1920, 1080))
+
+        def _toggle_avatar_record(self) -> None:
+            if self._avatar_rec is not None:
+                self._stop_avatar_recording()
+                return
+            if self._avatar is None or not self._avatar_sw.isChecked():
+                InfoBar.warning("No Avatar", "Load an avatar and turn on '3D Avatar' first.", duration=3500, position=InfoBarPosition.TOP, parent=self)
+                return
+            bg = self._avatar_background()
+            if bg is None:
+                self._choose_avatar_background()
+                bg = self._avatar_background()
+                if bg is None:
+                    return
+            from .avatar_video import AvatarVideoRecorder
+
+            w, h = self._avatar_out_size()
+            now = time.perf_counter()
+            try:
+                self._avatar_rec = AvatarVideoRecorder(
+                    self._avatar.avatar,
+                    self._save_dir / f"kononect_avatar_{time.strftime('%Y%m%d_%H%M%S')}",
+                    background=bg, width=w, height=h,
+                    fps=float(self._avatar_fps_combo.currentText().split()[0]),
+                    supersample=1 if h * w > 1920 * 1080 else 2,
+                    t0=now,
+                )
+            except Exception as exc:
+                InfoBar.error("Could Not Start Avatar Recording", str(exc)[:240], duration=8000, position=InfoBarPosition.TOP, parent=self)
+                return
+            self._avatar_rec_t0 = now
+            self._avatar_pose_key = None  # push the current pose as frame 0
+            self._btn_avatar_rec.setText("Stop Avatar Recording")
+            if not self._avatar_layout_on():
+                self._layout_combo.setCurrentText(STUDIO_LAYOUTS[8])
+            self._update_timer_pacing()
+            self._request_redraw()
+
+        def _stop_avatar_recording(self) -> None:
+            rec = self._avatar_rec
+            if rec is None:
+                return
+            self._avatar_rec = None
+            rec.request_stop()
+            self._avatar_finishing.append(rec)
+            self._btn_avatar_rec.setText("Record Avatar")
+
+        def _update_avatar(self, now: float) -> None:
+            """Refresh the avatar pose from the newest skeleton, feed the recorder, and report finished videos."""
+            on = self._avatar is not None and self._avatar_sw.isChecked()
+            if on:
+                sk = self._last_skeleton if self._skel_enabled else None
+                fl = self._floor_level_xf if self._level_floor_sw.isChecked() else None
+                key = (self._last_skel_gen, id(sk), self._mirror_sw.isChecked(), self._floor_gen if fl is not None else -1, self._avatar_orbit)
+                if key != self._avatar_pose_key:
+                    self._avatar_pose_key = key
+                    if self._avatar_stab is None:
+                        from .avatar_video import AvatarPoseStabilizer
+
+                        self._avatar_stab = AvatarPoseStabilizer()
+                    if sk is not None:
+                        y, p, z = self._avatar_orbit
+                        self._avatar_pose = self._avatar_stab.update(
+                            now, sk.joints_3d, sk.states, lr_swapped=sk.lr_swapped, mirror=self._mirror_sw.isChecked(),
+                            floor_level=fl, yaw_deg=y, pitch_deg=p, zoom=z, active=sk.active,
+                        )
+                        if self._avatar_rec is not None:
+                            self._avatar_rec.push_pose(self._avatar_pose)
+                    else:
+                        self._avatar_pose = None
+                elif self._avatar_rec is not None and self._avatar_pose is not None and now - self._avatar_pose.t > 0.10:
+                    # Paused clip or idle tracker: keep the avatar standing instead of letting the pose expire
+                    from dataclasses import replace as _dc_replace
+
+                    self._avatar_pose = _dc_replace(self._avatar_pose, t=now)
+                    self._avatar_rec.push_pose(self._avatar_pose)
+
+            txt = ""
+            if self._avatar_rec is not None:
+                if self._avatar_rec.result is not None:  # the encoder failed mid-recording
+                    self._stop_avatar_recording()
+                else:
+                    txt = f"Recording {now - self._avatar_rec_t0:.0f} s"
+            for rec in list(self._avatar_finishing):
+                if rec.result is None:
+                    txt = txt or f"Finishing video: {rec.frames_written}/{rec.total_frames} frames"
+                    continue
+                self._avatar_finishing.remove(rec)
+                r = rec.result
+                if r.error or r.frames == 0:
+                    InfoBar.error("Avatar Recording Failed", (r.error or "0 frames written")[:240], duration=9000, position=InfoBarPosition.TOP, parent=self)
+                else:
+                    InfoBar.success("Avatar Video Saved", f"{r.path.name} ({r.duration_s:.1f} s, {r.codec}) in {r.path.parent}", duration=8000, position=InfoBarPosition.TOP, parent=self)
+            if txt != self._avatar_rec_lbl.text():
+                self._avatar_rec_lbl.setText(txt)
+                self._avatar_rec_lbl.setVisible(bool(txt))
 
         # ---------- Page 2: Saved Clips Library ----------
         def _build_clips_page(self) -> QWidget:
@@ -6750,7 +7133,7 @@ def launch_fluent_studio(
                 if self._layout_combo.currentText() not in (STUDIO_LAYOUTS[6], STUDIO_LAYOUTS[7]):
                     self._layout_combo.setCurrentText(STUDIO_LAYOUTS[6])
                 n_aux_live = len(nodes) - len(kinect_nodes)
-                models_s = "+".join(n.kinect_model for n in kinect_nodes)
+                models_s = "+".join(n.kinect_model + (f" v{n.camera.firmware_version}" if n.camera.firmware_version else "") for n in kinect_nodes)
                 prof_s = getattr(kinect_nodes[0].camera.profile, "name", eff_prof) if kinect_nodes else "rgb"
                 if n_aux_live > 0:
                     self._status_lbl.setText(
@@ -7167,7 +7550,15 @@ def launch_fluent_studio(
             self._hover_xy = (x, y)
             self._refresh_telemetry_label(time.perf_counter(), force=True)
 
+        def _avatar_layout_on(self) -> bool:
+            return self._layout_combo.currentText() == STUDIO_LAYOUTS[8]
+
         def _on_orbit(self, dyaw: float, dpitch: float) -> None:
+            if self._avatar_layout_on():
+                y, p, z = self._avatar_orbit
+                self._avatar_orbit = ((y + dyaw + 180.0) % 360.0 - 180.0, float(np.clip(p + dpitch, -78.0, 78.0)), z)
+                self._request_redraw()
+                return
             self._yaw_deg = (self._yaw_deg + dyaw) % 360.0
             if self._yaw_deg > 180.0:
                 self._yaw_deg -= 360.0
@@ -7175,10 +7566,19 @@ def launch_fluent_studio(
             self._request_redraw()
 
         def _on_zoom(self, factor: float) -> None:
+            if self._avatar_layout_on():
+                y, p, z = self._avatar_orbit
+                self._avatar_orbit = (y, p, float(np.clip(z * factor, 0.35, 4.0)))
+                self._request_redraw()
+                return
             self._zoom = float(np.clip(self._zoom * factor, 0.35, 3.5))
             self._request_redraw()
 
         def _on_reset_orbit(self) -> None:
+            if self._avatar_layout_on():
+                self._avatar_orbit = (0.0, 4.0, 1.0)
+                self._request_redraw()
+                return
             self._yaw_deg, self._pitch_deg, self._zoom = -22.0, 16.0, 1.0
             self._request_redraw()
 
@@ -7316,6 +7716,10 @@ def launch_fluent_studio(
                         prev_seqs_i = self._multi_kinect_seqs.get(nd.cam_id, (-1, -1))
                         if seqs_i != prev_seqs_i:
                             self._multi_kinect_seqs[nd.cam_id] = seqs_i
+                            # When the color picture was taken. Not "now": depth pictures come in between, and an old color
+                            # picture must not look like a new one.
+                            if seqs_i[0] != prev_seqs_i[0] or pkt.rgb_bgr is None:
+                                self._multi_kinect_ts[nd.cam_id] = float(pkt.rgb_ts) - pkt.rgb_age_s if pkt.rgb_ts > 0.0 else now
                         # Unmirror RGB into per-camera 3-slot ping-pong ring
                         rgb_i: np.ndarray | None = None
                         if pkt.rgb_bgr is not None:
@@ -7347,9 +7751,20 @@ def launch_fluent_studio(
                                 now,
                                 tdm_active=tdm_on,
                             )
+                        if dep_fresh:
+                            self._multi_depth_ts[nd.cam_id] = float(pkt.depth_ts) - pkt.depth_age_s if pkt.depth_ts > 0.0 else now
                         if seqs_i != prev_seqs_i and (seqs_i[0] != prev_seqs_i[0] or dep_fresh):
                             any_adv = True
                         dep_clean = bool(dep_fresh or (dep_use is not None))
+                        if dep_use is not None and not nd.flip_depth_x:
+                            if dep_fresh:
+                                self._depth_reg.observe(nd.cam_id, dep_use, rgb_i, int(dcol_use))
+                            sh_i = self._depth_reg.warp.get(nd.cam_id, IDENTITY)
+                            reg_i = self._registered_depth.get(nd.cam_id)
+                            if dep_fresh or reg_i is None or reg_i[0] is not dep_use or reg_i[1] != sh_i:
+                                reg_i = (dep_use, sh_i, self._depth_reg.apply(nd.cam_id, dep_use, rgb_i, int(dcol_use)))
+                                self._registered_depth[nd.cam_id] = reg_i
+                            dep_use = reg_i[2]
                         views_now.append(
                             StudioCameraView(
                                 cam_id=nd.cam_id,
@@ -7369,9 +7784,16 @@ def launch_fluent_studio(
                                 depth_clean=dep_clean,
                                 sync_tag=sync_mode_s,
                                 model_tag=nd.kinect_model,
+                                ts=self._multi_kinect_ts.get(nd.cam_id, now),
+                                depth_ts=self._multi_depth_ts.get(nd.cam_id, 0.0),
+                                readout_s=float(pkt.rgb_readout_s),
+                                depth_readout_s=float(pkt.depth_readout_s),
+                                in_step_ms=nd.camera.in_step_ms,
                             )
                         )
-                        fps_parts.append(f"{nd.cam_id}:{pkt.rgb_fps:.0f}/{pkt.depth_fps:.0f}Hz({pkt.rgb_lost}/{pkt.depth_lost})")
+                        step_i = nd.camera.in_step_ms
+                        step_s = f" sync {step_i:.1f}ms" if step_i is not None else ""
+                        fps_parts.append(f"{nd.cam_id}:{pkt.rgb_fps:.0f}/{pkt.depth_fps:.0f}Hz({pkt.rgb_lost}/{pkt.depth_lost}){step_s}")
                     else:
                         obs_i = nd.get_latest()
                         if obs_i is not None:
@@ -7390,6 +7812,8 @@ def launch_fluent_studio(
                                     rgb_fps=float(obs_i.fps),
                                     depth_fps=float(obs_i.fps) if obs_i.depth_m is not None else 0.0,
                                     model_tag=nd.modality.value,
+                                    ts=float(obs_i.timestamp),
+                                    readout_s=float(obs_i.readout_s),
                                 )
                             )
                             any_adv = True
@@ -7811,6 +8235,8 @@ def launch_fluent_studio(
                         )
                         self._floor_gen += 1
 
+            self._update_avatar(now)
+
             # Skip heavy viewport compositing when hidden on Clips/Install tab or when nothing changed!
             vp_visible = force_render or self._viewport.isVisible()
             if vp_visible:
@@ -7850,6 +8276,18 @@ def launch_fluent_studio(
                 gs_ready_flag = bool(self._gsplat_engine.is_ready) if (cloud_rmode == "gaussian_splat" and hasattr(self, "_gsplat_engine") and self._gsplat_engine is not None) else False
                 depth_emode = self._selected_depth_engine_mode()
                 de_ready_flag = bool(self._depth_engine.is_ready) if (depth_emode == "chrono_gpu" and self._depth_engine is not None) else False
+                avatar_on = self._avatar is not None and self._avatar_sw.isChecked()
+                avatar_scene_on = avatar_on and layout_s == STUDIO_LAYOUTS[8]
+                avatar_bg = self._avatar_background() if avatar_scene_on else None
+                if avatar_scene_on and avatar_bg is None:
+                    from .avatar_video import AvatarBackground
+
+                    avatar_bg = AvatarBackground("transparent")
+                avatar_key = (
+                    (id(self._avatar), self._avatar_pose_key, avatar_bg, self._avatar_out_size() if avatar_scene_on else None,
+                     int(now * 30.0) if (avatar_bg is not None and avatar_bg.kind == "video") else 0)
+                    if avatar_on else None
+                )
                 render_key = (
                     self._frame_gen,
                     self._last_skel_gen if self._skel_enabled else -1,
@@ -7883,6 +8321,7 @@ def launch_fluent_studio(
                     err_banner,
                     vw,
                     vh,
+                    avatar_key,
                 )
                 render_kw: dict[str, Any] = {
                     "rgb_bgr": disp_rgb,
@@ -7912,6 +8351,11 @@ def launch_fluent_studio(
                     "rig_calibrated": self._rig_calibrated,
                     "floor_level": self._floor_level_xf if level_floor_on else None,
                 }
+                if avatar_on:
+                    render_kw.update(
+                        avatar=self._avatar, avatar_pose=self._avatar_pose, avatar_background=avatar_bg,
+                        avatar_out_size=self._avatar_out_size(), avatar_time_s=now,
+                    )
                 if force_render:
                     t_ren0 = time.perf_counter()
                     if cloud_rmode == "gaussian_splat" and hasattr(self, "_gsplat_engine") and self._gsplat_engine is not None:
@@ -7960,6 +8404,12 @@ def launch_fluent_studio(
 
         def closeEvent(self, evt: Any) -> None:
             self._timer.stop()
+            self._stop_avatar_recording()
+            for rec in self._avatar_finishing:
+                # Let short tails finish; a long backlog is cut so the file still closes properly
+                if rec.wait(20.0) is None:
+                    rec.abort()
+                    rec.wait(10.0)
             self._set_win_hi_res_timer(False)
             self._render_worker.stop()
             if hasattr(self, "_depth_engine") and self._depth_engine is not None:
@@ -8030,7 +8480,9 @@ def main() -> int:
     ap.add_argument("--multikinect-cams-json", type=str, default="", help="Optional JSON list of per-camera descriptors (cam_id, modality, intrinsics) for mixed Kinect+Webcam rigs")
     ap.add_argument("--rig-calibration", type=str, default="", help="Optional multikonnect_rig.json path for Multi-Kinect worker")
     ap.add_argument("--open", type=Path, default=None, help="Open a recorded kononect_clip_*.zip clip immediately on launch")
+    ap.add_argument("--avatar", type=Path, default=None, help="3D avatar (.glb/.gltf/.blend/Sketchfab .zip) driven by the tracked skeleton")
     ap.add_argument("--connect", action="store_true", help="Auto-connect to the first detected camera on launch")
+    ap.add_argument("--all-cameras", action="store_true", help="With --connect: all Kinects together with all PS3 Eyes and webcams")
     args = ap.parse_args()
 
     if args.multikinect_skeleton_worker:
@@ -8074,7 +8526,7 @@ def main() -> int:
         )
         return 1
 
-    return launch_fluent_studio(initial_zip=args.open, auto_connect=args.connect)
+    return launch_fluent_studio(initial_zip=args.open, auto_connect=args.connect, avatar_path=args.avatar, all_cameras=args.all_cameras)
 
 
 if __name__ == "__main__":

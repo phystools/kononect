@@ -33,6 +33,7 @@ from bench_stream import (
     list_kinect_devices,
 )
 from ..camera import HardwareProfile, KinectCamera, RangeMode
+from .device_clock import DeviceClock
 from .types import CameraExtrinsics, CameraIntrinsics, CameraModality, CameraObservation
 
 PS3_EYE_VID = 0x1415
@@ -210,19 +211,19 @@ class KinectNode(CameraNode):
             if pkt.rgb_bgr is None and pkt.depth_m is None:
                 return None
             fps = max(pkt.rgb_fps, pkt.depth_fps, 30.0)
-            ts = pkt.rgb_ts if pkt.rgb_bgr is not None else pkt.depth_ts
+            ts = pkt.rgb_ts - pkt.rgb_age_s if pkt.rgb_bgr is not None else pkt.depth_ts - pkt.depth_age_s
             seq = pkt.rgb_seq if pkt.rgb_bgr is not None else pkt.depth_seq
         elif self.modality == CameraModality.DEPTH:
             if pkt.depth_m is None:
                 return None
             fps = max(pkt.depth_fps, 30.0)
-            ts = pkt.depth_ts
+            ts = pkt.depth_ts - pkt.depth_age_s
             seq = pkt.depth_seq
         else:
             if pkt.rgb_bgr is None:
                 return None
             fps = max(pkt.rgb_fps, 30.0)
-            ts = pkt.rgb_ts
+            ts = pkt.rgb_ts - pkt.rgb_age_s
             seq = pkt.rgb_seq
         rgb_out = None
         if self.modality != CameraModality.DEPTH and pkt.rgb_bgr is not None:
@@ -230,7 +231,7 @@ class KinectNode(CameraNode):
         return CameraObservation(
             cam_id=self.cam_id,
             modality=self.modality,
-            timestamp=ts - (0.5 / fps),
+            timestamp=ts,
             intrinsics=self.intrinsics,
             extrinsics=self.extrinsics,
             rgb_bgr=rgb_out,
@@ -242,6 +243,9 @@ class KinectNode(CameraNode):
             seq=seq,
             exposure_s=0.5 / fps,
             depth_is_kinect_ir=(self.modality == CameraModality.RGBD),
+            depth_timestamp=pkt.depth_ts - pkt.depth_age_s if pkt.depth_m is not None and pkt.depth_ts > 0.0 else None,
+            readout_s=pkt.rgb_readout_s,
+            depth_readout_s=pkt.depth_readout_s,
         )
 
 
@@ -638,6 +642,8 @@ class PS3EyeNode(CameraNode):
         self._latest: CameraObservation | None = None
         self._seq = 0
         self._ts_win: list[float] = []
+        self._device_clock = DeviceClock()
+        self._frame_began: float | None = None
 
     def start(self) -> None:
         self._stop_evt.clear()
@@ -693,6 +699,7 @@ class PS3EyeNode(CameraNode):
         self._thread.start()
 
     def _publish_frame(self, bgr: np.ndarray, now: float) -> None:
+        began, self._frame_began = self._frame_began, None
         self._ts_win.append(now)
         if len(self._ts_win) > 30:
             del self._ts_win[:-30]
@@ -702,6 +709,9 @@ class PS3EyeNode(CameraNode):
             else float(self.fps)
         )
         self._seq += 1
+        # The camera stamps the start of a picture with its own clock, without the delays and jitter of USB
+        if began is not None and -0.005 < now - (began + 1.0 / max(fps, 30.0)) < 0.08:
+            now = began + 1.0 / max(fps, 30.0)
         obs = CameraObservation(
             cam_id=self.cam_id,
             modality=CameraModality.RGB,
@@ -713,6 +723,7 @@ class PS3EyeNode(CameraNode):
             fps=fps,
             seq=self._seq,
             exposure_s=0.5 / max(fps, 30.0),
+            readout_s=0.94 / max(fps, 30.0),                       # 480 of 510 rows
         )
         with self._lock:
             self._latest = obs
@@ -778,6 +789,7 @@ class PS3EyeNode(CameraNode):
                 fid = flags & 0x01
                 payload = mv[off + 12 : off + chunk_len]
                 if pts != last_pts or fid != last_fid:
+                    self._frame_began = self._device_clock.observe(pts, now)
                     last_pts = pts
                     last_fid = fid
                     cur.clear()

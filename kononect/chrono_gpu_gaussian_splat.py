@@ -45,6 +45,7 @@ from kinect_turbo_capture import (
     FY_RGB,
     T_IR_TO_RGB,
 )
+from .multikonnect.cloud_fusion import backproject_depth_to_world
 from .multikonnect.types import CameraExtrinsics, CameraIntrinsics
 
 
@@ -110,6 +111,21 @@ struct AuxCamParams {
     float accent_b;
     float accent_g;
     float accent_r;
+    float k1, k2;                     // radial lens distortion
+    float gain_b, gain_g, gain_r;     // color match to the Kinect RGB cameras
+};
+
+// One depth camera, used to test world points against what that camera measured
+struct DepthCheckCam {
+    int W;
+    int H;
+    int flip_x;
+    int view_idx;
+    float fx, fy, cx, cy;             // in depth-map pixels
+    float r00, r01, r02;              // Kononect World -> depth camera
+    float r10, r11, r12;
+    float r20, r21, r22;
+    float tx, ty, tz;
 };
 
 struct RenderCamParams {
@@ -164,6 +180,66 @@ GS_INLINE unsigned int pack_bgra(float b, float g, float r, float a) {
     unsigned int ur = (unsigned int)gs_clamp(r + 0.5f, 0.0f, 255.0f);
     unsigned int ua = (unsigned int)gs_clamp(a * 255.0f + 0.5f, 0.0f, 255.0f);
     return ub | (ug << 8) | (ur << 16) | (ua << 24);
+}
+
+#define GS_DEPTH_SLOT 307200   // 640 * 480 floats per depth camera
+#define GS_SEEN_THROUGH 1      // a camera measured a surface clearly behind the point: that space is empty
+#define GS_ON_SURFACE 2        // a camera measured a surface at the point
+
+GS_INLINE int depth_sight(
+    const float* __restrict__ deps,
+    const DepthCheckCam* __restrict__ C,
+    float wx, float wy, float wz,
+    float tol_abs, float tol_rel
+) {
+    float z = C->r20 * wx + C->r21 * wy + C->r22 * wz + C->tz;
+    if (z < 0.30f) return 0;
+    float iz = 1.0f / z;
+    float u = (C->r00 * wx + C->r01 * wy + C->r02 * wz + C->tx) * C->fx * iz + C->cx;
+    float v = (C->r10 * wx + C->r11 * wy + C->r12 * wz + C->ty) * C->fy * iz + C->cy;
+    if (C->flip_x) u = (float)(C->W - 1) - u;
+    int x = (int)(u + 0.5f), y = (int)(v + 0.5f);
+    if (u < 3.0f || v < 3.0f || x >= C->W - 3 || y >= C->H - 3) return 0;
+    float tol = fmaxf(tol_abs, tol_rel * z);
+    const int ox[5] = {0, -3, 3, 0, 0};
+    const int oy[5] = {0, 0, 0, -3, 3};
+    int n = 0, on = 0;
+    float dmin = 1e9f;
+    for (int i = 0; i < 5; ++i) {
+        float d = deps[(y + oy[i]) * C->W + x + ox[i]];
+        if (!(d > 0.30f)) continue;
+        ++n;
+        if (d < dmin) dmin = d;
+        if (fabsf(d - z) <= tol) ++on;
+    }
+    if (on > 0) return GS_ON_SURFACE;
+    // Every sample must lie behind the point, so that silhouettes next to it do not count as empty space
+    if (n >= 4 && z < dmin - tol) return GS_SEEN_THROUGH;
+    return 0;
+}
+
+GS_INLINE int depth_sight_any(
+    const float* __restrict__ deps,
+    const DepthCheckCam* __restrict__ cams,
+    int n_cams, int skip_view,
+    float wx, float wy, float wz,
+    float tol_abs, float tol_rel
+) {
+    int out = 0;
+    for (int c = 0; c < n_cams; ++c) {
+        if (cams[c].view_idx == skip_view) continue;
+        out |= depth_sight(deps + c * GS_DEPTH_SLOT, cams + c, wx, wy, wz, tol_abs, tol_rel);
+    }
+    return out;
+}
+
+GS_INLINE void aux_project(const AuxCamParams* __restrict__ A, float xc, float yc, float inv_z, float& u, float& v) {
+    float x = xc * inv_z, y = yc * inv_z;
+    float r2 = x * x + y * y;
+    if (r2 > 1.0f) r2 = 1.0f;         // the polynomial is only valid inside the picture
+    float d = 1.0f + r2 * (A->k1 + r2 * A->k2);
+    u = x * d * A->fx + A->cx;
+    v = y * d * A->fy + A->cy;
 }
 
 GS_INLINE void depth_colormap_turbo_approx(float t, float& ob, float& og, float& or_c) {
@@ -230,7 +306,10 @@ extern "C" __global__ void k_depth_to_surfel_gaussians(
     unsigned int* __restrict__ g_bgr_op,
     unsigned int* __restrict__ g_meta,
     unsigned int* __restrict__ g_count,
-    int max_gaussians
+    int max_gaussians,
+    const float* __restrict__ all_deps,
+    const DepthCheckCam* __restrict__ chk,
+    int n_chk
 ) {
     int st = P->stride;
     int sw = (P->W + st - 1) / st;
@@ -292,6 +371,9 @@ extern "C" __global__ void k_depth_to_surfel_gaussians(
         (y1d != y && fabsf(d_dep[y1d * P->W + x] - z) <= dz_lim)
     );
 
+    // A reading that none, or only one, of its neighbours supports is sensor noise
+    if (adj_ok < 2) return;
+
     float dz_dx = 0.0f;
     if (ok_l && ok_r) dz_dx = (zr - zl) * (1.0f / 6.0f);
     else if (ok_r)    dz_dx = (zr - z) * (1.0f / 3.0f);
@@ -316,9 +398,17 @@ extern "C" __global__ void k_depth_to_surfel_gaussians(
     float v_cv_z = dz_dy * sc;
 
     // Transform center and tangent semi-axes into Kononect World (X right, Y up, Z forward)
-    float wx = P->r00 * x_cv + P->r01 * y_cv + P->r02 * z + P->tx;
-    float wy = P->r10 * x_cv + P->r11 * y_cv + P->r12 * z + P->ty;
-    float wz = P->r20 * x_cv + P->r21 * y_cv + P->r22 * z + P->tz;
+    // (extrinsics belong to the RGB lens; a Kinect's depth lens sits beside it)
+    float xo = x_cv + (P->depth_is_kinect_ir ? P->tx_ir : 0.0f);
+    float yo = y_cv + (P->depth_is_kinect_ir ? P->ty_ir : 0.0f);
+    float zo = z + (P->depth_is_kinect_ir ? P->tz_ir : 0.0f);
+    float wx = P->r00 * xo + P->r01 * yo + P->r02 * zo + P->tx;
+    float wy = P->r10 * xo + P->r11 * yo + P->r12 * zo + P->ty;
+    float wz = P->r20 * xo + P->r21 * yo + P->r22 * zo + P->tz;
+
+    // Edge readings that another depth camera sees straight through are smeared between near and far surfaces.
+    // The tolerance is wide so that a small alignment error between the cameras removes nothing real.
+    if (adj_ok < 4 && (depth_sight_any(all_deps, chk, n_chk, P->cam_idx, wx, wy, wz, 0.20f, 0.07f) & GS_SEEN_THROUGH)) return;
 
     float ux = P->r00 * u_cv_x + P->r01 * u_cv_y + P->r02 * u_cv_z;
     float uy = P->r10 * u_cv_x + P->r11 * u_cv_y + P->r12 * u_cv_z;
@@ -407,12 +497,13 @@ extern "C" __global__ void k_multiview_rgb_contribute(
     if (zc <= 0.30f || zc >= 6.50f) return;
 
     float inv_z = 1.0f / zc;
-    float u = xc * A->fx * inv_z + A->cx;
-    float v = yc * A->fy * inv_z + A->cy;
+    float u, v;
+    aux_project(A, xc, yc, inv_z, u, v);
     if (u < 2.0f || u >= (float)(A->W - 3) || v < 2.0f || v >= (float)(A->H - 3)) return;
 
     float ab, ag, ar;
     sample_rgb_bilinear(aux_rgb, A->W, A->H, u, v, ab, ag, ar);
+    ab *= A->gain_b; ag *= A->gain_g; ar *= A->gain_r;
 
     unsigned int pk = g_bgr_op[idx];
     float cb = (float)(pk & 0xFFu);
@@ -425,9 +516,9 @@ extern "C" __global__ void k_multiview_rgb_contribute(
     float l_a = 0.114f * ab + 0.587f * ag + 0.299f * ar + 1.0f;
     float d_ch = fabsf(cb / l_k - ab / l_a) + fabsf(cg / l_k - ag / l_a) + fabsf(cr / l_k - ar / l_a);
 
-    // Only blend albedo in True RGB mode when views chromatically agree (boosts shadowed/noisy regions!)
-    if (color_mode == 0 && d_ch < 0.42f) {
-        float w_aux = (l_k < 28.0f && l_a > 36.0f) ? 0.38f : 0.18f;
+    // The Kinect's own color is registered to its depth. Borrow from another camera only where the Kinect is too dark.
+    if (color_mode == 0 && d_ch < 0.42f && l_k < 28.0f && l_a > 36.0f) {
+        float w_aux = 0.38f;
         cb = (1.0f - w_aux) * cb + w_aux * ab;
         cg = (1.0f - w_aux) * cg + w_aux * ag;
         cr = (1.0f - w_aux) * cr + w_aux * ar;
@@ -460,7 +551,11 @@ extern "C" __global__ void k_plane_sweep_stereo_spawn(
     unsigned int* __restrict__ g_bgr_op,
     unsigned int* __restrict__ g_meta,
     unsigned int* __restrict__ g_count,
-    int max_gaussians
+    int max_gaussians,
+    const float* __restrict__ all_deps,
+    const DepthCheckCam* __restrict__ chk,
+    int n_chk,
+    unsigned int* __restrict__ verdict   // [0] confirmed by a depth camera, [1] contradicted
 ) {
     int gx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     int gy = (int)(blockIdx.y * blockDim.y + threadIdx.y);
@@ -499,8 +594,15 @@ extern "C" __global__ void k_plane_sweep_stereo_spawn(
     // Precompute camera-local unit-Z ray + 3x3 tangent basis in World coordinates
     float inv_fx = 1.0f / fmaxf(A_ref->fx, 1.0f);
     float inv_fy = 1.0f / fmaxf(A_ref->fy, 1.0f);
-    float dx_r = (u0 - A_ref->cx) * inv_fx;
-    float dy_r = (v0 - A_ref->cy) * inv_fy;
+    float dx_d = (u0 - A_ref->cx) * inv_fx;
+    float dy_d = (v0 - A_ref->cy) * inv_fy;
+    float dx_r = dx_d, dy_r = dy_d;
+    for (int it = 0; it < 4; ++it) {   // undo the lens distortion
+        float r2 = dx_r * dx_r + dy_r * dy_r;
+        if (r2 > 1.0f) r2 = 1.0f;
+        float idd = 1.0f / fmaxf(1.0f + r2 * (A_ref->k1 + r2 * A_ref->k2), 0.4f);
+        dx_r = dx_d * idd; dy_r = dy_d * idd;
+    }
     float rwx = A_ref->ir00 * dx_r + A_ref->ir01 * dy_r + A_ref->ir02;
     float rwy = A_ref->ir10 * dx_r + A_ref->ir11 * dy_r + A_ref->ir12;
     float rwz = A_ref->ir20 * dx_r + A_ref->ir21 * dy_r + A_ref->ir22;
@@ -538,8 +640,8 @@ extern "C" __global__ void k_plane_sweep_stereo_spawn(
                 float yc = A_nbr->r10 * wx + A_nbr->r11 * wy + A_nbr->r12 * wz + A_nbr->ty;
                 float zc = A_nbr->r20 * wx + A_nbr->r21 * wy + A_nbr->r22 * wz + A_nbr->tz;
                 if (zc <= 0.30f) { valid_p = 0; break; }
-                float un = xc * A_nbr->fx / zc + A_nbr->cx;
-                float vn = yc * A_nbr->fy / zc + A_nbr->cy;
+                float un, vn;
+                aux_project(A_nbr, xc, yc, 1.0f / zc, un, vn);
                 if (un < 1.0f || un >= (float)(A_nbr->W - 2) || vn < 1.0f || vn >= (float)(A_nbr->H - 2)) {
                     valid_p = 0; break;
                 }
@@ -597,6 +699,11 @@ extern "C" __global__ void k_plane_sweep_stereo_spawn(
     float wy = A_ref->cw_y + z_best * rwy;
     float wz = A_ref->cw_z + z_best * rwz;
 
+    // Where a depth camera measured this spot, its reading wins; the match only tells how good this pair is
+    int sight = depth_sight_any(all_deps, chk, n_chk, -1, wx, wy, wz, 0.08f, 0.04f);
+    if (sight & GS_ON_SURFACE) { atomicAdd(verdict, 1u); return; }
+    if (sight & GS_SEEN_THROUGH) { atomicAdd(verdict + 1, 1u); return; }
+
     // Spawned surfel footprint matches stereo grid cell size
     float step_u = ((float)A_ref->W / (float)grid_W) * 0.72f * z_best * inv_fx;
     float step_v = ((float)A_ref->H / (float)grid_H) * 0.72f * z_best * inv_fy;
@@ -631,6 +738,7 @@ extern "C" __global__ void k_plane_sweep_stereo_spawn(
         depth_colormap_turbo_approx(t, cb, cg, cr);
     } else {
         sample_rgb_bilinear(ref_rgb, A_ref->W, A_ref->H, u0, v0, cb, cg, cr);
+        cb *= A_ref->gain_b; cg *= A_ref->gain_g; cr *= A_ref->gain_r;
     }
 
     float op = gs_clamp((best_sc - (zncc_thresh - 0.12f)) * 3.2f, 0.42f, 0.90f);
@@ -695,7 +803,7 @@ extern "C" __global__ void k_bg_hash_clear(
 
 // Kernel B1: Update persistent static-background 3D Gaussian map & classify live Gaussians (FG vs BG!)
 extern "C" __global__ void k_bg_update_and_classify(
-    const float* __restrict__ g_px, const float* __restrict__ g_py, const float* __restrict__ g_pz,
+    float* __restrict__ g_px, float* __restrict__ g_py, float* __restrict__ g_pz,
     const float* __restrict__ g_ux, const float* __restrict__ g_uy, const float* __restrict__ g_uz,
     const float* __restrict__ g_vx, const float* __restrict__ g_vy, const float* __restrict__ g_vz,
     const unsigned int* __restrict__ g_bgr_op,
@@ -710,6 +818,7 @@ extern "C" __global__ void k_bg_update_and_classify(
     unsigned int* __restrict__ bg_bgr_op,
     unsigned int* __restrict__ bg_hits,
     int* __restrict__ bg_last_frame,
+    int* __restrict__ bg_cam,
     unsigned int* __restrict__ fg_indices_out,
     unsigned int* __restrict__ fg_count_out,
     int max_fg_indices,
@@ -761,9 +870,20 @@ extern "C" __global__ void k_bg_update_and_classify(
         );
     }
 
+    int from_depth = (((g_meta[idx] >> 8) & 0xFFu) == 0u);
     if (mature_match && matched_bg >= 0) {
         // STATIC BACKGROUND MATCH -> tag live Gaussian as BG (fg=0), EMA-denoise persistent surfel!
         g_meta[idx] &= ~(1u << 24);
+        // Slide the live reading onto the remembered surface, so walls and floors stop shimmering with sensor noise
+        float nx = bg_uy[matched_bg] * bg_vz[matched_bg] - bg_uz[matched_bg] * bg_vy[matched_bg];
+        float ny = bg_uz[matched_bg] * bg_vx[matched_bg] - bg_ux[matched_bg] * bg_vz[matched_bg];
+        float nz = bg_ux[matched_bg] * bg_vy[matched_bg] - bg_uy[matched_bg] * bg_vx[matched_bg];
+        float nn = nx * nx + ny * ny + nz * nz;
+        if (nn > 1e-16f) {
+            float off = 0.85f * ((bg_px[matched_bg] - wx) * nx + (bg_py[matched_bg] - wy) * ny + (bg_pz[matched_bg] - wz) * nz) / nn;
+            g_px[idx] = wx + off * nx; g_py[idx] = wy + off * ny; g_pz[idx] = wz + off * nz;
+        }
+        if (!from_depth) return;
         int prev_f = atomicExch(&bg_last_frame[matched_bg], B->frame_id);
         if (prev_f != B->frame_id) {
             float a = B->ema_alpha;
@@ -777,8 +897,16 @@ extern "C" __global__ void k_bg_update_and_classify(
             float og = ia * (float)((pk_o >> 8) & 0xFFu) + a * (float)((pk_n >> 8) & 0xFFu);
             float or_c = ia * (float)((pk_o >> 16) & 0xFFu) + a * (float)((pk_n >> 16) & 0xFFu);
             bg_bgr_op[matched_bg] = pack_bgra(ob, og, or_c, 0.92f);
+            if (bg_cam[matched_bg] == (int)(g_meta[idx] & 0xFFu)) {   // smooth the orientation too
+                bg_ux[matched_bg] = ia * bg_ux[matched_bg] + a * g_ux[idx];
+                bg_uy[matched_bg] = ia * bg_uy[matched_bg] + a * g_uy[idx];
+                bg_uz[matched_bg] = ia * bg_uz[matched_bg] + a * g_uz[idx];
+                bg_vx[matched_bg] = ia * bg_vx[matched_bg] + a * g_vx[idx];
+                bg_vy[matched_bg] = ia * bg_vy[matched_bg] + a * g_vy[idx];
+                bg_vz[matched_bg] = ia * bg_vz[matched_bg] + a * g_vz[idx];
+            }
             unsigned int h_cur = bg_hits[matched_bg];
-            if (h_cur < 255u) bg_hits[matched_bg] = h_cur + 1u;
+            if (h_cur < 60u) bg_hits[matched_bg] = h_cur + 1u;
         }
         return;
     }
@@ -794,6 +922,8 @@ extern "C" __global__ void k_bg_update_and_classify(
 
     // Only learn/promote new background voxels OUTSIDE the actively tracked person's 3D bounding box!
     if (in_person) return;
+    // The room is learned from measured depth only, never from stereo guesses
+    if (!from_depth) return;
 
     if (matched_bg >= 0) {
         // Existing immature candidate voxel: bump hit count once per frame
@@ -805,7 +935,7 @@ extern "C" __global__ void k_bg_update_and_classify(
             bg_py[matched_bg] = ia * bg_py[matched_bg] + a * wy;
             bg_pz[matched_bg] = ia * bg_pz[matched_bg] + a * wz;
             unsigned int h_cur = bg_hits[matched_bg];
-            if (h_cur < 255u) bg_hits[matched_bg] = h_cur + 1u;
+            if (h_cur < 60u) bg_hits[matched_bg] = h_cur + 1u;
         }
         return;
     }
@@ -825,12 +955,80 @@ extern "C" __global__ void k_bg_update_and_classify(
                 bg_bgr_op[bid] = g_bgr_op[idx];
                 bg_hits[bid] = 1u;
                 bg_last_frame[bid] = B->frame_id;
+                bg_cam[bid] = (int)(g_meta[idx] & 0xFFu);
                 __threadfence();
                 hash_vals[hidx] = (int)bid;
             }
             return;
         }
         if (prev_k == key) return;
+    }
+}
+
+// Kernel B3: Forget background that is no longer there. A surfel loses its hits when a depth camera looks straight
+// through it (someone moved, a door opened, or it was noise), and unconfirmed surfels fade unless seen repeatedly.
+extern "C" __global__ void k_bg_carve(
+    const float* __restrict__ bg_px, const float* __restrict__ bg_py, const float* __restrict__ bg_pz,
+    unsigned int* __restrict__ bg_hits,
+    const int* __restrict__ bg_last_frame,
+    const int* __restrict__ bg_cam,
+    const unsigned int* __restrict__ bg_count,
+    int max_bg_surfels,
+    int frame_id,
+    int mature_hits,
+    const float* __restrict__ all_deps,
+    const DepthCheckCam* __restrict__ chk,
+    int n_chk
+) {
+    int bid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int n_bg = (int)(*bg_count);
+    if (n_bg > max_bg_surfels) n_bg = max_bg_surfels;
+    if (bid >= n_bg) return;
+    int h = (int)bg_hits[bid];
+    if (h <= 0) return;
+    int loss = 0;
+    for (int c = 0; c < n_chk; ++c) {
+        // The camera that measured the surfel judges it strictly; others get room for alignment error
+        int own = (chk[c].view_idx == bg_cam[bid]);
+        int s = depth_sight(all_deps + c * GS_DEPTH_SLOT, chk + c, bg_px[bid], bg_py[bid], bg_pz[bid],
+                            own ? 0.07f : 0.20f, own ? 0.04f : 0.07f);
+        if (s & GS_SEEN_THROUGH) loss += own ? 4 : 2;
+    }
+    if (loss == 0 && h < mature_hits && bg_last_frame[bid] != frame_id && ((frame_id + bid) & 1)) loss = 1;
+    if (loss > 0) bg_hits[bid] = (unsigned int)(h > loss ? h - loss : 0);
+}
+
+// Kernel B4: Copy the surviving surfels into the spare bank and hash table, so forgotten ones free their slots
+extern "C" __global__ void k_bg_compact(
+    const float* const* __restrict__ src,     // 9 float arrays: position, u, v
+    float* const* __restrict__ dst,
+    const unsigned int* __restrict__ s_bgr, const unsigned int* __restrict__ s_hits,
+    const int* __restrict__ s_last, const int* __restrict__ s_cam,
+    unsigned int* __restrict__ t_bgr, unsigned int* __restrict__ t_hits,
+    int* __restrict__ t_last, int* __restrict__ t_cam,
+    const unsigned int* __restrict__ s_count, unsigned int* __restrict__ t_count,
+    unsigned int* __restrict__ t_keys, int* __restrict__ t_vals,
+    int max_bg_surfels, int hash_cap, float inv_voxel_m
+) {
+    int bid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int n_bg = (int)(*s_count);
+    if (n_bg > max_bg_surfels) n_bg = max_bg_surfels;
+    if (bid >= n_bg || s_hits[bid] == 0u) return;
+    int mask = hash_cap - 1;
+    unsigned int key = bg_pack_voxel_key(
+        (int)floorf(src[0][bid] * inv_voxel_m), (int)floorf(src[1][bid] * inv_voxel_m), (int)floorf(src[2][bid] * inv_voxel_m));
+    unsigned int slot = bg_hash_u32(key, mask);
+    for (int step = 0; step < 12; ++step) {
+        unsigned int hidx = (slot + (unsigned int)step) & (unsigned int)mask;
+        unsigned int prev_k = atomicCAS(&t_keys[hidx], 0u, key);
+        if (prev_k == key) return;            // two surfels drifted into one voxel: keep the first
+        if (prev_k != 0u) continue;
+        unsigned int nid = atomicAdd(t_count, 1u);
+        for (int a = 0; a < 9; ++a) dst[a][nid] = src[a][bid];
+        t_bgr[nid] = s_bgr[bid]; t_hits[nid] = s_hits[bid];
+        t_last[nid] = s_last[bid]; t_cam[nid] = s_cam[bid];
+        t_vals[hidx] = (int)nid;
+        return;
     }
 }
 
@@ -1130,7 +1328,8 @@ extern "C" __global__ void k_splat_ewa_accum(
             if (m2 > 5.0625f) continue;  // 2.25-sigma ellipse cutoff
             int p_off = row + px;
             float z_front = __uint_as_float(zmin_u32[p_off]);
-            float dz = sz - z_front;
+            // Readings of one surface differ by about 1% of the distance: within that, no splat hides another
+            float dz = sz - z_front - 0.010f * z_front;
             if (dz > z_cutoff) continue;
             float wz = (dz > 0.0f) ? __expf(-dz * inv_tau) : 1.0f;
             float w = op * __expf(-0.5f * m2) * wz;
@@ -1320,6 +1519,19 @@ class _AuxCamParamsC(ctypes.Structure):
         ("ir20", c_float), ("ir21", c_float), ("ir22", c_float),
         ("cw_x", c_float), ("cw_y", c_float), ("cw_z", c_float),
         ("accent_b", c_float), ("accent_g", c_float), ("accent_r", c_float),
+        ("k1", c_float), ("k2", c_float),
+        ("gain_b", c_float), ("gain_g", c_float), ("gain_r", c_float),
+    ]
+
+
+class _DepthCheckCamC(ctypes.Structure):
+    _fields_ = [
+        ("W", c_int), ("H", c_int), ("flip_x", c_int), ("view_idx", c_int),
+        ("fx", c_float), ("fy", c_float), ("cx", c_float), ("cy", c_float),
+        ("r00", c_float), ("r01", c_float), ("r02", c_float),
+        ("r10", c_float), ("r11", c_float), ("r12", c_float),
+        ("r20", c_float), ("r21", c_float), ("r22", c_float),
+        ("tx", c_float), ("ty", c_float), ("tz", c_float),
     ]
 
 
@@ -1365,6 +1577,7 @@ class GaussianSplatStats:
     bg_mature: bool = False
     aux_views_fused: int = 0
     stereo_pairs_swept: int = 0
+    stereo_pairs_trusted: int = 0
     build_ms: float = 0.0
     render_ms: float = 0.0
     total_ms: float = 0.0
@@ -1526,8 +1739,14 @@ class ChronoGpuGaussianSplatEngine:
         self._bg_hash_cap = 524_288  # Power of 2 (512K buckets @ 2.5 cm voxels)
         self._max_bg_surfels = 196_608
         self._bg_mature_hits = 5
+        self._bg_inv_voxel_m = 40.0  # 2.5 cm voxels -> silky watertight room background fill!
+        self._bg_compact_frame = 0
         self._bg_frame_id = 0
         self._bg_last_mode_key: tuple[int, bool] | None = None
+        self._stereo_votes: dict[tuple[str, str], list[float]] = {}   # camera pair -> decayed [confirmed, contradicted]
+        self._color_gain: dict[str, np.ndarray] = {}                  # RGB camera -> BGR gain that matches the Kinects
+        self._color_tick = 0
+        self._bg_cam_pose: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
         with self.ctx.lock:
             self.ctx.ensure_device_current()
@@ -1540,6 +1759,8 @@ class ChronoGpuGaussianSplatEngine:
             self.fn_bg_clear = int(self.ctx.shim.cu_module_get_function(self.mod, "k_bg_hash_clear"))
             self.fn_bg_upd = int(self.ctx.shim.cu_module_get_function(self.mod, "k_bg_update_and_classify"))
             self.fn_bg_emit = int(self.ctx.shim.cu_module_get_function(self.mod, "k_bg_emit_persistent_fill"))
+            self.fn_bg_carve = int(self.ctx.shim.cu_module_get_function(self.mod, "k_bg_carve"))
+            self.fn_bg_compact = int(self.ctx.shim.cu_module_get_function(self.mod, "k_bg_compact"))
             self.fn_clear = int(self.ctx.shim.cu_module_get_function(self.mod, "k_splat_clear"))
             self.fn_ewa_dep = int(self.ctx.shim.cu_module_get_function(self.mod, "k_splat_ewa_depth"))
             self.fn_ewa_acc = int(self.ctx.shim.cu_module_get_function(self.mod, "k_splat_ewa_accum"))
@@ -1562,23 +1783,29 @@ class ChronoGpuGaussianSplatEngine:
             self.d_count = _alloc(256)
             self.d_fg_count = _alloc(256)
 
-            # Resident Persistent Background 3D Spatial Hash + Surfel Bank (~10.5 MB VRAM)
+            # Resident Persistent Background 3D Spatial Hash + Surfel Bank (~10.5 MB VRAM), plus a spare of each that
+            # `_compact_background` copies the surviving surfels into
             B = self._max_bg_surfels
-            self.d_bg_hkeys = _alloc(self._bg_hash_cap * 4)
-            self.d_bg_hvals = _alloc(self._bg_hash_cap * 4)
-            self.d_bg_count = _alloc(256)
-            self.d_bg_px = _alloc(B * 4); self.d_bg_py = _alloc(B * 4); self.d_bg_pz = _alloc(B * 4)
-            self.d_bg_ux = _alloc(B * 4); self.d_bg_uy = _alloc(B * 4); self.d_bg_uz = _alloc(B * 4)
-            self.d_bg_vx = _alloc(B * 4); self.d_bg_vy = _alloc(B * 4); self.d_bg_vz = _alloc(B * 4)
-            self.d_bg_bgr_op = _alloc(B * 4)
-            self.d_bg_hits = _alloc(B * 4)
-            self.d_bg_last_f = _alloc(B * 4)
+            banks = [
+                {
+                    **{k: _alloc(self._bg_hash_cap * 4) for k in ("hkeys", "hvals")},
+                    "count": _alloc(256),
+                    **{k: _alloc(B * 4) for k in ("px", "py", "pz", "ux", "uy", "uz", "vx", "vy", "vz", "bgr_op", "hits", "last_f", "cam")},
+                }
+                for _ in range(2)
+            ]
+            self._bg_spare = banks[1]
+            self._use_bg_bank(banks[0])
+            self.d_bg_ptrs = _alloc(256)
             self.d_bg_params = _alloc(ctypes.sizeof(_BgPersistParamsC))
 
             # Resident sensor upload staging (up to 1280x720 RGB + 640x480 depth + 2nd RGB for plane-sweep)
             self._max_dep_bytes = 640 * 480 * 4
+            self._max_check_cams = 8  # depth maps kept on the GPU to test splats against; more cameras still add splats
             self._max_rgb_bytes = 1280 * 720 * 3
-            self.d_dep_in = _alloc(self._max_dep_bytes)
+            self.d_dep_in = _alloc(self._max_dep_bytes * (self._max_check_cams + 1))
+            self.d_check_cams = _alloc(ctypes.sizeof(_DepthCheckCamC) * self._max_check_cams)
+            self.d_verdict = _alloc(256)
             self.d_rgb_a = _alloc(self._max_rgb_bytes)
             self.d_rgb_b = _alloc(self._max_rgb_bytes)
             self.d_dp_params = _alloc(ctypes.sizeof(_DepthViewParamsC))
@@ -1610,6 +1837,9 @@ class ChronoGpuGaussianSplatEngine:
             self._h_aux_a_buf = PinnedHostBuffer(self.ctx.shim, ((ctypes.sizeof(_AuxCamParamsC) + 15) & ~15,), np.uint8)
             self._h_aux_b_buf = PinnedHostBuffer(self.ctx.shim, ((ctypes.sizeof(_AuxCamParamsC) + 15) & ~15,), np.uint8)
             self._h_rc_buf = PinnedHostBuffer(self.ctx.shim, (self._rc_stride * self._max_batch_views,), np.uint8)
+            self._h_check_buf = PinnedHostBuffer(self.ctx.shim, (ctypes.sizeof(_DepthCheckCamC) * self._max_check_cams,), np.uint8)
+            self._h_verdict = PinnedHostBuffer(self.ctx.shim, (4,), np.uint32)
+            self._h_bg_ptrs = PinnedHostBuffer(self.ctx.shim, (18,), np.uint64)
             self._h_bg_buf = PinnedHostBuffer(self.ctx.shim, ((ctypes.sizeof(_BgPersistParamsC) + 15) & ~15,), np.uint8)
 
             # Initialize clean empty persistent background voxel hash table on GPU
@@ -1623,10 +1853,78 @@ class ChronoGpuGaussianSplatEngine:
             )
             self.ctx.shim.cu_stream_synchronize(self.ctx.stream)
 
+    def _use_bg_bank(self, bank: dict[str, int]) -> None:
+        self._bg_bank = bank
+        for k, ptr in bank.items():
+            setattr(self, f"d_bg_{k}", ptr)
+
+    def _compact_background(self) -> None:
+        """Drop forgotten background surfels, so that the map never fills up with old noise. Caller holds the locks."""
+        sh, st = self.ctx.shim, self.ctx.stream
+        old, new = self._bg_bank, self._bg_spare
+        cols = ("px", "py", "pz", "ux", "uy", "uz", "vx", "vy", "vz")
+        self._h_bg_ptrs.arr[:9] = [old[c] for c in cols]
+        self._h_bg_ptrs.arr[9:18] = [new[c] for c in cols]
+        sh.cu_memcpy_htod_async(self.d_bg_ptrs, self._h_bg_ptrs.ptr, 18 * 8, st)
+        sh.cu_launch_kernel(
+            self.fn_bg_clear, ((self._bg_hash_cap + 255) // 256, 1, 1), (256, 1, 1),
+            [c_uint64(new["hkeys"]), c_uint64(new["hvals"]), c_uint64(new["count"]), c_int(self._bg_hash_cap)],
+            0, st,
+        )
+        sh.cu_launch_kernel(
+            self.fn_bg_compact, ((self._max_bg_surfels + 255) // 256, 1, 1), (256, 1, 1),
+            [
+                c_uint64(self.d_bg_ptrs), c_uint64(self.d_bg_ptrs + 9 * 8),
+                *(c_uint64(b[k]) for b in (old, new) for k in ("bgr_op", "hits", "last_f", "cam")),
+                c_uint64(old["count"]), c_uint64(new["count"]), c_uint64(new["hkeys"]), c_uint64(new["hvals"]),
+                c_int(self._max_bg_surfels), c_int(self._bg_hash_cap), c_float(self._bg_inv_voxel_m),
+            ],
+            0, st,
+        )
+        sh.cu_stream_synchronize(st)
+        self._bg_spare = old
+        self._use_bg_bank(new)
+
+    def _update_color_gain(self, cam: str, vw: Any, depth_views: Sequence[Any]) -> None:
+        """Learn the per-channel gain that makes a webcam's picture match the Kinects' colors (webcams differ in white balance)."""
+        intr, ext = getattr(vw, "intrinsics", None), getattr(vw, "extrinsics", None)
+        if intr is None or ext is None:
+            return
+        rgb = vw.rgb_bgr
+        h, w = rgb.shape[:2]
+        ours, theirs = [], []
+        for dv in depth_views:
+            if getattr(dv, "rgb_bgr", None) is None or dv.rgb_bgr.size == 0:
+                continue
+            pts, cols = backproject_depth_to_world(
+                dv.depth_m, getattr(dv, "extrinsics", None), rgb_bgr=dv.rgb_bgr,
+                depth_intrinsics=getattr(dv, "depth_intrinsics", None), dcol=int(getattr(dv, "dcol", 0)),
+                flip_depth_x=bool(getattr(dv, "flip_depth_x", False)),
+                depth_is_kinect_ir=bool(getattr(dv, "depth_is_kinect_ir", True)), stride=16,
+            )
+            if pts.shape[0] == 0:
+                continue
+            uv, z = ext.project_world(pts, intr)
+            uv = uv * (w / float(max(intr.width, 1)), h / float(max(intr.height, 1)))
+            ok = (z > 0.3) & np.all(uv >= 2, axis=1) & (uv[:, 0] < w - 3) & (uv[:, 1] < h - 3)
+            ui = uv[ok].astype(np.int32)
+            ours.append(rgb[ui[:, 1], ui[:, 0]].astype(np.float32))
+            theirs.append(cols[ok].astype(np.float32))
+        if not ours:
+            return
+        a, k = np.concatenate(ours), np.concatenate(theirs)
+        lit = (a.max(axis=1) > 40) & (a.max(axis=1) < 250) & (k.max(axis=1) > 40) & (k.max(axis=1) < 250)
+        if int(np.count_nonzero(lit)) < 60:
+            return
+        g = np.clip(np.median((k[lit] + 4.0) / (a[lit] + 4.0), axis=0), 0.35, 4.0)
+        old = self._color_gain.get(cam)
+        self._color_gain[cam] = g if old is None else 0.85 * old + 0.15 * g
+
     def reset_background(self) -> None:
         """Clear the persistent 3D static-background Gaussian map so the engine re-learns the current room."""
         with self._lock:
             self._bg_frame_id = 0
+            self._bg_compact_frame = 0
             with self.ctx.lock:
                 self.ctx.ensure_device_current()
                 sh = self.ctx.shim
@@ -1644,6 +1942,12 @@ class ChronoGpuGaussianSplatEngine:
     @property
     def last_stats(self) -> GaussianSplatStats:
         return self._last_stats
+
+    def _read_count(self) -> int:
+        sh, st = self.ctx.shim, self.ctx.stream
+        sh.cu_memcpy_dtoh_async(self.h_count.ptr, self.d_count, 4, st)
+        sh.cu_stream_synchronize(st)
+        return min(int(self.h_count.arr[0]), self.max_gaussians)
 
     def _upload_rgb(self, rgb_bgr: np.ndarray, slot_b: bool = False) -> tuple[int, int, int]:
         """Copy contiguous `(H, W, 3)` uint8 BGR into pinned staging + async H2D -> `(dev_ptr, W, H)`."""
@@ -1673,6 +1977,7 @@ class ChronoGpuGaussianSplatEngine:
         ext: CameraExtrinsics | None,
         accent_bgr: tuple[int, int, int],
         mirror_world_x: bool,
+        gain_bgr: np.ndarray | None = None,
     ) -> None:
         if intr is None:
             intr_u = CameraIntrinsics.default_pinhole(w, h, hfov_deg=60.0)
@@ -1700,6 +2005,66 @@ class ChronoGpuGaussianSplatEngine:
         dst_struct.accent_b = float(accent_bgr[0])
         dst_struct.accent_g = float(accent_bgr[1])
         dst_struct.accent_r = float(accent_bgr[2])
+        dc = getattr(intr_u, "dist_coeffs", None)
+        dst_struct.k1 = float(dc[0]) if dc is not None and len(dc) > 0 else 0.0
+        dst_struct.k2 = float(dc[1]) if dc is not None and len(dc) > 1 else 0.0
+        g = (1.0, 1.0, 1.0) if gain_bgr is None else gain_bgr
+        dst_struct.gain_b, dst_struct.gain_g, dst_struct.gain_r = float(g[0]), float(g[1]), float(g[2])
+
+    def _upload_depth_views(self, views: Sequence[Any], mirror_world_x: bool) -> tuple[dict[int, tuple[int, int, int, tuple[float, ...]]], int]:
+        """Put every depth map on the GPU. Returns `({view index: (pointer, w, h, (fx, fy, cx, cy))}, cameras to check against)`."""
+        sh, st = self.ctx.shim, self.ctx.stream
+        out: dict[int, tuple[int, int, int, tuple[float, ...]]] = {}
+        n_chk = 0
+        for vi, vw in enumerate(views):
+            dep = getattr(vw, "depth_m", None)
+            if dep is None or dep.size == 0 or n_chk >= self._max_check_cams:
+                continue
+            ptr = self.d_dep_in + n_chk * self._max_dep_bytes
+            w, h = self._upload_depth(dep, ptr)
+            is_kir = bool(getattr(vw, "depth_is_kinect_ir", True))
+            flip = bool(getattr(vw, "flip_depth_x", False))
+            fx, fy, cx, cy = k = self._depth_k(vw)
+            _, _, w2c_r, w2c_t = _extrinsics_c2w_w2c(getattr(vw, "extrinsics", None))
+            if is_kir:
+                w2c_t = w2c_t - np.asarray(T_IR_TO_RGB, dtype=np.float32)
+            sx, sy = w / 640.0, h / 480.0
+            half = 0.5 * float(getattr(vw, "dcol", 0)) if is_kir else 0.0
+            c = _DepthCheckCamC.from_address(self._h_check_buf.ptr + n_chk * ctypes.sizeof(_DepthCheckCamC))
+            c.W, c.H, c.flip_x, c.view_idx = w, h, int(flip), vi & 0xFF
+            c.fx, c.fy, c.cx, c.cy = fx * sx, fy * sy, (cx + (half if flip else -half)) * sx, cy * sy
+            mx = -1.0 if mirror_world_x else 1.0
+            c.r00, c.r01, c.r02 = mx * float(w2c_r[0, 0]), float(w2c_r[0, 1]), float(w2c_r[0, 2])
+            c.r10, c.r11, c.r12 = mx * float(w2c_r[1, 0]), float(w2c_r[1, 1]), float(w2c_r[1, 2])
+            c.r20, c.r21, c.r22 = mx * float(w2c_r[2, 0]), float(w2c_r[2, 1]), float(w2c_r[2, 2])
+            c.tx, c.ty, c.tz = float(w2c_t[0]), float(w2c_t[1]), float(w2c_t[2])
+            out[vi] = (ptr, w, h, k)
+            n_chk += 1
+        if n_chk:
+            sh.cu_memcpy_htod_async(self.d_check_cams, self._h_check_buf.ptr, n_chk * ctypes.sizeof(_DepthCheckCamC), st)
+        return out, n_chk
+
+    def _upload_depth(self, dep: np.ndarray, ptr: int) -> tuple[int, int]:
+        h, w = int(dep.shape[0]), int(dep.shape[1])
+        if h * w * 4 > self._max_dep_bytes:
+            dep = cv2.resize(dep.astype(np.float32, copy=False), (640, 480), interpolation=cv2.INTER_NEAREST)
+            h, w = 480, 640
+        n = h * w
+        np.copyto(self.h_dep_in.arr[:n], np.ascontiguousarray(dep, dtype=np.float32).ravel(), casting="unsafe")
+        self.ctx.shim.cu_memcpy_htod_async(ptr, self.h_dep_in.ptr, n * 4, self.ctx.stream)
+        self.ctx.shim.cu_stream_synchronize(self.ctx.stream)  # the pinned staging buffer is reused for the next camera
+        return w, h
+
+    @staticmethod
+    def _depth_k(vw: Any) -> tuple[float, float, float, float]:
+        """Depth lens `(fx, fy, cx, cy)` at 640x480."""
+        d_intr = getattr(vw, "depth_intrinsics", None)
+        if d_intr is not None:
+            sx, sy = 640.0 / float(max(d_intr.width, 1)), 480.0 / float(max(d_intr.height, 1))
+            return float(d_intr.fx) * sx, float(d_intr.fy) * sy, float(d_intr.cx) * sx, float(d_intr.cy) * sy
+        if bool(getattr(vw, "depth_is_kinect_ir", True)):
+            return float(FX_IR), float(FY_IR), float(CX_IR), float(CY_IR)
+        return float(FX_RGB), float(FY_RGB), float(CX_RGB), float(CY_RGB)
 
     def build_scene(
         self,
@@ -1716,7 +2081,7 @@ class ChronoGpuGaussianSplatEngine:
         persist_background: bool = True,
         person_box: tuple[np.ndarray, np.ndarray] | None = None,
         splat_scale: float = 0.64,
-        zncc_thresh: float = 0.76,
+        zncc_thresh: float = 0.93,
     ) -> GaussianSplatStats:
         """Build the live VRAM 3D Gaussian Splat cloud from ALL Kinect RGB-D + calibrated PS3 Eye / Webcam RGB views."""
         t0 = time.perf_counter()
@@ -1738,6 +2103,7 @@ class ChronoGpuGaussianSplatEngine:
                 mode_key_now = (cmode_i, bool(mirror_world_x))
                 if persist_background and self._bg_last_mode_key is not None and self._bg_last_mode_key != mode_key_now:
                     self._bg_frame_id = 0
+                    self._bg_compact_frame = 0
                     sh.cu_launch_kernel(
                         self.fn_bg_clear,
                         ((self._bg_hash_cap + 255) // 256, 1, 1),
@@ -1747,10 +2113,36 @@ class ChronoGpuGaussianSplatEngine:
                     )
                 if persist_background:
                     self._bg_last_mode_key = mode_key_now
+                    # A camera that was realigned makes the remembered room stand beside the new one: start over
+                    moved = False
+                    for vi, vw in enumerate(views):
+                        e = getattr(vw, "extrinsics", None)
+                        if e is None or getattr(vw, "depth_m", None) is None:
+                            continue
+                        name = str(getattr(vw, "cam_id", vi))
+                        pose = (np.asarray(e.R_world_to_cam, dtype=np.float64).copy(), np.asarray(e.t_world_to_cam, dtype=np.float64).copy())
+                        old = self._bg_cam_pose.get(name)
+                        if old is not None and (np.abs(old[0] - pose[0]).max() > 0.004 or np.abs(old[1] - pose[1]).max() > 0.01):
+                            moved = True
+                            self._bg_cam_pose[name] = pose
+                        elif old is None:
+                            self._bg_cam_pose[name] = pose
+                    if moved:
+                        self._bg_frame_id = 0
+                        self._bg_compact_frame = 0
+                        sh.cu_launch_kernel(
+                            self.fn_bg_clear,
+                            ((self._bg_hash_cap + 255) // 256, 1, 1),
+                            (256, 1, 1),
+                            [c_uint64(self.d_bg_hkeys), c_uint64(self.d_bg_hvals), c_uint64(self.d_bg_count), c_int(self._bg_hash_cap)],
+                            0, st,
+                        )
 
                 # Stage 1: Extract oriented anisotropic 3D Surfel Gaussians from EVERY depth-bearing view (Kinects!)
                 dp_struct = _DepthViewParamsC.from_address(self._h_dp_buf.ptr)
                 rgb_views_cal: list[tuple[int, Any]] = []
+                dep_slots, n_chk = self._upload_depth_views(views, bool(mirror_world_x))
+                sight_args = [c_uint64(self.d_dep_in), c_uint64(self.d_check_cams), c_int(n_chk)]
                 for vi, vw in enumerate(views):
                     rgb_arr = getattr(vw, "rgb_bgr", None)
                     dep_arr = getattr(vw, "depth_m", None)
@@ -1758,15 +2150,12 @@ class ChronoGpuGaussianSplatEngine:
                         rgb_views_cal.append((vi, vw))
                     if dep_arr is None or dep_arr.size == 0:
                         continue
-                    dh, dw = int(dep_arr.shape[0]), int(dep_arr.shape[1])
-                    if dh * dw * 4 > self._max_dep_bytes:
-                        dep_use = cv2.resize(dep_arr.astype(np.float32, copy=False), (640, 480), interpolation=cv2.INTER_NEAREST)
-                        dh, dw = 480, 640
-                    else:
-                        dep_use = dep_arr if (dep_arr.dtype == np.float32 and dep_arr.flags.c_contiguous) else np.ascontiguousarray(dep_arr, dtype=np.float32)
-                    n_dep = dh * dw
-                    np.copyto(self.h_dep_in.arr[:n_dep], dep_use.ravel(), casting="unsafe")
-                    sh.cu_memcpy_htod_async(self.d_dep_in, self.h_dep_in.ptr, n_dep * 4, st)
+                    if vi in dep_slots:
+                        d_dep_p, dw, dh, dep_k = dep_slots[vi]
+                    else:  # more depth cameras than check slots
+                        d_dep_p = self.d_dep_in + self._max_check_cams * self._max_dep_bytes
+                        dw, dh = self._upload_depth(dep_arr, d_dep_p)
+                        dep_k = self._depth_k(vw)
 
                     has_rgb = (rgb_arr is not None and rgb_arr.size > 0 and cmode_i == 0)
                     if has_rgb:
@@ -1775,16 +2164,8 @@ class ChronoGpuGaussianSplatEngine:
                     else:
                         d_rgb_p, rw, rh = self.d_rgb_a, 640, 480
 
-                    d_intr = getattr(vw, "depth_intrinsics", None)
                     is_kir = bool(getattr(vw, "depth_is_kinect_ir", True))
-                    if d_intr is not None:
-                        sx_i = 640.0 / float(max(d_intr.width, 1))
-                        sy_i = 480.0 / float(max(d_intr.height, 1))
-                        fx_d, fy_d, cx_d, cy_d = float(d_intr.fx) * sx_i, float(d_intr.fy) * sy_i, float(d_intr.cx) * sx_i, float(d_intr.cy) * sy_i
-                    elif is_kir:
-                        fx_d, fy_d, cx_d, cy_d = float(FX_IR), float(FY_IR), float(CX_IR), float(CY_IR)
-                    else:
-                        fx_d, fy_d, cx_d, cy_d = float(FX_RGB), float(FY_RGB), float(CX_RGB), float(CY_RGB)
+                    fx_d, fy_d, cx_d, cy_d = dep_k
 
                     ext = getattr(vw, "extrinsics", None)
                     c2w_r, c2w_t, _, _ = _extrinsics_c2w_w2c(ext)
@@ -1818,12 +2199,12 @@ class ChronoGpuGaussianSplatEngine:
                         ((sw + 15) // 16, (sh_g + 15) // 16, 1),
                         (16, 16, 1),
                         [
-                            c_uint64(self.d_dep_in), c_uint64(d_rgb_p), c_uint64(self.d_dp_params),
+                            c_uint64(d_dep_p), c_uint64(d_rgb_p), c_uint64(self.d_dp_params),
                             c_uint64(self.d_px), c_uint64(self.d_py), c_uint64(self.d_pz),
                             c_uint64(self.d_ux), c_uint64(self.d_uy), c_uint64(self.d_uz),
                             c_uint64(self.d_vx), c_uint64(self.d_vy), c_uint64(self.d_vz),
                             c_uint64(self.d_bgr_op), c_uint64(self.d_meta), c_uint64(self.d_count),
-                            c_int(self.max_gaussians),
+                            c_int(self.max_gaussians), *sight_args,
                         ],
                         0, st,
                     )
@@ -1837,6 +2218,15 @@ class ChronoGpuGaussianSplatEngine:
                 # Stage 2 & 3: Multi-View RGB Contribution from calibrated PS3 Eyes / Webcams / Secondary Kinects!
                 aux_fused = 0
                 pairs_swept = 0
+                pairs_trusted = 0
+                if cmode_i == 0 and rig_calibrated and dep_slots and (enable_multiview_rgb or enable_plane_sweep_stereo):
+                    self._color_tick += 1
+                    aux_rgb = [(vi, vw) for vi, vw in rgb_views_cal if vi not in dep_slots]
+                    for n_a, (vi, vw) in enumerate(aux_rgb):
+                        name = str(getattr(vw, "cam_id", vi))
+                        # One camera per build at most, once a second or so: white balance changes slowly
+                        if name not in self._color_gain or self._color_tick % 40 == (n_a * 7) % 40:
+                            self._update_color_gain(name, vw, [views[d] for d in dep_slots])
                 if rig_calibrated and len(rgb_views_cal) >= 2:
                     aux_a = _AuxCamParamsC.from_address(self._h_aux_a_buf.ptr)
                     aux_b = _AuxCamParamsC.from_address(self._h_aux_b_buf.ptr)
@@ -1849,7 +2239,8 @@ class ChronoGpuGaussianSplatEngine:
                                 continue
                             d_ra, rw, rh = self._upload_rgb(vw.rgb_bgr, slot_b=False)
                             col_b = getattr(vw, "color_bgr", (255, 190, 90)) or (255, 190, 90)
-                            self._fill_aux_params(aux_a, rw, rh, vi, getattr(vw, "intrinsics", None), getattr(vw, "extrinsics", None), col_b, mirror_world_x)
+                            self._fill_aux_params(aux_a, rw, rh, vi, getattr(vw, "intrinsics", None), getattr(vw, "extrinsics", None), col_b, mirror_world_x,
+                                                  self._color_gain.get(str(getattr(vw, "cam_id", vi))))
                             sh.cu_memcpy_htod_async(self.d_aux_a, self._h_aux_a_buf.ptr, ctypes.sizeof(_AuxCamParamsC), st)
                             sh.cu_launch_kernel(
                                 self.fn_mv_rgb,
@@ -1868,7 +2259,9 @@ class ChronoGpuGaussianSplatEngine:
 
                     # 2B. GPU Plane-Sweep Stereo Gaussian Spawning from calibrated RGB camera pairs!
                     # Pairs every auxiliary RGB camera (PS3 Eye / Webcam) with its best calibrated stereo partner
-                    # (baseline >= 0.12 m and viewing angle < 82 deg -> strong overlapping frustum!).
+                    # (baseline >= 0.12 m, viewing directions within 32 deg: a patch looks alike in both pictures only then).
+                    # Every pair has to prove itself: matches that land where a depth camera measured something are
+                    # compared with that reading, and a pair that is mostly wrong adds nothing.
                     if enable_plane_sweep_stereo:
                         aux_only_list = [
                             (vi, vw) for vi, vw in rgb_views_cal
@@ -1898,7 +2291,7 @@ class ChronoGpuGaussianSplatEngine:
                                     continue
                                 fwd_b = _extrinsics_c2w_w2c(ext_b)[0][:, 2]
                                 cos_ang = float(np.dot(fwd_a, fwd_b))
-                                if cos_ang < 0.14:  # > 82 deg apart -> insufficient shared texture overlap
+                                if cos_ang < 0.848:
                                     continue
                                 # Prefer moderate stereo baseline (~0.3-1.4 m) and good angular overlap
                                 sc_pair = cos_ang * min(base, 1.2)
@@ -1912,11 +2305,15 @@ class ChronoGpuGaussianSplatEngine:
                             d_rb, rwb, rhb = self._upload_rgb(vw_b.rgb_bgr, slot_b=True)
                             col_a = getattr(vw_a, "color_bgr", (255, 190, 90)) or (255, 190, 90)
                             col_b = getattr(vw_b, "color_bgr", (168, 220, 92)) or (168, 220, 92)
-                            self._fill_aux_params(aux_a, rwa, rha, vi_a, getattr(vw_a, "intrinsics", None), ext_a, col_a, mirror_world_x)
+                            self._fill_aux_params(aux_a, rwa, rha, vi_a, getattr(vw_a, "intrinsics", None), ext_a, col_a, mirror_world_x,
+                                                  self._color_gain.get(str(getattr(vw_a, "cam_id", vi_a))))
                             self._fill_aux_params(aux_b, rwb, rhb, vi_b, getattr(vw_b, "intrinsics", None), getattr(vw_b, "extrinsics", None), col_b, mirror_world_x)
                             sh.cu_memcpy_htod_async(self.d_aux_a, self._h_aux_a_buf.ptr, ctypes.sizeof(_AuxCamParamsC), st)
                             sh.cu_memcpy_htod_async(self.d_aux_b, self._h_aux_b_buf.ptr, ctypes.sizeof(_AuxCamParamsC), st)
 
+                            n_before = self._read_count()
+                            self._h_verdict.arr[:] = 0
+                            sh.cu_memcpy_htod_async(self.d_verdict, self._h_verdict.ptr, 8, st)
                             gw, gh = 160, 120
                             sh.cu_launch_kernel(
                                 self.fn_sweep,
@@ -1932,12 +2329,23 @@ class ChronoGpuGaussianSplatEngine:
                                     c_uint64(self.d_ux), c_uint64(self.d_uy), c_uint64(self.d_uz),
                                     c_uint64(self.d_vx), c_uint64(self.d_vy), c_uint64(self.d_vz),
                                     c_uint64(self.d_bgr_op), c_uint64(self.d_meta), c_uint64(self.d_count),
-                                    c_int(self.max_gaussians),
+                                    c_int(self.max_gaussians), *sight_args, c_uint64(self.d_verdict),
                                 ],
                                 0, st,
                             )
+                            sh.cu_memcpy_dtoh_async(self._h_verdict.ptr, self.d_verdict, 8, st)
                             sh.cu_stream_synchronize(st)
                             pairs_swept += 1
+                            pair_key = (str(getattr(vw_a, "cam_id", vi_a)), str(getattr(vw_b, "cam_id", vi_b)))
+                            votes = self._stereo_votes.setdefault(pair_key, [0.0, 0.0])
+                            votes[0] = 0.9 * votes[0] + float(self._h_verdict.arr[0])
+                            votes[1] = 0.9 * votes[1] + float(self._h_verdict.arr[1])
+                            if sum(votes) >= 40.0 and votes[0] >= 0.5 * sum(votes):
+                                pairs_trusted += 1
+                            else:  # take this pair's splats back out
+                                self._h_verdict.arr[2] = n_before
+                                sh.cu_memcpy_htod_async(self.d_count, self._h_verdict.ptr + 8, 4, st)
+                                sh.cu_stream_synchronize(st)
 
                     if aux_fused > 0 or pairs_swept > 0:
                         sh.cu_memcpy_dtoh_async(self.h_count.ptr, self.d_count, 4, st)
@@ -1961,7 +2369,7 @@ class ChronoGpuGaussianSplatEngine:
                     bp.mature_hits = self._bg_mature_hits
                     bp.has_person_box = 1 if person_box is not None else 0
                     bp.bg_ready = 1 if bg_is_mature else 0
-                    bp.inv_voxel_m = 40.0  # 2.5 cm voxels -> silky watertight room background fill!
+                    bp.inv_voxel_m = self._bg_inv_voxel_m
                     bp.match_dist2 = 0.068 * 0.068
                     bp.ema_alpha = 0.08
                     if person_box is not None:
@@ -1982,12 +2390,25 @@ class ChronoGpuGaussianSplatEngine:
                             c_uint64(self.d_bg_px), c_uint64(self.d_bg_py), c_uint64(self.d_bg_pz),
                             c_uint64(self.d_bg_ux), c_uint64(self.d_bg_uy), c_uint64(self.d_bg_uz),
                             c_uint64(self.d_bg_vx), c_uint64(self.d_bg_vy), c_uint64(self.d_bg_vz),
-                            c_uint64(self.d_bg_bgr_op), c_uint64(self.d_bg_hits), c_uint64(self.d_bg_last_f),
+                            c_uint64(self.d_bg_bgr_op), c_uint64(self.d_bg_hits), c_uint64(self.d_bg_last_f), c_uint64(self.d_bg_cam),
                             c_uint64(self.d_fg_indices), c_uint64(self.d_fg_count), c_int(self.max_gaussians),
                             c_uint64(self.d_bg_params),
                         ],
                         0, st,
                     )
+                    if n_chk:
+                        sh.cu_launch_kernel(
+                            self.fn_bg_carve,
+                            ((self._max_bg_surfels + 255) // 256, 1, 1),
+                            (256, 1, 1),
+                            [
+                                c_uint64(self.d_bg_px), c_uint64(self.d_bg_py), c_uint64(self.d_bg_pz),
+                                c_uint64(self.d_bg_hits), c_uint64(self.d_bg_last_f), c_uint64(self.d_bg_cam),
+                                c_uint64(self.d_bg_count), c_int(self._max_bg_surfels),
+                                c_int(self._bg_frame_id), c_int(self._bg_mature_hits), *sight_args,
+                            ],
+                            0, st,
+                        )
                     if bg_is_mature:
                         sh.cu_launch_kernel(
                             self.fn_bg_emit,
@@ -2016,6 +2437,9 @@ class ChronoGpuGaussianSplatEngine:
                     n_fg_live = int(self.h_count.arr[1])
                     bg_map_sz = min(int(self.h_count.arr[2]), self._max_bg_surfels)
                     n_bg_emitted = max(0, n_tot - n_live_tot)
+                    if bg_map_sz > 0.6 * self._max_bg_surfels and self._bg_frame_id - self._bg_compact_frame >= 120:
+                        self._bg_compact_frame = self._bg_frame_id
+                        self._compact_background()
                 else:
                     n_tot = n_live_tot
 
@@ -2033,6 +2457,7 @@ class ChronoGpuGaussianSplatEngine:
             bg_mature=bg_is_mature,
             aux_views_fused=aux_fused,
             stereo_pairs_swept=pairs_swept,
+            stereo_pairs_trusted=pairs_trusted,
             build_ms=build_ms,
             render_ms=0.0,
             total_ms=build_ms,
@@ -2054,7 +2479,7 @@ class ChronoGpuGaussianSplatEngine:
         floor_level: tuple[np.ndarray, np.ndarray] | None = None,
         tau_z: float = 0.026,
         max_splat_px: float = 5.5,
-        alpha_gain: float = 2.6,
+        alpha_gain: float = 8.0,
         blend_over_bg: bool = True,
         backface_cull: bool = True,
         fg_only: bool = False,
@@ -2286,7 +2711,7 @@ class ChronoGpuGaussianSplatEngine:
         bg_bgr: tuple[int, int, int] = (28, 30, 36),
         tau_z: float = 0.026,
         max_splat_px: float = 5.5,
-        alpha_gain: float = 2.6,
+        alpha_gain: float = 8.0,
     ) -> list[tuple[np.ndarray, np.ndarray]]:
         """Render up to 4 canonical virtual RGB-D views in ONE single GPU stream + ONE WDDM sync + ZERO H2D BG upload!
 

@@ -165,7 +165,7 @@ public sealed unsafe class RgbdGpuRendererState : IDisposable
     {
         for (int x = 0; x < DecimW; x++)
         {
-            _irRayX[x] = (x * CloudStride - 339.3078f) / 594.2143f;
+            _irRayX[x] = (x * CloudStride - 330.0f) / 594.2143f;
         }
         for (int y = 0; y < DecimH; y++)
         {
@@ -637,7 +637,7 @@ public sealed unsafe class RgbdGpuRendererState : IDisposable
                 meta.DCol,
                 meta.FxIr > 1f ? meta.FxIr : 594.2143f,
                 meta.FyIr > 1f ? meta.FyIr : 591.0405f,
-                meta.CxIr > 1f ? meta.CxIr : 339.3078f,
+                meta.CxIr > 1f ? meta.CxIr : 330.0f,
                 meta.CyIr > 1f ? meta.CyIr : 242.7391f,
                 meta.FxRgb > 1f ? meta.FxRgb : 529.2151f,
                 meta.FyRgb > 1f ? meta.FyRgb : 525.5639f,

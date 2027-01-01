@@ -745,7 +745,7 @@ def _main_multikonnect_impl() -> int:
         last_fusion_hz = 0.0
         try:
             while True:
-                mv = rig.grab_sync()
+                mv = rig.grab_sync(tracker.max_late_s)
                 if mv is None:
                     for n in nodes:
                         err_n = getattr(n, "last_error", None)

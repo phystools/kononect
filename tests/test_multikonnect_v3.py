@@ -15,6 +15,7 @@ if str(ROOT / "firmware") not in sys.path:
     sys.path.insert(0, str(ROOT / "firmware"))
 
 import kononect
+from kononect.multikonnect.solver import _JOINT_SURFACE_RADIUS_M
 from kononect.multikonnect import (
     AutoRecalibrator,
     CallbackCameraNode,
@@ -74,8 +75,12 @@ def _make_depth_map_for_joints(
     patch_r: int = 8,
     noise_m: float = 0.0,
     rng: np.random.Generator | None = None,
+    on_skin: bool = False,
 ) -> np.ndarray:
-    """Render metric depth patches around each projected joint into a (H, W) float32 depth map."""
+    """Render metric depth patches around each projected joint into a (H, W) float32 depth map.
+
+    `on_skin`: at the body surface in front of the joint, where a real sensor measures, instead of at the joint itself.
+    """
     depth = np.zeros((intr.height, intr.width), dtype=np.float32)
     uv, z = ext.project_world(pts_w, intr)
     for k in range(pts_w.shape[0]):
@@ -86,7 +91,7 @@ def _make_depth_map_for_joints(
         y0, y1 = max(0, v - patch_r), min(intr.height, v + patch_r + 1)
         if x1 > x0 and y1 > y0:
             dz = float(rng.normal(0.0, noise_m)) if (rng is not None and noise_m > 0) else 0.0
-            depth[y0:y1, x0:x1] = max(0.35, float(z[k]) + dz)
+            depth[y0:y1, x0:x1] = max(0.35, float(z[k]) + dz - (_JOINT_SURFACE_RADIUS_M[k] if on_skin else 0.0))
     return depth
 
 
@@ -283,7 +288,7 @@ def test_multikonnect_tracker_end_to_end_and_led_detector() -> None:
     for k in range(8):
         ts = 100.0 + k * (1.0 / 60.0)
         gt_now[0] = _make_sample_coco17_world(shift_x=0.02 * k, shift_z=2.0)
-        dep = _make_depth_map_for_joints(gt_now[0], n0.intrinsics, n0.extrinsics)
+        dep = _make_depth_map_for_joints(gt_now[0], n0.intrinsics, n0.extrinsics, on_skin=True)
         n0.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), depth_m=dep, timestamp=ts, depth_is_kinect_ir=False)
         n1.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), timestamp=ts, depth_is_kinect_ir=False)
         skel = tracker.step()
@@ -364,7 +369,7 @@ def test_multikonnect_tracks_feet_from_ps3eye_even_when_hidden_from_kinect() -> 
         return k
 
     tracker = MultikonnectTracker(rig, pose_fn=pose_with_kinect_feet_cutoff, auto_recalibrate=False)
-    dep = _make_depth_map_for_joints(gt, n0.intrinsics, n0.extrinsics)
+    dep = _make_depth_map_for_joints(gt, n0.intrinsics, n0.extrinsics, on_skin=True)
     n0.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), depth_m=dep, timestamp=1.0)
     n1.push(rgb_bgr=np.zeros((480, 640, 3), dtype=np.uint8), timestamp=1.0)
     skel = tracker.step()
@@ -373,7 +378,8 @@ def test_multikonnect_tracks_feet_from_ps3eye_even_when_hidden_from_kinect() -> 
     assert skel.states[15] != "OCCLUDED" and skel.states[16] != "OCCLUDED"
     l_foot_err_mm = float(np.linalg.norm(skel.joints_3d[15] - gt[15]) * 1000.0)
     r_foot_err_mm = float(np.linalg.norm(skel.joints_3d[16] - gt[16]) * 1000.0)
-    assert l_foot_err_mm < 25.0 and r_foot_err_mm < 25.0, f"Single-ray PS3 Eye foot errors: L={l_foot_err_mm:.1f}mm R={r_foot_err_mm:.1f}mm"
+    # After one picture the body model does not know this person's bone lengths yet (it learns them)
+    assert l_foot_err_mm < 40.0 and r_foot_err_mm < 40.0, f"Single-ray PS3 Eye foot errors: L={l_foot_err_mm:.1f}mm R={r_foot_err_mm:.1f}mm"
     # Verify 3D foot tips (l_toe=0, r_toe=2) are populated for Amethyst 6-DOF feet!
     assert skel.extra_3d is not None and skel.extra_conf is not None
     assert float(skel.extra_conf[0]) > 0.35 and float(skel.extra_conf[2]) > 0.35
