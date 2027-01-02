@@ -245,6 +245,11 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "[*] Precompile step skipped (will complete automatically on first launch)." -ForegroundColor DarkGray
 }
 
+# Tell the Amethyst plugin where this SDK is, so that it can start the tracker
+Push-Location $Root
+& $VenvPy -m kononect.headless --register
+Pop-Location
+
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
 Write-Host "  KONONECT v4.3.0 INSTALLATION COMPLETE!" -ForegroundColor Green
