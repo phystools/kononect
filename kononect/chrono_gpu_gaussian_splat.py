@@ -47,6 +47,7 @@ from kinect_turbo_capture import (
 )
 from .multikonnect.cloud_fusion import backproject_depth_to_world
 from .multikonnect.types import CameraExtrinsics, CameraIntrinsics
+from kononect.cuda_rtc import compile_cuda_ptx, load_kernels
 
 
 _GPU_GAUSSIAN_SPLAT_SRC = r"""
@@ -1586,8 +1587,12 @@ class GaussianSplatStats:
 
 def _compile_gaussian_splat_kernels(backend: str, arch_name: str) -> bytes:
     """Compile HIP/CUDA 3D Gaussian Splatting kernels once and cache to `HSACO_CACHE_DIR`."""
-    from kononect.gpu_depth_fusion import _discover_hiprtc_candidates, _discover_nvrtc_candidates, _load_rtc_dll
+    from kononect.gpu_depth_fusion import _discover_hiprtc_candidates, _load_rtc_dll
 
+    if backend == "cuda":
+        return compile_cuda_ptx(
+            _GPU_GAUSSIAN_SPLAT_SRC, "chrono_gpu_gaussian_splat", arch_name.split(":")[0], cache_dir=HSACO_CACHE_DIR
+        )
     arch_clean = arch_name.split(":")[0]
     key = hashlib.sha256(f"{backend}|{arch_clean}|{_GPU_GAUSSIAN_SPLAT_SRC}".encode("utf-8")).hexdigest()[:20]
     ext = "hsaco" if backend == "rocm" else "ptx"
@@ -1637,54 +1642,7 @@ def _compile_gaussian_splat_kernels(backend: str, arch_name: str) -> bytes:
         rtc.hiprtcDestroyProgram(ctypes.byref(prog))
         code = cbuf.raw
     else:
-        rtc = None
-        for cand in _discover_nvrtc_candidates():
-            try:
-                rtc = _load_rtc_dll(cand, win_dll=False)
-                break
-            except Exception:
-                continue
-        if rtc is None:
-            raise RuntimeError("nvrtc not found for ChronoGpuGaussianSplatEngine JIT")
-        rtc.nvrtcCreateProgram.argtypes = [
-            ctypes.POINTER(c_void_p), ctypes.c_char_p, ctypes.c_char_p,
-            c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
-        ]
-        rtc.nvrtcCompileProgram.argtypes = [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p)]
-        rtc.nvrtcGetProgramLogSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        rtc.nvrtcGetProgramLog.argtypes = [c_void_p, ctypes.c_char_p]
-        rtc.nvrtcGetPTXSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        rtc.nvrtcGetPTX.argtypes = [c_void_p, ctypes.c_char_p]
-        rtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(c_void_p)]
-
-        arch_try = [arch_clean.replace("sm_", "compute_")]
-        for fb in ("compute_90", "compute_89", "compute_86", "compute_80", "compute_75"):
-            if fb not in arch_try:
-                arch_try.append(fb)
-        code = b""
-        last_err = ""
-        for comp_arch in arch_try:
-            prog = c_void_p(0)
-            assert rtc.nvrtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_gaussian_splat.cu", 0, None, None) == 0
-            opts = [f"--gpu-architecture={comp_arch}".encode("utf-8")]
-            arr_o = (ctypes.c_char_p * len(opts))(*opts)
-            rc = rtc.nvrtcCompileProgram(prog, len(opts), arr_o)
-            if rc == 0:
-                psz = ctypes.c_size_t(0)
-                rtc.nvrtcGetPTXSize(prog, ctypes.byref(psz))
-                pbuf = ctypes.create_string_buffer(int(psz.value))
-                rtc.nvrtcGetPTX(prog, pbuf)
-                rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-                code = pbuf.raw
-                break
-            lsz = ctypes.c_size_t(0)
-            rtc.nvrtcGetProgramLogSize(prog, ctypes.byref(lsz))
-            lbuf = ctypes.create_string_buffer(max(1, int(lsz.value)))
-            rtc.nvrtcGetProgramLog(prog, lbuf)
-            last_err = lbuf.value.decode("utf-8", "replace")
-            rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-        if not code:
-            raise RuntimeError(f"nvrtc compile failed for {arch_clean}:\n{last_err}")
+        raise ValueError(f"Unknown GPU backend: {backend!r}")
 
     try:
         cache_p.write_bytes(code)
@@ -1751,7 +1709,7 @@ class ChronoGpuGaussianSplatEngine:
         with self.ctx.lock:
             self.ctx.ensure_device_current()
             code = _compile_gaussian_splat_kernels(self.ctx.backend, self.ctx.arch_name)
-            self.mod = int(self.ctx.shim.cu_module_load_data(code))
+            self.mod = int(load_kernels(code, self.ctx.shim.cu_module_load_data))
             self.fn_reset = int(self.ctx.shim.cu_module_get_function(self.mod, "k_gs_reset_count"))
             self.fn_extract = int(self.ctx.shim.cu_module_get_function(self.mod, "k_depth_to_surfel_gaussians"))
             self.fn_mv_rgb = int(self.ctx.shim.cu_module_get_function(self.mod, "k_multiview_rgb_contribute"))

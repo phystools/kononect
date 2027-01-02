@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 
 from .chrono_gpu_pose import ChronoArenaSlice, ChronoGpuPoseContext, PinnedHostBuffer, ZeroCopyGpuArena, compile_chrono_kernels
+from .cuda_rtc import load_kernels
 from .gpu_nap import GpuNap
 
 _SRC = r"""
@@ -194,7 +195,7 @@ class ChronoYoloSession:
 
         with c.lock:
             c.ensure_device_current()
-            mod = int(c.shim.cu_module_load_data(compile_chrono_kernels(_SRC, "chrono_detector", c.backend, c.arch_name)))
+            mod = int(load_kernels(compile_chrono_kernels(_SRC, "chrono_detector", c.backend, c.arch_name), c.shim.cu_module_load_data))
             self._fn = {k: int(c.shim.cu_module_get_function(mod, k)) for k in _KERNELS}
             self.arena = ZeroCopyGpuArena(c.shim, self._bytes_needed())
             self.t: dict[str, Any] = {}

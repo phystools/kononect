@@ -38,9 +38,9 @@ import numpy as np
 from kinect_chrono_gpu import (
     HSACO_CACHE_DIR,
     _discover_hiprtc_candidates,
-    _discover_nvrtc_candidates,
     _load_rtc_dll,
 )
+from kononect.cuda_rtc import compile_cuda_ptx, load_kernels
 from kononect.chrono_gpu_pose import ChronoGpuPoseContext, MappedHostBuffer
 
 
@@ -1471,6 +1471,10 @@ class _DfOutC(ctypes.Structure):
 
 
 def _compile_dfuse_kernels(backend: str, arch_name: str) -> bytes:
+    if backend == "cuda":
+        return compile_cuda_ptx(
+            _GPU_DFUSE_SRC, "chrono_gpu_dfuse", arch_name.split(":")[0], cache_dir=HSACO_CACHE_DIR
+        )
     arch_clean = arch_name.split(":")[0].strip() or ("gfx1032" if backend == "rocm" else "sm_86")
     key = hashlib.sha256(f"{backend}|{arch_clean}|{_GPU_DFUSE_SRC}".encode("utf-8")).hexdigest()[:20]
     ext = "hsaco" if backend == "rocm" else "ptx"
@@ -1520,54 +1524,7 @@ def _compile_dfuse_kernels(backend: str, arch_name: str) -> bytes:
         rtc.hiprtcDestroyProgram(ctypes.byref(prog))
         code = cbuf.raw
     else:
-        rtc = None
-        for cand in _discover_nvrtc_candidates():
-            try:
-                rtc = _load_rtc_dll(cand, win_dll=False)
-                break
-            except Exception:
-                continue
-        if rtc is None:
-            raise RuntimeError("nvrtc not found for ChronoGpuDepthFusionEngine JIT")
-        rtc.nvrtcCreateProgram.argtypes = [
-            ctypes.POINTER(c_void_p), ctypes.c_char_p, ctypes.c_char_p,
-            c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
-        ]
-        rtc.nvrtcCompileProgram.argtypes = [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p)]
-        rtc.nvrtcGetProgramLogSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        rtc.nvrtcGetProgramLog.argtypes = [c_void_p, ctypes.c_char_p]
-        rtc.nvrtcGetPTXSize.argtypes = [c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        rtc.nvrtcGetPTX.argtypes = [c_void_p, ctypes.c_char_p]
-        rtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(c_void_p)]
-
-        arch_try = [arch_clean.replace("sm_", "compute_")]
-        for fb in ("compute_90", "compute_89", "compute_86", "compute_80", "compute_75"):
-            if fb not in arch_try:
-                arch_try.append(fb)
-        code = b""
-        last_err = ""
-        for comp_arch in arch_try:
-            prog = c_void_p(0)
-            assert rtc.nvrtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_dfuse.cu", 0, None, None) == 0
-            opts = [f"--gpu-architecture={comp_arch}".encode("utf-8")]
-            arr_o = (ctypes.c_char_p * len(opts))(*opts)
-            rc = rtc.nvrtcCompileProgram(prog, len(opts), arr_o)
-            if rc == 0:
-                psz = ctypes.c_size_t(0)
-                rtc.nvrtcGetPTXSize(prog, ctypes.byref(psz))
-                pbuf = ctypes.create_string_buffer(int(psz.value))
-                rtc.nvrtcGetPTX(prog, pbuf)
-                rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-                code = pbuf.raw
-                break
-            lsz = ctypes.c_size_t(0)
-            rtc.nvrtcGetProgramLogSize(prog, ctypes.byref(lsz))
-            lbuf = ctypes.create_string_buffer(max(1, int(lsz.value)))
-            rtc.nvrtcGetProgramLog(prog, lbuf)
-            last_err = lbuf.value.decode("utf-8", "replace")
-            rtc.nvrtcDestroyProgram(ctypes.byref(prog))
-        if not code:
-            raise RuntimeError(f"nvrtc compile failed for {arch_clean}:\n{last_err}")
+        raise ValueError(f"Unknown GPU backend: {backend!r}")
 
     try:
         cache_p.write_bytes(code)
@@ -1587,7 +1544,7 @@ class ChronoGpuDepthFusionEngine:
         with self.ctx.lock:
             self.ctx.ensure_device_current()
             code = _compile_dfuse_kernels(self.ctx.backend, self.ctx.arch_name)
-            self.mod = int(self.ctx.shim.cu_module_load_data(code))
+            self.mod = int(load_kernels(code, self.ctx.shim.cu_module_load_data))
             self.fn_p1 = int(self.ctx.shim.cu_module_get_function(self.mod, "k_dfuse_cloud_and_cues_240"))
             self.fn_p2 = int(self.ctx.shim.cu_module_get_function(self.mod, "k_dfuse_solve_w32"))
 

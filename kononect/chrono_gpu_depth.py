@@ -21,6 +21,7 @@ import numpy as np
 from kinect_turbo_capture import CX_IR, CX_RGB, CY_IR, CY_RGB, FX_IR, FX_RGB, FY_IR, FY_RGB, T_IR_TO_RGB
 
 from .chrono_gpu_pose import ChronoGpuPoseContext, PinnedHostBuffer, ZeroCopyGpuArena, compile_chrono_kernels
+from .cuda_rtc import load_kernels
 
 H, W = 480, 640
 
@@ -201,7 +202,7 @@ class ChronoDepthRefiner:
         sh = c.shim
         with c.lock:
             c.ensure_device_current()
-            mod = int(sh.cu_module_load_data(compile_chrono_kernels(_SRC, "chrono_depth", c.backend, c.arch_name)))
+            mod = int(load_kernels(compile_chrono_kernels(_SRC, "chrono_depth", c.backend, c.arch_name), sh.cu_module_load_data))
             self._fn = {k: int(sh.cu_module_get_function(mod, k)) for k in _KERNELS}
             n = H * W
             self._arena = ZeroCopyGpuArena(sh, 4 * n * (1 + 1 + 2 + 2 + 2 + 1 + 2 + 2 + 2 + 1 + 1 + 1) + (1 << 20))

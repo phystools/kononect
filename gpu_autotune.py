@@ -2201,19 +2201,13 @@ def resolve_cuda_ptx_fallback_arch(
     arch_name: str,
     supported_archs: Sequence[str] | None = None,
 ) -> str:
-    """Select native SM target if supported, else forward-JIT PTX fallback (e.g. `sm_120 -> compute_90`)."""
+    """Select native SM target if supported, else the highest lower PTX target (e.g. `sm_120 -> compute_90`)."""
     sup_seq: Sequence[str] = (
-        ("sm_75", "sm_80", "sm_86", "sm_89", "sm_90")
+        ("sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90")
         if supported_archs is None
         else supported_archs
     )
-    ce = _get_chrono_engine()
-    if ce is not None and hasattr(ce, "resolve_cuda_ptx_fallback_arch"):
-        try:
-            return str(ce.resolve_cuda_ptx_fallback_arch(arch_name, sup_seq))
-        except Exception:
-            pass
-
+    # Not delegated to chrono_engine: its version answers compute_80 for every older card.
     clean = arch_name.strip().lower()
     if clean.startswith("compute_"):
         sm = "sm_" + clean[len("compute_"):]
@@ -2228,14 +2222,9 @@ def resolve_cuda_ptx_fallback_arch(
         target_num = int(sm.split("_")[1])
     except (IndexError, ValueError):
         target_num = 90
-    best = 80
-    for s in sup:
-        m = re.match(r"^(?:sm|compute)_(\d+)$", s)
-        if m:
-            v = int(m.group(1))
-            if v <= target_num and v > best:
-                best = v
-    return f"compute_{best}"
+    nums = [int(m.group(1)) for s in sup if (m := re.match(r"^(?:sm|compute)_(\d+)$", s))]
+    # With nothing supported at or below the card, name the card's own target, never a higher one.
+    return f"compute_{max((v for v in nums if v <= target_num), default=target_num)}"
 
 
 def probe_chrono_engine_profile(
