@@ -101,6 +101,7 @@ def test_build_ort_providers_blocks_dml0_when_hip0_active(monkeypatch: pytest.Mo
 def test_is_chrono_hip_active_on_zero_eager_import(monkeypatch: pytest.MonkeyPatch) -> None:
     """`_is_chrono_hip_active_on` reads `sys.modules` only and never imports `kinect_chrono_gpu`."""
     monkeypatch.delitem(sys.modules, "kinect_chrono_gpu", raising=False)
+    monkeypatch.delitem(sys.modules, "kononect.chrono_gpu_pose", raising=False)      # earlier tests may hold a context on the same GPU
     assert ga._is_chrono_hip_active_on(0) is False
     assert "kinect_chrono_gpu" not in sys.modules
 
