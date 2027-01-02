@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kononect tracking</title>
+<style>
+:root{--bg:#f4f5f6;--card:#fff;--ink:#1c2126;--dim:#626d78;--line:#d9dee3;--accent:#1f6f8b;--good:#26804a;--warn:#9a6200;--bad:#b3362c;--left:#1f6f8b;--right:#c2571a}
+@media (prefers-color-scheme:dark){:root{--bg:#15181b;--card:#1e2327;--ink:#e6eaed;--dim:#97a3ae;--line:#333b42;--accent:#6bb8d1;--good:#6cc58c;--warn:#e0ab55;--bad:#ee8378;--left:#6bb8d1;--right:#f0965c}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 "Segoe UI",system-ui,sans-serif}
+main{max-width:1180px;margin:0 auto;padding:16px;display:grid;gap:12px;grid-template-columns:minmax(0,1fr) 320px}
+header{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+h1{font-size:18px;margin:0;font-weight:600}
+h2{font-size:13px;margin:0 0 8px;font-weight:600}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+.column{display:grid;gap:12px;align-content:start;min-width:0}
+#state{font-weight:600}
+#state[data-s=tracking]{color:var(--good)}#state[data-s=error],#state[data-s=offline]{color:var(--bad)}#state[data-s=waiting],#state[data-s=starting]{color:var(--warn)}
+#message{color:var(--dim);flex:1;min-width:180px}
+button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
+button.main{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+button:hover{border-color:var(--accent)}button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.numbers{display:flex;flex-wrap:wrap;gap:6px 24px;margin:0 0 8px}
+.numbers div{display:flex;gap:6px}.numbers dt{color:var(--dim)}.numbers dd{margin:0;font-variant-numeric:tabular-nums}
+canvas{display:block;width:100%;height:380px}
+label.row{display:grid;grid-template-columns:1fr 150px;gap:8px;align-items:center;margin:0 0 8px}
+label.row input[type=checkbox]{justify-self:start;width:17px;height:17px;margin:4px 0}
+select{font:inherit;width:100%;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:5px}
+.hint{color:var(--dim);font-size:12.5px;margin:0 0 8px}
+.cams{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+.cam{border:1px solid var(--line);border-radius:6px;padding:8px;min-width:0}
+.cam label{display:flex;gap:6px;align-items:center;font-weight:600}
+.cam p{margin:4px 0 0;color:var(--dim);font-size:12.5px;overflow-wrap:anywhere}
+.cam img{display:block;width:100%;aspect-ratio:4/3;border-radius:4px;margin-top:6px;background:var(--bg)}
+.buttons{display:flex;flex-wrap:wrap;gap:8px}
+.joints{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+td,th{text-align:right;padding:2px 6px;border-bottom:1px solid var(--line);font-weight:400;white-space:nowrap}
+th{color:var(--dim)}td:first-child,th:first-child{text-align:left}
+pre{margin:0;max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 Consolas,monospace}
+summary{cursor:pointer;font-weight:600;font-size:13px}details[open] summary{margin-bottom:8px}
+@media (max-width:820px){main{grid-template-columns:minmax(0,1fr)}canvas{height:300px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Kononect tracking</h1><span id="state" role="status">Connecting</span><span id="message"></span>
+  <button id="run" class="main" disabled>Start</button>
+  <button id="quit">Quit tracker</button>
+</header>
+<div class="column">
+  <section>
+    <dl class="numbers">
+      <div><dt>Poses</dt><dd id="hz">–</dd></div><div><dt>Tracking step</dt><dd id="step">–</dd></div>
+      <div><dt>Behind the camera</dt><dd id="delay">–</dd></div><div><dt>Kinect sync</dt><dd id="sync">–</dd></div><div><dt>GPU</dt><dd id="gpu">–</dd></div>
+    </dl>
+    <canvas id="body" aria-label="Tracked body from the front and from the side"></canvas>
+  </section>
+  <section>
+    <h2>Cameras</h2>
+    <label class="row" style="grid-template-columns:auto 1fr"><input type="checkbox" id="pictures"> Show pictures (costs a little speed)</label>
+    <div class="cams" id="cams"></div>
+  </section>
+  <section><details><summary>Joints</summary><div class="joints"><table id="joints"></table></div></details></section>
+  <section><details open><summary>Log</summary><pre id="log" tabindex="0"></pre></details></section>
+</div>
+<div class="column">
+  <section>
+    <h2>Camera alignment</h2>
+    <p class="hint" id="aligned"></p>
+    <div class="buttons"><button data-do="align">Align cameras</button><button data-do="reset_background">Forget background</button></div>
+  </section>
+  <section><h2>Settings</h2><div id="settings"></div><p class="hint">Saved at once. Quality, camera speed, cameras and webcams restart the tracking.</p></section>
+</div>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), HEAD={"X-Kononect":"1"};
+const NAMES=["nose","left eye","right eye","left ear","right ear","left shoulder","right shoulder","left elbow","right elbow","left wrist","right wrist","left hip","right hip","left knee","right knee","left ankle","right ankle","neck","pelvis","spine"];
+const BONES=[[17,0],[17,19],[19,18],[17,5],[5,7],[7,9],[17,6],[6,8],[8,10],[18,11],[11,13],[13,15],[18,12],[12,14],[14,16]];
+const LABELS={quality:["Quality",{balanced:"Balanced",mocap:"Best",fast:"Fast"}],
+ profile:["Camera speed",{auto:"Automatic"}],
+ sync:["Kinect sync",{auto:"Automatic",fw_tdm:"Take turns (firmware)",opposite:"Both always on",wireless_optical:"Optical",laser_gate:"Take turns (slow)",none:"Off"}],
+ range_mode:["Distance",{auto:"Automatic",normal:"Normal",near:"Near",ultra_near:"Very near"}],
+ ir_exposure:["Depth exposure",{max_signal:"Dark clothes, 30 Hz",balanced:"Balanced, 43 Hz",turbo:"Fast, 55 Hz",ultra_snr:"Very dark, 22 Hz"}],
+ laser:["Kinect laser"],webcams:["Use webcams too"]};
+const STATES={tracking:"Tracking",waiting:"Waiting",starting:"Starting",stopped:"Stopped",error:"Problem",offline:"Tracker closed"};
+let last=null,settingsKey="",camsKey="",busy=false;
+
+async function send(what,value){
+  try{const r=await fetch("/",{method:"POST",headers:HEAD,body:JSON.stringify({do:what,value})});if(!r.ok)$("message").textContent="That was not accepted."}
+  catch{offline()}
+  poll();
+}
+function offline(){show("offline","Start it again from Amethyst.");$("run").disabled=true;$("quit").disabled=true}
+function show(state,message){const e=$("state");e.dataset.s=state;if(e.textContent!==STATES[state])e.textContent=STATES[state]||state;$("message").textContent=message}
+
+function drawSettings(s){
+  const key=JSON.stringify(s.settings);if(key===settingsKey||$("settings").contains(document.activeElement)&&settingsKey)return;
+  settingsKey=key;const box=$("settings");box.textContent="";
+  for(const [name,[label,texts]] of Object.entries(LABELS)){
+    const row=document.createElement("label");row.className="row";row.append(label);let input;
+    if(texts){input=document.createElement("select");for(const c of s.choices[name]){const o=new Option(texts[c]||c,c);input.add(o)}input.value=s.settings[name];input.onchange=()=>send("set",{[name]:input.value})}
+    else{input=document.createElement("input");input.type="checkbox";input.checked=s.settings[name];input.onchange=()=>send("set",{[name]:input.checked})}
+    row.append(input);box.append(row);
+  }
+}
+function drawCameras(s){
+  const key=s.cameras.map(c=>c.id+c.on).join();
+  if(key!==camsKey){
+    camsKey=key;const box=$("cams");box.textContent="";
+    for(const c of s.cameras){
+      const d=document.createElement("div"),l=document.createElement("label"),i=document.createElement("input"),p=document.createElement("p"),m=document.createElement("img");
+      d.className="cam";i.type="checkbox";i.checked=c.on;p.id="t-"+c.id;m.id="p-"+c.id;m.alt="Picture of "+c.id;m.hidden=true;
+      i.onchange=()=>{const off=new Set(last.settings.cameras_off);i.checked?off.delete(c.id):off.add(c.id);send("set",{cameras_off:[...off]})};
+      l.append(i,c.id.replace("kinect","Kinect ").replace("ps3eye","PS3 Eye ").replace("webcam","Webcam "));d.append(l,p,m);box.append(d);
+    }
+    if(!s.cameras.length)box.textContent="No cameras found yet.";
+  }
+  for(const c of s.cameras){
+    const a={LOCKED:"aligned",HEALED:"aligned again",BUMPED:"moved",COLLECTING:"aligning",SOLVING:"aligning"}[c.align]||"";
+    $("t-"+c.id).textContent=c.note||(!c.on?"Off":c.age_ms===null?"No picture":c.age_ms>1500?`Stopped sending pictures ${Math.round(c.age_ms/1000)} s ago. Is another program using it?`:`${c.fps} pictures/s, ${c.age_ms} ms old${a?", "+a:""}${c.error_px!==null&&a?` (${c.error_px} px)`:""}`);
+  }
+}
+async function drawPictures(){
+  const on=$("pictures").checked;
+  for(const c of last?.cameras||[]){const m=$("p-"+c.id);if(!m)continue;
+    if(!on||!c.on||c.age_ms===null){m.hidden=true;continue}
+    try{const r=await fetch("/picture/"+c.id,{headers:HEAD});if(!r.ok)continue;const u=URL.createObjectURL(await r.blob()),old=m.src;m.src=u;m.hidden=false;if(old)URL.revokeObjectURL(old)}catch{return}}
+}
+function drawBody(body){
+  const c=$("body"),k=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;if(c.width!==w*k||c.height!==h*k){c.width=w*k;c.height=h*k}
+  const g=c.getContext("2d"),css=getComputedStyle(document.documentElement),col=n=>css.getPropertyValue(n).trim();
+  g.setTransform(k,0,0,k,0,0);g.clearRect(0,0,w,h);g.font="12.5px Segoe UI,sans-serif";g.fillStyle=col("--dim");
+  if(!body){g.textAlign="center";g.fillText("Nobody is tracked",w/2,h/2);return}
+  const J=body.joints,mid=J[18],scale=(h-50)/2.1,y0=h*.52;
+  // Seen from the camera (left hand on the right, as when facing someone), and from the person's side
+  const views=[["Front",p=>p[0]-mid[0],w*.28],["Side",p=>p[2]-mid[2],w*.74]];
+  for(const [name,x,cx] of views){
+    const P=J.map(p=>[cx+x(p)*scale,y0-(p[1]-mid[1])*scale]);
+    g.textAlign="center";g.fillStyle=col("--dim");g.fillText(name,cx,h-6);g.lineCap="round";
+    for(const [a,b] of BONES){const n=NAMES[b];g.strokeStyle=n.startsWith("left")?col("--left"):n.startsWith("right")?col("--right"):col("--ink");g.globalAlpha=body.states[a]==="O"||body.states[b]==="O"?.35:1;g.lineWidth=4;g.beginPath();g.moveTo(...P[a]);g.lineTo(...P[b]);g.stroke()}
+    g.globalAlpha=1;
+  }
+  g.textAlign="left";g.fillStyle=col("--left");g.fillText("left",10,18);g.fillStyle=col("--right");g.fillText("right",10,34);g.fillStyle=col("--dim");g.fillText("pale: hidden, estimated",10,50);
+}
+function drawJoints(body){
+  const t=$("joints");if(!t.closest("details").open)return;
+  t.textContent="";const row=(cells,tag)=>{const r=t.insertRow();for(const c of cells){const d=document.createElement(tag);d.textContent=c;r.append(d)}};
+  row(["Joint","x m","y m","z m","sure","seen"],"th");
+  if(body)body.joints.forEach((p,i)=>row([NAMES[i],...p.map(v=>v.toFixed(2)),Math.round(body.conf[i]*100)+" %",{V:"yes",R:"from depth",O:"no"}[body.states[i]]],"td"));
+}
+async function poll(){
+  if(busy)return;busy=true;
+  try{
+    const r=await fetch("/state",{headers:HEAD}),s=last=await r.json(),on=["tracking","waiting","starting","error"].includes(s.state);
+    show(s.state,s.message);$("quit").disabled=$("run").disabled=false;$("run").textContent=on?"Stop":"Start";$("run").onclick=()=>send(on?"stop":"start");
+    const live=s.pose_hz>0;$("hz").textContent=live?Math.round(s.pose_hz)+"/s":"–";$("step").textContent=live?s.step_ms.toFixed(0)+" ms":"–";$("delay").textContent=live?s.delay_ms+" ms":"–";$("sync").textContent=s.sync||"–";$("gpu").textContent=s.backend||"–";
+    $("aligned").textContent=s.cameras.filter(c=>c.on).length<2?"Only needed with two or more cameras.":s.calibrated?"Uses the alignment made in Studio.":"Not aligned yet. Press the button and walk around slowly, in view of all cameras.";
+    drawSettings(s);drawCameras(s);drawBody(s.body);drawJoints(s.body);
+    const l=$("log"),end=l.scrollHeight-l.scrollTop-l.clientHeight<30,text=s.log.join("\n");if(l.textContent!==text){l.textContent=text;if(end)l.scrollTop=l.scrollHeight}
+  }catch{offline();drawBody(null)}
+  busy=false;
+}
+document.querySelectorAll("[data-do]").forEach(b=>b.onclick=()=>send(b.dataset.do));
+$("quit").onclick=()=>send("quit");
+addEventListener("resize",()=>drawBody(last&&last.body));
+(async function loop(){if(!document.hidden)await poll();setTimeout(loop,$("state").dataset.s==="offline"?2000:80)})();
+(async function loop(){if(!document.hidden)await drawPictures();setTimeout(loop,$("pictures").checked?150:600)})();
+</script>
+</body>
+</html>

@@ -8066,6 +8066,11 @@ def main() -> int:
         print(json.dumps(discover_all_cameras(probe_webcams=True), indent=2))
         return 0
 
+    if not getattr(sys, "frozen", False):
+        from .headless import register_sdk
+
+        register_sdk()                     # so that the Amethyst plugin can start the tracker later
+
     if not is_fluent_ui_available():
         try:
             from .autoinstall import ensure_dependencies as _ensure_studio_deps

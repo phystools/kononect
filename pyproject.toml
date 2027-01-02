@@ -60,6 +60,7 @@ Issues = "https://github.com/phystools/kononect/issues"
 [project.scripts]
 kononect-install = "kononect.autoinstall:main"
 kononect-track = "kinect_120hz_tracker:main"
+kononect-headless = "kononect.headless:main"
 kononect-multikonnect = "kononect.multikonnect.cli:main_multikonnect"
 kononect-calibrate = "kononect.multikonnect.cli:main_calibrate"
 kononect-record = "kononect.recorder:main"
@@ -73,7 +74,7 @@ kononect-grab = "firmware.grab_kinect_firmware:main"
 include = ["kononect*", "firmware*"]
 
 [tool.setuptools.package-data]
-kononect = ["native/*.dll", "native/*.so", "native/*.dylib", "assets/*.onnx"]
+kononect = ["native/*.dll", "native/*.so", "native/*.dylib", "assets/*.onnx", "assets/*.html"]
 
 [tool.setuptools]
 py-modules = [
