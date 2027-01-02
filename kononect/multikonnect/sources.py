@@ -44,6 +44,13 @@ LIBUSB_TRANSFER_TYPE_BULK = 2
 class CameraNode(ABC):
     """Unified interface for any RGB-D, Depth-Only, or RGB-Only camera in a Multikonnect rig."""
 
+    on_picture: Callable[[], None] | None = None                  # called from the camera's thread after every new picture; must be quick
+
+    def _tell(self) -> None:
+        tell = self.on_picture
+        if tell is not None:
+            tell()
+
     def __init__(
         self,
         cam_id: str,
@@ -727,6 +734,7 @@ class PS3EyeNode(CameraNode):
         )
         with self._lock:
             self._latest = obs
+        self._tell()
 
     def _opencv_loop(self) -> None:
         assert self._cap is not None
@@ -983,6 +991,7 @@ class UVCCameraNode(CameraNode):
             )
             with self._lock:
                 self._latest = obs
+            self._tell()
 
     def get_latest(self) -> CameraObservation | None:
         with self._lock:
@@ -1554,6 +1563,7 @@ class CallbackCameraNode(CameraNode):
             depth_is_kinect_ir=depth_is_kinect_ir,
         )
         self._latest = obs
+        self._tell()
         return obs
 
     def get_latest(self) -> CameraObservation | None:

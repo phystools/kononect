@@ -814,6 +814,7 @@ class BodyFilter:
 
     def __init__(self, height_m: float = 1.68) -> None:
         self.height_m = float(height_m)
+        self.ahead_s = 0.0                                        # s after `ts` at which `shown` will be seen: finding it takes time, too
         self.offsets = TimeOffsets()                              # belongs to the cameras, so it outlives the person
         self.reset()
 
@@ -854,7 +855,7 @@ class BodyFilter:
         """The joints now, for display: the estimate moved on by `lead`, without snapping to it when it corrects itself."""
         # Any filter trails a fast movement a little. Its speed is known, so this can be made up for; at rest, speed is only noise.
         s2 = (self.v * self.v).sum(axis=1, keepdims=True)
-        ahead = (self.lead + _TRAIL * s2 / (s2 + _BRISK**2)) * s2 / (s2 + _REAL**2)
+        ahead = (self.lead + self.ahead_s + _TRAIL * s2 / (s2 + _BRISK**2)) * s2 / (s2 + _REAL**2)
         return self.x + self._behind + ahead * self.v
 
     # ------------------------------------------------------------

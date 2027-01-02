@@ -11,6 +11,50 @@ Written for later review by people and by other agents. Newest section first. Ad
 - *Simulation*: `scripts/bench_multikonnect_occlusion.py`, exact truth, rendered mannequin, real detector.
 - *Jump*: a joint that moves more than 15 cm between two frames.
 
+## 2027-01-01, night, last: less delay, no lost pictures
+
+How it was measured: the real Studio with both Kinects, both PS3 Eyes, USB and decoding, but with the contents of the pictures replaced by the recorded dance. 12 s per run, laptop
+(RX 6800S) with other programs open, so single numbers vary by 10-20 %. "Before" is one run of commit 217bf31; its time to the screen is from an intermediate version
+with the same drawing code. "Now": the last two runs.
+
+**Disturbed runs:** between 18:51 and 20:08 another program used the same Kinects and GPU on and off. "Before" (18:50) and "Now" (20:15, 20:17) lie outside. Inside lie: the 60 ms from
+pose to screen before (and so the 125 ms), the 8 ms between two steps, and the tests of priority and thread switching. Repeat those before building on them.
+
+| | Before | Now |
+|---|---|---|
+| Kinect pictures per second that reach the tracker (30.5 are taken) | 28 | 30 |
+| Poses per second | 36 | 46-53 |
+| Age of a Kinect picture when a step starts | 47-52 ms | 43-45 ms |
+| One step | 18 ms | 15-17 ms |
+| From the finished pose to the screen | about 60 ms | 20-22 ms |
+| **From exposure to the screen** | **about 125 ms** | **about 80 ms** |
+
+20 ms of it are the Kinect reading out and sending the picture, 5-6 more the depth picture that follows.
+
+### What was changed
+
+1. **Pictures no longer go through the window** (`picture_feed.py`). The window's 16 ms loop collected, flipped and aligned them. Now cameras wake a thread that passes them on at once. A color
+   picture waits up to 9 ms for the depth picture of its moment. Depth is aligned by the tracker itself, overlapped with its GPU work, and separately for the display.
+2. **A mailbox instead of question and answer** (`picture_mailbox.py`): three buffers per camera in shared memory. The tracker always takes the newest picture. Time between two steps: 8 -> 2 ms.
+3. **The pose is for the moment at which it is finished** (`BodyFilter.ahead_s`). Simulated on the dance, error at that moment for joints at 1.5-3 m/s: 5.9 -> 4.9 cm.
+4. **Drawing**: once per pose instead of once per picture, camera strips beside the 3D view, bones drawn in one call per color, and the newest pose is fetched right before the avatar is drawn.
+
+### Tried and dropped
+
+| Idea | Result |
+|---|---|
+| Two pictures per step instead of four (13.7 instead of 18.5 ms) | Poses 1 ms earlier, 8 % of the pictures unused, error the same or worse (simulated) |
+| Higher GPU and CPU priority for the tracker | No difference (disturbed run) |
+| Shorter thread switching interval in Python | Slower (disturbed run) |
+
+### Worth knowing
+
+- Studio needs an SDK of the same version for its tracker process now; an older one is refused with a message. Not tried in a built EXE.
+- Two programs on one Kinect: its picture rate collapses for both.
+- Still open: drawing takes 35-40 ms, so the screen shows about half of the poses. A step spends 8 of 15 ms on the processor.
+
+Tests: 440 pass on the 4090, the same five known failures. New: `tests/test_picture_path.py`.
+
 ## 2027-01-01, late night: tuned on a real dance, and a webcam that looked at the wall
 
 30 s of the user dancing, recorded inside Studio's tracking process (`multikonnect/input_recorder.py`: every picture once, with its own time).

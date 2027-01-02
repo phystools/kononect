@@ -1163,6 +1163,7 @@ class KinectTurboCapture:
 
         self._lock = threading.Lock()
         self._frame_cond = threading.Condition(self._lock)
+        self.on_picture: Any = None                               # called after every decoded picture, with the lock held: must be quick
         self._cmd_lock = threading.Lock()
         self._decode_cond = threading.Condition()
         self._pending_rgb: tuple[bytearray | bytes, float, float, int] | None = None
@@ -2833,6 +2834,8 @@ class KinectTurboCapture:
                                 self._rgb_fps = fps
                                 self._rgb_lost = lost
                                 self._frame_cond.notify_all()
+                                if self.on_picture is not None:
+                                    self.on_picture()
                     else:
                         got_h = min(rh, len(buf) // rw)
                         if got_h >= rh // 2:
@@ -2850,6 +2853,8 @@ class KinectTurboCapture:
                                 self._rgb_fps = fps
                                 self._rgb_lost = lost
                                 self._frame_cond.notify_all()
+                                if self.on_picture is not None:
+                                    self.on_picture()
                 finally:
                     # Release ALL NumPy/PEP-3118 buffer exports BEFORE returning `buf` to `_free_rgb_bufs`!
                     # Prevents `BufferError: Existing exports of data: object cannot be re-sized` on Model 1414 uncompressed ISO!
@@ -2918,6 +2923,8 @@ class KinectTurboCapture:
                             self._depth_fps = fps
                             self._depth_lost = lost
                             self._frame_cond.notify_all()
+                            if self.on_picture is not None:
+                                self.on_picture()
                 finally:
                     dep_view = None
                     if isinstance(buf, bytearray):

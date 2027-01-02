@@ -25,7 +25,10 @@ import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any
 
 try:
@@ -53,7 +56,7 @@ from .multikonnect.cloud_fusion import (
     get_camera_accent_color_bgr,
     level_secondary_extrinsics_to_floor,
 )
-from .multikonnect.depth_registration import IDENTITY, DepthRegistration
+from .multikonnect.depth_registration import DepthRegistration
 from .multikonnect.kinect_sync import MultiKinectSyncCoordinator, recommend_single_hub_profile
 from .multikonnect.sources import (
     CameraNode,
@@ -82,6 +85,8 @@ from .recorder import (
     verify_dataset_bundle,
 )
 
+from .picture_feed import PictureFeed
+from .picture_mailbox import Letter, PictureMailbox
 from .skeleton_schema import (
     CORE20_SKELETON_EDGES,
     FEET_EXTRA_EDGES,
@@ -689,23 +694,29 @@ def draw_skeleton_2d_overlay(
         else:
             pts.append(None)
 
+    # Lines of one color go to OpenCV together: a call per bone and joint took longer than everything else in a pane
     thick = 2 if pw >= 420 else 1
+    rad = 4 if pw >= 420 else 3
+    bones: dict[tuple[int, int, int], list[np.ndarray]] = {}
     for a, b in STUDIO_SKELETON_EDGES:
         if a < len(pts) and b < len(pts) and pts[a] is not None and pts[b] is not None:
             sa = st[a] if a < len(st) else "VISIBLE"
             sb = st[b] if b < len(st) else "VISIBLE"
             col = (65, 200, 255) if (sa != "VISIBLE" or sb != "VISIBLE") else _joint_state_bgr(b, sb)
-            cv2.line(out, pts[a], pts[b], (16, 20, 26), thick + 2, cv2.LINE_AA)
-            cv2.line(out, pts[a], pts[b], col, thick, cv2.LINE_AA)
-
-    rad = 4 if pw >= 420 else 3
+            bones.setdefault(col, []).append(np.array((pts[a], pts[b]), dtype=np.int32))
+    joints: dict[tuple[int, int, int], list[np.ndarray]] = {}
     for i, pt in enumerate(pts):
-        if pt is None:
-            continue
-        si = st[i] if i < len(st) else "VISIBLE"
-        col = _joint_state_bgr(i, si)
-        cv2.circle(out, pt, rad + 1, (16, 20, 26), -1, cv2.LINE_AA)
-        cv2.circle(out, pt, rad, col, -1, cv2.LINE_AA)
+        if pt is not None:
+            joints.setdefault(_joint_state_bgr(i, st[i] if i < len(st) else "VISIBLE"), []).append(np.array((pt, pt), dtype=np.int32))
+    dark = (16, 20, 26)
+    if bones:
+        cv2.polylines(out, [q for group in bones.values() for q in group], False, dark, thick + 2, cv2.LINE_AA)
+    for col, group in bones.items():
+        cv2.polylines(out, group, False, col, thick, cv2.LINE_AA)
+    if joints:                                                    # a thick line without length is a disc
+        cv2.polylines(out, [q for group in joints.values() for q in group], False, dark, 2 * rad + 3, cv2.LINE_AA)
+    for col, group in joints.items():
+        cv2.polylines(out, group, False, col, 2 * rad + 1, cv2.LINE_AA)
     return out
 
 
@@ -1350,6 +1361,7 @@ def render_combined_point_cloud_view(
     frame_gen: int = 0,
     avatar: Any = None,
     avatar_pose: Any = None,
+    newest: Callable[[], tuple[Any, Any]] | None = None,
     _dst: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fast O(N) Z-buffered interactive 3D combined multi-Kinect point cloud + frustums + fused 3D skeleton!"""
@@ -1587,6 +1599,9 @@ def render_combined_point_cloud_view(
             n_pts += int(flat_idx.size)
 
     # 4) Avatar, or the fused 3D skeleton, orbiting right inside the combined multi-Kinect cloud!
+    if newest is not None and skeleton is not None:
+        late_skeleton, late_pose = newest()                       # drawing the cloud took a while
+        skeleton, avatar_pose = late_skeleton or skeleton, late_pose or avatar_pose
     if avatar is not None and avatar_pose is not None and avatar_pose.active:
         avatar.draw_in_cloud(canvas_bgra, avatar_pose, cam_pos=cam_pos, r_cam=r_cam, f_px=f_px, cx_o=cx_o, cy_o=cy_o)
     elif skeleton is not None and skeleton.active and skeleton.joints_3d.ndim == 2 and skeleton.joints_3d.shape[1] == 3 and skeleton.joints_3d.shape[0] >= 20:
@@ -1877,6 +1892,16 @@ def _draw_error_banner(out: np.ndarray, error_banner: str) -> None:
     )
 
 
+_STRIP_POOL: list[ThreadPoolExecutor] = []
+
+
+def _strip_pool() -> ThreadPoolExecutor:
+    """One thread that draws the cameras' pictures while another one draws the 3D view."""
+    if not _STRIP_POOL:
+        _STRIP_POOL.append(ThreadPoolExecutor(1, "StudioStrip"))
+    return _STRIP_POOL[0]
+
+
 def compose_studio_canvas(
     rgb_bgr: np.ndarray | None,
     depth_m: np.ndarray | None,
@@ -1910,6 +1935,7 @@ def compose_studio_canvas(
     frame_gen: int = 0,
     avatar: Any = None,
     avatar_pose: Any = None,
+    newest: Callable[[], tuple[Any, Any]] | None = None,
     avatar_background: Any = None,
     avatar_out_size: tuple[int, int] = (1920, 1080),
     avatar_time_s: float = 0.0,
@@ -1921,7 +1947,10 @@ def compose_studio_canvas(
     When `multi_views` has `>= 2` views (or a Multi-Kinect layout is active), renders combined live depth
     streams and a unified multi-Kinect 3D point cloud with per-camera frustums and reprojected 3D skeleton!
     `avatar` is an `avatar_video.AvatarPreview`; with an `avatar_pose` it replaces the wireframe in 3D panes.
+    `newest` returns the current skeleton and avatar pose. It is asked right before they are drawn, after the slow parts.
     """
+    if newest is not None and layout == STUDIO_LAYOUTS[8]:
+        avatar_pose = newest()[1] or avatar_pose
     if layout == STUDIO_LAYOUTS[8]:
         out_a = out_buf if (out_buf is not None and out_buf.shape == (canvas_h, canvas_w, 3)) else np.empty((canvas_h, canvas_w, 3), np.uint8)
         if avatar is not None and avatar_background is not None:
@@ -2207,6 +2236,7 @@ def compose_studio_canvas(
                 frame_gen=frame_gen,
                 avatar=avatar,
                 avatar_pose=avatar_pose,
+                newest=newest,
                 _dst=dst,
             )
             mode_tag = "3D GAUSSIAN SPLATS (CHRONO GPU)" if use_3dgs else "3D POINT CLOUD"
@@ -2248,8 +2278,11 @@ def compose_studio_canvas(
         ph_bot = max(160, canvas_h - gap - ph_top)
         out = _acquire_out(ph_top + gap + ph_bot, canvas_w)
         out[ph_top : ph_top + gap, :] = 18
-        _render_multi_strip(out[0:ph_top, 0:canvas_w], "depth", 0, 0)
-        render_cloud_into(out[ph_top + gap : ph_top + gap + ph_bot, 0:canvas_w])
+        strip = _strip_pool().submit(_render_multi_strip, out[0:ph_top, 0:canvas_w], "depth", 0, 0)      # while the cloud waits for the GPU
+        try:
+            render_cloud_into(out[ph_top + gap : ph_top + gap + ph_bot, 0:canvas_w])
+        finally:
+            strip.result()
         rects["cloud"] = (0, ph_top + gap, canvas_w, ph_bot)
         if "depth" not in rects:
             rects["depth"] = (0, 0, canvas_w, ph_top)
@@ -2258,8 +2291,11 @@ def compose_studio_canvas(
         ph_bot = max(160, canvas_h - gap - ph_top)
         out = _acquire_out(ph_top + gap + ph_bot, canvas_w)
         out[ph_top : ph_top + gap, :] = 18
-        _render_multi_strip(out[0:ph_top, 0:canvas_w], "rgb_depth", 0, 0)
-        render_cloud_into(out[ph_top + gap : ph_top + gap + ph_bot, 0:canvas_w])
+        strip = _strip_pool().submit(_render_multi_strip, out[0:ph_top, 0:canvas_w], "rgb_depth", 0, 0)      # while the cloud waits for the GPU
+        try:
+            render_cloud_into(out[ph_top + gap : ph_top + gap + ph_bot, 0:canvas_w])
+        finally:
+            strip.result()
         rects["cloud"] = (0, ph_top + gap, canvas_w, ph_bot)
     elif layout == STUDIO_LAYOUTS[0]:  # 2x2 Quad View (direct ROI renders into single preallocated canvas!)
         pw1 = max(160, (canvas_w - gap) // 2)
@@ -3517,7 +3553,6 @@ class _StudioSkeletonRunner:
                     pass
 
 
-_MULTI_SKEL_SLOT_BYTES = _SKEL_SHM_RGB_BYTES + _SKEL_SHM_DEP_BYTES  # 1,536,000 B per camera slot (640x480 RGB + uint16 mm Depth)
 
 
 def _run_multikinect_skeleton_worker_stdio(
@@ -3624,6 +3659,9 @@ def _run_multikinect_skeleton_worker_stdio(
             )
         )
     rig = MultikonnectRig(nodes, calibration=loaded_cal, require_depth_anchor=True)
+    # Depth comes as the Kinect took it. Studio's main process learns the same correction for its display and keeps the file.
+    registration = DepthRegistration(calib_path.parent / "depth_registration.json" if calib_path is not None else None)
+    registration.save_path = None
     try:
         tracker = MultikonnectTracker(
             rig,
@@ -3633,7 +3671,7 @@ def _run_multikinect_skeleton_worker_stdio(
             tracking_detail="feet",
             allow_cpu_fallback=False,
             auto_recalibrate=True,
-            depth_registration=False,  # Studio's main process shifts the depth pictures for display and tracking alike
+            depth_registration=registration,
             calibration_save_path=str(calib_path) if calib_path is not None else None,
         )
     except GpuInitializationError as gpu_exc:
@@ -3652,6 +3690,7 @@ def _run_multikinect_skeleton_worker_stdio(
         proto_out.flush()
         return 3
 
+    registration.device_id = tracker.gpu_profile.device_id if tracker.gpu_profile is not None else 0
     if loaded_cal is None:
         # Automatically arm zero-prop background self-calibration on secondary Kinects so moving for ~2-3s aligns clouds!
         tracker.trigger_recalibrate()
@@ -3667,93 +3706,83 @@ def _run_multikinect_skeleton_worker_stdio(
                 "rig_calibrated": loaded_cal is not None,
                 "cpu_warnings": cpu_warnings,
                 "log_path": str(_log_path),
+                "mailbox": True,
             }) + "\n"
         ).encode("utf-8")
     )
     proto_out.flush()
 
-    from multiprocessing.shared_memory import SharedMemory
-
-    shm = SharedMemory(name=shm_name, create=False)
-    slot_rgbs = [
-        np.ndarray((480, 640, 3), dtype=np.uint8, buffer=shm.buf, offset=i * _MULTI_SKEL_SLOT_BYTES)
-        for i in range(n_slots)
-    ]
-    slot_deps_u16 = [
-        np.ndarray((480, 640), dtype=np.uint16, buffer=shm.buf, offset=i * _MULTI_SKEL_SLOT_BYTES + _SKEL_SHM_RGB_BYTES)
-        for i in range(n_slots)
-    ]
+    mailbox = PictureMailbox(n_slots, shm_name)
+    letters: dict[int, Letter] = {}                               # the picture of each camera that is in use
     deps_f32 = [np.empty((480, 640), dtype=np.float32) for _ in range(n_slots)]
     last_recal_counts: dict[str, int] = {cid: 0 for cid in cam_ids}
     from kononect.multikonnect.input_recorder import InputRecorder
 
     recorder = InputRecorder(calib_path.parent) if calib_path is not None else None
     dep_intr = CameraIntrinsics.kinect_depth_vga()
-    stdin_b = sys.stdin.buffer
+    orders: SimpleQueue[str] = SimpleQueue()
+
+    def listen() -> None:
+        for raw_line in iter(sys.stdin.buffer.readline, b""):
+            orders.put(str(json.loads(raw_line.decode("utf-8", errors="replace")).get("cmd", "")))
+        orders.put("stop")                                        # Studio is gone
+
+    threading.Thread(target=listen, name="Orders", daemon=True).start()
     try:
         while True:
-            raw_line = stdin_b.readline()
-            if not raw_line:
-                break
-            req = json.loads(raw_line.decode("utf-8", errors="replace"))
-            cmd = req.get("cmd", "step")
+            cmd = "" if orders.empty() else orders.get()
             if cmd == "stop":
                 break
             if cmd == "recalibrate":
                 tracker.trigger_recalibrate()
-                proto_out.write((json.dumps({"recal_ack": True}) + "\n").encode("utf-8"))
-                proto_out.flush()
+            elif cmd == "reset_bg" and hasattr(tracker, "reset_splat_background"):
+                tracker.reset_splat_background()
+            # The newest pictures of all cameras. Nobody has to be asked for them, and none waits for another.
+            picked = [si for si in range(n_slots) if mailbox.newest(si) != (letters[si].serial if si in letters else 0)]
+            if not picked:
+                time.sleep(0.0005)
                 continue
-            if cmd == "reset_bg":
-                if hasattr(tracker, "reset_splat_background"):
-                    tracker.reset_splat_background()
-                proto_out.write((json.dumps({"reset_bg_ack": True}) + "\n").encode("utf-8"))
-                proto_out.flush()
-                continue
-
-            cams_meta = req.get("cams", [])
+            now_ts = time.perf_counter()
+            for si in picked:
+                letter = mailbox.take(si)
+                if letter is not None:
+                    letters[si] = letter
+                    if letter.depth_mm is not None:
+                        cv2.multiply(letter.depth_mm, 0.001, dst=deps_f32[si], dtype=cv2.CV_32F)
             obs_map: dict[str, CameraObservation] = {}
-            now_ts = float(req.get("ts", time.perf_counter()))
-            for cm in cams_meta:
-                si = int(cm["slot"])
-                if not (0 <= si < n_slots):
-                    continue
-                cid = str(cm.get("cam_id", cam_ids[si]))
+            for si, letter in letters.items():
+                cid = cam_ids[si]
                 node = rig.nodes.get(cid)
                 if node is None:
                     continue
-                has_rgb = bool(cm.get("has_rgb", True))
-                has_dep = bool(cm.get("has_depth", False)) and node.modality != CameraModality.RGB
-                dep_arr: np.ndarray | None = None
-                if has_dep:
-                    cv2.multiply(slot_deps_u16[si], 0.001, dst=deps_f32[si], dtype=cv2.CV_32F)
-                    dep_arr = deps_f32[si]
-                cam_ts = float(cm.get("ts", 0.0))
+                has_dep = letter.depth_mm is not None and node.modality != CameraModality.RGB
                 obs_map[cid] = CameraObservation(
                     cam_id=cid,
-                    modality=CameraModality.RGBD if (has_rgb and has_dep) else (CameraModality.DEPTH if has_dep else CameraModality.RGB),
-                    timestamp=min(cam_ts, now_ts) if cam_ts > 0.0 else now_ts,
+                    modality=CameraModality.RGB if not has_dep else CameraModality.DEPTH if letter.rgb is None else CameraModality.RGBD,
+                    timestamp=min(letter.ts, now_ts) if letter.ts > 0.0 else now_ts,
                     intrinsics=node.intrinsics,
                     extrinsics=node.extrinsics,
-                    rgb_bgr=None if not has_rgb else slot_rgbs[si].reshape(-1)[: 240 * 320 * 3].reshape(240, 320, 3) if cm.get("small") else slot_rgbs[si],
-                    depth_m=dep_arr,
+                    rgb_bgr=letter.rgb,
+                    depth_m=deps_f32[si] if has_dep else None,
                     depth_intrinsics=dep_intr if has_dep else None,
-                    dcol=int(cm.get("dcol", 0)),
+                    dcol=letter.dcol,
                     flip_depth_x=False,
-                    fps=float(cm.get("fps", 40.0)),
-                    seq=int(cm.get("seq", 0)),
+                    fps=letter.fps,
+                    seq=letter.serial,
                     depth_is_kinect_ir=bool(has_dep and "kinect" in cid.lower()),
-                    depth_timestamp=min(float(cm.get("depth_ts", 0.0)), now_ts) if has_dep and float(cm.get("depth_ts", 0.0)) > 0.0 else None,
-                    readout_s=float(cm.get("readout", 0.0)),
-                    depth_readout_s=float(cm.get("depth_readout", 0.0)),
+                    depth_timestamp=min(letter.depth_ts, now_ts) if has_dep and letter.depth_ts > 0.0 else None,
+                    readout_s=letter.readout,
+                    depth_readout_s=letter.depth_readout,
                 )
 
             mv = MultiViewFrame(timestamp=now_ts, observations=obs_map, max_skew_ms=0.0)
             t0 = time.perf_counter()
             skel = tracker.step(mv)
             dt_ms = (time.perf_counter() - t0) * 1000.0
+            # The pose is for the moment at which it will be handed back
+            tracker.body.ahead_s += 0.1 * (min(time.perf_counter() + 0.001 - now_ts, 0.05) - tracker.body.ahead_s)
             if recorder is not None:
-                recorder.step(obs_map, now_ts, skel, {"ms": round(dt_ms, 2)})
+                recorder.step(obs_map, now_ts, skel, {"ms": round(dt_ms, 2), "began": t0, "depth_lined_up": False})
 
             # Build 26-joint (20 core + 6 cloud-fitted feet) World 3D payload!
             if skel.feet_3d is not None and skel.feet_2d is not None and skel.feet_conf is not None and skel.feet_3d.shape == (6, 3):
@@ -3805,9 +3834,9 @@ def _run_multikinect_skeleton_worker_stdio(
             proto_out.write((json.dumps(payload) + "\n").encode("utf-8"))
             proto_out.flush()
     finally:
-        del slot_rgbs, slot_deps_u16
+        letters.clear()
         try:
-            shm.close()
+            mailbox.close()
         except Exception:
             pass
         tracker.close()
@@ -3839,13 +3868,15 @@ class _StudioMultiSkeletonRunner:
         self._rig_calib_path = rig_calibration_path
         self._preferred = preferred_install_dir
         self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
         self._stop = False
-        self._pending_views: list[StudioCameraView] | None = None
-        self._pending_recal: bool = False
-        self._pending_reset_bg: bool = False
+        self._mail: PictureMailbox | None = None
+        self._mail_lock = threading.Lock()
+        self._slots = {str(d.get("cam_id", f"cam{i}")): i for i, d in enumerate(self._cam_descriptors)} or {f"kinect{i}": i for i in range(self._num_cams)}
+        self._mailed: dict[int, tuple[float, float]] = {}
+        self._orders: list[str] = []
         self._latest: StudioSkeletonOverlay | None = None
         self._latest_gen: int = 0
+        self.on_pose: Callable[[], None] | None = None            # called from the worker's thread after every pose
         self._latest_cloud_pts: int = 0
         self._latest_recal_info: dict[str, dict[str, Any]] = {}
         self._pending_extrinsics: dict[str, CameraExtrinsics] = {}
@@ -3856,6 +3887,11 @@ class _StudioMultiSkeletonRunner:
         self._cpu_warning: str = ""
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen[bytes] | None = None
+
+    @property
+    def generation(self) -> int:
+        """Changes with every pose."""
+        return self._latest_gen
 
     @property
     def calib_loaded(self) -> bool:
@@ -3900,19 +3936,43 @@ class _StudioMultiSkeletonRunner:
         return True, f"multikinect:{self._num_cams}"
 
     def submit_views(self, views: list[StudioCameraView]) -> None:
-        with self._cond:
-            self._pending_views = list(views[: self._num_cams])
-            self._cond.notify()
+        """Put new pictures into the tracker's mailbox. Takes as long as copying them; call it from one thread at a time."""
+        with self._mail_lock:
+            mail = self._mail
+            if mail is None:
+                return
+            for vw in views:
+                si = self._slots.get(vw.cam_id)
+                if si is None:
+                    si = self._slots[vw.cam_id] = len(self._slots)
+                when = (float(vw.ts), float(vw.depth_ts))
+                if si >= self._num_cams or (when[0] > 0.0 and when == self._mailed.get(si)):
+                    continue
+                self._mailed[si] = when
+                mail.put(
+                    si,
+                    vw.rgb_bgr if vw.rgb_bgr is not None and vw.rgb_bgr.size > 0 else None,
+                    vw.depth_m if vw.depth_m is not None and vw.depth_m.size > 0 else None,
+                    ts=when[0], depth_ts=when[1], readout=vw.readout_s, depth_readout=vw.depth_readout_s,
+                    fps=max(vw.rgb_fps, vw.depth_fps, 30.0), dcol=vw.dcol,
+                )
+
+    def _order(self, cmd: str) -> None:
+        with self._lock:
+            if not self._ready or self._proc is None or self._proc.stdin is None:
+                self._orders.append(cmd)                          # once it runs
+                return
+            try:
+                self._proc.stdin.write((json.dumps({"cmd": cmd}) + "\n").encode("utf-8"))
+                self._proc.stdin.flush()
+            except OSError:
+                pass
 
     def trigger_recalibrate(self) -> None:
-        with self._cond:
-            self._pending_recal = True
-            self._cond.notify()
+        self._order("recalibrate")
 
     def reset_splat_background(self) -> None:
-        with self._cond:
-            self._pending_reset_bg = True
-            self._cond.notify()
+        self._order("reset_bg")
 
     def pop_updated_extrinsics(self) -> dict[str, CameraExtrinsics]:
         with self._lock:
@@ -3933,10 +3993,7 @@ class _StudioMultiSkeletonRunner:
             return self._latest_cloud_pts, {k: dict(v) for k, v in self._latest_recal_info.items()}
 
     def stop(self) -> None:
-        with self._cond:
-            self._stop = True
-            self._pending_views = None
-            self._cond.notify_all()
+        self._stop = True
         proc = self._proc
         if proc is not None:
             try:
@@ -3958,27 +4015,19 @@ class _StudioMultiSkeletonRunner:
         self._proc = None
 
     def _run_worker(self, py_exe: Path, repo_root: Path) -> None:
-        from multiprocessing.shared_memory import SharedMemory
-
-        shm: SharedMemory | None = None
+        mail: PictureMailbox | None = None
         proc: subprocess.Popen[bytes] | None = None
         stderr_tail: list[str] = []
         try:
-            shm = SharedMemory(create=True, size=self._num_cams * _MULTI_SKEL_SLOT_BYTES)
-            slot_rgbs = [
-                np.ndarray((480, 640, 3), dtype=np.uint8, buffer=shm.buf, offset=i * _MULTI_SKEL_SLOT_BYTES)
-                for i in range(self._num_cams)
-            ]
-            slot_deps_u16 = [
-                np.ndarray((480, 640), dtype=np.uint16, buffer=shm.buf, offset=i * _MULTI_SKEL_SLOT_BYTES + _SKEL_SHM_RGB_BYTES)
-                for i in range(self._num_cams)
-            ]
+            mail = PictureMailbox(self._num_cams)
+            with self._mail_lock:
+                self._mail, self._mailed = mail, {}
             cmd = [
                 str(py_exe),
                 "-W", "ignore:'kononect.studio' found in sys.modules:RuntimeWarning",
                 "-m", "kononect.studio",
                 "--multikinect-skeleton-worker",
-                "--multikinect-shm", shm.name,
+                "--multikinect-shm", mail.name,
                 "--multikinect-cams", str(self._num_cams),
             ]
             if self._cam_descriptors:
@@ -4023,6 +4072,8 @@ class _StudioMultiSkeletonRunner:
                     self._status = "CPU ONLY — GPU Init Failed"
                     self._cpu_warning = f"CPU ONLY — GPU Init Failed: {g_err}"
                 raise RuntimeError(f"GPU Init Failed (CPU ONLY): {g_err}")
+            if not info.get("mailbox"):
+                raise RuntimeError("The installed Kononect SDK is older than this Studio. Please update it in the Install tab.")
             backend = str(info.get("backend", "MK-GPU"))
             cpu_warns = [str(w) for w in (info.get("cpu_warnings") or []) if str(w).strip()]
             with self._lock:
@@ -4033,76 +4084,10 @@ class _StudioMultiSkeletonRunner:
 
             last_done_t = 0.0
             fps_ewma = 0.0
-            frame_seq = 0
-            while True:
-                with self._cond:
-                    while not self._stop and self._pending_views is None and not self._pending_recal and not self._pending_reset_bg:
-                        self._cond.wait(timeout=0.10)
-                    if self._stop:
-                        break
-                    do_recal = self._pending_recal
-                    self._pending_recal = False
-                    do_reset_bg = self._pending_reset_bg
-                    self._pending_reset_bg = False
-                    views_job = None if (do_recal or do_reset_bg) else self._pending_views
-                    if views_job is not None:
-                        self._pending_views = None
-
-                if do_reset_bg:
-                    proc.stdin.write(b'{"cmd":"reset_bg"}\n')
-                    proc.stdin.flush()
-                    proc.stdout.readline()
-                    if not do_recal:
-                        continue
-                if do_recal:
-                    proc.stdin.write(b'{"cmd":"recalibrate"}\n')
-                    proc.stdin.flush()
-                    proc.stdout.readline()
-                    continue
-                if not views_job:
-                    continue
-
-                cams_meta: list[dict[str, Any]] = []
-                frame_seq += 1
-                for si, vw in enumerate(views_job[: self._num_cams]):
-                    has_r = vw.rgb_bgr is not None and vw.rgb_bgr.size > 0
-                    has_d = vw.depth_m is not None and vw.depth_m.size > 0
-                    small = has_r and not has_d and vw.rgb_bgr is not None and vw.rgb_bgr.shape == (240, 320, 3)
-                    if small:                                     # as it is: the tracker samples it better than an enlarged one
-                        slot_rgbs[si].reshape(-1)[: 240 * 320 * 3] = vw.rgb_bgr.reshape(-1)
-                    elif has_r:
-                        assert vw.rgb_bgr is not None
-                        _pack_skel_shm_input(
-                            vw.rgb_bgr,
-                            vw.depth_m if has_d else None,
-                            slot_rgbs[si],
-                            slot_deps_u16[si],
-                            flip_x=False,
-                        )
-                    elif has_d:
-                        assert vw.depth_m is not None
-                        d_f = vw.depth_m if vw.depth_m.dtype == np.float32 else vw.depth_m.astype(np.float32, copy=False)
-                        d640 = cv2.resize(d_f, (640, 480), interpolation=cv2.INTER_NEAREST) if d_f.shape[:2] != (480, 640) else d_f
-                        cv2.multiply(d640, 1000.0, dst=slot_deps_u16[si], dtype=cv2.CV_16U)
-                        cv2.threshold(slot_deps_u16[si], 65534, 0, cv2.THRESH_TOZERO_INV, dst=slot_deps_u16[si])
-                    cams_meta.append({
-                        "slot": si,
-                        "cam_id": vw.cam_id,
-                        "has_rgb": has_r,
-                        "small": small,
-                        "has_depth": has_d,
-                        "dcol": int(vw.dcol),
-                        "fps": float(max(vw.rgb_fps, vw.depth_fps, 30.0)),
-                        "seq": frame_seq,
-                        "ts": float(vw.ts),
-                        "depth_ts": float(vw.depth_ts),
-                        "readout": float(vw.readout_s),
-                        "depth_readout": float(vw.depth_readout_s),
-                    })
-
-                req_b = (json.dumps({"cmd": "step", "ts": time.perf_counter(), "cams": cams_meta}) + "\n").encode("utf-8")
-                proc.stdin.write(req_b)
-                proc.stdin.flush()
+            waiting, self._orders = self._orders, []
+            for order in waiting:
+                self._order(order)
+            while not self._stop:
                 res_line = proc.stdout.readline()
                 if not res_line:
                     if not self._stop:
@@ -4139,6 +4124,7 @@ class _StudioMultiSkeletonRunner:
                     self._latest = ov
                     self._latest_gen += 1
                     self._latest_cloud_pts = c_pts
+                    tell = self.on_pose
                     self._latest_recal_info = rec_info
                     for cid_u, ext_d in upd_exts.items():
                         try:
@@ -4149,6 +4135,8 @@ class _StudioMultiSkeletonRunner:
                         self._status = f"{ov.backend} ({ov.infer_ms:.1f}ms · {c_pts} cloud pts)"
                     else:
                         self._status = f"{ov.backend} (searching {self._num_cams} Kinects...)"
+                if tell is not None:
+                    tell()
         except Exception as exc:
             with self._lock:
                 self._error = str(exc)
@@ -4161,13 +4149,10 @@ class _StudioMultiSkeletonRunner:
                 except Exception:
                     pass
             self._proc = None
-            del slot_rgbs, slot_deps_u16
-            if shm is not None:
-                try:
-                    shm.close()
-                    shm.unlink()
-                except Exception:
-                    pass
+            with self._mail_lock:
+                self._mail = None
+            if mail is not None:
+                mail.close()
 
 
 class _StudioCalibratorWorker:
@@ -4984,6 +4969,7 @@ def launch_fluent_studio(
     class KononectStudioWindow(MSFluentWindow):
         _render_ready_sig = Signal()
         _calib_update_sig = Signal()
+        _pose_sig = Signal()
         _depth_ready_sig = Signal()
         _gsplat_ready_sig = Signal()
         _connect_done_sig = Signal(object)
@@ -5058,6 +5044,7 @@ def launch_fluent_studio(
             self._cached_blur_rgb: np.ndarray | None = None
             self._render_ready_sig.connect(self._present_ready_frame, Qt.ConnectionType.QueuedConnection)
             self._calib_update_sig.connect(self._on_calib_worker_update, Qt.ConnectionType.QueuedConnection)
+            self._pose_sig.connect(self._tick, Qt.ConnectionType.QueuedConnection)      # draw a new pose now, not at the next round
             self._depth_ready_sig.connect(self._on_depth_engine_ready, Qt.ConnectionType.QueuedConnection)
             self._gsplat_ready_sig.connect(self._on_gsplat_engine_ready, Qt.ConnectionType.QueuedConnection)
             self._depth_engine: _StudioDepthEngineAdapter = _StudioDepthEngineAdapter(on_ready=self._depth_ready_sig.emit)
@@ -5105,19 +5092,16 @@ def launch_fluent_studio(
             self._last_found_cameras: dict[str, Any] = {}
             self._sync_coord: MultiKinectSyncCoordinator | None = None
             self._last_multi_views: list[StudioCameraView] = []
-            self._multi_kinect_seqs: dict[str, tuple[int, int]] = {}
-            self._multi_kinect_ts: dict[str, float] = {}
-            self._multi_depth_ts: dict[str, float] = {}
+            self._feed: PictureFeed | None = None
+            self._feed_gen = -1
+            self._pose_seen_at = -1e9
             self._tdm_depth_hold = TdmCleanDepthHold(hold_ttl_s=3.0, peak_ratio=0.76)
-            self._multi_rgb_flip_rings: dict[str, list[np.ndarray | None]] = {}
-            self._multi_rgb_flip_idx: dict[str, int] = {}
             self._multi_skel_runner: _StudioMultiSkeletonRunner | None = None
             self._save_dir = Path.home() / "Documents" / "KononectRecordings"
             self._save_dir.mkdir(parents=True, exist_ok=True)
             self._calib_path = self._save_dir / "body_calibration.json"
             self._rig_calib_path = self._save_dir / "multikonnect_rig.json"
             self._depth_reg = DepthRegistration(self._save_dir / "depth_registration.json", device_id=0)
-            self._registered_depth: dict[str, tuple[Any, tuple[float, ...], np.ndarray]] = {}
             self._rig_calibration: RigCalibration | None = None
             self._rig_calibrated: bool = False
             self._floor_est_ref: FloorPlaneEstimate | None = None
@@ -6854,6 +6838,7 @@ def launch_fluent_studio(
                             if mb.exec():
                                 self.switchTo(self._page_diag)
                             return
+                        m_runner.on_pose = self._pose_sig.emit
                         self._multi_skel_runner = m_runner
                         if not self._rig_calibrated:
                             m_runner.trigger_recalibrate()
@@ -7083,9 +7068,9 @@ def launch_fluent_studio(
             self._nodes = nodes
             self._rig = rig
             self._last_kinect_seqs = (-1, -1)
-            self._multi_kinect_seqs.clear()
             self._tdm_depth_hold.clear()
             self._last_multi_views = []
+            self._start_feed()
             self._floor_est_ref = None
             self._floor_level_xf = None
             self._floor_est_ts = 0.0
@@ -7200,6 +7185,29 @@ def launch_fluent_studio(
             self._update_timer_pacing()
             self._request_redraw()
 
+        def _start_feed(self) -> None:
+            """With two or more cameras, a thread of its own brings their pictures to the tracker. Drawing cannot hold it up."""
+            self._stop_feed()
+            if len(self._nodes) < 2:
+                return
+
+            def deliver(views: list[StudioCameraView]) -> None:
+                runner = self._multi_skel_runner
+                if runner is not None and len(views) >= 2:
+                    runner.submit_views(views)
+
+            self._feed = PictureFeed(
+                self._nodes, StudioCameraView, self._tdm_depth_hold, self._depth_reg, deliver,
+                sync_mode=lambda: self._sync_coord.active_mode.upper() if self._sync_coord is not None else "",
+                accent=get_camera_accent_color_bgr,
+            )
+            self._feed.start()
+
+        def _stop_feed(self) -> None:
+            if self._feed is not None:
+                self._feed.stop()
+                self._feed = None
+
         def _disconnect_live(self) -> None:
             self._abort_active_calibration()
             if self._recorder is not None:
@@ -7210,6 +7218,7 @@ def launch_fluent_studio(
                 except Exception:
                     pass
                 self._sync_coord = None
+            self._stop_feed()
             if self._rig is not None:
                 try:
                     self._rig.__exit__(None, None, None)
@@ -7218,7 +7227,6 @@ def launch_fluent_studio(
                 self._rig = None
                 self._nodes = []
             self._last_kinect_seqs = (-1, -1)
-            self._multi_kinect_seqs.clear()
             self._tdm_depth_hold.clear()
             self._last_multi_views = []
             self._last_cam_seq = -1
@@ -7699,125 +7707,28 @@ def launch_fluent_studio(
                 need_rec = (self._recorder is not None) and (now >= self._rec_next_t)
                 mv_rec = self._rig.grab_sync() if need_rec else None
                 sync_mode_s = self._sync_coord.active_mode.upper() if self._sync_coord is not None else ""
-                views_now: list[StudioCameraView] = []
-                any_adv = False
-                fps_parts: list[str] = []
-                for idx_n, nd in enumerate(self._nodes):
+                for nd in self._nodes:
                     err_n_i: KinectError | None = getattr(nd, "last_error", None)
                     if err_n_i is not None and not err_banner:
                         err_banner = err_n_i.short_banner()
                         if err_n_i.code != self._shown_error_code:
                             self._shown_error_code = err_n_i.code
                             InfoBar.error(title=err_n_i.title, content=err_n_i.summary, duration=9000, position=InfoBarPosition.TOP, parent=self)
-                    col_i = get_camera_accent_color_bgr(idx_n)
-                    if isinstance(nd, KinectNode):
-                        pkt = nd.camera.get_latest()
-                        seqs_i = (int(pkt.rgb_seq), int(pkt.depth_seq))
-                        prev_seqs_i = self._multi_kinect_seqs.get(nd.cam_id, (-1, -1))
-                        if seqs_i != prev_seqs_i:
-                            self._multi_kinect_seqs[nd.cam_id] = seqs_i
-                            # When the color picture was taken. Not "now": depth pictures come in between, and an old color
-                            # picture must not look like a new one.
-                            if seqs_i[0] != prev_seqs_i[0] or pkt.rgb_bgr is None:
-                                self._multi_kinect_ts[nd.cam_id] = float(pkt.rgb_ts) - pkt.rgb_age_s if pkt.rgb_ts > 0.0 else now
-                        # Unmirror RGB into per-camera 3-slot ping-pong ring
-                        rgb_i: np.ndarray | None = None
-                        if pkt.rgb_bgr is not None:
-                            if nd.unmirror_rgb:
-                                ring = self._multi_rgb_flip_rings.setdefault(nd.cam_id, [None, None, None])
-                                ri = self._multi_rgb_flip_idx.get(nd.cam_id, 0)
-                                if seqs_i[0] != prev_seqs_i[0] or ring[ri] is None:
-                                    ri = (ri + 1) % 3
-                                    self._multi_rgb_flip_idx[nd.cam_id] = ri
-                                    if ring[ri] is None or ring[ri].shape != pkt.rgb_bgr.shape:  # type: ignore[union-attr]
-                                        ring[ri] = np.empty_like(pkt.rgb_bgr)
-                                    cv2.flip(pkt.rgb_bgr, 1, dst=ring[ri])
-                                rgb_i = ring[ri]
-                            else:
-                                rgb_i = pkt.rgb_bgr
-                        # Copy-safe TDM full-ON clean-depth hold buffer: NEVER aliases live capture ping-pong buffer,
-                        # NEVER flashes dark OFF frames or partial rolling-shutter wipes!
-                        tdm_on = self._sync_coord is not None and self._sync_coord.active_mode in (
-                            "fw_tdm", "wireless_optical", "laser_gate", "tdm"
-                        )
-                        held_now = self._tdm_depth_hold.get_held_depth(nd.cam_id)
-                        if seqs_i[1] == prev_seqs_i[1] and held_now is not None:
-                            dep_use, dcol_use, dep_fresh = held_now[0], held_now[1], False
-                        else:
-                            dep_use, dcol_use, dep_fresh = self._tdm_depth_hold.update_depth(
-                                nd.cam_id,
-                                pkt.depth_m,
-                                int(pkt.dcol),
-                                now,
-                                tdm_active=tdm_on,
-                            )
-                        if dep_fresh:
-                            self._multi_depth_ts[nd.cam_id] = float(pkt.depth_ts) - pkt.depth_age_s if pkt.depth_ts > 0.0 else now
-                        if seqs_i != prev_seqs_i and (seqs_i[0] != prev_seqs_i[0] or dep_fresh):
-                            any_adv = True
-                        dep_clean = bool(dep_fresh or (dep_use is not None))
-                        if dep_use is not None and not nd.flip_depth_x:
-                            if dep_fresh:
-                                self._depth_reg.observe(nd.cam_id, dep_use, rgb_i, int(dcol_use))
-                            sh_i = self._depth_reg.warp.get(nd.cam_id, IDENTITY)
-                            reg_i = self._registered_depth.get(nd.cam_id)
-                            if dep_fresh or reg_i is None or reg_i[0] is not dep_use or reg_i[1] != sh_i:
-                                reg_i = (dep_use, sh_i, self._depth_reg.apply(nd.cam_id, dep_use, rgb_i, int(dcol_use)))
-                                self._registered_depth[nd.cam_id] = reg_i
-                            dep_use = reg_i[2]
-                        views_now.append(
-                            StudioCameraView(
-                                cam_id=nd.cam_id,
-                                rgb_bgr=rgb_i,
-                                depth_m=dep_use,
-                                dcol=dcol_use,
-                                extrinsics=nd.extrinsics,
-                                intrinsics=nd.intrinsics,
-                                depth_intrinsics=nd.depth_intrinsics,
-                                flip_depth_x=nd.flip_depth_x,
-                                depth_is_kinect_ir=True,
-                                color_bgr=col_i,
-                                rgb_fps=float(pkt.rgb_fps),
-                                depth_fps=float(pkt.depth_fps),
-                                rgb_lost=int(pkt.rgb_lost),
-                                depth_lost=int(pkt.depth_lost),
-                                depth_clean=dep_clean,
-                                sync_tag=sync_mode_s,
-                                model_tag=nd.kinect_model,
-                                ts=self._multi_kinect_ts.get(nd.cam_id, now),
-                                depth_ts=self._multi_depth_ts.get(nd.cam_id, 0.0),
-                                readout_s=float(pkt.rgb_readout_s),
-                                depth_readout_s=float(pkt.depth_readout_s),
-                                in_step_ms=nd.camera.in_step_ms,
-                            )
-                        )
-                        step_i = nd.camera.in_step_ms
-                        step_s = f" sync {step_i:.1f}ms" if step_i is not None else ""
-                        fps_parts.append(f"{nd.cam_id}:{pkt.rgb_fps:.0f}/{pkt.depth_fps:.0f}Hz({pkt.rgb_lost}/{pkt.depth_lost}){step_s}")
+                # The pictures come from a thread of their own, which has already handed them to the tracker
+                views_now, feed_gen = self._feed.latest() if self._feed is not None else ([], self._feed_gen)
+                any_adv = feed_gen != self._feed_gen
+                if any_adv and self._skel_enabled and self._multi_skel_runner is not None and now - self._pose_seen_at < 0.1:
+                    # While poses come, each is drawn once, with the pictures of that moment: pictures alone would only keep the GPU busy
+                    any_adv = self._multi_skel_runner.generation != self._last_skel_gen
+                if any_adv:
+                    self._feed_gen = feed_gen
+                fps_parts: list[str] = []
+                for vw in views_now:
+                    if vw.depth_m is not None:
+                        step_s = f" sync {vw.in_step_ms:.1f}ms" if vw.in_step_ms is not None else ""
+                        fps_parts.append(f"{vw.cam_id}:{vw.rgb_fps:.0f}/{vw.depth_fps:.0f}Hz({vw.rgb_lost}/{vw.depth_lost}){step_s}")
                     else:
-                        obs_i = nd.get_latest()
-                        if obs_i is not None:
-                            views_now.append(
-                                StudioCameraView(
-                                    cam_id=nd.cam_id,
-                                    rgb_bgr=obs_i.rgb_bgr,
-                                    depth_m=obs_i.depth_m,
-                                    dcol=int(obs_i.dcol),
-                                    extrinsics=nd.extrinsics,
-                                    intrinsics=nd.intrinsics,
-                                    depth_intrinsics=obs_i.depth_intrinsics,
-                                    flip_depth_x=bool(obs_i.flip_depth_x),
-                                    depth_is_kinect_ir=bool(obs_i.depth_is_kinect_ir),
-                                    color_bgr=col_i,
-                                    rgb_fps=float(obs_i.fps),
-                                    depth_fps=float(obs_i.fps) if obs_i.depth_m is not None else 0.0,
-                                    model_tag=nd.modality.value,
-                                    ts=float(obs_i.timestamp),
-                                    readout_s=float(obs_i.readout_s),
-                                )
-                            )
-                            any_adv = True
-                            fps_parts.append(f"{nd.cam_id}:{obs_i.fps:.0f}Hz")
+                        fps_parts.append(f"{vw.cam_id}:{vw.rgb_fps:.0f}Hz")
                 self._last_multi_views = views_now
                 if views_now:
                     self._last_rgb = views_now[0].rgb_bgr
@@ -7975,7 +7886,7 @@ def launch_fluent_studio(
             skel_badge = ""
             if self._skel_enabled:
                 if self._multi_skel_runner is not None and len(self._last_multi_views) >= 2:
-                    if self._frame_gen != self._last_skel_submitted_gen:
+                    if self._feed is None and self._frame_gen != self._last_skel_submitted_gen:      # live, the picture feed does this
                         self._multi_skel_runner.submit_views(self._last_multi_views)
                         self._last_skel_submitted_gen = self._frame_gen
                     ov, sgen, st_txt, sk_err = self._multi_skel_runner.get_latest_with_gen()
@@ -7998,6 +7909,8 @@ def launch_fluent_studio(
                             parent=self,
                         )
                     if ov is not None:
+                        if sgen != self._last_skel_gen:
+                            self._pose_seen_at = now
                         self._last_skeleton = ov
                         self._last_skel_gen = sgen
                     if sk_err and sk_err != self._skel_err_shown:
@@ -8354,6 +8267,7 @@ def launch_fluent_studio(
                 if avatar_on:
                     render_kw.update(
                         avatar=self._avatar, avatar_pose=self._avatar_pose, avatar_background=avatar_bg,
+                        newest=(lambda: (self._last_skeleton, self._avatar_pose)) if self._skel_enabled else None,
                         avatar_out_size=self._avatar_out_size(), avatar_time_s=now,
                     )
                 if force_render:
