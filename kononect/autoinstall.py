@@ -61,8 +61,8 @@ DEV_DEPS: tuple[tuple[str, str], ...] = (
 )
 
 CHRONO_WIN_WHEEL_URL = (
-    "https://github.com/phystools/ChronoLogicEngine/releases/download/v0.2.0/"
-    "chronologic_engine-0.2.0-py3-none-win_amd64.whl"
+    "https://github.com/phystools/ChronoLogicEngine/releases/download/v0.2.1/"
+    "chronologic_engine-0.2.1-py3-none-win_amd64.whl"
 )
 CHRONO_SRC_URL = "https://github.com/phystools/ChronoLogicEngine/archive/refs/heads/main.zip"
 

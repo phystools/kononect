@@ -277,8 +277,8 @@ def test_installed_engine_ptx_headers() -> None:
         family = "blas" if "blas" in f.name else "all"
         lowest[family] = min(cc, lowest.get(family, cc))
     assert set(lowest) == {"blas", "all"}
-    # The README promises Turing or newer.
-    assert max(lowest.values()) <= 75
+    # The README promises Pascal (sm_61) or newer.
+    assert max(lowest.values()) <= 61
 
 
 # --- One failed library must not disable the shared context ------------------------------------
