@@ -20,7 +20,7 @@ $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 $PluginZipUrl = "https://github.com/phystools/kononectplugin/releases/download/v1.0.0/plugin_Kinect1473Turbo-v1.0.0-win-x64.zip"
 
 Write-Host "========================================================================" -ForegroundColor Cyan
-Write-Host "  KONONECT v4.3.0 — One-Click Auto-Installer (129 Hz Kinect SDK + Auto Multi-GPU)" -ForegroundColor Cyan
+Write-Host "  KONONECT v4.3.1 — One-Click Auto-Installer (129 Hz Kinect SDK + Auto Multi-GPU)" -ForegroundColor Cyan
 Write-Host "  https://github.com/phystools/kononect" -ForegroundColor DarkCyan
 Write-Host "========================================================================" -ForegroundColor Cyan
 
@@ -252,7 +252,7 @@ Pop-Location
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
-Write-Host "  KONONECT v4.3.0 INSTALLATION COMPLETE!" -ForegroundColor Green
+Write-Host "  KONONECT v4.3.1 INSTALLATION COMPLETE!" -ForegroundColor Green
 Write-Host "  - Double-click launch_studio.bat    -> Kononect Studio (2x2 Quad View, 3D Cloud & Skeleton)" -ForegroundColor White
 Write-Host "  - Double-click launch_amethyst.bat  -> Ultra-low-overhead 120 Hz VR FBT daemon" -ForegroundColor White
 Write-Host "  - Double-click launch_viewer.bat    -> Live 120 Hz 2D+3D Mocap Visualizer" -ForegroundColor White

@@ -31,7 +31,14 @@ are hidden, which probably hid the second entry without touching the cause.
 - A PS3 Eye that libusb may not open falls back to its own `/dev/videoN`. Before, it took the N-th webcam of the system, whatever that was.
 - The permission rule for Linux covers all parts of the Kinect and the PS3 Eye; `install.sh` shows it if it is missing.
 
-**Not tested:** a real Kinect on Linux.
+**Kononect's own code on those virtual cameras, with libusb 1.0.30**
+
+| | v4.3.0 | v4.3.1 |
+|---|---|---|
+| Kinect | `KINECT_BUSY` | opens, answers, goes back to the kernel driver; twice in a row |
+| PS3 Eye | busy (-6) | opens, goes back to the kernel driver |
+
+**Not tested:** a real Kinect on Linux, so neither its picture stream nor `gspca_kinect` itself.
 
 ## 2027-01-02, night: covered joints, small freezes, and a camera too many (for v4.3)
 
