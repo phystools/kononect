@@ -14,6 +14,7 @@ def precompile_runtime(
     *,
     include_capture: bool = True,
     include_tracker: bool = True,
+    include_multikonnect: bool = False,
     announce_launch: bool = True,
     verbose: bool = True,
     log_fn: Callable[[str], None] | None = None,
@@ -161,10 +162,79 @@ def precompile_runtime(
         except Exception:
             pass
 
+    if include_multikonnect:
+        _emit("  [precompile] Tracking with several cameras ...")
+        try:
+            warm_up_multikonnect()
+        except Exception as exc:
+            _emit(f"  [precompile] skipped: {exc}")
+
     dt = time.perf_counter() - t0
     if announce_launch:
         _emit(f"[+] Precompilation complete ({dt:.2f}s) — launching Kononect tracker now!")
     return dt
 
 
-__all__ = ["precompile_runtime"]
+def warm_up_multikonnect() -> None:
+    """Track a drawn figure with two cameras, so that everything this needs is compiled before somebody steps in front of real ones.
+
+    Otherwise it is compiled when first used: a minute after the first person has come into view, with nothing to see until then.
+    """
+    import math
+
+    import numpy as np
+
+    from kononect.multikonnect.body_surface import DepthView
+    from kononect.multikonnect.rig import MultikonnectRig, MultikonnectTracker
+    from kononect.multikonnect.sources import CallbackCameraNode
+    from kononect.multikonnect.types import CameraExtrinsics, CameraIntrinsics, CameraModality, CameraObservation, MultiViewFrame
+
+    body = np.array([  # COCO order, m; y points down, 2 m in front of the first camera
+        (0, -.62, 1.88), (-.03, -.65, 1.9), (.03, -.65, 1.9), (-.08, -.63, 1.97), (.08, -.63, 1.97), (-.19, -.42, 2), (.19, -.42, 2), (-.25, -.14, 2), (.25, -.14, 2),
+        (-.25, .11, 1.95), (.25, .11, 1.95), (-.11, .1, 2), (.11, .1, 2), (-.12, .5, 1.98), (.12, .5, 1.98), (-.12, .9, 2), (.12, .9, 2),
+    ])
+    bones = ((0, 5), (0, 6), (5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12), (11, 13), (13, 15), (12, 14), (14, 16))
+    color, ir = CameraIntrinsics.kinect_rgb_vga(), CameraIntrinsics.kinect_depth_vga()
+    turn = math.radians(70.0)
+    R = np.array([[math.cos(turn), 0, -math.sin(turn)], [0, 1, 0], [math.sin(turn), 0, math.cos(turn)]])
+    away = np.array([0.0, 0.0, 2.0])
+    eyes = (CameraExtrinsics.identity_kononect_world(), CameraExtrinsics(R, away - R @ away))
+    nodes = [CallbackCameraNode(cam_id=f"kinect{i}", modality=CameraModality.RGBD, intrinsics=color, extrinsics=e, provider=None, label="") for i, e in enumerate(eyes)]
+    at: dict[str, np.ndarray] = {}
+    tracker = MultikonnectTracker(
+        MultikonnectRig(nodes, require_depth_anchor=True), pose_fn=lambda obs, _: at[obs.cam_id], auto_recalibrate=False, tracking_detail="feet",
+        depth_registration=False, calibration_save_path=None,
+    )
+    try:
+        import cv2
+
+        for i in range(24):
+            joints = body + 0.04 * math.sin(0.4 * i) * np.array([1.0, 0.0, 0.5])
+            joints[9:11, 1] -= 0.3 * abs(math.sin(0.3 * i))
+            views = {}
+            for n in nodes:
+                uv, z = n.extrinsics.project_world(joints, color)
+                at[n.cam_id] = np.column_stack([uv, np.full(17, 0.9)]).astype(np.float32)
+                at[n.cam_id][[7, 9], 2] = 0.9 if i < 12 else 0.05         # an arm disappears
+                depth = np.full((480, 640), 3.5, np.float32)
+                rows = np.arange(480)[:, None]
+                floor = 0.95 * ir.fy / np.maximum(rows - ir.cy, 1.0)
+                depth = np.minimum(depth, floor.astype(np.float32))
+                uv, z = n.extrinsics.project_world(joints, ir)
+                for a, b in bones:
+                    cv2.line(depth, *(tuple(int(c) for c in uv[k]) for k in (a, b)), float(0.5 * (z[a] + z[b]) - 0.08), 34)
+                ts = 1.0 + i / 30.0
+                views[n.cam_id] = CameraObservation(
+                    cam_id=n.cam_id, modality=CameraModality.RGBD, timestamp=ts, intrinsics=color, extrinsics=n.extrinsics, rgb_bgr=np.full((480, 640, 3), 120, np.uint8),
+                    depth_m=depth, depth_intrinsics=ir, depth_is_kinect_ir=True, depth_timestamp=ts,
+                )
+            skel = tracker.step(MultiViewFrame(timestamp=1.01 + i / 30.0, observations=views, max_skew_ms=0.0))
+            tracker.movement(skel)
+        tracker.surface.learn(tracker.body, [d for d in (DepthView.of(o, ts) for o in views.values()) if d is not None], ts)
+        tracker.surface.align(tracker.body, [d for d in (DepthView.of(o, ts) for o in views.values()) if d is not None], ts + 0.03)
+        tracker.solver.fuse(views, at)                                # how a body is found that no single camera shows completely
+    finally:
+        tracker.close()
+
+
+__all__ = ["precompile_runtime", "warm_up_multikonnect"]

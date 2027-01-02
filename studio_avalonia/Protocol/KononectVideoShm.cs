@@ -257,13 +257,13 @@ public sealed unsafe class KononectVideoShmChannel : IDisposable
             // Default Xbox 360 Kinect 1473 calibrated intrinsics/extrinsics (from kinect_turbo_capture.py)
             hdr->FxIr = 594.2143f;
             hdr->FyIr = 591.0405f;
-            hdr->CxIr = 339.3078f;
+            hdr->CxIr = 330.0f;
             hdr->CyIr = 242.7391f;
             hdr->FxRgb = 529.2151f;
             hdr->FyRgb = 525.5639f;
             hdr->CxRgb = 328.9427f;
             hdr->CyRgb = 236.0f;
-            hdr->TxIrToRgb = 0.0254f;
+            hdr->TxIrToRgb = -0.0254f;
             hdr->TyIrToRgb = -0.0007f;
             hdr->TzIrToRgb = -0.0040f;
             Thread.MemoryBarrier();

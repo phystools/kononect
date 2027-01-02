@@ -46,3 +46,4 @@ exported_models/
 *.kdepz
 *.avi
 rust_core/target/
+assets/local_avatars/

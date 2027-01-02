@@ -2290,6 +2290,7 @@ def main() -> int:
         precompile_runtime(
             include_capture=True,
             include_tracker=True,
+            include_multikonnect=bool(args.precompile_only),
             announce_launch=bool(args.precompile_only),
             verbose=True,
         )
@@ -2312,6 +2313,21 @@ def main() -> int:
                 ChronoGpuPoseContext.get(eff_device_id)
         except Exception:
             pass
+        try:                                                       # the networks for several cameras, with everything around them
+            from kononect.multikonnect.rig import MultikonnectRig, MultikonnectTracker
+            from kononect.multikonnect.sources import CallbackCameraNode
+            from kononect.multikonnect.types import CameraExtrinsics, CameraIntrinsics, CameraModality
+
+            _nodes = [
+                CallbackCameraNode(
+                    cam_id=f"kinect{i}", modality=CameraModality.RGBD, intrinsics=CameraIntrinsics.kinect_rgb_vga(),
+                    extrinsics=CameraExtrinsics.identity_kononect_world(), provider=None, label="",
+                )
+                for i in range(2)
+            ]
+            MultikonnectTracker(MultikonnectRig(_nodes), quality="balanced", gpu="auto", allow_cpu_fallback=False, auto_recalibrate=False).close()
+        except Exception as exc:
+            print(f"  [precompile] networks for several cameras skipped: {exc}", flush=True)
         print(f"[+] All dependencies, JIT binaries & GPU kernels precompiled ({time.perf_counter() - _t_precompile_start:.2f}s)!", flush=True)
         return 0
 

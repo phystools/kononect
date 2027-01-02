@@ -245,13 +245,13 @@ _BASE_SLICE_RZ_M = np.array([
 # Default Xbox 360 Kinect 1414/1473 intrinsics & stereo baseline (matching `kinect_turbo_capture.py`)
 FX_IR: float = 594.2143
 FY_IR: float = 591.0405
-CX_IR: float = 339.3078
+CX_IR: float = 330.0  # keep equal to kinect_turbo_capture.CX_IR
 CY_IR: float = 242.7391
 FX_RGB: float = 529.2151
 FY_RGB: float = 525.5639
 CX_RGB: float = 328.9427
 CY_RGB: float = 236.0
-T_IR_TO_RGB: tuple[float, float, float] = (0.0254, -0.0007, -0.0040)
+T_IR_TO_RGB: tuple[float, float, float] = (-0.0254, -0.0007, -0.0040)
 
 _BONE_P_ARR = np.array([b[0] for b in BONES], dtype=np.int32)
 _BONE_C_ARR = np.array([b[1] for b in BONES], dtype=np.int32)

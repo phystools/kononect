@@ -33,6 +33,7 @@ from bench_stream import (
     list_kinect_devices,
 )
 from ..camera import HardwareProfile, KinectCamera, RangeMode
+from .device_clock import DeviceClock
 from .types import CameraExtrinsics, CameraIntrinsics, CameraModality, CameraObservation
 
 PS3_EYE_VID = 0x1415
@@ -42,6 +43,15 @@ LIBUSB_TRANSFER_TYPE_BULK = 2
 
 class CameraNode(ABC):
     """Unified interface for any RGB-D, Depth-Only, or RGB-Only camera in a Multikonnect rig."""
+
+    port: str = ""                                                # USB socket, see `usb_ports`
+    placed: bool = True                                           # False until it is known where the camera stands
+    on_picture: Callable[[], None] | None = None                  # called from the camera's thread after every new picture; must be quick
+
+    def _tell(self) -> None:
+        tell = self.on_picture
+        if tell is not None:
+            tell()
 
     def __init__(
         self,
@@ -210,19 +220,19 @@ class KinectNode(CameraNode):
             if pkt.rgb_bgr is None and pkt.depth_m is None:
                 return None
             fps = max(pkt.rgb_fps, pkt.depth_fps, 30.0)
-            ts = pkt.rgb_ts if pkt.rgb_bgr is not None else pkt.depth_ts
+            ts = pkt.rgb_ts - pkt.rgb_age_s if pkt.rgb_bgr is not None else pkt.depth_ts - pkt.depth_age_s
             seq = pkt.rgb_seq if pkt.rgb_bgr is not None else pkt.depth_seq
         elif self.modality == CameraModality.DEPTH:
             if pkt.depth_m is None:
                 return None
             fps = max(pkt.depth_fps, 30.0)
-            ts = pkt.depth_ts
+            ts = pkt.depth_ts - pkt.depth_age_s
             seq = pkt.depth_seq
         else:
             if pkt.rgb_bgr is None:
                 return None
             fps = max(pkt.rgb_fps, 30.0)
-            ts = pkt.rgb_ts
+            ts = pkt.rgb_ts - pkt.rgb_age_s
             seq = pkt.rgb_seq
         rgb_out = None
         if self.modality != CameraModality.DEPTH and pkt.rgb_bgr is not None:
@@ -230,7 +240,7 @@ class KinectNode(CameraNode):
         return CameraObservation(
             cam_id=self.cam_id,
             modality=self.modality,
-            timestamp=ts - (0.5 / fps),
+            timestamp=ts,
             intrinsics=self.intrinsics,
             extrinsics=self.extrinsics,
             rgb_bgr=rgb_out,
@@ -242,6 +252,9 @@ class KinectNode(CameraNode):
             seq=seq,
             exposure_s=0.5 / fps,
             depth_is_kinect_ir=(self.modality == CameraModality.RGBD),
+            depth_timestamp=pkt.depth_ts - pkt.depth_age_s if pkt.depth_m is not None and pkt.depth_ts > 0.0 else None,
+            readout_s=pkt.rgb_readout_s,
+            depth_readout_s=pkt.depth_readout_s,
         )
 
 
@@ -373,6 +386,49 @@ def list_ps3_eye_devices() -> list[dict[str, int | str]]:
     out.sort(key=lambda item: (int(item["bus"]), int(item["address"])))
     for idx, item in enumerate(out):
         item["device_index"] = idx
+    return out
+
+
+def usb_ports() -> dict[str, str]:
+    """USB socket of every Kinect and PS3 Eye, such as `{"kinect0": "5-2.1.2"}`, by the names that Studio gives them. Opens no device.
+
+    Names count the cameras in the order of their USB addresses, and those change whenever something is plugged in. Sockets do not.
+    """
+    try:
+        import libusb_package
+
+        lib = ctypes.CDLL(str(libusb_package.get_library_path()))
+        _setup_libusb_core_sigs(lib)
+        lib.libusb_get_port_numbers.argtypes = [c_void_p, POINTER(c_ubyte), c_int]
+        lib.libusb_get_port_numbers.restype = c_int
+    except (ImportError, OSError, AttributeError):
+        return {}
+    ctx = c_void_p()
+    if lib.libusb_init(ctypes.byref(ctx)) != 0:
+        return {}
+    found: list[tuple[str, int, int, str]] = []
+    dev_list = POINTER(c_void_p)()
+    try:
+        for i in range(max(lib.libusb_get_device_list(ctx, ctypes.byref(dev_list)), 0)):
+            desc = LibusbDeviceDescriptor()
+            if not dev_list[i] or lib.libusb_get_device_descriptor(dev_list[i], ctypes.byref(desc)) != 0:
+                continue
+            kind = "ps3eye" if (desc.idVendor, desc.idProduct) == (PS3_EYE_VID, PS3_EYE_PID) else "kinect" if desc.idVendor == 0x045E and desc.idProduct in (0x02AE, 0x02BF) else ""
+            if kind:
+                hops = (c_ubyte * 8)()
+                n = lib.libusb_get_port_numbers(dev_list[i], hops, 8)
+                bus = int(lib.libusb_get_bus_number(dev_list[i]))
+                found.append((kind, bus, int(lib.libusb_get_device_address(dev_list[i])), f"{bus}-{'.'.join(str(h) for h in hops[:n])}" if n > 0 else ""))
+    finally:
+        if dev_list:
+            lib.libusb_free_device_list(dev_list, 1)
+        lib.libusb_exit(ctx)
+    found.sort()
+    count: dict[str, int] = {}
+    out: dict[str, str] = {}
+    for kind, _, _, port in found:
+        out[f"{kind}{count.setdefault(kind, 0)}"] = port
+        count[kind] += 1
     return out
 
 
@@ -638,6 +694,8 @@ class PS3EyeNode(CameraNode):
         self._latest: CameraObservation | None = None
         self._seq = 0
         self._ts_win: list[float] = []
+        self._device_clock = DeviceClock()
+        self._frame_began: float | None = None
 
     def start(self) -> None:
         self._stop_evt.clear()
@@ -693,6 +751,7 @@ class PS3EyeNode(CameraNode):
         self._thread.start()
 
     def _publish_frame(self, bgr: np.ndarray, now: float) -> None:
+        began, self._frame_began = self._frame_began, None
         self._ts_win.append(now)
         if len(self._ts_win) > 30:
             del self._ts_win[:-30]
@@ -702,6 +761,9 @@ class PS3EyeNode(CameraNode):
             else float(self.fps)
         )
         self._seq += 1
+        # The camera stamps the start of a picture with its own clock, without the delays and jitter of USB
+        if began is not None and -0.005 < now - (began + 1.0 / max(fps, 30.0)) < 0.08:
+            now = began + 1.0 / max(fps, 30.0)
         obs = CameraObservation(
             cam_id=self.cam_id,
             modality=CameraModality.RGB,
@@ -713,9 +775,11 @@ class PS3EyeNode(CameraNode):
             fps=fps,
             seq=self._seq,
             exposure_s=0.5 / max(fps, 30.0),
+            readout_s=0.94 / max(fps, 30.0),                       # 480 of 510 rows
         )
         with self._lock:
             self._latest = obs
+        self._tell()
 
     def _opencv_loop(self) -> None:
         assert self._cap is not None
@@ -778,6 +842,7 @@ class PS3EyeNode(CameraNode):
                 fid = flags & 0x01
                 payload = mv[off + 12 : off + chunk_len]
                 if pts != last_pts or fid != last_fid:
+                    self._frame_began = self._device_clock.observe(pts, now)
                     last_pts = pts
                     last_fid = fid
                     cur.clear()
@@ -971,6 +1036,7 @@ class UVCCameraNode(CameraNode):
             )
             with self._lock:
                 self._latest = obs
+            self._tell()
 
     def get_latest(self) -> CameraObservation | None:
         with self._lock:
@@ -1542,6 +1608,7 @@ class CallbackCameraNode(CameraNode):
             depth_is_kinect_ir=depth_is_kinect_ir,
         )
         self._latest = obs
+        self._tell()
         return obs
 
     def get_latest(self) -> CameraObservation | None:

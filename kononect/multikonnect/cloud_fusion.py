@@ -620,8 +620,8 @@ class TdmCleanDepthHold:
         return None
 
     def _copy_depth_private(self, cam_id: str, depth_m: np.ndarray) -> np.ndarray:
-        ring = self._buf_ring.setdefault(cam_id, [None, None])
-        idx = (self._buf_idx.get(cam_id, 0) + 1) & 1
+        ring = self._buf_ring.setdefault(cam_id, [None] * 4)      # the tracker may still be busy with the picture before the last
+        idx = (self._buf_idx.get(cam_id, 0) + 1) % len(ring)
         self._buf_idx[cam_id] = idx
         slot = ring[idx]
         if slot is None or slot.shape != depth_m.shape or slot.dtype != depth_m.dtype:

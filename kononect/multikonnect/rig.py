@@ -12,14 +12,17 @@ and `RGB-Only` (PlayStation 3 Eyes at 60-187 Hz, UVC webcams) cameras with:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 import threading
 import time
-from typing import Any, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Collection, Sequence
 
 import cv2
 import numpy as np
 
+from kinect_turbo_capture import CX_IR, T_IR_TO_RGB
 from occlusion_tracker_3d import (
     BILATERAL_BONE_PAIRS,
     BONES,
@@ -38,6 +41,7 @@ except Exception:
     _clear_dml_align_depth_cache = None  # type: ignore[assignment]
 from ..depth_cloud_fit import DepthCloudFitReport, fit_skeleton_to_world_point_cloud
 from ..gpu_runtime import GpuProfile, detect_gpu_profile
+from ..pose_stream import JOINTS, Movement
 from ..skeleton_schema import normalize_tracking_detail
 from .biomechanics import BiomechanicalSanityChecker, PoseSanityReport, estimate_body_forward
 from .cloud_fusion import (
@@ -46,8 +50,16 @@ from .cloud_fusion import (
     sample_multiview_person_fg_cloud,
 )
 from .recalibrator import AutoRecalibrator, CameraHealthStatus
-from .solver import MultiViewJointSolution, MultikonnectSolver3D
+from .body_filter import CALM, GLIDE_TAU, BodyFilter, BodyView, likely_right
+from .body_surface import BodySurface, DepthView
+from .dark_view import TRUST, ColorWatch, draw, is_black
+from .depth_registration import IDENTITY, DepthRegistration
+from .identity import LeftRightIdentityMonitor, fix_impossible_limb_labels
+from .occlusion import HiddenLimbSolver, classify_visibility, drop_out_of_frame, with_shared_depth
+from .rig_refine import FloorTracker, RefineReport, RigRefiner
+from .solver import MultiViewJointSolution, MultikonnectSolver3D, read_view
 from .sources import CameraNode, validate_multikonnect_rig_nodes
+from .still_room import StillRoom
 from .types import (
     CameraExtrinsics,
     CameraModality,
@@ -62,6 +74,7 @@ Pose2DFn = Callable[[CameraObservation, np.ndarray | None], np.ndarray | None]
 _CHILD_TO_BONE_IDX: dict[int, int] = {
     7: 5, 8: 6, 9: 7, 10: 8, 13: 11, 14: 12, 15: 13, 16: 14,
 }
+_LIMB_JOINTS: tuple[int, ...] = (7, 8, 9, 10, 13, 14, 15, 16)
 _BODY_ST_IDXS: tuple[int, ...] = (0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 _PARENT_ARR = np.array([PARENT_OF.get(j, -1) for j in range(NUM_JOINTS)], dtype=np.int32)
 _HAS_REST_ARR = np.array([j in REST_LOCAL_OFFSET for j in range(NUM_JOINTS)], dtype=np.bool_)
@@ -91,13 +104,13 @@ _V11_INV_U_FOV: float = 1.0 / _V11_U_FOV
 _V11_INV_V_FOV: float = 1.0 / _V11_V_FOV
 _FX_IR: float = 594.2143
 _FY_IR: float = 591.0405
-_CX_IR: float = 339.3078
+_CX_IR: float = float(CX_IR)
 _CY_IR: float = 242.7391
 _FX_RGB: float = 529.2151
 _FY_RGB: float = 525.5639
 _CX_RGB: float = 328.9427
 _CY_RGB: float = 236.0
-_T_IR_X: float = 0.0254
+_T_IR_X: float = float(T_IR_TO_RGB[0])
 _T_IR_Y: float = -0.0007
 _T_IR_Z: float = -0.0040
 
@@ -1172,8 +1185,12 @@ class MultikonnectRig:
     def __exit__(self, *args) -> None:
         self.stop()
 
-    def grab_sync(self) -> MultiViewFrame | None:
-        """Collect latest observations from all nodes and discard stale frames outside `max_skew_s`."""
+    def grab_sync(self, max_age_s: float | None = None) -> MultiViewFrame | None:
+        """Collect latest observations from all nodes and discard those more than `max_skew_s` older than the newest.
+
+        `max_age_s` admits later cameras than that. The tracker uses it, because it can compensate for the delay.
+        """
+        limit_s = self.max_skew_s if max_age_s is None else max(self.max_skew_s, float(max_age_s))
         raw_obs: dict[str, CameraObservation] = {}
         newest_ts = -1e18
         oldest_ts = 1e18
@@ -1189,7 +1206,7 @@ class MultikonnectRig:
         if not raw_obs:
             return None
         skew_s = newest_ts - oldest_ts
-        if skew_s <= self.max_skew_s:
+        if skew_s <= limit_s:
             return MultiViewFrame(
                 timestamp=newest_ts,
                 observations=raw_obs,
@@ -1199,7 +1216,7 @@ class MultikonnectRig:
         oldest_f = 1e18
         for cid, o in raw_obs.items():
             ts = o.timestamp
-            if (newest_ts - ts) <= self.max_skew_s:
+            if (newest_ts - ts) <= limit_s:
                 fresh[cid] = o
                 if ts < oldest_f:
                     oldest_f = ts
@@ -1307,7 +1324,9 @@ class MultikonnectTracker:
         use_splat_skeleton: bool = True,
         tracking_detail: str = "feet",
         allow_cpu_fallback: bool = True,
+        depth_registration: DepthRegistration | bool = True,
     ) -> None:
+        """`depth_registration=False`: the caller already lines up depth with color (see `DepthRegistration`)."""
         self.rig = rig
         self.solver = solver if solver is not None else MultikonnectSolver3D()
         self.sanity_checker = sanity_checker if sanity_checker is not None else BiomechanicalSanityChecker()
@@ -1327,6 +1346,49 @@ class MultikonnectTracker:
             save_path=calibration_save_path,
             enabled=auto_recalibrate,
         )
+        if isinstance(depth_registration, DepthRegistration):
+            self.depth_registration: DepthRegistration | None = depth_registration
+        else:
+            self.depth_registration = DepthRegistration() if depth_registration and auto_recalibrate else None
+        # One probabilistic body model replaces per-joint triangulation, filtering, occlusion IK and pose repair.
+        # Off = previous behavior.
+        self.use_body_model: bool = True
+        self.body = BodyFilter()
+        self._calib_next: tuple[dict[str, CameraObservation], dict[str, np.ndarray]] | None = None
+        self._floor_ready = False
+        self._feet_at: np.ndarray | None = None
+        self.see_in_the_dark: bool = True
+        self.surface = BodySurface()
+        self.room = StillRoom()
+        self._recognized = 0.0                                            # how surely the person is recognized, last second
+        self._still_share = 0.0
+        self.surface_memory_s: float = 3.0                                # how long the surface may lead
+        self._surface_led = False
+        self._color_watch: dict[str, ColorWatch] = {}
+        self._blind: set[str] = set()                                     # cameras without depth whose picture is useless
+        self._drawn: set[str] = set()                                     # cameras whose picture is drawn from depth in this step
+        self._drawing: dict[str, tuple[float, np.ndarray]] = {}
+        self._draw_pool: ThreadPoolExecutor | None = None
+        self._used_picture: dict[str, float] = {}
+        self._looked_at: set[str] = set()
+        self._view_sight: dict[str, tuple[np.ndarray, float]] = {}           # per camera: chance that it sees each joint, when
+        self._seen_at = np.full(17, -1e9)
+        self.use_person_masks: bool = False
+        self.search_every_s: float = 0.025                 # one camera at a time, while nobody is tracked
+        self.detect_every_s: float = 2.0                   # per camera, while the person is tracked
+        self._next_detection: dict[str, float] = {}
+        self._searched: dict[str, float] = {}              # when the whole picture of a camera was last searched
+        self._searched_picture: dict[str, float] = {}      # and when that picture was taken
+        self._last_search = -math.inf
+        self._likely_person = 0.0                          # whether what is found on surfaces that never move is a person, 0..1
+        # Virtual views of the splat add 1-3 mm of accuracy to the body model but triple the time per frame
+        self.splat_views_in_body_model: bool = False
+        self._misfit_since: float | None = None
+        self._depth_warp_used: dict[str, tuple[float, ...]] = {}
+        self.refiner = RigRefiner(
+            rig, self.recalibrator.ref_cam_id, self._commit_refined, enabled=auto_recalibrate and pose_fn is None, own_floor=False
+        )
+        self.floor = FloorTracker(background=pose_fn is None, on_fit=self.refiner.add_floor)
 
         use_chrono = gpu in (
             "auto", "chrono_rocm", "chrono_cuda", "rocm", "hip", "amd", "igpu", "amd_igpu", "nvidia",
@@ -1360,6 +1422,8 @@ class MultikonnectTracker:
             )
 
         # Smart-gated KinectST-OccNet v7/v8/v10.x causal 48-frame spatio-temporal occlusion recovery (zero-shift ring!)
+        if use_chrono and self.depth_registration is not None and not isinstance(depth_registration, DepthRegistration):
+            self.depth_registration.device_id = self.gpu_profile.device_id if self.gpu_profile is not None else device_id
         st_dev = self.gpu_profile.device_id if self.gpu_profile is not None else device_id
         self._st_sess_info = (
             _get_st_occnet_session(device_id=st_dev, use_chrono_gpu=use_chrono, model_name=st_model_name)
@@ -1476,6 +1540,19 @@ class MultikonnectTracker:
         self.last_cloud_cam_counts: dict[str, int] = {}
         self._splat_skel: Any = None
         self.last_splat_diagnostics: Any = None
+        # Weight of each virtual splat view next to the physical cameras. The virtual views share one splat, so
+        # their errors are correlated and must not outvote real cameras.
+        self.splat_view_weight: float = 0.15
+        self._identity = LeftRightIdentityMonitor()
+        # Cameras up to this much behind the newest one still contribute (slow or laggy webcams)
+        self.max_late_s: float = 0.15
+        self._cam_lag_s: dict[str, float] = {}
+        # Visibility checks and IK for joints no camera sees. Depth-only math; off = previous behavior.
+        self.use_occlusion_ik: bool = True
+        self._hidden_limbs = HiddenLimbSolver()
+        self._sight_obs: dict[str, CameraObservation] = {}     # physical cameras of this step, with depth to test sight lines
+        self._sight_poses: dict[str, np.ndarray] = {}          # their 2D poses
+        self.joint_seen = np.ones(NUM_JOINTS, dtype=bool)
         self._splat_fg_pts_step: np.ndarray | None = None
         if self.use_splat_skeleton and self._custom_pose_fn is None:
             try:
@@ -1651,11 +1728,24 @@ class MultikonnectTracker:
             self._feet_conf = feet_c
 
     def _select_active_obs(self, observations: dict[str, CameraObservation]) -> list[CameraObservation]:
-        """Select RGB/RGB-D observations for this step (adaptive round-robin when `max_views_per_step > 0`)."""
+        """The pictures to look at in this step: all new ones, or the most telling `max_views_per_step` of them."""
         rgb_obs = [
             obs for obs in observations.values()
             if obs.modality != CameraModality.DEPTH and obs.rgb_bgr is not None
         ]
+        by_value = self.use_body_model and self._active and self.body.active
+        if by_value:
+            # Steps can come faster than pictures. One picture is one piece of evidence, however often it is offered.
+            # Its time may waver a little, because cameras estimate it with their current frame rate.
+            rgb_obs = [o for o in rgb_obs if abs(o.timestamp - self._used_picture.get(o.cam_id, -1e9)) > 0.003]
+        if 0 < self.max_views_per_step < len(rgb_obs) and by_value:
+            # The first depth camera always takes part: it alone fixes how far away everything is
+            main = next((o for o in rgb_obs if o.modality == CameraModality.RGBD), None)
+            value = [math.inf if o is main else v for o, v in zip(rgb_obs, self._view_values(rgb_obs))]
+            rgb_obs = [o for _, o in sorted(zip(value, rgb_obs), key=lambda p: -p[0])[: self.max_views_per_step]]
+        if by_value:
+            for o in rgb_obs:
+                self._used_picture[o.cam_id] = o.timestamp
         if self.max_views_per_step <= 0 or len(rgb_obs) <= self.max_views_per_step:
             return rgb_obs
         # Always keep primary RGB-D (or first) camera + rotate remaining secondary views!
@@ -1671,13 +1761,60 @@ class MultikonnectTracker:
         self._rr_cursor = (self._rr_cursor + k_sec) % n_o
         return chosen
 
+    def _samples_half_pictures(self) -> bool:
+        pe = self.pose_engine
+        return self._custom_pose_fn is None and pe is not None and getattr(pe, "_chrono_vit", None) is not None and not pe.gpu_faulted and len(self.rig.nodes) <= 8
+
+    def _whose_turn(self, selected: list[CameraObservation]) -> str | None:
+        """The one lost camera whose whole picture may be searched in this step: the one that has waited longest, where waiting counts three
+        times for a camera with depth. Only from its pictures can a body start alone."""
+        lost = [o for o in selected if (st := self._cam_pose_states.get(o.cam_id)) is None or st["_last_bbox"] is None or int(st["_misses"]) >= 3]
+        now = max((o.timestamp for o in selected), default=0.0)
+        waited = lambda o: (now - self._searched.get(o.cam_id, -1e9)) * (3.0 if o.modality == CameraModality.RGBD else 1.0)
+        return max(lost, key=waited).cam_id if lost else None
+
+    def _seen_by_another(self, cam_id: str, selected: list[CameraObservation]) -> bool:
+        """Is the body tracked, with another of these cameras on the person?"""
+        if not (self.body.active if self.use_body_model else self._active):
+            return False
+        states = (self._cam_pose_states.get(o.cam_id) for o in selected if o.cam_id != cam_id)
+        return any(s is not None and s["_last_bbox"] is not None and int(s["_misses"]) < 3 for s in states)
+
+    def _search_beside(self, obs: CameraObservation, rgb: np.ndarray, rgb_in: np.ndarray, half: bool) -> None:
+        """Look for the person in the whole picture on another thread. A later step takes the result."""
+        if not self.async_seg:
+            return
+        dep = obs.depth_m if (obs.modality == CameraModality.RGBD and obs.depth_m is not None and obs.depth_is_kinect_ir and obs.flip_depth_x) else None
+        pic = cv2.resize(rgb, (640, 480), interpolation=cv2.INTER_LINEAR) if half else rgb_in
+        self._dispatch_async_seg(obs.cam_id, pic, depth_m=dep, dcol=obs.dcol if dep is not None else 0)
+
+    def _worth_searching(self, cam_id: str, ts: float, now: float) -> bool:
+        """Not the same picture twice, and while nobody is tracked, no more often than somebody can walk in."""
+        if abs(ts - self._searched_picture.get(cam_id, -math.inf)) <= 0.003 or (not self._active and 0.0 <= now - self._last_search < self.search_every_s):
+            return False
+        self._searched_picture[cam_id], self._searched[cam_id], self._last_search = ts, now, now
+        return True
+
+    def _view_values(self, observations: list[CameraObservation]) -> list[float]:
+        """How much each camera's picture would tell about the joints, in nats: unsure joints that it has been seeing well."""
+        var = self.body.sigma() ** 2 + 0.02**2
+        out = []
+        for o in observations:
+            seen, at = self._view_sight.get(o.cam_id, (np.ones(17), -1e9))
+            age = o.timestamp - at
+            hope = seen + (1.0 - seen) * (1.0 - math.exp(-max(age, 0.0) / 1.0))      # what it did not see a while ago it may see now
+            out.append(float(np.sum(hope * np.log1p(var / 0.045**2))) * (1.0 + 2.0 * max(age, 0.0)))
+        return out
+
     def _infer_2d_all_views(
         self,
         observations: dict[str, CameraObservation],
         cam_w: dict[str, float],
+        meanwhile: Callable[[], None] | None = None,
     ) -> dict[str, np.ndarray]:
         """Run batched multi-view GPU ViTPose++ (`B = 1..8+` in ONE launch!) with per-view fallback."""
         selected = self._select_active_obs(observations)
+        self._looked_at = {o.cam_id for o in selected}
         if not selected:
             return {}
 
@@ -1697,6 +1834,7 @@ class MultikonnectTracker:
 
         assert pe is not None
         poses_2d = {}
+        turn, now = self._whose_turn(selected), max(o.timestamp for o in observations.values())
         batch_meta: list[tuple[CameraObservation, np.ndarray, np.ndarray, np.ndarray | None, Any, Any, Any, Any]] = []
         n_cams = max(len(self._cam_order), 1)
 
@@ -1729,18 +1867,21 @@ class MultikonnectTracker:
                 self._cam_pose_states[cid] = st
 
             h, w = rgb.shape[:2]
+            half = st["_half"] = w == 320 and h == 240 and self._samples_half_pictures()
             if w != 640 or h != 480:
-                buf640 = st["_rgb_640_buf"]
+                buf640 = st.get("_rgb_640_buf")
                 if buf640 is None:
-                    buf640 = np.empty((480, 640, 3), dtype=np.uint8)
+                    buf640 = np.full((480, 640, 3), 114, dtype=np.uint8)       # what the network's sampler sees outside a picture
                     st["_rgb_640_buf"] = buf640
-                cv2.resize(rgb, (640, 480), dst=buf640, interpolation=cv2.INTER_LINEAR)
+                if half:
+                    buf640[:240, :320] = rgb            # the GPU samples the original; enlarging it first costs time and sharpness
+                else:
+                    cv2.resize(rgb, (640, 480), dst=buf640, interpolation=cv2.INTER_LINEAR)
                 rgb_in = buf640
-                if pred_2d is not None:
-                    pred_2d[:, 0] *= 640.0 / float(obs.intrinsics.width)
-                    pred_2d[:, 1] *= 480.0 / float(obs.intrinsics.height)
             else:
                 rgb_in = rgb
+            if pred_2d is not None:                     # by the size the calibration is for, which need not be that of the picture
+                pred_2d *= (640.0 / float(obs.intrinsics.width), 480.0 / float(obs.intrinsics.height))
 
             # Ingest any finished async YOLO11-Seg result in O(1) (dilation already done on background thread!)
             with self._async_seg_lock:
@@ -1760,6 +1901,11 @@ class MultikonnectTracker:
                     st["_last_person_score"] = sc_a
                     st["_misses"] = 0
                     st["_frames_since_seg"] = 0
+
+            if self.use_body_model and not self.use_person_masks:
+                # Masks decided which joints to believe. The body model weighs that better, and an old mask misleads:
+                # without them, tracking a recording was more accurate at a quarter of the detector's work.
+                st["_last_person_mask"] = st["_last_occ_mask"] = st["_last_occ_mask_dil"] = st["_last_all_furn_mask_dil"] = None
 
             # 3D-guided + 2D-guided robust crop box (zero NumPy mask allocs!)
             prev_k640 = self._cam_last_kpts_640.get(cid)
@@ -1786,7 +1932,24 @@ class MultikonnectTracker:
 
             # Cold-start or lost camera -> run single-view sync YOLO detector acquisition
             need_sync_det = (st["_last_bbox"] is None) or (int(st["_misses"]) >= 3)
+            if need_sync_det and cid in self._drawn and proj_box is not None and self.body.active:
+                st["_last_bbox"], st["_misses"], need_sync_det = proj_box, 0, False      # the body model knows better where to look
+            elif need_sync_det and ((seen := self._seen_by_another(cid, selected)) or (proj_box is not None and self.async_seg and self.body.active)):
+                # Something blocks the view, or the person is not in this picture. The body model and the other cameras tell which, so no
+                # step has to wait for a search of all of it, which takes longer than everything else. In case they are wrong, one runs on
+                # another thread. The camera stays lost until it recognizes joints again.
+                self._cam_last_kpts_640.pop(cid, None)
+                if (proj_box is None or not seen) and now - self._searched.get(cid, -math.inf) > (self.detect_every_s if seen else 0.1):
+                    self._searched[cid] = now
+                    self._search_beside(obs, rgb, rgb_in, half)
+                if proj_box is None:
+                    continue
+                st["_last_bbox"], need_sync_det = proj_box, False
+            if need_sync_det and cid != turn:
+                continue
             if need_sync_det:
+                if not self._worth_searching(cid, obs.timestamp, now):
+                    continue
                 kpts = self._infer_2d_for_obs(obs, cam_weight=cam_weight)
                 if kpts is not None:
                     poses_2d[cid] = kpts
@@ -1795,13 +1958,16 @@ class MultikonnectTracker:
             # Staggered non-blocking async YOLO11-Seg refresh (0.0 ms main-loop stall, forwards RGB-D Kinect depth!)
             cam_idx = self._cam_idx_map.get(cid, 0)
             stagger_phase = (cam_idx * max(1, self.detect_interval // n_cams)) % self.detect_interval
-            if (self._step_counter % self.detect_interval) == stagger_phase and self.async_seg:
-                dep_seg = (
-                    obs.depth_m
-                    if (obs.modality == CameraModality.RGBD and obs.depth_m is not None and obs.depth_is_kinect_ir and obs.flip_depth_x)
-                    else None
-                )
-                self._dispatch_async_seg(cid, rgb_in, depth_m=dep_seg, dcol=obs.dcol if dep_seg is not None else 0)
+            if self.use_body_model:
+                # The body model keeps the picture section on the person by itself. The detector only confirms it now and then.
+                due = self._next_detection.setdefault(cid, obs.timestamp + self.detect_every_s * (cam_idx + 1) / n_cams)
+                refresh = obs.timestamp >= due or obs.timestamp < due - 2.0 * self.detect_every_s
+                if refresh:
+                    self._next_detection[cid] = obs.timestamp + self.detect_every_s
+            else:
+                refresh = (self._step_counter % self.detect_interval) == stagger_phase
+            if refresh:
+                self._search_beside(obs, rgb, rgb_in, half)
 
             st["_frame_idx"] = int(st["_frame_idx"]) + 1
             st["_frames_since_seg"] = int(st["_frames_since_seg"]) + 1
@@ -1821,6 +1987,8 @@ class MultikonnectTracker:
                 predicted_kpts_list=[m[3] for m in batch_meta],
                 person_masks=[m[4] for m in batch_meta],
                 occ_masks_dil=[m[6] for m in batch_meta],
+                meanwhile=meanwhile,
+                half_size=[self._cam_pose_states[m[0].cam_id]["_half"] for m in batch_meta],
             )
         else:
             batch_outs = []
@@ -1886,6 +2054,7 @@ class MultikonnectTracker:
                     if py > max_y:
                         max_y = py
             if n_good >= 4:
+                st["_misses"] = 0
                 gx1 = max(0.0, min(639.0, min_x - 36.0))
                 gy1 = max(0.0, min(479.0, min_y - 36.0))
                 gx2 = max(gx1 + 32.0, min(640.0, max_x + 36.0))
@@ -2185,11 +2354,10 @@ class MultikonnectTracker:
                     st_c["_rgb_640_buf"] = buf640
             cv2.resize(rgb, (640, 480), dst=buf640, interpolation=cv2.INTER_LINEAR)
             rgb_in = buf640
-            if pred_2d is not None:
-                pred_2d[:, 0] *= 640.0 / float(obs.intrinsics.width)
-                pred_2d[:, 1] *= 480.0 / float(obs.intrinsics.height)
         else:
             rgb_in = rgb
+        if pred_2d is not None:
+            pred_2d *= (640.0 / float(obs.intrinsics.width), 480.0 / float(obs.intrinsics.height))
 
         self._swap_pose_engine_state(obs.cam_id, save=False)
 
@@ -2532,13 +2700,22 @@ class MultikonnectTracker:
 
     def step(self, mv_frame: MultiViewFrame | None = None) -> Skeleton3DFrame:
         """Process one synchronized `MultiViewFrame` (or grab one from `self.rig`) and return `Skeleton3DFrame`."""
-        frame = mv_frame if mv_frame is not None else self.rig.grab_sync()
+        frame = mv_frame if mv_frame is not None else self.rig.grab_sync(self.max_late_s)
         now = time.perf_counter() if frame is None else frame.timestamp
         if frame is None or not frame.observations:
             return self.predict(now)
 
         self._step_counter += 1
+        self._feet_at, self._floor_ready = None, False
+        # Depth clean-up, then the pose network, run on the GPU while this thread does the work that needs neither:
+        # calibration (from the previous pictures), the floor, and the feet in the point cloud
+        overlap = self.use_body_model and not self.splat_views_in_body_model and self._active
+        picks_up: list[str] = []
+        frame = self._register_depth(frame, picks_up if overlap else None)
         cam_w = self.recalibrator.get_camera_weights()
+        if self.use_body_model and self.see_in_the_dark and self._custom_pose_fn is None:
+            frame = self._replace_useless_color(frame, picks_up)
+        frame, cam_w = self._apply_camera_lag(frame, cam_w)
         self._splat_fg_pts_step = None
 
         # Respect safe OP 0x1F multi-Kinect laser-gating settling windows (if sync coordinator is active!)
@@ -2561,7 +2738,7 @@ class MultikonnectTracker:
             1 for cid, o in frame.observations.items()
             if float(cam_w.get(cid, 1.0)) >= 0.45 and o.depth_m is not None and o.depth_m.size > 0
         )
-        if self.use_splat_skeleton and self._splat_skel is not None and n_cal_cams >= 2 and n_cal_depth >= 1:
+        if self.use_splat_skeleton and self._splat_skel is not None and (not self.use_body_model or self.splat_views_in_body_model) and n_cal_cams >= 2 and n_cal_depth >= 1:
             # Build clean TDM-held depth observations for the GPU splat builder so no OFF frames enter the splat
             splat_obs: dict[str, CameraObservation] = {}
             tdm_on = self.sync_coordinator is not None and getattr(self.sync_coordinator, "active_mode", "none") in (
@@ -2581,6 +2758,19 @@ class MultikonnectTracker:
                         continue
                 splat_obs[cid] = obs
 
+            # Every calibrated physical camera is solved together with the virtual views
+            phys_obs = {cid: o for cid, o in frame.observations.items() if float(cam_w.get(cid, 1.0)) >= 0.45}
+            phys_poses = self._infer_2d_all_views(phys_obs, cam_w)
+            self._watch_calibration(phys_obs, phys_poses)
+
+            def _fuse_all(v_obs: dict[str, CameraObservation], v_poses_in: dict[str, np.ndarray]) -> MultiViewJointSolution:
+                all_obs = {**phys_obs, **v_obs}
+                all_poses = {**phys_poses, **v_poses_in}
+                w_all = {**cam_w, **{cid: self.splat_view_weight for cid in v_obs}}
+                clean = {cid: (depth_clean_mask is None or depth_clean_mask.get(cid, True)) for cid in phys_obs}
+                clean.update({cid: True for cid in v_obs})
+                return self._fuse_views(all_obs, all_poses, w_all, clean, now, virtual=v_obs)
+
             sol_sp, v_poses, fg_pts_sp, sp_diag = self._splat_skel.solve_from_observations(
                 splat_obs,
                 cam_w,
@@ -2593,12 +2783,13 @@ class MultikonnectTracker:
                 floor_y=self._floor_y,
                 timestamp=now,
                 stride=3,
+                fuse_fn=_fuse_all,
             )
             self.last_splat_diagnostics = sp_diag
             if sol_sp is not None:
                 sol = sol_sp
-                poses_2d = v_poses
-                self.last_poses_2d = v_poses
+                poses_2d = {**phys_poses, **v_poses}
+                self.last_poses_2d = poses_2d
                 if fg_pts_sp.shape[0] >= 64:
                     self._splat_fg_pts_step = fg_pts_sp
                 # If any uncalibrated auxiliary camera (e.g. newly plugged PS3 Eye) still needs AutoRecalibrator
@@ -2630,23 +2821,35 @@ class MultikonnectTracker:
                             cam_w = self.recalibrator.get_camera_weights()
 
         if sol is None:
-            poses_2d = self._infer_2d_all_views(frame.observations, cam_w)
-            self.last_poses_2d = poses_2d
+            if overlap:
+                done: list[BaseException | None] = []
 
-            # Non-blocking background camera-bump watchdog & hybrid Essential+Metric self-recalibrator
-            self.recalibrator.observe(frame.observations, poses_2d)
-            cam_w = self.recalibrator.get_camera_weights()
+                def meanwhile() -> None:
+                    try:
+                        self._work_beside_gpu(frame, picks_up, depth_clean_mask, cam_w, now)
+                        done.append(None)
+                    except BaseException as exc:                  # not the GPU's fault: raised below, outside the pose engine
+                        done.append(exc)
 
-            prior17 = self._pos[:17] if self._active else None
-            sol = self.solver.fuse(
-                frame.observations,
-                poses_2d,
-                prior_joints_world=prior17,
-                cam_weights=cam_w,
-                bone_lengths=self._learned_bone_dict() if self._active else None,
-                depth_clean_mask=depth_clean_mask,
-            )
+                poses_2d = self._infer_2d_all_views(frame.observations, cam_w, meanwhile)
+                if not done:
+                    meanwhile()
+                if done[0] is not None:
+                    raise done[0]
+                self._calib_next = (frame.observations, poses_2d)
+            else:
+                poses_2d = self._infer_2d_all_views(frame.observations, cam_w)
+                # Non-blocking background camera-bump watchdog & hybrid Essential+Metric self-recalibrator
+                self._watch_calibration(frame.observations, poses_2d)
+                cam_w = self.recalibrator.get_camera_weights()
+            # Cameras without a new picture keep their joints on display
+            self.last_poses_2d = {**{c: k for c, k in self.last_poses_2d.items() if c in frame.observations and c not in self._looked_at}, **poses_2d}
+
+            sol = self._fuse_views(frame.observations, poses_2d, cam_w, depth_clean_mask, now)
         self.last_solution = sol
+        if self.use_body_model:
+            self._adopt_body(sol, frame, depth_clean_mask, cam_w, now)
+            return self.predict(now, observations=frame.observations)
 
         j20, c20, v20 = _coco17_to_kononect20(
             sol.joints_world,
@@ -2704,6 +2907,19 @@ class MultikonnectTracker:
             )
             self.last_sanity_report = post_rep
 
+            # 3.5) Limb joints that no physical camera really shows must not steer the skeleton
+            self.joint_seen[:] = True
+            limb_trust: np.ndarray | None = None
+            if self.use_occlusion_ik and self._sight_obs:
+                at = np.where(v20[:17, None], j20_sane[:17], self._pos[:17])
+                seen, tracked = classify_visibility(self._sight_obs, self._sight_poses, at)
+                self.joint_seen[:17] = seen
+                tracked = tracked & v20[:17]
+                limb_trust = self._hidden_limbs.update_trust(tracked, dt)
+                for j in _LIMB_JOINTS:
+                    if not tracked[j]:
+                        v20[j] = False
+
             # 4) Regional OneEuroAniso temporal filtering + C1 foot-plant anti-skate + ST-OccNet occlusion hold (0 heap allocs!)
             pos_arr = self._pos
             vel_arr = self._vel
@@ -2756,7 +2972,7 @@ class MultikonnectTracker:
                             tpx = om_p * tpx + w_plant * ppx
                             tpz = om_p * tpz + w_plant * ppz
 
-                    if not active_now or obs_ts[j] <= -1e8:
+                    if not active_now or obs_ts[j] <= -1e8 or (j in _LIMB_JOINTS and now - obs_ts[j] > 0.15):
                         filters[j].reset()
                         fx, fy, fz = filters[j].filter_xyz(tpx, tpy, tpz, dt)
                         vx = vy = vz = 0.0
@@ -2815,6 +3031,22 @@ class MultikonnectTracker:
             if self.use_cloud_fusion:
                 self._fuse_multiview_world_depth_cloud(frame.observations, depth_clean_mask, cam_w, sol, now)
 
+            # 4.6) Limb joints that no physical camera sees: replace the 2D model's guess with a two-bone IK pose
+            if limb_trust is not None:
+                for j in np.nonzero(~self.joint_seen[:17])[0]:
+                    if self._states[j] == "VISIBLE":
+                        self._states[j] = "RAY_SOLVED"
+                        self._conf[j] = min(float(self._conf[j]), 0.55)
+                posed = self._hidden_limbs.apply(
+                    self._pos, limb_trust >= 1.0, self._sight_obs, self._learned_bone_dict(), self._floor_y, dt
+                )
+                for j in posed:
+                    if limb_trust[j] > 0.5:
+                        continue
+                    self._states[j] = "PREDICTED"
+                    self._conf[j] = min(float(self._conf[j]), 0.35)
+                    self._vel[j] *= 0.5
+
             # 5) Final fast biomechanical pass guarantees output skeleton NEVER violates human anatomy (reuses pre_rep!)
             self._pos, _ = self.sanity_checker.repair_pose(
                 self._pos,
@@ -2829,7 +3061,7 @@ class MultikonnectTracker:
 
             # Online floor plane tracking from lowest confident visible ankle (Y up in Kononect World)
             for aj in (15, 16):
-                if v20[aj] and c20[aj] >= 0.50 and pre_rep.joint_ok[aj]:
+                if v20[aj] and c20[aj] >= 0.50 and pre_rep.joint_ok[aj] and self.joint_seen[aj]:
                     est_floor = float(self._pos[aj, 1]) - 0.055
                     if self._floor_y is None:
                         self._floor_y = est_floor
@@ -2842,6 +3074,422 @@ class MultikonnectTracker:
             self._active = True
 
         return self.predict(now, observations=frame.observations)
+
+    def _replace_useless_color(self, frame: MultiViewFrame, picks_up: list[str]) -> MultiViewFrame:
+        """In the dark, or in light that no pose network can cope with, a Kinect's depth drawn as a picture takes color's place."""
+        self._drawn, self._blind = set(), set()
+        out = dict(frame.observations)
+        todo: dict[str, tuple[float, Callable[..., np.ndarray], tuple[Any, ...]]] = {}
+        for cid, o in frame.observations.items():
+            if o.rgb_bgr is None:
+                continue
+            if o.depth_m is None and o.modality == CameraModality.RGB:
+                if is_black(o.rgb_bgr) and len(out) > 1:          # a poor picture is kept: there is nothing better to put in its place
+                    del out[cid]
+                    self._blind.add(cid)
+                continue
+            if o.depth_m is None or o.depth_m.shape != (480, 640) or not o.depth_is_kinect_ir or o.flip_depth_x:
+                continue
+            watch = self._color_watch.setdefault(cid, ColorWatch())
+            if watch.use_color(o.rgb_bgr, o.timestamp):
+                continue
+            if cid in picks_up:                                   # this picture is needed now, not beside the GPU
+                picks_up.remove(cid)
+                o = replace(o, depth_m=self.depth_registration.refiner.finish(cid))  # type: ignore[union-attr]
+            taken = o.timestamp if o.depth_timestamp is None else o.depth_timestamp
+            last = self._drawing.get(cid)
+            if last is None or abs(last[0] - taken) > 0.003:
+                todo[cid] = (taken, draw, (o.depth_m, int(o.dcol), *self._expected_place(o)))
+            out[cid] = replace(o, timestamp=taken, depth_timestamp=taken)
+            self._drawn.add(cid)
+        if len(todo) > 1:
+            if self._draw_pool is None:
+                self._draw_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="DarkView")
+            jobs = {cid: self._draw_pool.submit(f, *a) for cid, (_, f, a) in todo.items()}
+            self._drawing.update({cid: (todo[cid][0], j.result()) for cid, j in jobs.items()})
+        else:
+            self._drawing.update({cid: (at, f(*a)) for cid, (at, f, a) in todo.items()})
+        for cid in self._drawn:
+            out[cid] = replace(out[cid], rgb_bgr=self._drawing[cid][1])
+        return MultiViewFrame(timestamp=frame.timestamp, observations=out, max_skew_ms=frame.max_skew_ms) if self._drawn or self._blind else frame
+
+    def _expected_place(self, o: CameraObservation) -> tuple[tuple[float, float, float, float] | None, float | None]:
+        """Generously where the person should be in a 640x480 picture, and how far away; None = unknown."""
+        if not (self._active and self.body.active):
+            return None, None
+        uv, z = o.extrinsics.project_world(self._pos[:17], o.intrinsics)
+        if not (z > 0.4).all() or not np.isfinite(uv).all():
+            return None, None
+        uv = uv * (640.0 / o.intrinsics.width, 480.0 / o.intrinsics.height)
+        lo, hi = uv.min(axis=0), uv.max(axis=0)
+        m = 0.35 * float(max(hi - lo)) + 40.0
+        return (float(lo[0] - m), float(lo[1] - m), float(hi[0] + m), float(hi[1] + m)), float(z[[5, 6, 11, 12]].mean())
+
+    def _follow_surface(self, views: list[BodyView], observations: dict[str, CameraObservation], now: float) -> None:
+        """When recognition finds nothing, neither in color nor in the drawn depth, the person's own surface leads for a while.
+
+        Only then. Aligned all the time, its small errors add up and outvote recognition: 6 cm of error became 10-15 in the dark.
+        """
+        b = self.body
+        right = np.max([likely_right(v.conf) for v in views] or [np.zeros(17)], axis=0)[5:17]
+        found = int(np.count_nonzero(right > 0.35))
+        self._surface_led = False
+        if found < 4 and self.surface.ready and now - self.surface.learned_at < self.surface_memory_s:
+            depth = [d for d in (DepthView.of(o, now) for o in observations.values()) if d is not None]
+            if depth:
+                since = now - b.ts
+                points = self.surface.align(b, depth, now)
+                self._surface_led = self.surface.found > 0.4
+                if self._surface_led:
+                    self._last_meas_ts = now
+                    # A joint whose surface was found has been seen, if not by recognition
+                    k = math.exp(-since / 0.15)
+                    b.evidence = b.evidence * k + np.minimum(points / 30.0, 1.0) * 220.0 * (1.0 - k)
+                    self._seen_at[points > 15.0] = now
+
+    def _remember_surface(self, views: list[BodyView], observations: dict[str, CameraObservation], now: float) -> None:
+        """Attach the surface to a pose that recognition vouches for."""
+        if now - self.surface.learned_at < 0.25:
+            return
+        right = np.max([likely_right(v.conf) for v in views] or [np.zeros(17)], axis=0)[5:17]
+        if int(np.count_nonzero(right > 0.5)) >= 7:
+            depth = [d for d in (DepthView.of(o, now) for o in observations.values()) if d is not None]
+            if depth:
+                self.surface.learn(self.body, depth, now)
+
+    def _work_beside_gpu(
+        self, frame: MultiViewFrame, picks_up: list[str], depth_clean_mask: dict[str, bool] | None, cam_w: dict[str, float], now: float,
+    ) -> None:
+        """Everything of a step that can be done before its 2D joints are known."""
+        # Calibration and the feet take turns: neither changes much from one step to the next
+        feet_turn = self._step_counter % 2 == 0
+        if self._calib_next is not None and not feet_turn:
+            self.refiner.every = 1
+            self._watch_calibration(*self._calib_next)
+            self._calib_next = None
+        for cid in picks_up:
+            if cid in frame.observations:          # not dropped for being late
+                frame.observations[cid] = replace(frame.observations[cid], depth_m=self.depth_registration.refiner.finish(cid))  # type: ignore[union-attr]
+        self._floor_ready = self._observe_floor(frame.observations)
+        if self.use_cloud_fusion and self._active and not feet_turn and self._feet_3d is not None:
+            self._feet_at = self._pos.copy()                      # they move along with the ankles until the next look
+        elif self.use_cloud_fusion and self._active and self.last_solution is not None:
+            # With the body where it should be by now; `_adopt_body` moves the feet along with the ankles that come out
+            keep = self._pos.copy()
+            self._pos += self._vel * min(max(now - self._last_meas_ts, 0.0), 0.1)
+            self._feet_at = self._pos.copy()
+            self._fuse_multiview_world_depth_cloud(frame.observations, depth_clean_mask, cam_w, self.last_solution, now)
+            self._pos[:] = keep
+
+    def _observe_floor(self, observations: dict[str, CameraObservation]) -> bool:
+        plane = self.floor.observe(observations)
+        if plane is not None:
+            self.body.set_floor(*plane)
+        return True
+
+    def _register_depth(self, frame: MultiViewFrame, later: list[str] | None = None) -> MultiViewFrame:
+        """Shift each Kinect's depth picture so that it matches its color picture, learning the shift on the way.
+
+        With `later`, the GPU only starts on them; cameras whose picture has to be picked up are added to that list.
+        """
+        reg = self.depth_registration
+        if reg is None:
+            return frame
+        out: dict[str, CameraObservation] = {}
+        for cid, o in frame.observations.items():
+            if o.depth_m is None or o.depth_m.size == 0 or not o.depth_is_kinect_ir or o.flip_depth_x:
+                out[cid] = o
+                continue
+            reg.observe(cid, o.depth_m, o.rgb_bgr, int(o.dcol))
+            warp = reg.warp.get(cid, IDENTITY)
+            if warp != self._depth_warp_used.get(cid, warp):
+                self.refiner.forget(cid)          # samples taken with the old correction no longer fit
+            self._depth_warp_used[cid] = warp
+            if later is not None and reg.begin(cid, o.depth_m, o.rgb_bgr, int(o.dcol)):
+                later.append(cid)
+                out[cid] = o
+                continue
+            d = reg.apply(cid, o.depth_m, o.rgb_bgr, int(o.dcol))
+            out[cid] = o if d is o.depth_m else replace(o, depth_m=d)
+        return MultiViewFrame(timestamp=frame.timestamp, observations=out, max_skew_ms=frame.max_skew_ms)
+
+    def _watch_calibration(self, observations: dict[str, CameraObservation], poses_2d: dict[str, np.ndarray]) -> None:
+        """Notice bumped cameras and slowly improve all camera poses."""
+        self.recalibrator.observe(observations, poses_2d)
+        if not self.refiner.enabled:
+            return
+        w = self.recalibrator.get_camera_weights()
+        for cid in observations:
+            if w.get(cid, 1.0) < 0.45 and self.refiner.forget(cid):
+                self.floor.look_again()
+        self.refiner.observe({c: o for c, o in observations.items() if w.get(c, 1.0) >= 0.45}, poses_2d)
+
+    def _commit_refined(self, cid: str, ext: CameraExtrinsics, rep: RefineReport) -> None:
+        unit = "cm" if self.rig.nodes[cid].modality == CameraModality.RGBD else "px"
+        self.recalibrator.commit_refined(
+            cid, ext, rep.after if unit == "px" else 0.0,
+            f"moved {rep.moved_cm:.1f} cm, turned {rep.turned_deg:.1f} deg, error {rep.before:.1f} -> {rep.after:.1f} {unit}",
+        )
+
+    def _fuse_views(
+        self,
+        observations: dict[str, CameraObservation],
+        poses_2d: dict[str, np.ndarray],
+        cam_w: dict[str, float],
+        depth_clean_mask: dict[str, bool] | None,
+        now: float,
+        virtual: Collection[str] = (),
+    ) -> MultiViewJointSolution:
+        """Solve all views against the previous skeleton, first correcting it if its left/right labels are wrong."""
+        if self.use_body_model:
+            return self._solve_body(observations, poses_2d, cam_w, depth_clean_mask, now, virtual)
+        self._sight_obs = {}
+        poses_2d = self._advance_late_keypoints(observations, poses_2d)
+        if self.use_occlusion_ik:
+            poses_2d = drop_out_of_frame(observations, poses_2d)
+        if self._active:
+            bones = self._learned_bone_dict()
+            poses_2d = fix_impossible_limb_labels(observations, poses_2d, self._pos, bones)
+            if self.use_occlusion_ik:
+                obs_d = with_shared_depth({
+                    cid: o for cid, o in observations.items()
+                    if cid not in virtual and float(cam_w.get(cid, 1.0)) >= 0.45
+                })
+                self._sight_obs = obs_d
+                self._sight_poses = poses_2d
+            for a, b in self._identity.update(observations, poses_2d, cam_w, self._pos, now - self._last_meas_ts):
+                self._swap_joint_history(a, b)
+        else:
+            self._identity.reset()
+            self._hidden_limbs.reset()
+        return self.solver.fuse(
+            observations,
+            poses_2d,
+            prior_joints_world=self._pos[:17] if self._active else None,
+            cam_weights=cam_w,
+            bone_lengths=self._learned_bone_dict() if self._active else None,
+            depth_clean_mask=depth_clean_mask,
+        )
+
+    def _solve_body(
+        self,
+        observations: dict[str, CameraObservation],
+        poses_2d: dict[str, np.ndarray],
+        cam_w: dict[str, float],
+        depth_clean_mask: dict[str, bool] | None,
+        now: float,
+        virtual: Collection[str] = (),
+    ) -> MultiViewJointSolution:
+        """Update the body model with every view of this moment."""
+        if not self._floor_ready:
+            self._observe_floor({c: o for c, o in observations.items() if c not in virtual})
+        self._floor_ready = False
+        views: list[BodyView] = []
+        newest = max(o.timestamp for o in observations.values())
+        for cid, k in poses_2d.items():
+            o = observations.get(cid)
+            if o is None or k is None:
+                continue
+            read_depth = o.depth_m is not None and o.depth_m.size > 0 and (depth_clean_mask is None or depth_clean_mask.get(cid, True))
+            if cid in self._drawn:
+                k = k.copy()
+                k[:, 2] *= TRUST
+            xyn, depth = read_view(o, k, read_depth)             # the body model adds the depth of the joint under the skin
+            row = np.clip(k[:17, 1] / o.intrinsics.height, 0.0, 1.0) - 0.5      # depth and color look the same way: the same row, roughly
+            views.append(BodyView(
+                R=np.asarray(o.extrinsics.R_world_to_cam, dtype=np.float64) * (1.0, -1.0, 1.0),
+                t=np.asarray(o.extrinsics.t_world_to_cam, dtype=np.float64).reshape(3),
+                f=float(o.intrinsics.fx), xyn=xyn, conf=np.nan_to_num(k[:17, 2]).astype(np.float64), depth=depth,
+                weight=float(cam_w.get(cid, 1.0)), lag=0.0 if cid in virtual else max(now, newest) - o.timestamp,
+                depth_lag=0.0 if o.depth_timestamp is None else o.timestamp - o.depth_timestamp,
+                roll=row * (o.depth_readout_s if cid in self._drawn else o.readout_s), depth_roll=row * o.depth_readout_s,
+                name="" if cid in virtual else f"{cid} drawn" if cid in self._drawn else cid,
+            ))
+        b = self.body
+        cids = [c for c, k in poses_2d.items() if k is not None and c in observations]
+        for v, c in zip(views, cids):
+            if c in self._color_watch and c not in self._drawn:
+                o = observations[c]
+                uv, z = o.extrinsics.project_world(b.x[5:17], o.intrinsics)
+                inside = (z > 0.4) & (uv[:, 0] > 0) & (uv[:, 0] < o.intrinsics.width) & (uv[:, 1] > 0) & (uv[:, 1] < o.intrinsics.height)
+                self._color_watch[c].judge(float(np.sort(likely_right(v.conf)[5:17])[-6:].mean()), bool(b.active and inside.sum() >= 6), o.timestamp)
+        before = b.ts
+        depth = [d for d in (DepthView.of(o, now) for o in observations.values()) if d is not None]
+        for d in depth:
+            self.room.observe(d, now)
+        right = np.max([likely_right(v.conf) for v in views], axis=0)[5:17] if views else np.zeros(12)
+        sure = float(np.sort(right)[-6:].mean())                  # the best half: who sits at a desk hides the other joints
+        if b.active:
+            self._recognized += (sure - self._recognized) * (1.0 - math.exp(-max(now - before, 0.0)))
+            if views and self._is_furniture(depth, b.x[5:17], self._recognized < 0.35, now):
+                self._release_body()
+        if b.active and self._drawn:                                 # in the light, even weak detections are better than the surface
+            self._follow_surface(views, observations, now)
+        lost = b.active and now - self._last_meas_ts > 1.5
+        if b.active and not lost and views and not self._drawn and b.fit(views) < 0.4:
+            # The person is somewhere else than the model (left and came back, or it started on a wrong detection)
+            self._misfit_since = now if self._misfit_since is None else self._misfit_since
+            lost = now - self._misfit_since > 0.4
+        else:
+            self._misfit_since = None
+        if lost:
+            self._release_body()
+        if not b.active and views:
+            if not b.bootstrap(views, now):
+                seed = self.solver.fuse(observations, poses_2d, prior_joints_world=None, cam_weights=cam_w, bone_lengths=None, depth_clean_mask=depth_clean_mask)
+                if int(np.count_nonzero(seed.valid_mask[[5, 6, 11, 12]])) >= 3:
+                    b.start_partial(seed.joints_world.astype(np.float64), seed.valid_mask.astype(bool), now)
+            self._misfit_since = None
+            self._recognized = sure
+            if b.active:                                          # judged by what was detected, not by the limbs assumed below it
+                hits = [(v.conf > 0.2) & np.isfinite(v.depth) for v in views]
+                on = np.concatenate([(np.column_stack([v.xyn[h] * v.depth[h, None], v.depth[h]]) - v.t) @ v.R for v, h in zip(views, hits)])
+                # Judged over several pictures: `sure` is 0.5 to 0.75 for a person who sits still with the legs out of sight, and 0.2 for an
+                # empty chair, but for single pictures of it up to 0.7.
+                self._likely_person += 0.25 * (sure - self._likely_person)
+                if self._is_furniture(depth, on, self._likely_person < 0.45, now, 0.2):
+                    b.active = False
+        if b.active and views:
+            b.update(views, now, since=now - before)
+            if self.see_in_the_dark:
+                self._remember_surface(views, observations, now)
+        elif b.active:
+            b.predict(now, CALM)                                 # no new picture: nobody has become less visible by that
+        conf = b.confidence() if b.active else np.zeros(17)
+        n_rays, n_dep = np.zeros(17, dtype=np.int32), np.zeros(17, dtype=np.int32)
+        self.joint_seen[:] = True
+        for v, cid in zip(views, [c for c, k in poses_2d.items() if k is not None and c in observations]):
+            hit = v.conf >= 0.35
+            n_rays += hit
+            n_dep += hit & np.isfinite(v.depth)
+            if cid not in virtual:
+                o, k = observations[cid], poses_2d[cid]
+                hit = hit & (k[:17, 0] > 0) & (k[:17, 0] < o.intrinsics.width) & (k[:17, 1] > 0) & (k[:17, 1] < o.intrinsics.height)
+                self._seen_at[hit] = now
+                self._view_sight[cid] = (likely_right(v.conf), o.timestamp)
+        self.joint_seen[:17] = now - self._seen_at < (0.1 if self.max_views_per_step else 0.05)      # cameras may take turns
+        return MultiViewJointSolution(
+            joints_world=b.shown.astype(np.float32), confidence=conf.astype(np.float32), n_rays_used=n_rays, n_depth_used=n_dep,
+            reproj_err_px=np.zeros(17, dtype=np.float32), valid_mask=np.full(17, b.active, dtype=bool),
+        )
+
+    def _is_furniture(self, depth: list[DepthView], points: np.ndarray, vague: bool, now: float, limit: float = 0.5) -> bool:
+        """A vague body on surfaces that have not moved for seconds is a chair, not a person.
+
+        Measured: a moving person has up to 10 % of the joints on such surfaces, an empty gaming chair all of them, and so has a person who
+        sits still. What tells those two apart is how well the best half of the joints is recognized.
+        """
+        self._still_share = self.room.share(depth, points, now) if vague else 0.0
+        return self._still_share > limit
+
+    def _release_body(self) -> None:
+        """The person is gone or was misjudged: let the detectors search the whole picture again."""
+        self._likely_person = 0.0
+        self.body.active = False
+        for w in self._color_watch.values():
+            w.useless, w._bad_since = False, None                 # that was judged by someone who may not be there
+        self.surface.reset()
+        self._active = False
+        self._cam_last_kpts_640.clear()
+        for st in self._cam_pose_states.values():
+            st["_last_bbox"] = st["_last_yolo_bbox"] = None
+            st["_misses"] = 0
+        self._feet_3d = self._feet_conf = None
+
+    def _adopt_body(
+        self,
+        sol: MultiViewJointSolution,
+        frame: MultiViewFrame,
+        depth_clean_mask: dict[str, bool] | None,
+        cam_w: dict[str, float],
+        now: float,
+    ) -> None:
+        """Publish the body model's pose as the tracker state."""
+        b = self.body
+        if not b.active:
+            self._conf[:] = 0.0
+            return
+        j20, c20, _ = _coco17_to_kononect20(sol.joints_world, sol.confidence, sol.valid_mask, out=(self._j20_buf, self._c20_buf, self._v20_buf))
+        self._pos[:] = j20
+        self._conf[:] = c20
+        self._vel[:17] = b.v
+        self._vel[17] = 0.5 * (b.v[5] + b.v[6])
+        self._vel[18] = 0.5 * (b.v[11] + b.v[12])
+        self._vel[19] = 0.5 * (self._vel[17] + self._vel[18])
+        up, d = b.up, b.floor_d
+        if d is not None and abs(float(up[1])) > 0.3:      # height of the floor right below the person
+            p = 0.5 * (b.x[15] + b.x[16])
+            self._floor_y = float((d - up[0] * p[0] - up[2] * p[2]) / up[1])
+        for j in range(NUM_JOINTS):
+            c = float(c20[j])
+            seen = bool(self.joint_seen[j])
+            self._states[j] = "VISIBLE" if (seen and c >= 0.5) else ("RAY_SOLVED" if c >= 0.30 else "PREDICTED")
+            if c >= 0.30:
+                self._last_obs_ts[j] = now
+        for child, i in _CHILD_TO_BONE_IDX.items():
+            self._bone_lengths[i] = b.links[{7: 0, 8: 1, 9: 2, 10: 3, 13: 4, 14: 5, 15: 6, 16: 7}[child]]
+        if int(np.count_nonzero(sol.confidence[5:17] >= 0.25)) >= 3 or not self._active:
+            self._last_meas_ts = now
+        self._active = True
+        if self._feet_at is not None:      # found in the point cloud beside the GPU, relative to where the ankles were expected
+            if self._feet_3d is not None:
+                for j, foot in ((15, self._feet_3d[:3]), (16, self._feet_3d[3:])):
+                    foot += self._pos[j] - self._feet_at[j]
+            self._feet_at = None
+        elif self.use_cloud_fusion:        # only for the feet; the joints stay as solved
+            keep = self._pos.copy()
+            self._fuse_multiview_world_depth_cloud(frame.observations, depth_clean_mask, cam_w, sol, now)
+            self._pos[:] = keep
+
+    def _apply_camera_lag(
+        self, frame: MultiViewFrame, cam_w: dict[str, float]
+    ) -> tuple[MultiViewFrame, dict[str, float]]:
+        """Drop cameras whose picture is older than `max_late_s` (frozen) and trust late ones less."""
+        self._cam_lag_s = {}
+        newest = max(o.timestamp for o in frame.observations.values())
+        lag = {cid: newest - o.timestamp for cid, o in frame.observations.items()}
+        if max(lag.values()) <= 0.012:
+            return frame, cam_w
+        keep = {cid: o for cid, o in frame.observations.items() if lag[cid] <= self.max_late_s}
+        self._cam_lag_s = {cid: lag[cid] for cid in keep if lag[cid] > 0.012}
+        cam_w = dict(cam_w)
+        for cid, s in self._cam_lag_s.items():
+            # Never below 0.55 of its weight, so that lag alone cannot demote a calibrated camera to "uncalibrated"
+            cam_w[cid] = float(cam_w.get(cid, 1.0)) * (1.0 - 0.45 * min(1.0, s / 0.15))
+        if len(keep) < len(frame.observations):
+            frame = MultiViewFrame(timestamp=frame.timestamp, observations=keep, max_skew_ms=frame.max_skew_ms)
+        return frame, cam_w
+
+    def _advance_late_keypoints(
+        self, observations: dict[str, CameraObservation], poses_2d: dict[str, np.ndarray]
+    ) -> dict[str, np.ndarray]:
+        """Move the 2D joints of late RGB cameras to where the tracked motion has carried them since the exposure.
+
+        Cameras with depth are left alone: their depth has to be read where the joint was in that same exposure.
+        """
+        if not self._active or not self._cam_lag_s:
+            return poses_2d
+        out = poses_2d
+        p0 = self._pos[:17].astype(np.float64)
+        for cid, lag_s in self._cam_lag_s.items():
+            obs, k = observations.get(cid), poses_2d.get(cid)
+            if obs is None or k is None or (obs.depth_m is not None and obs.depth_m.size > 0):
+                continue
+            uv0, z0 = obs.extrinsics.project_world(p0, obs.intrinsics)
+            uv1, z1 = obs.extrinsics.project_world(p0 + self._vel[:17].astype(np.float64) * lag_s, obs.intrinsics)
+            ok = (z0 > 0.3) & (z1 > 0.3) & (k[:17, 2] > 0.0)
+            if out is poses_2d:
+                out = dict(poses_2d)
+            k = k.copy()
+            k[:17, :2][ok] += np.clip(uv1 - uv0, -80.0, 80.0)[ok].astype(k.dtype)
+            out[cid] = k
+        return out
+
+    def _swap_joint_history(self, a: int, b: int) -> None:
+        for arr in (self._pos, self._vel, self._conf, self._last_obs_ts):
+            arr[[a, b]] = arr[[b, a]]
+        self._filters[a], self._filters[b] = self._filters[b], self._filters[a]
+        self._states[a], self._states[b] = self._states[b], self._states[a]
 
     def _compute_extra_feet_and_hands(self, pos: np.ndarray, conf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Compute 3D `[l_toe, l_heel, r_toe, r_heel, l_hand, r_hand]` (`extra_3d`) in pure scalar math (120 Hz hot path!)."""
@@ -2931,6 +3579,21 @@ class MultikonnectTracker:
             extra_c[h_slot] = c_l[wr_j]
 
         return extra_3d, extra_c
+
+    def movement(self, skel: Skeleton3DFrame) -> Movement:
+        """How the joints of `skel`, the result of the last step, go on from there (`pose_stream`)."""
+        b, joints, conf = self.body, np.zeros((JOINTS, 3)), np.zeros(JOINTS)
+        joints[:20], conf[:20] = skel.joints_3d[:20], skel.confidence[:20]
+        if skel.feet_3d is not None and skel.feet_conf is not None and skel.feet_3d.shape == (6, 3):
+            joints[20:], conf[20:] = skel.feet_3d, skel.feet_conf
+        if not (self.use_body_model and b.active and skel.active):
+            return Movement(skel.timestamp, joints, np.zeros((JOINTS, 3)), conf, active=bool(skel.active))
+
+        def all_of(a: np.ndarray) -> np.ndarray:                  # the other joints go along with those of the body model
+            neck, pelvis = 0.5 * (a[5] + a[6]), 0.5 * (a[11] + a[12])
+            return np.vstack([a, neck, pelvis, 0.5 * (neck + pelvis), a[[15, 15, 15, 16, 16, 16]]])
+
+        return Movement(skel.timestamp + b.ahead_s, joints, all_of(b.pace), conf, fading=all_of(b.gliding), fading_s=GLIDE_TAU)
 
     def predict(
         self,

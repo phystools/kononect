@@ -11,11 +11,13 @@ from __future__ import annotations
 from collections import deque
 import ctypes
 import math
+import os
+import sys
 import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -59,6 +61,7 @@ LIBUSB_TRANSFER_TYPE_BULK = 2
 FW_SYNC_MAGIC = 0x4B53  # "KS"
 FW_SYNC_OP_STATUS = 0x1A
 FW_SYNC_OP_CONFIG = 0x1B
+FW_SET_PACE = 0x18      # firmware v5 and later: depth time stamps, exposure with a fraction (`firmware/kononect_v5.py`)
 FW_SYNC_MODE_OFF = 0
 FW_SYNC_MODE_MANUAL_GATE = 1
 FW_SYNC_MODE_SOFFN_TDM = 2
@@ -135,10 +138,14 @@ IR_EXPOSURE_PRESETS: dict[IrExposureMode, dict[RangeMode, tuple[int, int]]] = {
 }
 
 # Empirically refined Xbox 360 Kinect (Model 1473) stereo intrinsics & extrinsics
-FX_IR, FY_IR, CX_IR, CY_IR = 594.2143, 591.0405, 339.3078, 242.7391
+# These hold for the unmirrored pictures (what the camera sees, right is right). For the mirrored ones that
+# `flip_depth_x=True` delivers, un-mirror the pixel first (`w - 1 - u`); do not negate anything else.
+# CX_IR and the sign of the baseline belong together: measured on two model 1473 units by matching depth outlines to color
+# outlines at 1.0-3.6 m. Units differ by several pixels; `kononect.multikonnect.depth_registration` learns the rest.
+FX_IR, FY_IR, CX_IR, CY_IR = 594.2143, 591.0405, 330.0, 242.7391
 FX_RGB, FY_RGB, CX_RGB, CY_RGB = 529.2151, 525.5639, 328.9427, 236.0
-# IR-camera -> RGB-camera baseline (meters): RGB lens sits ~2.5 cm to the left of IR lens
-T_IR_TO_RGB = np.array([0.0254, -0.0007, -0.0040], dtype=np.float32)
+# p_rgb = p_ir + T (meters). The RGB lens sits 2.5 cm to the right of the IR lens, seen from the Kinect.
+T_IR_TO_RGB = np.array([-0.0254, -0.0007, -0.0040], dtype=np.float32)
 
 
 def rgb_to_depth_pixel(
@@ -1000,7 +1007,16 @@ class FramePacket:
     depth_lost: int
     depth_roi_h: int = 480           # active top-anchored hardware Depth ROI height (200..480)
     rgb_compressed: bool = False     # True when PS1080 Bayer8Z (0x000C=1) lossless compression is active
+    # s from the middle of the picture (its middle row, half-way through the exposure) to its time stamp; s from first to last row
+    rgb_age_s: float = 0.0
+    rgb_readout_s: float = 0.0
+    depth_age_s: float = 0.0
+    depth_readout_s: float = 0.0
     error_message: str = ""          # Non-empty human-readable diagnostic if capture stalled or disconnected
+
+
+_SILENCE_S = 2.0              # without a picture, after which a connection counts as dead
+_STRAY: list[tuple] = []      # transfers that did not come back when they were cancelled
 
 
 class KinectTurboCapture:
@@ -1065,6 +1081,13 @@ class KinectTurboCapture:
         self._depth_wide_cols_640_active: bool = False
         self._depth_silicon_tune_active: bool = False
         self.ir_exposure_mode: IrExposureMode = "turbo"
+        # Keep depth pictures in step with color pictures (`kononect.multikonnect.picture_pace`) by way of the infrared
+        # sensor's exposure. None: with firmware v5, which does the writing itself. KONONECT_DEPTH_IN_STEP=0 or 1 decides otherwise.
+        self.depth_in_step: bool | None = {"0": False, "1": True}.get(os.environ.get("KONONECT_DEPTH_IN_STEP", ""))
+        self._pace: Any = None
+        self.in_step_ms: float | None = None                  # how far depth is from color now, smoothed; None: not kept in step
+        self._pace_at = 0.0
+        self._pace_lines: float | None = None
         self._pending_ir_exposure: IrExposureMode | None = None
         self._tdm_shutter_active: bool = False
         self._orig_ps1080_depth_regs: dict[int, int] = {}
@@ -1145,6 +1168,7 @@ class KinectTurboCapture:
 
         self._lock = threading.Lock()
         self._frame_cond = threading.Condition(self._lock)
+        self.on_picture: Any = None                               # called after every decoded picture, with the lock held: must be quick
         self._cmd_lock = threading.Lock()
         self._decode_cond = threading.Condition()
         self._pending_rgb: tuple[bytearray | bytes, float, float, int] | None = None
@@ -1153,11 +1177,21 @@ class KinectTurboCapture:
         self._free_rgb_bufs: list[bytearray] = [bytearray(), bytearray()]
         self._free_dep_bufs: list[bytearray] = [bytearray(), bytearray()]
         self._stop_evt = threading.Event()
+        self._guard_evt = threading.Event()
+        self._guard: threading.Thread | None = None
+        self._came_at: dict[int, float] = {}                     # when the last picture of each endpoint came
+        self._port: tuple[int, ...] | None = None
+        self.healing: str | None = None                          # why it is being connected again at the moment
+        self.restarts = 0
         self._thread: threading.Thread | None = None
         self._decode_thread: threading.Thread | None = None
 
         self._rgb_bgr: np.ndarray | None = None
         self._rgb_ts: float = 0.0
+        # The chip's own clock, the same for color and depth; see `kononect.multikonnect.device_clock`
+        self._chip_clock: Any = None
+        self._usb_clock: Any = None
+        self._chip_tick_layout: int = 0
         self._rgb_seq: int = 0
         self._depth_m: np.ndarray | None = None
         self._depth_raw: np.ndarray | None = None
@@ -1311,6 +1345,63 @@ class KinectTurboCapture:
             pass
         self.ir_exposure_mode = prev_mode
         return False
+
+    def _keep_in_step(self, ep_state: dict, now: float) -> None:
+        """A few times per second, on the USB thread: the exposure that brings depth pictures to the middle of color pictures."""
+        if now - self._pace_at < 0.25:
+            return
+        since, self._pace_at = now - self._pace_at, now
+        wanted = self.fw_multisync_version >= 5 if self.depth_in_step is None else self.depth_in_step
+        on = wanted and self.debug_unlocked and not self.stock_mode and self.stream_rgb and self.stream_depth and self.depth_height == 480
+        if not on or self._tdm_shutter_active or now - self._stream_start_ts < 3.0:
+            if self._pace is not None:
+                self._pace = self.in_step_ms = None
+                self._send_pace(None)
+            return
+        from kononect.multikonnect.picture_pace import PicturePace, rhythm
+
+        ends = {}
+        for ep in (0x81, 0x82):
+            t = np.array(ep_state[ep].get("at_win") or ep_state[ep]["ts_win"], dtype=np.float64)     # by the chip's clock if it has one
+            if len(t) < 12 or now - t[-1] > 0.15:
+                return
+            end = rhythm(t, 12 if ep == 0x82 else 30)            # depth changes its pace, so only its last pictures count
+            if end is None:
+                return
+            ends[ep] = end
+        lines = self._resolve_ir_exp_gain(self.range_mode)[0]
+        if self._pace is None or self._pace.wanted != lines:
+            self._pace = PicturePace(lines)
+        age = self._picture_timing()
+        new = self._pace.update(ends[0x81][0] - age["rgb_age_s"], ends[0x81][1], ends[0x82][0] - age["depth_age_s"], ends[0x82][1], min(since, 1.0))
+        if self._pace.error_s is None:
+            self.in_step_ms = None
+        else:
+            e = 1e3 * abs(self._pace.error_s)
+            self.in_step_ms = e if self.in_step_ms is None else self.in_step_ms + 0.2 * (e - self.in_step_ms)
+        self._send_pace(new)
+
+    def _send_pace(self, lines: float | None) -> None:
+        b = self._b
+        if b is None or (lines is None and self._pace_lines is None):
+            return
+        try:
+            with self._cmd_lock:
+                if self.fw_multisync_version >= 5:
+                    if lines is None:                         # the normal exposure once more, then stop
+                        b.send_cmd(FW_SET_PACE, struct.pack("<8H", 1, 2, self._resolve_ir_exp_gain(self.range_mode)[0], 0, 0, 0, 0, 0))
+                    elif self._pace_lines is None or abs(lines - self._pace_lines) > 0.02:
+                        b.send_cmd(FW_SET_PACE, struct.pack("<8H", 1, 1, int(lines), int((lines % 1.0) * 65536), 0, 0, 0, 0))
+                if lines is None and self.fw_multisync_version < 5:
+                    write_mt9m001(b, 0x09, self._resolve_ir_exp_gain(self.range_mode)[0])
+                elif lines is not None and self.fw_multisync_version < 5:
+                    whole = self._pace.whole(lines)
+                    if whole != self._pace_lines:
+                        write_mt9m001(b, 0x09, whole)
+                    lines = float(whole)
+            self._pace_lines = lines
+        except Exception:
+            self._pace = None
 
     def set_ir_exposure_mode(self, mode: IrExposureMode) -> bool:
         """Hot-switch onboard MT9M001 IR CMOS optical shutter integration (`turbo`/`balanced`/`max_signal`/`ultra_snr`)."""
@@ -1717,21 +1808,94 @@ class KinectTurboCapture:
             time.sleep(min(float(poll_s), rem))
 
     def start(self) -> None:
+        self._open()
+        self._guard_evt.clear()
+        self._guard = threading.Thread(target=self._watch, name="KinectWatch", daemon=True)
+        self._guard.start()
+
+    def _where(self) -> str:
+        return f"Kinect {self.kinect_model} on bus {self.bus}, address {self.address}" if self.bus is not None else f"Kinect {self.device_index}"
+
+    def _silent(self, now: float) -> str | None:
+        """Why this connection will deliver no more pictures, or None if all is well."""
+        if self._thread is None or not self._thread.is_alive():
+            return "the USB thread has ended"
+        for on, ep, name in ((self.stream_rgb, 0x81, "color"), (self.stream_depth, 0x82, "depth")):
+            at = self._came_at.get(ep)
+            if on and at is not None and now - at > _SILENCE_S:
+                return f"no {name} picture for {now - at:.1f} s"
+        return None
+
+    def _watch(self) -> None:
+        """A connection that has delivered pictures and falls silent is opened again. Whoever uses this object only sees a pause."""
+        delivered, back_at, in_a_row = False, -1e9, 0
+        while not self._guard_evt.wait(0.25):
+            now = time.perf_counter()
+            delivered = delivered or bool(self._came_at)
+            if not delivered:                                     # never any picture: `last_error` tells the user what is missing
+                continue
+            why = self._silent(now)
+            if why is None and not self._came_at and now - self._stream_start_ts > 8.0:
+                why = "no picture since it was connected again"
+            if why is None:
+                continue
+            in_a_row = in_a_row + 1 if now - back_at < 30.0 else 0
+            if in_a_row and self._guard_evt.wait(min(2.0**in_a_row, 30.0)):      # it does not hold: give it more rest every time
+                return
+            t0, wait, laser = time.perf_counter(), 0.5, self._laser_enabled
+            print(f"[Kinect] {self._where()}: {why}, connecting again", file=sys.stderr, flush=True)
+            self.healing = why
+            first = True
+            while not self._guard_evt.is_set():
+                try:
+                    if first:
+                        self._halt()
+                    first = False
+                    self._open()
+                    if not laser:
+                        self.set_ir_laser(False)
+                    break
+                except Exception as exc:                          # unplugged, or not ready yet
+                    first = False
+                    print(f"[Kinect] {self._where()}: {getattr(exc, 'detail', None) or exc}; next try in {wait:.1f} s", file=sys.stderr, flush=True)
+                    self._guard_evt.wait(wait)
+                    wait = min(2.0 * wait, 5.0)
+            self.healing = None
+            if not self._guard_evt.is_set():
+                self.restarts += 1
+                back_at = time.perf_counter()
+                print(f"[Kinect] {self._where()}: back after {time.perf_counter() - t0:.1f} s", file=sys.stderr, flush=True)
+
+    def _open(self) -> None:
         self.last_error = None
-        for attempt in range(2):
+        self._came_at = {}
+        self._chip_clock = self._usb_clock = None                 # the chip may have started anew
+        for attempt in range(3):
             self._b = KinectIsoBench(
                 device_index=self.device_index,
                 bus=self.bus,
-                address=self.address,
+                **({"port": self._port} if self._port is not None else {"address": self.address}),
                 serial=self.serial,
             )
             b = self._b
+            if getattr(b, "port", None):                          # where it is plugged in: after a reset it has a new address, and serial numbers may be all zeros
+                self._port, self.bus, self.address = b.port, b.bus, b.address
             try:
                 self._start_opened_device(b)
                 return
             except KinectError as exc:
+                if attempt < 2 and exc.code == "KINECT_PROTOCOL_DESYNC":
+                    # A fresh connection is enough. Never restart the chip (command 0x06) here: restarting one while it streamed was
+                    # followed by a Windows blue screen (0xB8, a driver fault).
+                    try:
+                        b.close()
+                    except Exception:
+                        pass
+                    self._b = None
+                    time.sleep(0.3 * (attempt + 1))
+                    continue
                 # Auto-recover ONCE from PS1080 0x000D emitter safety latch via safe soft-reboot OP 0x06(4)!
-                if attempt == 0 and exc.code == "KINECT_EMITTER_LATCH":
+                if attempt == 0 and exc.code == "KINECT_EMITTER_LATCH" and self.healing is None:      # only when the user connects, never by itself
                     try:
                         b.send_cmd(0x06, struct.pack("<H", 4))
                     except Exception:
@@ -1789,6 +1953,9 @@ class KinectTurboCapture:
                     if st_ms["mode"] != FW_SYNC_MODE_OFF:
                         # Cleanly restore stock pass-through (mode=0) if a previous process crashed while TDM-gated!
                         b.send_cmd(FW_SYNC_OP_CONFIG, struct.pack("<6H", 0, 0x03FF, 0, 0, 0, 1))
+                    self._pace, self._pace_lines = None, None
+                    if self.fw_multisync_version >= 5:        # time stamps on; no pace left over from an earlier program
+                        b.send_cmd(FW_SET_PACE, struct.pack("<8H", 1, 0, 0, 0, 0, 0, 0, 0))
             except Exception:
                 self.fw_multisync_supported = False
 
@@ -2177,8 +2344,33 @@ class KinectTurboCapture:
         if led is not None:
             led.feed_heartbeat(api_connected=self._led_api_connected, frame_seq=self._led_frame_seq)
 
+    def _stamp(self, raw: bytes, now: float, st: dict) -> float | None:
+        """When the chip began this frame, in `time.perf_counter()` time. None until that is understood.
+
+        Only steady differences matter to the caller, so it does not hurt that the first packet arrives late.
+
+        `raw`: bytes 8-11 of the frame's first packet, the chip's clock in color frames and zero in depth frames.
+        """
+        from kononect.multikonnect.device_clock import DeviceClock, FrameRhythm
+
+        if self._chip_clock is None:
+            self._chip_clock = DeviceClock()
+        if self.fw_multisync_version >= 5 and st["magic_hi"] == 0x70 and any(raw):
+            # Firmware v5 stamps depth pictures with the USB frame clock: 14 bits, 125 us, one clock for all Kinects on a controller
+            if self._usb_clock is None:
+                self._usb_clock = DeviceClock(14)
+            return self._usb_clock.observe(int.from_bytes(raw[:2], "little"), now)
+        rhythm = st.get("rhythm")
+        if rhythm is None:
+            rhythm = st["rhythm"] = FrameRhythm()
+        by_number = rhythm.began(now, st["lost"])
+        ticks = int.from_bytes(raw, "little")
+        stamped = self._chip_clock.observe(ticks, now) if ticks else None
+        return by_number if stamped is None else stamped
+
     def _submit_frame_buf(self, ep: int, st: dict, now: float) -> None:
         """Zero-copy handoff of assembled bytearray from USB thread to `_decode_loop` + rolling 30-frame FPS."""
+        self._came_at[ep] = now
         led = self._led_ctrl
         if led is not None and (now - self._led_last_hb_ts) >= 0.25:
             self._led_last_hb_ts = now
@@ -2190,6 +2382,16 @@ class KinectTurboCapture:
             del win[:-30]
         fps = (len(win) - 1) / (win[-1] - win[0]) if len(win) >= 2 and win[-1] > win[0] else 0.0
         ready_buf = st["cur"]
+        # Consumers take a frame's time to be its usual arrival. The chip knows its start, without the jitter of USB; the
+        # transfer usually takes the same time (about 21 ms for color, 9 ms for depth).
+        sof = st.get("sof_at")
+        st["sof_at"] = None
+        if sof is not None and 0.0 <= now - sof < 0.2:
+            usual = st.get("transfer_s", now - sof)
+            usual += min(max(0.1 * (now - sof - usual), -2e-4), 2e-4)      # follows the median, not single late ones
+            st["transfer_s"] = usual
+            now = sof + usual
+        st.setdefault("at_win", deque(maxlen=30)).append(now)
         with self._decode_cond:
             if ep == 0x81:
                 prev = self._pending_rgb
@@ -2296,6 +2498,7 @@ class KinectTurboCapture:
                                 cur_b.extend(payload)
                                 st["in_f"] = True
                                 st["corrupt"] = False
+                                st["sof_at"] = self._stamp(bytes(buf_in[off + 8 : off + 12]), now, st)
                             elif st["in_f"]:  # sub == 5
                                 st["cur"].extend(payload)
                                 st["in_f"] = False
@@ -2497,8 +2700,11 @@ class KinectTurboCapture:
         for xp in xfers:
             b.lib.libusb_cancel_transfer(xp)
         td = time.perf_counter()
-        while active[0] > 0 and time.perf_counter() - td < 1.0:
+        while active[0] > 0 and time.perf_counter() - td < 2.0:
             b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+        if active[0] > 0:
+            _STRAY.append((xfers, bufs, cb_ref))                  # Windows still writes into these: never give their memory away
+            return
         for xp in xfers:
             b.lib.libusb_free_transfer(xp)
 
@@ -2620,53 +2826,60 @@ class KinectTurboCapture:
             )
 
         tv = Timeval(0, 10000)
-        while not self._stop_evt.is_set() and active[0] > 0:
-            b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
-            if self.last_error is None and self._rgb_seq == 0 and self._depth_seq == 0:
-                el_s = time.perf_counter() - self._stream_start_ts
-                if el_s >= 5.0:
-                    self._record_stream_error(
-                        diagnose_stream_stall(
-                            transport="bulk",
-                            kinect_model=self.kinect_model,
-                            stream_rgb=self.stream_rgb,
-                            stream_depth=self.stream_depth,
-                            got_rgb=False,
-                            got_depth=False,
-                            elapsed_s=el_s,
-                            last_transfer_status=last_bad_status[0],
+        try:
+            while not self._stop_evt.is_set() and active[0] > 0:
+                b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+                if self.last_error is None and self._rgb_seq == 0 and self._depth_seq == 0:
+                    el_s = time.perf_counter() - self._stream_start_ts
+                    if el_s >= 5.0:
+                        self._record_stream_error(
+                            diagnose_stream_stall(
+                                transport="bulk",
+                                kinect_model=self.kinect_model,
+                                stream_rgb=self.stream_rgb,
+                                stream_depth=self.stream_depth,
+                                got_rgb=False,
+                                got_depth=False,
+                                elapsed_s=el_s,
+                                last_transfer_status=last_bad_status[0],
+                            )
                         )
-                    )
-            # Apply queued Near Mode, Onboard IR Exposure & Dynamic Depth ROI hot-switches safely on the libusb thread
-            pm = self._pending_mode
-            if pm is not None:
-                self._pending_mode = None
-                try:
-                    self._apply_range_mode_hw(pm)
-                except Exception:
-                    pass
-            pe = self._pending_ir_exposure
-            if pe is not None:
-                self._pending_ir_exposure = None
-                try:
-                    with self._cmd_lock:
-                        self._apply_ir_exposure_hw_locked(pe)
-                except Exception:
-                    pass
-            pdh = self._pending_depth_h
-            if pdh is not None and (self._depth_seq >= 4 or (time.perf_counter() - self._stream_start_ts) >= 0.45):
-                self._pending_depth_h = None
-                try:
-                    self._apply_depth_roi_hw(pdh)
-                except Exception:
-                    pass
+                # Apply queued Near Mode, Onboard IR Exposure & Dynamic Depth ROI hot-switches safely on the libusb thread
+                pm = self._pending_mode
+                if pm is not None:
+                    self._pending_mode = None
+                    try:
+                        self._apply_range_mode_hw(pm)
+                    except Exception:
+                        pass
+                pe = self._pending_ir_exposure
+                if pe is not None:
+                    self._pending_ir_exposure = None
+                    try:
+                        with self._cmd_lock:
+                            self._apply_ir_exposure_hw_locked(pe)
+                    except Exception:
+                        pass
+                self._keep_in_step(ep_state, time.perf_counter())
+                pdh = self._pending_depth_h
+                if pdh is not None and (self._depth_seq >= 4 or (time.perf_counter() - self._stream_start_ts) >= 0.45):
+                    self._pending_depth_h = None
+                    try:
+                        self._apply_depth_roi_hw(pdh)
+                    except Exception:
+                        pass
+        except Exception as exc:                                  # the watcher opens the Kinect again
+            print(f"[Kinect] {self._where()}: the USB thread broke off: {exc!r}", file=sys.stderr, flush=True)
 
         stopping[0] = True
         for xp in xfers:
             b.lib.libusb_cancel_transfer(xp)
         td = time.perf_counter()
-        while active[0] > 0 and time.perf_counter() - td < 1.0:
+        while active[0] > 0 and time.perf_counter() - td < 2.0:
             b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+        if active[0] > 0:
+            _STRAY.append((xfers, bufs, cb_ref))                  # Windows still writes into these: never give their memory away
+            return
         for xp in xfers:
             b.lib.libusb_free_transfer(xp)
 
@@ -2715,6 +2928,8 @@ class KinectTurboCapture:
                                 self._rgb_fps = fps
                                 self._rgb_lost = lost
                                 self._frame_cond.notify_all()
+                                if self.on_picture is not None:
+                                    self.on_picture()
                     else:
                         got_h = min(rh, len(buf) // rw)
                         if got_h >= rh // 2:
@@ -2732,6 +2947,8 @@ class KinectTurboCapture:
                                 self._rgb_fps = fps
                                 self._rgb_lost = lost
                                 self._frame_cond.notify_all()
+                                if self.on_picture is not None:
+                                    self.on_picture()
                 finally:
                     # Release ALL NumPy/PEP-3118 buffer exports BEFORE returning `buf` to `_free_rgb_bufs`!
                     # Prevents `BufferError: Existing exports of data: object cannot be re-sized` on Model 1414 uncompressed ISO!
@@ -2800,12 +3017,34 @@ class KinectTurboCapture:
                             self._depth_fps = fps
                             self._depth_lost = lost
                             self._frame_cond.notify_all()
+                            if self.on_picture is not None:
+                                self.on_picture()
                 finally:
                     dep_view = None
                     if isinstance(buf, bytearray):
                         with self._decode_cond:
                             if len(self._free_dep_bufs) < 3:
                                 self._free_dep_bufs.append(buf)
+
+    def _picture_timing(self) -> dict[str, float]:
+        """Ages and read-out times of both pictures, from the sensors' line counts.
+
+        A time stamp is the arrival of a picture's last packet. That is prompt: a short packet ends the USB request at once. (The
+        first one is not: it waits until 60 KB have come together.) Exposure of the color sensor is not read back; 8 ms are
+        assumed, and the tracker learns the rest from motion.
+        """
+        dep_s = 1.0 / max(self._depth_fps, 10.0)
+        rows = 2 * self.depth_height + 16
+        exposure: float = self._pace_lines or self._resolve_ir_exp_gain(self.range_mode)[0]
+        if self.depth_height < 480:
+            exposure = min(exposure, max(rows - 8, 32))
+        line = dep_s / (max(rows + 15, exposure) + 1)          # measured: fits 55.1/s at 1000 lines and 34.85 ms at 1920
+        rgb_s = 1.0 / max(self._rgb_fps, 10.0)
+        rgb_out = rgb_s * min(1.0, self.rgb_height / max(float(self.rgb_frame_lines), 1.0))
+        return {
+            "rgb_age_s": 0.5 * rgb_out + 0.004, "rgb_readout_s": rgb_out,
+            "depth_age_s": 0.5 * rows * line + 0.5 * exposure * line, "depth_readout_s": rows * line,
+        }
 
     def _snapshot_locked(self) -> FramePacket:
         mode = self.range_mode
@@ -2826,6 +3065,7 @@ class KinectTurboCapture:
             depth_roi_h=self.depth_height,
             rgb_compressed=self.rgb_compressed,
             error_message=self.last_error.short_banner() if self.last_error is not None else "",
+            **self._picture_timing(),
         )
 
     def get_latest(self) -> FramePacket:
@@ -2862,6 +3102,13 @@ class KinectTurboCapture:
                 self._frame_cond.wait(timeout=rem)
 
     def stop(self) -> None:
+        self._guard_evt.set()
+        if self._guard is not None and self._guard.is_alive() and self._guard is not threading.current_thread():
+            self._guard.join(timeout=12.0)
+        self._guard = None
+        self._halt()
+
+    def _halt(self) -> None:
         if self._led_ctrl is not None:
             try:
                 self._led_ctrl.stop(close_transport=True)
@@ -2874,7 +3121,7 @@ class KinectTurboCapture:
         with self._lock:
             self._frame_cond.notify_all()
         if self._thread is not None:
-            self._thread.join(timeout=2.5)
+            self._thread.join(timeout=4.0)
             self._thread = None
         if self._decode_thread is not None:
             self._decode_thread.join(timeout=2.0)
@@ -2882,6 +3129,13 @@ class KinectTurboCapture:
         if self._b is not None:
             b = self._b
             try:
+                if self.fw_multisync_version >= 5:            # the Kinect would go on by itself in the next program
+                    try:
+                        with self._cmd_lock:
+                            b.send_cmd(FW_SET_PACE, bytes(16))
+                    except Exception:
+                        pass
+                    self._pace = self._pace_lines = None
                 if self.fw_multisync_supported and self._fw_sync_active_mode != FW_SYNC_MODE_OFF:
                     try:
                         self.disable_fw_sync()

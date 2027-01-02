@@ -229,3 +229,24 @@ with rig, kononect.MultikonnectTracker(rig, quality="balanced", gpu="auto") as t
         if skel.active:
             amethyst.publish(skel)
 ```
+
+### A pose at any moment: 1000 per second and more (`kononect.pose_stream`)
+
+Cameras deliver 30 to 60 pictures per second. Between them the body model knows how every joint moves, and a running Studio with two or more cameras publishes that movement in shared
+memory. Any number of programs can compute the pose from it for exactly the moment they need, in about 13 us and without the GPU:
+
+```python
+import time
+from kononect.pose_stream import PoseStream
+
+stream = PoseStream()                                  # FileNotFoundError while no tracker is running
+pose = stream.pose(time.perf_counter() + 0.011)        # where the joints will be in 11 ms
+if pose is not None and pose.active:
+    print(pose.joints[18])                             # pelvis, m, world; 20 joints, then 2 x (big toe, small toe, heel)
+
+for pose in stream.poses(rate=1000):                   # or evenly spaced
+    ...
+```
+
+With a tracker of your own, pass `tracker.movement(skel)` to `PoseWriter().publish` after every `tracker.step()`. What lies between two pictures is a prediction: see `docs/TRACKING_WORKLOG.md` for how
+far it is off.

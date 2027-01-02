@@ -31,7 +31,6 @@ from .types import (
     CameraModality,
     CameraObservation,
     RigCalibration,
-    RigCameraEntry,
 )
 
 # Reliable landmarks for online bump detection & self-calibration (head, shoulders, elbows, wrists, hips, knees)
@@ -485,6 +484,7 @@ class AutoRecalibrator:
                 if cid in nodes:
                     nodes[cid].extrinsics = new_ext
                     nodes[cid].intrinsics = best_intr
+                    nodes[cid].placed = True
                 if getattr(self.rig, "calibration", None) is not None and cid in self.rig.calibration.cameras:
                     self.rig.calibration.cameras[cid].extrinsics = new_ext
                     self.rig.calibration.cameras[cid].intrinsics = best_intr
@@ -551,22 +551,36 @@ class AutoRecalibrator:
             with self._lock:
                 self._solving.discard(cid)
 
+    def commit_refined(self, cid: str, ext: CameraExtrinsics, err_px: float, note: str = "") -> bool:
+        """Adopt a pose from `RigRefiner` for a camera that is currently trusted."""
+        node = getattr(self.rig, "nodes", {}).get(cid)
+        with self._lock:
+            st = self._status.get(cid)
+            if node is None or st is None or cid in self._solving or st.state not in ("LOCKED", "HEALED"):
+                return False
+            node.extrinsics = ext
+            cal = getattr(self.rig, "calibration", None)
+            if cal is not None and cid in cal.cameras:
+                cal.cameras[cid].extrinsics = ext
+            st.bump_streak = st.drift_streak = 0
+            st.median_err_px = 0.0
+            st.recal_count += 1
+            st.last_healed_ts = time.perf_counter()
+            st.last_healed_rmse_px = err_px
+        self._persist_calibration(err_px)
+        print(f"[RigRefine] {cid} realigned: {note}", flush=True)
+        return True
+
     def _persist_calibration(self, inl_rmse: float) -> None:
         if self.save_path is None:
             return
         try:
-            nodes = getattr(self.rig, "nodes", {})
-            entries = {
-                cid: RigCameraEntry(
-                    cam_id=cid,
-                    modality=node.modality,
-                    intrinsics=node.intrinsics,
-                    extrinsics=node.extrinsics,
-                    label=node.label,
-                )
-                for cid, node in nodes.items()
-            }
-            cal = RigCalibration(cameras=entries, reproj_rmse_px=inl_rmse, scale_source="auto_recalibrated_metric_depth")
-            cal.save(self.save_path)
+            backup = self.save_path.with_name(self.save_path.stem + ".before_auto_align" + self.save_path.suffix)
+            if self.save_path.is_file() and not backup.exists():
+                backup.write_bytes(self.save_path.read_bytes())
+        except Exception:
+            pass
+        try:
+            RigCalibration.of(getattr(self.rig, "nodes", {}).values(), inl_rmse, "auto_recalibrated_metric_depth").save(self.save_path)
         except Exception:
             pass

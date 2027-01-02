@@ -160,6 +160,16 @@ class KinectCamera:
         return self._cap.kinect_model
 
     @property
+    def firmware_version(self) -> int:
+        """Kononect firmware of the Kinect: 4 (`multisync`), 5 (`v5_pace`), 0 for older or stock."""
+        return int(self._cap.fw_multisync_version)
+
+    @property
+    def in_step_ms(self) -> float | None:
+        """Time between depth and color pictures in ms while they are kept in step, else None."""
+        return self._cap.in_step_ms
+
+    @property
     def rgb_sensor(self) -> str:
         """Detected RGB CMOS sensor (`'MT9M114'` on 1473, `'MT9M112'` on 1414)."""
         return self._cap.rgb_sensor
