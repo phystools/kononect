@@ -2722,6 +2722,7 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
         precompile_runtime(include_capture=False, include_tracker=True, announce_launch=False, verbose=True)
     except Exception:
         pass
+    from kononect.amethyst_stream import AmethystStream
     from kononect.tracker import BodyTracker
 
     init_calib_path: Path | None = None
@@ -2791,6 +2792,7 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
         calib_loaded = False
 
     backend = str(getattr(tracker, "active_backend_display", tracker.gpu_profile.backend))
+    amethyst = AmethystStream(_wlog)
     cpu_warnings = (
         list(tracker.get_cpu_fallback_warnings())
         if hasattr(tracker, "get_cpu_fallback_warnings")
@@ -2916,6 +2918,7 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
                     _stat_t0 = _now_st
                     _stat_n = 0
                     _stat_ms_sum = 0.0
+                amethyst.publish(skel, mirrored=unmirror_in)
                 ov = _skeleton_frame_to_overlay(skel, dt_ms, backend, unmirror_x=unmirror_in)
                 out_seq += 1
                 _write_skel_shm_output(
@@ -2969,6 +2972,7 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
                 t0 = time.perf_counter()
                 skel = tracker.process_rgbd(rgb_in, depth_m=dep_in, dcol=int(dcol))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
+                amethyst.publish(skel, mirrored=unm)
                 ov = _skeleton_frame_to_overlay(skel, dt_ms, backend, unmirror_x=unm)
                 payload = {
                     "active": ov.active,
@@ -2994,6 +2998,7 @@ def _run_skeleton_worker_stdio(shm_name: str = "", body_calibration: str = "") -
                 shm.close()
             except Exception:
                 pass
+        amethyst.close()
         tracker.close()
         if _log_fh is not None:
             try:
@@ -3484,6 +3489,7 @@ def _run_multikinect_skeleton_worker_stdio(
     except Exception:
         pass
 
+    from kononect.amethyst_stream import AmethystStream
     from kononect.multikonnect.rig import MultikonnectRig, MultikonnectTracker
     from kononect.multikonnect.sources import CallbackCameraNode
     try:
@@ -3584,6 +3590,7 @@ def _run_multikinect_skeleton_worker_stdio(
         tracker.trigger_recalibrate()
 
     backend = str(getattr(tracker, "active_backend_display", "MK-GPU"))
+    amethyst = AmethystStream(_wlog)
     cpu_warnings = list(tracker.get_cpu_fallback_warnings()) if hasattr(tracker, "get_cpu_fallback_warnings") else []
     _wlog(f"Multi-Kinect worker ready: cams={cam_ids} backend={backend} loaded_cal={loaded_cal is not None}")
     proto_out.write(
@@ -3672,6 +3679,7 @@ def _run_multikinect_skeleton_worker_stdio(
             t0 = time.perf_counter()
             skel = tracker.step(mv)
             dt_ms = (time.perf_counter() - t0) * 1000.0
+            amethyst.publish(skel)
 
             # Build 26-joint (20 core + 6 cloud-fitted feet) World 3D payload!
             if skel.feet_3d is not None and skel.feet_2d is not None and skel.feet_conf is not None and skel.feet_3d.shape == (6, 3):
@@ -3728,6 +3736,7 @@ def _run_multikinect_skeleton_worker_stdio(
             shm.close()
         except Exception:
             pass
+        amethyst.close()
         tracker.close()
         if _log_fh is not None:
             try:

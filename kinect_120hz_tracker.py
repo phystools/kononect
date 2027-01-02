@@ -22,6 +22,7 @@ Controls in live viewer:
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 import argparse
 import ctypes
 import faulthandler
@@ -386,6 +387,7 @@ class LockFreeSkeletonBuffer:
     CERTAINTY_TAU_S = 0.150  # memory of the velocity-error estimate
     LEAD_SOFT_CAP_M = 0.042  # smooth limit of the lead displacement: bounds overshoot on abrupt stops
     LEAD_POSE_DT_S = 0.045   # pose interval at which the lead is halved (~1 at 55 Hz, ~0.8 at 30 Hz, < 0.1 at 12 Hz)
+    STALLED_S = 1.0          # without a new snapshot for this long (camera stopped), nobody is tracked any more
     BLEND_TAU_S = 0.009      # decay of the correction when a new snapshot disagrees with the last output
 
     def __init__(self, initial_skel: Skeleton3DFrame, *, realtime_sync: bool = True) -> None:
@@ -544,6 +546,8 @@ class LockFreeSkeletonBuffer:
             dt = 0.0
         if (dt <= 1e-6 and lead_disp is None) or (not base.active):
             return base
+        if dt > cls.STALLED_S:
+            return replace(base, timestamp=tick_t, active=False)
         # Coast along the velocity, which decays exponentially: nothing freezes, however late the next pose is.
         # At low pose rates the decay is slower so that joints still reach the next pose instead of stepping to it.
         tau = max(cls.AGE_TAU_S, 2.5 * pose_dt_s)
@@ -822,7 +826,8 @@ class Kinect120HzSystem:
             smart_st_gate=smart_st_gate,
             tracking_detail=self.tracking_detail,
             user_height_m=user_height_m,
-            depth_upscaler_tier=("auto" if use_chrono_gpu else "fast240"),
+            # Same tier as BodyTracker: "auto" ran the full CPU depth completion in the pose thread (23 instead of 10 ms)
+            depth_upscaler_tier=("auto_fast" if use_chrono_gpu else "fast240"),
             aux_neural_device_id=_aux_nd_dev_id,
         )
         self.multi_tracker = (

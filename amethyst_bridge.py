@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
+import os
 import struct
 from typing import Any
 
@@ -58,7 +59,13 @@ SHM_MAP_SIZE = 4096
 #   Joint[20..25] (offset 1184..1520,  6 x 56 =  336 bytes): V2 expressive feet (L/R BigToe, SmallToe, Heel)
 #   Joint[26..33] (offset 1520..1968,  8 x 56 =  448 bytes): V2 ultra-detailed (L/R Palm, HandTip, ThumbTip, Chest, Chin)
 #   Total V2 UltraDetailed payload = 1968 bytes (fits cleanly inside SHM_MAP_SIZE = 4096 bytes!).
+#   Timing (24 bytes at offset 2048, inside the same seqlock): <IIqII magic "AME3", version 3, the moment the joints
+#     describe in nanoseconds of the Windows performance counter (`time.perf_counter_ns()`, C# `Stopwatch`), producer PID,
+#     reserved. The plugin moves the joints from that moment to the one Amethyst asks for.
 HEADER_STRUCT = struct.Struct("<IIQqIIffffff8s")
+TIMING_STRUCT = struct.Struct("<IIqII")
+SHM_TIMING_MAGIC = 0x33454D41  # "AME3" little-endian
+SHM_TIMING_OFFSET = 2048
 EXT_DESC_STRUCT = struct.Struct("<BBHI")
 SEQ_STRUCT = struct.Struct("<Q")
 JOINT_STRUCT = struct.Struct("<ii12f")
@@ -368,6 +375,7 @@ class AmethystSharedMemoryBridge:
         self._mv_body = self._buf_mv[16 : self._payload_size]
         self._mm_mv: memoryview | None = memoryview(self._mm)
         self._seq = 0
+        self._pid = os.getpid()
         self._prev_quats: list[tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 1.0)] * MAX_V2_JOINTS
         self._quats_init = False
         self._prev_sh_r: tuple[float, float, float] = (1.0, 0.0, 0.0)
@@ -935,10 +943,30 @@ class AmethystSharedMemoryBridge:
         )
         mm_mv[0:8] = self._mv_hdr0
         mm_mv[16 : self._payload_size] = self._mv_body
+        TIMING_STRUCT.pack_into(mm, SHM_TIMING_OFFSET, SHM_TIMING_MAGIC, 3, int(skel.timestamp * 1e9), self._pid, 0)
         # 3) Write EVEN seq to commit coherent snapshot!
         seq_even = seq_odd + 1
         self._seq = seq_even
         SEQ_STRUCT.pack_into(mm, 8, seq_even)
+
+    def other_producer_alive(self) -> bool:
+        """True while another process publishes here (it wrote within the last half second)."""
+        mm = self._mm
+        if mm is None:
+            return False
+        magic, _, _, pid, _ = TIMING_STRUCT.unpack_from(mm, SHM_TIMING_OFFSET)
+        tick = struct.unpack_from("<q", mm, 16)[0]
+        return magic == SHM_TIMING_MAGIC and pid != self._pid and 0 <= int(_get_tick_count64()) - tick < 500
+
+    def abandon(self) -> None:
+        """Let go of the page without marking it offline: another process has taken it over."""
+        if self._mm is not None:
+            if self._mm_mv is not None:
+                self._mm_mv.release()
+                self._mm_mv = None
+            self._mm.close()
+            self._mm = None
+        self.close()
 
     def close(self) -> None:
         if self._closed:
@@ -983,6 +1011,7 @@ def read_amethyst_shm_snapshot(shm_name: str = DEFAULT_SHM_NAME) -> dict[str, An
             if seq1 & 1:
                 continue
             raw = bytes(mm[:V2_MAX_PAYLOAD_SIZE])
+            t_magic, _, pose_ns, pid, _ = TIMING_STRUCT.unpack_from(mm, SHM_TIMING_OFFSET)
             seq2 = SEQ_STRUCT.unpack_from(mm, 8)[0]
             if seq1 != seq2:
                 continue
@@ -1033,6 +1062,8 @@ def read_amethyst_shm_snapshot(shm_name: str = DEFAULT_SHM_NAME) -> dict[str, An
                 "out_hz": out_hz,
                 "torso_z": torso_z,
                 "gpu_ms": gpu_ms,
+                "pose_time": pose_ns * 1e-9 if t_magic == SHM_TIMING_MAGIC else None,
+                "producer_pid": pid if t_magic == SHM_TIMING_MAGIC else None,
                 "joints": joints,
                 "extended_joints": extended_joints,
                 "all_joints": joints + extended_joints,

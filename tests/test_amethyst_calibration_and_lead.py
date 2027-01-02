@@ -13,6 +13,7 @@ import pytest
 
 import amethyst_bridge as ab
 import kinect_120hz_tracker as k120
+from kononect.amethyst_stream import AmethystStream
 from kononect.sinks import OSCSkeletonSink, UDPSkeletonSink
 from kononect.skeleton_schema import compute_all_joint_orientations_6dof
 from occlusion_tracker_3d import (
@@ -364,6 +365,78 @@ def test_overdue_pose_fades_out_instead_of_freezing() -> None:
     speed = np.diff(x) / 0.002
     assert np.abs(np.diff(speed)).max() < 0.10, "velocity jumps while coasting"
     assert abs(speed[-1]) < 1e-2 and 0.03 < x[-1] < 0.07
+
+
+def test_stopped_camera_is_not_tracked_forever() -> None:
+    sk = _frame(False)
+    buf = k120.LockFreeSkeletonBuffer(sk)
+    buf.publish(sk, lead_s=0.03)
+    assert buf.rollout_at(sk.timestamp + 0.5)[0].active
+    assert not buf.rollout_at(sk.timestamp + 1.5)[0].active
+
+
+# ----------------------------------------------------------------------------------- Studio's skeleton for Amethyst
+def _tag(name: str) -> str:
+    return f"Local\\kn_test_{name}_{os.getpid()}"
+
+
+def test_bridge_states_which_moment_the_joints_describe() -> None:
+    bridge = ab.AmethystSharedMemoryBridge(_tag("time"))
+    try:
+        bridge.publish(dataclasses.replace(_frame(False), timestamp=1234.56789))
+        snap = ab.read_amethyst_shm_snapshot(bridge.shm_name)
+    finally:
+        bridge.close()
+    assert snap["pose_time"] == pytest.approx(1234.56789, abs=1e-6)
+    assert snap["producer_pid"] == os.getpid()
+
+
+@pytest.mark.parametrize("mirrored", [True, False])
+def test_studio_skeleton_reaches_amethyst(mirrored: bool) -> None:
+    stream = AmethystStream(shm_name=_tag("studio"))
+    try:
+        # As in Studio's worker: the frame itself does not say that its picture was mirrored
+        stream.publish(dataclasses.replace(_frame(mirrored), source_mirrored=False), mirrored=mirrored)
+        snap = ab.read_amethyst_shm_snapshot(_tag("studio"))
+    finally:
+        stream.close()
+    left = snap["joints"][ROLE[LEFT_FOOT]]["pos"]
+    assert left == pytest.approx(tuple(_room([_BODY["l_ankle"]])[0] * [-1, 1, 1]), abs=1e-5)
+
+
+def test_studio_gives_way_to_the_separate_tracker() -> None:
+    log: list[str] = []
+    other = ab.AmethystSharedMemoryBridge(_tag("both"))
+    other._pid = 1  # as if another process
+    stream = AmethystStream(log.append, shm_name=_tag("both"))
+    try:
+        other.publish(_frame(False))
+        before = ab.read_amethyst_shm_snapshot(_tag("both"))["seq"]
+        stream.publish(_frame(False))
+        assert ab.read_amethyst_shm_snapshot(_tag("both"))["seq"] == before, "overwrote a running tracker"
+        # The other one starts later: Studio steps back and leaves its page alone
+        other.close()
+        stream._retry_at = 0.0
+        stream._bridge = ab.AmethystSharedMemoryBridge(_tag("both"))
+        late = ab.AmethystSharedMemoryBridge(_tag("both"))
+        late._pid = 1
+        late.publish(_frame(False))
+        stream.publish(_frame(False))
+        snap = ab.read_amethyst_shm_snapshot(_tag("both"))
+        assert stream._bridge is None and snap["skeleton_tracked"] and snap["producer_pid"] == 1
+        late.close()
+    finally:
+        stream.close()
+
+
+def test_output_error_does_not_reach_the_tracking(monkeypatch: pytest.MonkeyPatch) -> None:
+    log: list[str] = []
+    stream = AmethystStream(log.append, shm_name=_tag("err"))
+    monkeypatch.setattr(ab.AmethystSharedMemoryBridge, "publish", lambda *_a, **_k: 1 / 0)
+    stream.publish(_frame(False))
+    stream.publish(_frame(False))
+    assert len([m for m in log if "failed" in m]) == 1
+    stream.close()
 
 
 def test_hands_and_toes_move_with_the_led_joints() -> None:
