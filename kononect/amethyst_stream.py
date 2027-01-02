@@ -8,10 +8,15 @@ from __future__ import annotations
 
 from dataclasses import replace
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from amethyst_bridge import AmethystSharedMemoryBridge, DEFAULT_SHM_NAME, read_amethyst_shm_snapshot
 from occlusion_tracker_3d import Skeleton3DFrame
+
+
+def aimed_ahead_s(tracker: Any) -> float:
+    """How far after its time stamp a tracker already aims its pose, s. The plugin must not add that time again."""
+    return float(getattr(getattr(tracker, "body", None), "ahead_s", 0.0))
 
 
 class AmethystStream:
@@ -25,8 +30,8 @@ class AmethystStream:
         self._last = 0.0
         self._hz = 30.0
 
-    def publish(self, skel: Skeleton3DFrame, *, mirrored: bool = False) -> None:
-        """Send one pose. `mirrored`: it was tracked in a left-right mirrored picture."""
+    def publish(self, skel: Skeleton3DFrame, *, mirrored: bool = False, ahead_s: float = 0.0) -> None:
+        """Send one pose. `mirrored`: it was tracked in a left-right mirrored picture. `ahead_s`: see `aimed_ahead_s`."""
         now = time.perf_counter()
         if now < self._retry_at:
             return
@@ -40,7 +45,7 @@ class AmethystStream:
             if 0.0 < now - self._last < 0.5:
                 self._hz += 0.1 * (1.0 / (now - self._last) - self._hz)
             self._last = now
-            self._bridge.publish(replace(skel, source_mirrored=mirrored), pose_hz=self._hz, out_hz=self._hz)
+            self._bridge.publish(replace(skel, source_mirrored=mirrored, timestamp=skel.timestamp + ahead_s), pose_hz=self._hz, out_hz=self._hz)
         except Exception as exc:
             self._log(f"Amethyst output failed, next try in 10 s: {exc!r}")
             self.close()

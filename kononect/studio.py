@@ -3489,7 +3489,7 @@ def _run_multikinect_skeleton_worker_stdio(
     except Exception:
         pass
 
-    from kononect.amethyst_stream import AmethystStream
+    from kononect.amethyst_stream import AmethystStream, aimed_ahead_s
     from kononect.multikonnect.rig import MultikonnectRig, MultikonnectTracker
     from kononect.multikonnect.sources import CallbackCameraNode
     try:
@@ -3679,7 +3679,7 @@ def _run_multikinect_skeleton_worker_stdio(
             t0 = time.perf_counter()
             skel = tracker.step(mv)
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            amethyst.publish(skel)
+            amethyst.publish(skel, ahead_s=aimed_ahead_s(tracker))     # before anything changes the aim
 
             # Build 26-joint (20 core + 6 cloud-fitted feet) World 3D payload!
             if skel.feet_3d is not None and skel.feet_2d is not None and skel.feet_conf is not None and skel.feet_3d.shape == (6, 3):

@@ -13,7 +13,7 @@ import pytest
 
 import amethyst_bridge as ab
 import kinect_120hz_tracker as k120
-from kononect.amethyst_stream import AmethystStream
+from kononect.amethyst_stream import AmethystStream, aimed_ahead_s
 from kononect.sinks import OSCSkeletonSink, UDPSkeletonSink
 from kononect.skeleton_schema import compute_all_joint_orientations_6dof
 from occlusion_tracker_3d import (
@@ -402,6 +402,20 @@ def test_studio_skeleton_reaches_amethyst(mirrored: bool) -> None:
         stream.close()
     left = snap["joints"][ROLE[LEFT_FOOT]]["pos"]
     assert left == pytest.approx(tuple(_room([_BODY["l_ankle"]])[0] * [-1, 1, 1]), abs=1e-5)
+
+
+def test_a_pose_aimed_ahead_is_not_led_twice() -> None:
+    """The plugin moves joints from the stated moment to now, so a tracker's own look-ahead must be part of that moment."""
+    # `lead` only brings the body model up to its time stamp; `ahead_s` goes beyond it
+    tracker = types.SimpleNamespace(body=types.SimpleNamespace(lead=0.005, ahead_s=0.030))
+    assert aimed_ahead_s(tracker) == pytest.approx(0.030)
+    assert aimed_ahead_s(types.SimpleNamespace()) == 0.0
+    stream = AmethystStream(shm_name=_tag("aim"))
+    try:
+        stream.publish(dataclasses.replace(_frame(False), timestamp=50.0), ahead_s=aimed_ahead_s(tracker))
+        assert ab.read_amethyst_shm_snapshot(_tag("aim"))["pose_time"] == pytest.approx(50.030, abs=1e-6)
+    finally:
+        stream.close()
 
 
 def test_studio_gives_way_to_the_separate_tracker() -> None:

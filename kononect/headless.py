@@ -351,7 +351,7 @@ class HeadlessTracker:
                 cam.stop()
 
     def _track_many(self, specs: list[str]) -> None:
-        from .amethyst_stream import AmethystStream
+        from .amethyst_stream import AmethystStream, aimed_ahead_s
         from .multikonnect.kinect_sync import MultiKinectSyncCoordinator
         from .multikonnect.rig import MultikonnectRig, MultikonnectTracker
         from .multikonnect.sources import KinectNode
@@ -434,7 +434,7 @@ class HeadlessTracker:
                     (silent.add if frozen else silent.discard)(cid)
                 return tracker.step(frame)
 
-            self._loop(step, stream.publish)
+            self._loop(step, lambda s: stream.publish(s, ahead_s=aimed_ahead_s(tracker)))
         finally:
             sync, self._sync, self._tracker = self._sync, None, None
             for thing, end in ((sync, "stop"), (stream, "close"), (tracker, "close"), *((n, "stop") for n in started)):
