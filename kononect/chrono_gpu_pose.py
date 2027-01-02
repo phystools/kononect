@@ -1533,20 +1533,22 @@ extern "C" __global__ void k_foot_cloud_pca_240(
 
 
 def _compile_pose_kernels(backend: str, arch_name: str) -> bytes:
-    """JIT-compile `_CHRONO_POSE_KERNELS_SRC` via hiprtc / nvrtc with content-addressed disk caching."""
+    return compile_chrono_kernels(_CHRONO_POSE_KERNELS_SRC, "chrono_pose_aux", backend, arch_name)
+
+
+def compile_chrono_kernels(source: str, name: str, backend: str, arch_name: str) -> bytes:
+    """Compile single-source kernels to RDNA machine code or PTX (hiprtc / nvrtc), with a disk cache keyed by the source."""
     if backend == "cuda":
-        return compile_cuda_ptx(
-            _CHRONO_POSE_KERNELS_SRC, "chrono_pose_aux", arch_name.split(":")[0], flags=(b"--use_fast_math",), cache_dir=HSACO_CACHE_DIR
-        )
+        return compile_cuda_ptx(source, name, arch_name.split(":")[0], flags=(b"--use_fast_math",), cache_dir=HSACO_CACHE_DIR)
     arch_clean = arch_name.split(":")[0].strip() or ("gfx1032" if backend == "rocm" else "sm_86")
-    key = hashlib.sha256(f"{backend}|{arch_clean}|{_CHRONO_POSE_KERNELS_SRC}".encode("utf-8")).hexdigest()[:20]
+    key = hashlib.sha256(f"{backend}|{arch_clean}|{source}".encode("utf-8")).hexdigest()[:20]
     ext = "hsaco" if backend == "rocm" else "ptx"
     HSACO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_p = HSACO_CACHE_DIR / f"chrono_pose_aux_{arch_clean}_{key}.{ext}"
+    cache_p = HSACO_CACHE_DIR / f"{name}_{arch_clean}_{key}.{ext}"
     if cache_p.is_file() and cache_p.stat().st_size > 128:
         return cache_p.read_bytes()
 
-    src_b = _CHRONO_POSE_KERNELS_SRC.encode("utf-8")
+    src_b = source.encode("utf-8")
     if backend == "rocm":
         rtc = None
         for cand in _discover_hiprtc_candidates():
@@ -1556,7 +1558,7 @@ def _compile_pose_kernels(backend: str, arch_name: str) -> bytes:
             except Exception:
                 continue
         if rtc is None:
-            raise RuntimeError("hiprtc not found for ChronoGpuPose kernel JIT")
+            raise RuntimeError(f"hiprtc not found for {name}")
         rtc.hiprtcCreateProgram.argtypes = [
             ctypes.POINTER(c_void_p), ctypes.c_char_p, ctypes.c_char_p,
             c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
@@ -1569,7 +1571,7 @@ def _compile_pose_kernels(backend: str, arch_name: str) -> bytes:
         rtc.hiprtcDestroyProgram.argtypes = [ctypes.POINTER(c_void_p)]
 
         prog = c_void_p(0)
-        rc = rtc.hiprtcCreateProgram(ctypes.byref(prog), src_b, b"chrono_pose_aux.hip", 0, None, None)
+        rc = rtc.hiprtcCreateProgram(ctypes.byref(prog), src_b, f"{name}.hip".encode(), 0, None, None)
         if rc != 0:
             raise RuntimeError(f"hiprtcCreateProgram failed: {rc}")
         opts = [f"--offload-arch={arch_clean}".encode("utf-8"), b"-O3", b"-ffast-math"]

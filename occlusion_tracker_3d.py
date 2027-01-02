@@ -169,6 +169,7 @@ def _maybe_njit_noinline(fn):
     return _njit(nogil=True, cache=True, inline="never")(fn) if _njit is not None else fn
 
 
+# Numba bakes these into its cached machine code and rebuilds it only when THIS file changes: edit this file too when the lens constants change (last: 2026-12-31, baseline sign).
 _T_IR_X = float(T_IR_TO_RGB[0])
 _T_IR_Y = float(T_IR_TO_RGB[1])
 _T_IR_Z = float(T_IR_TO_RGB[2])

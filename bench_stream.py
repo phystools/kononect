@@ -88,6 +88,9 @@ def _setup_libusb_core_sigs(L: ctypes.CDLL) -> None:
     L.libusb_get_bus_number.restype = c_uint8
     L.libusb_get_device_address.argtypes = [c_void_p]
     L.libusb_get_device_address.restype = c_uint8
+    if hasattr(L, "libusb_get_port_numbers"):
+        L.libusb_get_port_numbers.argtypes = [c_void_p, POINTER(c_ubyte), c_int]
+        L.libusb_get_port_numbers.restype = c_int
     L.libusb_open.argtypes = [c_void_p, POINTER(c_void_p)]
     L.libusb_open.restype = c_int
     L.libusb_get_string_descriptor_ascii.argtypes = [c_void_p, c_uint8, POINTER(c_ubyte), c_int]
@@ -253,7 +256,9 @@ class KinectIsoBench:
         serial: str | None = None,
         vid: int = VID,
         pid: int | None = None,
+        port: tuple[int, ...] | None = None,
     ) -> None:
+        """`port`: the bus and the hub ports on the way to the device, as in `self.port`. Unlike its address, they survive a reset."""
         from kononect.kinect_errors import diagnose_kinect_open_failure, diagnose_libusb_error
 
         dll_path = str(libusb_package.get_library_path())
@@ -266,6 +271,8 @@ class KinectIsoBench:
         self.bus = -1
         self.address = -1
         self.serial = ""
+        self.port: tuple[int, ...] | None = None
+        self._wanted_port = port
         self.pid = PID if pid is None else int(pid)
         self._open_candidates: list[dict[str, int]] = []
         self._open_errors: list[tuple[dict[str, int], int]] = []
@@ -304,6 +311,13 @@ class KinectIsoBench:
             )
         self.tag = 0
 
+    def _port_of(self, dev: c_void_p, bus: int) -> tuple[int, ...] | None:
+        if not hasattr(self.lib, "libusb_get_port_numbers"):
+            return None
+        ports = (c_ubyte * 8)()
+        n = int(self.lib.libusb_get_port_numbers(dev, ports, 8))
+        return (bus, *ports[:n]) if n > 0 else None
+
     def _open_matching_device(
         self,
         vid: int,
@@ -341,8 +355,10 @@ class KinectIsoBench:
             ]
             self._saw_aux_only = saw_aux and (len(candidates) == 0)
 
-            if bus is not None or address is not None or serial is not None:
+            if bus is not None or address is not None or serial is not None or self._wanted_port is not None:
                 for b, a, p, iser, d in candidates:
+                    if self._wanted_port is not None and self._port_of(d, b) != self._wanted_port:
+                        continue
                     if bus is not None and b != bus:
                         continue
                     if address is not None and a != address:
@@ -362,6 +378,7 @@ class KinectIsoBench:
                         self.lib.libusb_close(h)
                         continue
                     self.bus, self.address, self.pid, self.serial = b, a, p, s
+                    self.port = self._port_of(d, b)
                     return h
                 return None
 
@@ -377,6 +394,7 @@ class KinectIsoBench:
                         if n > 0:
                             s = bytes(sbuf[:n]).decode("ascii", errors="ignore").strip()
                     self.bus, self.address, self.pid, self.serial = b, a, p, s
+                    self.port = self._port_of(d, b)
                     return h
                 self._open_errors.append(({"bus": b, "address": a, "pid": p}, rc))
             return None
@@ -446,11 +464,16 @@ class KinectIsoBench:
         self.tag = (self.tag + 1) & 0xFFFF
         pkt = struct.pack("<2sHHH", b"GM", len(payload) // 2, opcode, seq) + payload
         obuf = (c_ubyte * len(pkt)).from_buffer_copy(pkt)
-        rc = self.lib.libusb_control_transfer(self.handle, 0x40, 0, 0, 0, obuf, len(pkt), 2000)
-        if rc < 0:
-            raise diagnose_libusb_error("ctrl OUT", rc, context=f"PS1080 opcode=0x{opcode:02X}")
-        if rc != len(pkt):
-            raise diagnose_ps1080_protocol_error(opcode, reason=f"short ctrl OUT ({rc}/{len(pkt)} B)")
+
+        def send() -> None:
+            rc = self.lib.libusb_control_transfer(self.handle, 0x40, 0, 0, 0, obuf, len(pkt), 2000)
+            if rc < 0:
+                raise diagnose_libusb_error("ctrl OUT", rc, context=f"PS1080 opcode=0x{opcode:02X}")
+            if rc != len(pkt):
+                raise diagnose_ps1080_protocol_error(opcode, reason=f"short ctrl OUT ({rc}/{len(pkt)} B)")
+
+        send()
+        again = -1                                             # tries left until the command is sent once more
         ibuf = (c_ubyte * 0x200)()
         raw = b""
         for _ in range(250):
@@ -459,8 +482,16 @@ class KinectIsoBench:
                 raise diagnose_libusb_error("ctrl IN", rlen, context=f"PS1080 opcode=0x{opcode:02X}")
             if rlen not in (0, 0x200):
                 raw = bytes(ibuf[:rlen])
+                if len(raw) >= 10 and raw[:2] == b"RB" and struct.unpack_from("<H", raw, 6)[0] != seq:
+                    # The answer to an earlier command, perhaps of a program that broke off. While it was waiting to be read, the chip
+                    # took no other command, so ours is most likely lost.
+                    raw, again = b"", 10
+                    continue
                 break
             time.sleep(0.002)
+            again -= 1
+            if again == 0:
+                send()
         if len(raw) < 10:
             raise diagnose_ps1080_protocol_error(opcode, reason=f"short/empty reply len={len(raw)}")
         magic, wlen, rop, rtag, err = struct.unpack_from("<2sHHHH", raw, 0)

@@ -34,6 +34,7 @@ def test_model1414_uncompressed_rgb_decode_loop_no_buffer_error() -> None:
     cap._pending_depth = None
     cap._free_rgb_bufs = []
     cap._free_dep_bufs = []
+    cap._came_at = {}
     cap._led_ctrl = None
     cap._led_last_hb_ts = 0.0
     cap._led_frame_seq = 0
@@ -89,6 +90,7 @@ def test_submit_frame_buf_defensive_buffer_error_guard() -> None:
     cap._led_last_hb_ts = 0.0
     cap._led_frame_seq = 0
     cap._led_api_connected = False
+    cap._came_at = {}
 
     try:
         st = {"cur": bytearray(b"1234"), "ts_win": deque(maxlen=30), "lost": 0}

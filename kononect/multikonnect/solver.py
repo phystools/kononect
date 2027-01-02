@@ -94,6 +94,7 @@ _COCO_KINEMATIC_PARENT: dict[int, tuple[int, float]] = {
     16: (14, 0.41),
 }
 
+# Numba bakes these into its cached machine code and rebuilds it only when THIS file changes: edit this file too when the lens constants change (last: 2026-12-31, baseline sign).
 _TX_IR = float(T_IR_TO_RGB[0])
 _TY_IR = float(T_IR_TO_RGB[1])
 _TZ_IR = float(T_IR_TO_RGB[2])
@@ -897,6 +898,33 @@ def _disambiguate_all_pairs_njit(
                 d_r[n_p, 0] = cam_ray_d[m, rj, 0]; d_r[n_p, 1] = cam_ray_d[m, rj, 1]; d_r[n_p, 2] = cam_ray_d[m, rj, 2]
                 cw_arr[n_p] = cam_w[m] * 0.5 * (cl + cr)
                 n_p += 1
+        # One or two usable cameras: there is no majority, so the previous skeleton settles which camera is mislabelled.
+        # If every camera contradicts it, the history is the suspect and the labels stay (see identity.py).
+        if has_p_pair and (n_p == 1 or n_p == 2):
+            n_bad = 0
+            bad_i = -1
+            for idx_c in range(n_p):
+                cn = (
+                    _ray_pt_dist_njit(o_l[idx_c, 0], o_l[idx_c, 1], o_l[idx_c, 2], d_l[idx_c, 0], d_l[idx_c, 1], d_l[idx_c, 2], plx, ply, plz)
+                    + _ray_pt_dist_njit(o_r[idx_c, 0], o_r[idx_c, 1], o_r[idx_c, 2], d_r[idx_c, 0], d_r[idx_c, 1], d_r[idx_c, 2], prx, pry, prz)
+                )
+                cs = (
+                    _ray_pt_dist_njit(o_l[idx_c, 0], o_l[idx_c, 1], o_l[idx_c, 2], d_l[idx_c, 0], d_l[idx_c, 1], d_l[idx_c, 2], prx, pry, prz)
+                    + _ray_pt_dist_njit(o_r[idx_c, 0], o_r[idx_c, 1], o_r[idx_c, 2], d_r[idx_c, 0], d_r[idx_c, 1], d_r[idx_c, 2], plx, ply, plz)
+                )
+                if cs < 0.30 and cs + 0.12 < cn:
+                    n_bad += 1
+                    bad_i = idx_c
+            if n_bad == 1:
+                mc = pair_m[bad_i]
+                for c_i in range(3):
+                    tk = cam_kpts[mc, lj, c_i]; cam_kpts[mc, lj, c_i] = cam_kpts[mc, rj, c_i]; cam_kpts[mc, rj, c_i] = tk
+                    tr = cam_ray_d[mc, lj, c_i]; cam_ray_d[mc, lj, c_i] = cam_ray_d[mc, rj, c_i]; cam_ray_d[mc, rj, c_i] = tr
+                for c_i in range(2):
+                    tx = cam_xy_n[mc, lj, c_i]; cam_xy_n[mc, lj, c_i] = cam_xy_n[mc, rj, c_i]; cam_xy_n[mc, rj, c_i] = tx
+                swaps_fixed += 1
+                continue
+
         if n_p < 2:
             continue
 
@@ -1039,6 +1067,36 @@ def _disambiguate_all_pairs_njit(
             swaps_fixed += 1
 
     return swaps_fixed
+
+
+@_maybe_njit
+def _drop_crossed_limb_anchors_njit(M: int, anc_p: np.ndarray, anc_ok: np.ndarray, prior_w: np.ndarray) -> None:
+    """Where one leg or forearm crosses in front of the other, depth at both joints measures the nearer one.
+
+    Discards that depth for the hidden joint in-place. Its 2D ray stays valid and is solved against the bone length.
+    """
+    for a in range(7, 16, 1):
+        if a == 8 or a == 10 or a == 11 or a == 12 or a == 14:
+            continue
+        b = a + 1
+        sep = 0.0
+        for c in range(3):
+            sep += (prior_w[a, c] - prior_w[b, c]) ** 2
+        if sep < 0.20 * 0.20:
+            continue
+        for m in range(M):
+            if not (anc_ok[m, a] and anc_ok[m, b]):
+                continue
+            dab = da = db = 0.0
+            for c in range(3):
+                dab += (anc_p[m, a, c] - anc_p[m, b, c]) ** 2
+                da += (anc_p[m, a, c] - prior_w[a, c]) ** 2
+                db += (anc_p[m, b, c] - prior_w[b, c]) ** 2
+            if dab < 0.14 * 0.14:
+                if da > db:
+                    anc_ok[m, a] = False
+                else:
+                    anc_ok[m, b] = False
 
 
 @_maybe_njit
@@ -1214,6 +1272,31 @@ def _intersect_ray_bone_sphere_njit(
     ocy = oy - py
     ocz = oz - pz
     b = dx * ocx + dy * ocy + dz * ocz
+    if has_prior:
+        # A ray that grazes the bone-length sphere (a hanging leg seen from the front) leaves the depth almost free:
+        # centimeters of bone error would move the joint by decimeters, or flip it between the two intersections.
+        # Weigh bone length (3 cm) against the previous depth along the ray (6 cm) instead of intersecting exactly.
+        tp = (prx - ox) * dx + (pry - oy) * dy + (prz - oz) * dz
+        qx, qy, qz = ox + tp * dx - prx, oy + tp * dy - pry, oz + tp * dz - prz
+        if tp > 0.30 and (qx * qx + qy * qy + qz * qz) < 0.30 * 0.30:
+            t = tp
+            for _ in range(8):
+                wx, wy, wz = ocx + t * dx, ocy + t * dy, ocz + t * dz
+                wn = math.sqrt(wx * wx + wy * wy + wz * wz)
+                if wn < 1e-4:
+                    break
+                g = (t + b) / wn
+                r = wn - bone_len
+                dt = (r * g / 0.0009 + (t - tp) / 0.0036) / (g * g / 0.0009 + 1.0 / 0.0036)
+                if dt > 0.10:
+                    dt = 0.10
+                elif dt < -0.10:
+                    dt = -0.10
+                t -= dt
+                if abs(dt) < 1e-4:
+                    break
+            if t > 0.25:
+                return ox + t * dx, oy + t * dy, oz + t * dz
     c = (ocx * ocx + ocy * ocy + ocz * ocz) - bone_len * bone_len
     disc = b * b - c
     if disc >= 0.0:
@@ -1309,9 +1392,22 @@ def _fuse_all_joints_njit(
         cthr = min_foot_conf if j >= 13 else min_2d_conf
         nr = 0
         na = 0
+        c_sure = 0.0
+        m_sure = -1
+        # A guess at a hidden limb must not drag away a joint that a sure camera already measures with depth
+        if j >= 7:
+            for m in range(M):
+                if cam_anc_ok[m, j] and cam_w[m] >= 0.45 and cam_kpts[m, j, 2] >= 0.60 and cam_kpts[m, j, 2] > c_sure:
+                    c_sure = cam_kpts[m, j, 2]
+                    m_sure = m
         for m in range(M):
             c = cam_kpts[m, j, 2]
             if c < cthr:
+                continue
+            if m_sure >= 0 and c < 0.5 * c_sure and _ray_pt_dist_njit(
+                cam_orig[m, 0], cam_orig[m, 1], cam_orig[m, 2], cam_ray_d[m, j, 0], cam_ray_d[m, j, 1], cam_ray_d[m, j, 2],
+                cam_anc_p[m_sure, j, 0], cam_anc_p[m_sure, j, 1], cam_anc_p[m_sure, j, 2],
+            ) > 0.12:
                 continue
             cw = cam_w[m]
             if cw <= 0.01:
@@ -1556,6 +1652,42 @@ def _sample_depth_patch_m(
     """Foreground-aware trimmed median metric depth sample at `(u_d, v_d)` (Numba `@njit` accelerated!)."""
     val = _sample_depth_patch_njit(depth_m, float(u_d), float(v_d), int(radius), float(z_min), float(z_max))
     return None if val < 0.0 else float(val)
+
+
+@_maybe_njit
+def _read_view_njit(k, depth_m, read_depth, dcol, flip_x, is_ir, w, h, cx, cy, ifx, ify, has_dist, dist):
+    """All 17 joints of a picture at once: undistorted line of sight, and the depth reading there (NaN = none)."""
+    xyn, dep = np.empty((17, 2)), np.full(17, np.nan)
+    for j in range(17):
+        u, v = float(k[j, 0]), float(k[j, 1])
+        x0, y0 = (u - cx) * ifx, (v - cy) * ify
+        x, y = x0, y0
+        if has_dist:
+            for _ in range(5):
+                r2 = x * x + y * y
+                ic = 1.0 / max(1.0 + ((dist[4] * r2 + dist[1]) * r2 + dist[0]) * r2, 1e-6)
+                dx = 2.0 * dist[2] * x * y + dist[3] * (r2 + 2.0 * x * x)
+                dy = dist[2] * (r2 + 2.0 * y * y) + 2.0 * dist[3] * x * y
+                x, y = (x0 - dx) * ic, (y0 - dy) * ic
+        xyn[j, 0], xyn[j, 1] = x, y
+        if read_depth and 2.0 < u < w - 2.0 and 2.0 < v < h - 2.0:
+            z = _sample_kinect_rgbd_z_njit(depth_m, u, v, dcol, flip_x, is_ir, w, h, 0.0)
+            if 0.35 < z < 6.0:
+                dep[j] = z
+    return xyn, dep
+
+
+_NO_DEPTH = np.zeros((1, 1), dtype=np.float32)
+
+
+def read_view(obs: CameraObservation, kpts: np.ndarray, read_depth: bool) -> tuple[np.ndarray, np.ndarray]:
+    """`(17, 2)` normalized, undistorted joints of one camera and `(17,)` depth readings of the skin at them."""
+    i = obs.intrinsics
+    return _read_view_njit(
+        np.asarray(kpts, dtype=np.float32), np.asarray(obs.depth_m, dtype=np.float32) if read_depth else _NO_DEPTH, read_depth, int(obs.dcol), bool(obs.flip_depth_x),
+        bool(obs.depth_is_kinect_ir), float(i.width), float(i.height), float(i.cx), float(i.cy), float(i._inv_fx), float(i._inv_fy),
+        bool(i._has_dist), np.asarray(i.dist_coeffs, dtype=np.float64).ravel()[:5] if i._has_dist else np.zeros(5),
+    )
 
 
 def _sample_kinect_rgbd_3d_cam(
@@ -2141,6 +2273,9 @@ class MultikonnectSolver3D:
                     cam_anc_ok[m],
                     patch_buf,
                 )
+
+        if has_pr_all:
+            _drop_crossed_limb_anchors_njit(M, cam_anc_p, cam_anc_ok, pr_arr)
 
         if bone_lengths is not None:
             bl_arr = self._bl_buf

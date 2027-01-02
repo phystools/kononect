@@ -110,6 +110,7 @@ RTMW3D_Z_RANGE = 2.1744869  # Official OpenMMLab Cocktail-14 SimCC-Z metric half
 # COCO furniture / foreground obstacle classes for semantic occluder masking:
 OCCLUDER_CLASSES = {56, 57, 58, 59, 60, 62, 63, 24, 26, 28}
 _OCCLUDER_ROWS = np.array([4 + c for c in sorted(OCCLUDER_CLASSES)], dtype=np.intp)
+# Numba bakes these into its cached machine code and rebuilds it only when THIS file changes: edit this file too when the lens constants change (last: 2026-12-31, baseline sign).
 _T_IR_X = float(T_IR_TO_RGB[0])
 _T_IR_Y = float(T_IR_TO_RGB[1])
 _T_IR_Z = float(T_IR_TO_RGB[2])
@@ -1717,7 +1718,18 @@ class DirectMLPoseEngine:
         self.det_in = ""
         self.det_in_h = 480
         self.det_in_w = 640
-        if seg_path is None:
+        if seg_path is not None and self._chrono_vit is not None:
+            # Same runtime and same card as the pose network: no DirectML, no second graphics chip, exact results
+            try:
+                from kononect.chrono_gpu_detector import ChronoYoloSession
+
+                self.det_sess = ChronoYoloSession(seg_path, device_id=self.device_id)
+            except Exception as exc:
+                print(f"[Kononect GPU] Chrono person detector unavailable ({exc}); using ONNX Runtime", file=sys.stderr, flush=True)
+        if self.det_sess is not None:
+            self.seg_device_id = self.device_id
+            self.seg_backend_label = f"Chrono-Seg({'11n' if '11n' in seg_path.name.lower() else '11s'})"
+        elif seg_path is None:
             self.seg_backend_label = "NoSeg"
         elif (not self.seg_use_gpu) and (
             self._chrono_vit is not None or self._pose_active_provider == "DmlExecutionProvider"
@@ -2839,12 +2851,21 @@ class DirectMLPoseEngine:
         predicted_kpts_list: list[np.ndarray | None] | None = None,
         person_masks: list[np.ndarray | None] | None = None,
         occ_masks_dil: list[np.ndarray | None] | None = None,
+        meanwhile: Any = None,
+        half_size: list[bool] | None = None,
     ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """True multi-view batched ViTPose/ViTPose++ inference (`B = 1..N` views in ONE GPU graph launch!).
 
         Uses `ChronoViTPoseHIP.infer_peaks_batch()` on AMD ROCm (104.5 Hz @ 4 cams, 81.8 Hz @ 6 cams,
         63.5 Hz @ 8 cams with 0.0000 px parity!) and dynamic-batch ORT on TensorRT/CUDA/DirectML/OpenVINO!
+
+        `half_size[i]`: picture i is 320x240 and lies in the top left quarter of a 640x480 one. Boxes and results stay in
+        640x480 coordinates. Needs the Chrono network.
+
+        `meanwhile()` runs at most once, while the GPU computes where the backend allows it. It must not raise.
         """
+        todo = [meanwhile] if meanwhile is not None else []
+        run_meanwhile = lambda: todo.pop()() if todo else None  # noqa: E731
         n_views = len(rgbs_bgr)
         if n_views == 0:
             return []
@@ -2864,8 +2885,16 @@ class DirectMLPoseEngine:
         )
         if can_chrono:
             minvs = [self._compute_affine_minv(bx) for bx in bboxes]
+            take = minvs
+            if half_size is not None and any(half_size):
+                # Pixel centers: x in the small picture is (X + 0.5) / 2 - 0.5
+                take = [np.array([[0.5 * m[0, 0], 0.0, 0.5 * m[0, 2] - 0.25], [0.0, 0.5 * m[1, 1], 0.5 * m[1, 2] - 0.25]], np.float32) if h else m for m, h in zip(minvs, half_size)]
             try:
-                peaks_all = self._chrono_vit.infer_peaks_batch(rgbs_bgr, minvs)
+                peaks_all = self._chrono_vit.infer_peaks_batch(rgbs_bgr, take, run_meanwhile if todo else None)
+                if take is not minvs:
+                    for m, h in zip(peaks_all, half_size):
+                        if h:
+                            m[:, :, :2] = np.where(m[:, :, 2:3] >= 0.0, 2.0 * m[:, :, :2] + 0.5, m[:, :, :2])
             except Exception as e:
                 self.gpu_faulted = True
                 print(f"[!] ChronoViTPoseHIP batched launch faulted ({e}); halting GPU pose submissions safely!", flush=True)
@@ -2896,6 +2925,7 @@ class DirectMLPoseEngine:
                 )
             return results
 
+        run_meanwhile()
         # Multi-vendor ORT fallback: batch dynamically via AcceleratedORTSession IO-Binding + fused DARK-Pose @njit!
         # DirectML pins batch=1 via free_dimension_override for 5.2x metacommand fusion -> loop B=1 cleanly!
         if self.rtm_sess is not None and n_views >= 2 and self._pose_active_provider != "DmlExecutionProvider":

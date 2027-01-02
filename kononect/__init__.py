@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 import sys
 
-__version__ = "4.2.0"
+__version__ = "4.3.0"
 
 # PEP 562 lazy export table: keeps `import kononect` / `python -m kononect.autoinstall` /
 # `python -m kononect.studio` 100% stdlib-only on fresh environments before cv2/numpy/ORT are installed,
@@ -152,6 +152,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "estimate_skeleton_from_depth_silhouette": ("silhouette_skeleton", "estimate_skeleton_from_depth_silhouette"),
     "refine_joints_with_silhouette_volume": ("silhouette_skeleton", "refine_joints_with_silhouette_volume"),
     "warmup_silhouette_jit": ("silhouette_skeleton", "warmup_silhouette_jit"),
+    # 3D avatar (.glb/.gltf/.blend) skinning, rendering and avatar-only video
+    "SkinnedBlendAvatar": ("blend_avatar", "SkinnedBlendAvatar"),
+    "load_avatar": ("blend_avatar", "load_avatar"),
+    "find_default_local_avatar": ("blend_avatar", "find_default_local_avatar"),
+    "render_skinned_avatar_onto_bgra": ("blend_avatar", "render_skinned_avatar_onto_bgra"),
+    "AvatarBackground": ("avatar_video", "AvatarBackground"),
+    "AvatarPoseStabilizer": ("avatar_video", "AvatarPoseStabilizer"),
+    "AvatarVideoRecorder": ("avatar_video", "AvatarVideoRecorder"),
 }
 
 _OPTIONAL_TRACKER_MODULES = frozenset({
@@ -190,6 +198,13 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    "SkinnedBlendAvatar",
+    "load_avatar",
+    "find_default_local_avatar",
+    "render_skinned_avatar_onto_bgra",
+    "AvatarBackground",
+    "AvatarPoseStabilizer",
+    "AvatarVideoRecorder",
     "__version__",
     "HARDWARE_PROFILES",
     "HMD_SPECS",

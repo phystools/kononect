@@ -1490,6 +1490,18 @@ def _resolve_dml_device_id(profile: GpuProfile, device_id_override: int | None) 
     return int(profile.device_id)
 
 
+def dml_provider(device_id: int, adapters: Any = ()) -> tuple[str, dict[str, Any]]:
+    """DirectML on one graphics adapter.
+
+    Intel's driver-side shortcuts ("metacommands") return garbage for our person detector: on a UHD 770 it scores a clearly
+    visible person 0.002 instead of 0.87, so nobody is ever found. The generic shaders are right and about as fast.
+    """
+    opts: dict[str, Any] = {"device_id": int(device_id)}
+    if any(int(a.index) == int(device_id) and a.vendor == "intel" for a in (adapters or ())):
+        opts["disable_metacommands"] = "true"
+    return "DmlExecutionProvider", opts
+
+
 def build_ort_providers(
     profile: GpuProfile,
     role: str = "pose",
@@ -1511,7 +1523,7 @@ def build_ort_providers(
     # 0. Secondary iGPU async offload for segmentation (0% dGPU contention!)
     if role == "seg" and profile.secondary_igpu_id is not None and device_id_override is None:
         if "DmlExecutionProvider" in provs:
-            return [("DmlExecutionProvider", {"device_id": profile.secondary_igpu_id}), "CPUExecutionProvider"]
+            return [dml_provider(profile.secondary_igpu_id, profile.adapters), "CPUExecutionProvider"]
 
     # WDDM & Chrono Zero-DirectML Guard: when Chrono-ROCm or Chrono-CUDA owns the primary GPU,
     # NEVER place DirectML segmentation on the primary GPU (use secondary iGPU, native CUDA EP, or async CPU-Seg!).
@@ -1527,7 +1539,7 @@ def build_ort_providers(
             and os.environ.get("CHRONO_ALLOW_MIXED_DML") != "1"
         ):
             if profile.secondary_igpu_id is not None and "DmlExecutionProvider" in provs:
-                return [("DmlExecutionProvider", {"device_id": profile.secondary_igpu_id}), "CPUExecutionProvider"]
+                return [dml_provider(profile.secondary_igpu_id, profile.adapters), "CPUExecutionProvider"]
             if profile.backend == "chrono_cuda" and "CUDAExecutionProvider" in provs:
                 return [("CUDAExecutionProvider", {"device_id": dev_id}), "CPUExecutionProvider"]
             return ["CPUExecutionProvider"]
@@ -1637,7 +1649,7 @@ def build_ort_providers(
             )
         )
         if not block_mixed_dml:
-            chain.append(("DmlExecutionProvider", {"device_id": dml_dev}))
+            chain.append(dml_provider(dml_dev, profile.adapters))
 
     chain.append("CPUExecutionProvider")
     return chain
