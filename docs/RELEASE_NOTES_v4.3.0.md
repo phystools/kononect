@@ -16,7 +16,7 @@ upside down, and it stays upside down until you replace it. Update the Amethyst 
 - **A pose at any moment.** Other programs can ask for more than 1000 poses per second (`kononect.pose_stream`) for under a tenth of a processor core. Between two pictures they are predicted; about 50-60 per second are measured.
 - **Cameras that do not see you no longer slow everything down**, and somebody who sits at a desk is recognized instead of being taken for a chair.
 - **Tracking in the dark** from depth alone.
-- **No more small freezes.** Checking the room and the cameras' places runs beside tracking, and ever less often while nothing changes. Longest pause in 40 s live: 197 -> 66 ms.
+- **No more small freezes.** Checking the room and the cameras' places runs beside tracking, and ever less often while nothing changes. Longest pause in 40 s live while recording: 197 -> 109 ms; without recording it is 66 ms now.
 
 | Error on 30 s of real dancing, 2 Kinects + 2 PS3 Eyes | Early in this work | v4.3.0 |
 |---|---|---|
