@@ -12,11 +12,13 @@ from collections import Counter
 from ctypes import c_float, c_int, c_uint64
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 import numpy as np
 
 from .chrono_gpu_pose import ChronoArenaSlice, ChronoGpuPoseContext, PinnedHostBuffer, ZeroCopyGpuArena, compile_chrono_kernels
+from .gpu_nap import GpuNap
 
 _SRC = r"""
 __device__ __forceinline__ float det_silu(float x) { return x / (1.0f + expf(-x)); }
@@ -196,6 +198,7 @@ class ChronoYoloSession:
             self._fn = {k: int(c.shim.cu_module_get_function(mod, k)) for k in _KERNELS}
             self.arena = ZeroCopyGpuArena(c.shim, self._bytes_needed())
             self.t: dict[str, Any] = {}
+            self._nap = GpuNap()
             self._w: dict[str, tuple[Any, Any]] = {}
             self.d_in = self.arena.alloc((3, self.H, self.W), np.float32)
             self.d_in8 = self.arena.alloc((self.H, self.W, 3), np.uint8)
@@ -248,7 +251,10 @@ class ChronoYoloSession:
             sh.cu_graph_launch(self._graph, self.stream)
             sh.cu_memcpy_dtoh_async(self.h_out.ptr, self.d_out.ptr, self.d_out.nbytes, self.stream)
             sh.cu_memcpy_dtoh_async(self.h_proto.ptr, self.d_proto.ptr, self.d_proto.nbytes, self.stream)
-        sh.cu_stream_synchronize(self.stream)                     # outside the lock: pose estimation goes on meanwhile
+            launched = time.perf_counter()
+        before = self._nap.sleep("", launched)                    # outside the lock: pose estimation goes on meanwhile
+        sh.cu_stream_synchronize(self.stream)
+        self._nap.woke_up("", launched, before)
         return [self.h_out.arr[None].copy(), self.h_proto.arr[None].copy()]
 
     # ------------------------------------------------------------ building

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import cv2
 import numpy as np
@@ -373,6 +373,7 @@ class RigCameraEntry:
     extrinsics: CameraExtrinsics
     label: str = ""
     driver: str = ""
+    port: str = ""                                                # USB socket it is plugged into; names are only numbers in the order of discovery
 
 
 @dataclass
@@ -384,6 +385,34 @@ class RigCalibration:
     scale_source: str = "metric_depth"
     schema: str = "kononect-multikonnect-rig-v3"
 
+    @classmethod
+    def of(cls, nodes: Iterable[Any], reproj_rmse_px: float, scale_source: str) -> "RigCalibration":
+        """Where the cameras of a rig are, without those that nobody has placed yet."""
+        return cls(
+            cameras={
+                n.cam_id: RigCameraEntry(n.cam_id, n.modality, n.intrinsics, n.extrinsics, n.label, port=n.port)
+                for n in nodes if n.placed
+            },
+            reproj_rmse_px=reproj_rmse_px, scale_source=scale_source,
+        )
+
+    def for_cameras(self, ports: dict[str, str]) -> "RigCalibration":
+        """The same calibration for the cameras that are connected now: name -> USB port, "" if unknown.
+
+        A camera more or less changes the names of the others, so the port decides. The name counts for cameras whose port is not known
+        or that have moved to a free one. Cameras that were never placed are missing in the result.
+        """
+        left = dict(self.cameras)
+        found: dict[str, RigCameraEntry] = {}
+        for cid, port in ports.items():
+            old = next((c for c, e in left.items() if port and e.port == port), None)
+            if old is not None:
+                found[cid] = replace(left.pop(old), cam_id=cid)
+        for cid in ports:
+            if cid not in found and cid in left and left[cid].port not in set(ports.values()) - {""}:
+                found[cid] = left.pop(cid)
+        return replace(self, cameras={c: found[c] for c in ports if c in found})
+
     def save(self, path: str | Path) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -393,7 +422,8 @@ class RigCalibration:
             old = json.loads(p.read_text(encoding="utf-8"))["cameras"]
             first = next(iter(self.cameras), None)
             if first in old and old[first]["extrinsics"] == json.loads(json.dumps(self.cameras[first].extrinsics.to_dict())):
-                others = {c: e for c, e in old.items() if c not in self.cameras}
+                here = {e.port for e in self.cameras.values()} - {""}
+                others = {c: e for c, e in old.items() if c not in self.cameras and e.get("port", "") not in here}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
         payload = {
@@ -406,6 +436,7 @@ class RigCalibration:
                     "modality": entry.modality.value,
                     "label": entry.label,
                     "driver": entry.driver,
+                    "port": entry.port,
                     "intrinsics": entry.intrinsics.to_dict(),
                     "extrinsics": entry.extrinsics.to_dict(),
                 }
@@ -426,6 +457,7 @@ class RigCalibration:
                 extrinsics=CameraExtrinsics.from_dict(cd["extrinsics"]),
                 label=str(cd.get("label", "")),
                 driver=str(cd.get("driver", "")),
+                port=str(cd.get("port", "")),
             )
         return cls(
             cameras=cams,

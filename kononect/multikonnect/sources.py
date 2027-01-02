@@ -44,6 +44,8 @@ LIBUSB_TRANSFER_TYPE_BULK = 2
 class CameraNode(ABC):
     """Unified interface for any RGB-D, Depth-Only, or RGB-Only camera in a Multikonnect rig."""
 
+    port: str = ""                                                # USB socket, see `usb_ports`
+    placed: bool = True                                           # False until it is known where the camera stands
     on_picture: Callable[[], None] | None = None                  # called from the camera's thread after every new picture; must be quick
 
     def _tell(self) -> None:
@@ -384,6 +386,49 @@ def list_ps3_eye_devices() -> list[dict[str, int | str]]:
     out.sort(key=lambda item: (int(item["bus"]), int(item["address"])))
     for idx, item in enumerate(out):
         item["device_index"] = idx
+    return out
+
+
+def usb_ports() -> dict[str, str]:
+    """USB socket of every Kinect and PS3 Eye, such as `{"kinect0": "5-2.1.2"}`, by the names that Studio gives them. Opens no device.
+
+    Names count the cameras in the order of their USB addresses, and those change whenever something is plugged in. Sockets do not.
+    """
+    try:
+        import libusb_package
+
+        lib = ctypes.CDLL(str(libusb_package.get_library_path()))
+        _setup_libusb_core_sigs(lib)
+        lib.libusb_get_port_numbers.argtypes = [c_void_p, POINTER(c_ubyte), c_int]
+        lib.libusb_get_port_numbers.restype = c_int
+    except (ImportError, OSError, AttributeError):
+        return {}
+    ctx = c_void_p()
+    if lib.libusb_init(ctypes.byref(ctx)) != 0:
+        return {}
+    found: list[tuple[str, int, int, str]] = []
+    dev_list = POINTER(c_void_p)()
+    try:
+        for i in range(max(lib.libusb_get_device_list(ctx, ctypes.byref(dev_list)), 0)):
+            desc = LibusbDeviceDescriptor()
+            if not dev_list[i] or lib.libusb_get_device_descriptor(dev_list[i], ctypes.byref(desc)) != 0:
+                continue
+            kind = "ps3eye" if (desc.idVendor, desc.idProduct) == (PS3_EYE_VID, PS3_EYE_PID) else "kinect" if desc.idVendor == 0x045E and desc.idProduct in (0x02AE, 0x02BF) else ""
+            if kind:
+                hops = (c_ubyte * 8)()
+                n = lib.libusb_get_port_numbers(dev_list[i], hops, 8)
+                bus = int(lib.libusb_get_bus_number(dev_list[i]))
+                found.append((kind, bus, int(lib.libusb_get_device_address(dev_list[i])), f"{bus}-{'.'.join(str(h) for h in hops[:n])}" if n > 0 else ""))
+    finally:
+        if dev_list:
+            lib.libusb_free_device_list(dev_list, 1)
+        lib.libusb_exit(ctx)
+    found.sort()
+    count: dict[str, int] = {}
+    out: dict[str, str] = {}
+    for kind, _, _, port in found:
+        out[f"{kind}{count.setdefault(kind, 0)}"] = port
+        count[kind] += 1
     return out
 
 

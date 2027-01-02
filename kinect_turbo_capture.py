@@ -12,6 +12,7 @@ from collections import deque
 import ctypes
 import math
 import os
+import sys
 import struct
 import threading
 import time
@@ -1014,6 +1015,10 @@ class FramePacket:
     error_message: str = ""          # Non-empty human-readable diagnostic if capture stalled or disconnected
 
 
+_SILENCE_S = 2.0              # without a picture, after which a connection counts as dead
+_STRAY: list[tuple] = []      # transfers that did not come back when they were cancelled
+
+
 class KinectTurboCapture:
     """High-FPS (~61-62 Hz RGB + ~57.0 Hz Full-VGA Lossless Depth = ~118-119 Hz!) simultaneous capture over bulk_3072_v3."""
 
@@ -1172,6 +1177,12 @@ class KinectTurboCapture:
         self._free_rgb_bufs: list[bytearray] = [bytearray(), bytearray()]
         self._free_dep_bufs: list[bytearray] = [bytearray(), bytearray()]
         self._stop_evt = threading.Event()
+        self._guard_evt = threading.Event()
+        self._guard: threading.Thread | None = None
+        self._came_at: dict[int, float] = {}                     # when the last picture of each endpoint came
+        self._port: tuple[int, ...] | None = None
+        self.healing: str | None = None                          # why it is being connected again at the moment
+        self.restarts = 0
         self._thread: threading.Thread | None = None
         self._decode_thread: threading.Thread | None = None
 
@@ -1347,17 +1358,17 @@ class KinectTurboCapture:
                 self._pace = self.in_step_ms = None
                 self._send_pace(None)
             return
-        from kononect.multikonnect.picture_pace import PicturePace
+        from kononect.multikonnect.picture_pace import PicturePace, rhythm
 
         ends = {}
         for ep in (0x81, 0x82):
             t = np.array(ep_state[ep].get("at_win") or ep_state[ep]["ts_win"], dtype=np.float64)     # by the chip's clock if it has one
             if len(t) < 12 or now - t[-1] > 0.15:
                 return
-            n = np.concatenate([[0], np.cumsum(np.maximum(1, np.rint(np.diff(t) / np.median(np.diff(t)))))])      # lost pictures count
-            k = n > n[-1] - (12 if ep == 0x82 else 30)           # depth changes its pace, so only its last pictures count
-            per, at = np.polyfit(n[k] - n[-1], t[k], 1)
-            ends[ep] = (float(at), float(per))
+            end = rhythm(t, 12 if ep == 0x82 else 30)            # depth changes its pace, so only its last pictures count
+            if end is None:
+                return
+            ends[ep] = end
         lines = self._resolve_ir_exp_gain(self.range_mode)[0]
         if self._pace is None or self._pace.wanted != lines:
             self._pace = PicturePace(lines)
@@ -1797,21 +1808,94 @@ class KinectTurboCapture:
             time.sleep(min(float(poll_s), rem))
 
     def start(self) -> None:
+        self._open()
+        self._guard_evt.clear()
+        self._guard = threading.Thread(target=self._watch, name="KinectWatch", daemon=True)
+        self._guard.start()
+
+    def _where(self) -> str:
+        return f"Kinect {self.kinect_model} on bus {self.bus}, address {self.address}" if self.bus is not None else f"Kinect {self.device_index}"
+
+    def _silent(self, now: float) -> str | None:
+        """Why this connection will deliver no more pictures, or None if all is well."""
+        if self._thread is None or not self._thread.is_alive():
+            return "the USB thread has ended"
+        for on, ep, name in ((self.stream_rgb, 0x81, "color"), (self.stream_depth, 0x82, "depth")):
+            at = self._came_at.get(ep)
+            if on and at is not None and now - at > _SILENCE_S:
+                return f"no {name} picture for {now - at:.1f} s"
+        return None
+
+    def _watch(self) -> None:
+        """A connection that has delivered pictures and falls silent is opened again. Whoever uses this object only sees a pause."""
+        delivered, back_at, in_a_row = False, -1e9, 0
+        while not self._guard_evt.wait(0.25):
+            now = time.perf_counter()
+            delivered = delivered or bool(self._came_at)
+            if not delivered:                                     # never any picture: `last_error` tells the user what is missing
+                continue
+            why = self._silent(now)
+            if why is None and not self._came_at and now - self._stream_start_ts > 8.0:
+                why = "no picture since it was connected again"
+            if why is None:
+                continue
+            in_a_row = in_a_row + 1 if now - back_at < 30.0 else 0
+            if in_a_row and self._guard_evt.wait(min(2.0**in_a_row, 30.0)):      # it does not hold: give it more rest every time
+                return
+            t0, wait, laser = time.perf_counter(), 0.5, self._laser_enabled
+            print(f"[Kinect] {self._where()}: {why}, connecting again", file=sys.stderr, flush=True)
+            self.healing = why
+            first = True
+            while not self._guard_evt.is_set():
+                try:
+                    if first:
+                        self._halt()
+                    first = False
+                    self._open()
+                    if not laser:
+                        self.set_ir_laser(False)
+                    break
+                except Exception as exc:                          # unplugged, or not ready yet
+                    first = False
+                    print(f"[Kinect] {self._where()}: {getattr(exc, 'detail', None) or exc}; next try in {wait:.1f} s", file=sys.stderr, flush=True)
+                    self._guard_evt.wait(wait)
+                    wait = min(2.0 * wait, 5.0)
+            self.healing = None
+            if not self._guard_evt.is_set():
+                self.restarts += 1
+                back_at = time.perf_counter()
+                print(f"[Kinect] {self._where()}: back after {time.perf_counter() - t0:.1f} s", file=sys.stderr, flush=True)
+
+    def _open(self) -> None:
         self.last_error = None
-        for attempt in range(2):
+        self._came_at = {}
+        self._chip_clock = self._usb_clock = None                 # the chip may have started anew
+        for attempt in range(3):
             self._b = KinectIsoBench(
                 device_index=self.device_index,
                 bus=self.bus,
-                address=self.address,
+                **({"port": self._port} if self._port is not None else {"address": self.address}),
                 serial=self.serial,
             )
             b = self._b
+            if getattr(b, "port", None):                          # where it is plugged in: after a reset it has a new address, and serial numbers may be all zeros
+                self._port, self.bus, self.address = b.port, b.bus, b.address
             try:
                 self._start_opened_device(b)
                 return
             except KinectError as exc:
+                if attempt < 2 and exc.code == "KINECT_PROTOCOL_DESYNC":
+                    # A fresh connection is enough. Never restart the chip (command 0x06) here: restarting one while it streamed was
+                    # followed by a Windows blue screen (0xB8, a driver fault).
+                    try:
+                        b.close()
+                    except Exception:
+                        pass
+                    self._b = None
+                    time.sleep(0.3 * (attempt + 1))
+                    continue
                 # Auto-recover ONCE from PS1080 0x000D emitter safety latch via safe soft-reboot OP 0x06(4)!
-                if attempt == 0 and exc.code == "KINECT_EMITTER_LATCH":
+                if attempt == 0 and exc.code == "KINECT_EMITTER_LATCH" and self.healing is None:      # only when the user connects, never by itself
                     try:
                         b.send_cmd(0x06, struct.pack("<H", 4))
                     except Exception:
@@ -2286,6 +2370,7 @@ class KinectTurboCapture:
 
     def _submit_frame_buf(self, ep: int, st: dict, now: float) -> None:
         """Zero-copy handoff of assembled bytearray from USB thread to `_decode_loop` + rolling 30-frame FPS."""
+        self._came_at[ep] = now
         led = self._led_ctrl
         if led is not None and (now - self._led_last_hb_ts) >= 0.25:
             self._led_last_hb_ts = now
@@ -2615,8 +2700,11 @@ class KinectTurboCapture:
         for xp in xfers:
             b.lib.libusb_cancel_transfer(xp)
         td = time.perf_counter()
-        while active[0] > 0 and time.perf_counter() - td < 1.0:
+        while active[0] > 0 and time.perf_counter() - td < 2.0:
             b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+        if active[0] > 0:
+            _STRAY.append((xfers, bufs, cb_ref))                  # Windows still writes into these: never give their memory away
+            return
         for xp in xfers:
             b.lib.libusb_free_transfer(xp)
 
@@ -2738,54 +2826,60 @@ class KinectTurboCapture:
             )
 
         tv = Timeval(0, 10000)
-        while not self._stop_evt.is_set() and active[0] > 0:
-            b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
-            if self.last_error is None and self._rgb_seq == 0 and self._depth_seq == 0:
-                el_s = time.perf_counter() - self._stream_start_ts
-                if el_s >= 5.0:
-                    self._record_stream_error(
-                        diagnose_stream_stall(
-                            transport="bulk",
-                            kinect_model=self.kinect_model,
-                            stream_rgb=self.stream_rgb,
-                            stream_depth=self.stream_depth,
-                            got_rgb=False,
-                            got_depth=False,
-                            elapsed_s=el_s,
-                            last_transfer_status=last_bad_status[0],
+        try:
+            while not self._stop_evt.is_set() and active[0] > 0:
+                b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+                if self.last_error is None and self._rgb_seq == 0 and self._depth_seq == 0:
+                    el_s = time.perf_counter() - self._stream_start_ts
+                    if el_s >= 5.0:
+                        self._record_stream_error(
+                            diagnose_stream_stall(
+                                transport="bulk",
+                                kinect_model=self.kinect_model,
+                                stream_rgb=self.stream_rgb,
+                                stream_depth=self.stream_depth,
+                                got_rgb=False,
+                                got_depth=False,
+                                elapsed_s=el_s,
+                                last_transfer_status=last_bad_status[0],
+                            )
                         )
-                    )
-            # Apply queued Near Mode, Onboard IR Exposure & Dynamic Depth ROI hot-switches safely on the libusb thread
-            pm = self._pending_mode
-            if pm is not None:
-                self._pending_mode = None
-                try:
-                    self._apply_range_mode_hw(pm)
-                except Exception:
-                    pass
-            pe = self._pending_ir_exposure
-            if pe is not None:
-                self._pending_ir_exposure = None
-                try:
-                    with self._cmd_lock:
-                        self._apply_ir_exposure_hw_locked(pe)
-                except Exception:
-                    pass
-            self._keep_in_step(ep_state, time.perf_counter())
-            pdh = self._pending_depth_h
-            if pdh is not None and (self._depth_seq >= 4 or (time.perf_counter() - self._stream_start_ts) >= 0.45):
-                self._pending_depth_h = None
-                try:
-                    self._apply_depth_roi_hw(pdh)
-                except Exception:
-                    pass
+                # Apply queued Near Mode, Onboard IR Exposure & Dynamic Depth ROI hot-switches safely on the libusb thread
+                pm = self._pending_mode
+                if pm is not None:
+                    self._pending_mode = None
+                    try:
+                        self._apply_range_mode_hw(pm)
+                    except Exception:
+                        pass
+                pe = self._pending_ir_exposure
+                if pe is not None:
+                    self._pending_ir_exposure = None
+                    try:
+                        with self._cmd_lock:
+                            self._apply_ir_exposure_hw_locked(pe)
+                    except Exception:
+                        pass
+                self._keep_in_step(ep_state, time.perf_counter())
+                pdh = self._pending_depth_h
+                if pdh is not None and (self._depth_seq >= 4 or (time.perf_counter() - self._stream_start_ts) >= 0.45):
+                    self._pending_depth_h = None
+                    try:
+                        self._apply_depth_roi_hw(pdh)
+                    except Exception:
+                        pass
+        except Exception as exc:                                  # the watcher opens the Kinect again
+            print(f"[Kinect] {self._where()}: the USB thread broke off: {exc!r}", file=sys.stderr, flush=True)
 
         stopping[0] = True
         for xp in xfers:
             b.lib.libusb_cancel_transfer(xp)
         td = time.perf_counter()
-        while active[0] > 0 and time.perf_counter() - td < 1.0:
+        while active[0] > 0 and time.perf_counter() - td < 2.0:
             b.lib.libusb_handle_events_timeout_completed(b.ctx, ctypes.byref(tv), None)
+        if active[0] > 0:
+            _STRAY.append((xfers, bufs, cb_ref))                  # Windows still writes into these: never give their memory away
+            return
         for xp in xfers:
             b.lib.libusb_free_transfer(xp)
 
@@ -3008,6 +3102,13 @@ class KinectTurboCapture:
                 self._frame_cond.wait(timeout=rem)
 
     def stop(self) -> None:
+        self._guard_evt.set()
+        if self._guard is not None and self._guard.is_alive() and self._guard is not threading.current_thread():
+            self._guard.join(timeout=12.0)
+        self._guard = None
+        self._halt()
+
+    def _halt(self) -> None:
         if self._led_ctrl is not None:
             try:
                 self._led_ctrl.stop(close_transport=True)
@@ -3020,7 +3121,7 @@ class KinectTurboCapture:
         with self._lock:
             self._frame_cond.notify_all()
         if self._thread is not None:
-            self._thread.join(timeout=2.5)
+            self._thread.join(timeout=4.0)
             self._thread = None
         if self._decode_thread is not None:
             self._decode_thread.join(timeout=2.0)

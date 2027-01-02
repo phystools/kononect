@@ -11,6 +11,194 @@ Written for later review by people and by other agents. Newest section first. Ad
 - *Simulation*: `scripts/bench_multikonnect_occlusion.py`, exact truth, rendered mannequin, real detector.
 - *Jump*: a joint that moves more than 15 cm between two frames.
 
+## 2027-01-02, night: covered joints, small freezes, and a camera too many (for v4.3)
+
+### Joints covered by the person's own body
+
+With one Kinect, the sideways position of a covered elbow was usable (6-13 cm off), its distance was not (20-30 cm). Measured on the dance, where the other cameras see the joint (7,968 detections): networks also place
+covered joints, with medium confidence, and the depth read there belongs to the chest or the other arm.
+
+| Depth at the detection is that of something in front | Confidence 0.45-0.6 | 0.6-0.7 | 0.7-0.8 | over 0.8 | How far in front |
+|---|---|---|---|---|---|
+| Shoulder | 80 % | 64 % | 39 % | 9 % | 17 +- 5 cm |
+| Elbow | 85 % | 78 % | 68 % | 7 % | 32 +- 9 cm |
+| Wrist | 63 % | 43 % | 28 % | 6 % | 37 +- 10 cm |
+
+The body model took every reading for right with 85 %. Now the chance follows from joint and confidence (`_CLEAR_A`, `_CLEAR_B`), and the other possibility is a joint at its typical distance behind the reading (`_COVER`).
+
+| 3D error, mean / median in cm | Kinect 0 only | Kinect 1 only | Kinect 1 + Eye 1 | Both Kinects |
+|---|---|---|---|---|
+| Medium confidence, before | 16.3 / 9.4 | 14.9 / 10.2 | 11.8 / 7.0 | 6.9 / 4.0 |
+| after | 14.2 / 7.6 | 12.4 / 8.6 | 10.6 / 6.4 | 6.7 / 4.0 |
+| Hidden, before | 28.3 / 27.6 | 29.0 / 23.4 | 31.5 / 29.9 | too few |
+| after | 26.3 / 24.9 | 27.4 / 20.4 | 31.0 / 25.9 | too few |
+| Visible, before | 6.2 / 4.0 | 6.1 / 4.6 | 3.7 / 2.7 | 3.1 / 2.4 |
+| after | 5.9 / 3.9 | 5.9 / 4.5 | 3.5 / 2.6 | 3.3 / 2.4 |
+
+The constants were measured on the same dance, so a second recording should confirm them. The reference is the old model with all cameras where two cameras confirm it. Scored only
+in the pictures of the other cameras, hidden joints come out worse with Kinect 1 (24.3 -> 25.6 cm) and Kinect 1 + Eye 1 (24.1 -> 26.7), from about 20 to 26 s, when the whole body is misplaced.
+At the desk, seen from the side: the far shoulder no longer lies on the near one (26 -> 31 cm apart). A hand at the face that no camera shows clearly still hangs down.
+
+Dropped: "a hidden joint cannot be where a depth camera looks past it", pushing it to the nearest place where it could hide. 9-28 % of the hidden joints were in such places, but with Kinect 1 the error rose from 24.3 to 29.4 cm.
+
+### Desk
+
+Two recordings of somebody bent forward and turned away, replayed from nothing: tracked from the first picture, and after 0.4 s. So that posture starts now; dark clothes in front of a dark closet were not tried again.
+
+### Small freezes
+
+Seen by the user, and right: measuring the room held up the poses. A probe in the running program showed two causes.
+
+| | Before | Now |
+|---|---|---|
+| Floor measured for the alignment of the cameras: 2 x 8-17 ms inside a step, every 1.1 s, forever | steps of 50-70 ms at that beat | on a thread of its own, and each look that agrees with the earlier ones doubles the wait, up to half a minute |
+| Python looking through 170,000-360,000 objects for garbage | 120-200 ms, every 14 s while recording | what is loaded and stays is exempt (`gc.freeze`) |
+| Camera poses solved again | every 20 s, forever | the wait doubles up to 5 min while nothing improves; a bumped camera resets it |
+
+Live without recording, 40 s: 64 measured poses per second, longest pause 66 ms, none over 80.
+
+### A camera more or less
+
+A forgotten third PS3 Eye facing the carpet changed the names of the others, and Studio threw away the alignment of all cameras because one was unknown. The saved alignment now remembers the USB socket of each camera
+(`usb_ports`, `RigCalibration.for_cameras`). Known cameras keep their places, a new one finds its own while somebody moves, and one that was never placed is not saved. A picture without light says so in Studio.
+
+### USB, live
+
+Studio ran 27 minutes with both Kinects, three PS3 Eyes and its longer exposure: no dropout, no restart command, clean disconnect.
+
+New tests: `test_covered_joints.py`, `test_quiet_realignment.py`, `test_camera_ports.py`.
+
+## 2027-01-02, later: Kinects that drop out, a blue screen, and the installer (for v4.3)
+
+### "KINECT_PROTOCOL_DESYNC"
+
+Live, both Kinects stopped at the same moment, and connecting them again failed. Three causes, one after the other:
+
+1. After a short stall at least twelve depth pictures were missing. `_keep_in_step` then fitted a line through a single picture (0/0), and the exception ended the USB thread of each Kinect.
+   `picture_pace.rhythm` now says nothing when fewer than six pictures are left. What caused the stall is not known.
+2. The thread ended without taking back its USB transfers. Now it always does, and the memory of transfers that do not come back is kept.
+3. An answer that nobody had read was still waiting in the Kinect. While that is so, the chip ignores the next command (seen on the real one). `send_cmd` now skips old answers and sends its command again.
+
+New: each Kinect has a watcher. A connection that has delivered pictures and then none for 2 s is opened again, and the tracker and Studio only see a pause. If it does not hold, the pauses between tries grow up to
+30 s. The Kinect is recognized by its USB port, because both have the serial number 0 and get a new address after a reset.
+
+**On the real Kinects** only this was tried: USB thread broken off on purpose, back after 2.8 s with full picture rate. Everything written after that is tested with stand-ins only (`tests/test_kinect_repair.py`).
+
+Final code, both replugged and connected the normal way for 20 s (profile `hub3_30hz`): 30.2-30.6 color and 55 depth pictures per second from each, no error, clean disconnect, no transfer left over. Not covered: Studio's
+longer exposure, with which depth is kept in step with color, and a dropout on the real ones.
+
+### Never restart a Kinect that streams
+
+A fault test sent the restart command (opcode 0x06) to a streaming Kinect. Windows most likely went down by that: blue screen 0xB8, a driver waiting where it must not. A second one with the same code followed within
+five minutes; no command of ours is known from that time. The watcher never sends that command. It is still used in two older places, both without running transfers: when the user connects and the laser reports an error, and when
+leaving a mode with reduced resolution. No more fault tests on real hardware without the user's yes.
+
+### The installer (GitHub issue 1)
+
+It saved Studio into `Kononect/tools` and then ran `git clone` into `Kononect`, which git refuses because the folder is not empty. Installer (`SdkFetcher.cs`) and Studio's Install button now set up the repository in the
+existing folder, leave foreign files and checkouts of other projects alone, complete an installation that broke off, and fall back to the source archive if git fails. Tested with a local repository, not with a download from GitHub.
+
+Versions are 4.3.0 now; `install.ps1` and `install.sh` still said 4.1.5.
+
+Tests: 468 pass on the 4090, five fail, all known from before. New: `tests/test_kinect_repair.py`, `tests/test_sdk_bootstrap.py`.
+
+## 2027-01-02: a pose at any moment, cheap searching, and the built EXE
+
+### 1000 poses per second and more (`kononect/pose_stream.py`)
+
+Cameras deliver 30 and 60 pictures per second, and a step takes 15 ms on the laptop. What lies between two results is a prediction, whoever makes it. So the tracker no longer only hands
+out finished poses: it publishes the movement (place, speed, and what is left of earlier corrections), and every reader computes the pose for the moment that counts for it. One pose costs
+13 us in Python, needs no GPU, and no process has to run 1000 times per second for it.
+
+Scored on the recorded dance with the laptop's arrival times and step costs, one pose per millisecond, each compared with the reference at its own moment:
+
+| | Mean error | 1.5-3 m/s | over 3 m/s | Jolts between two poses, 99th percentile |
+|---|---|---|---|---|
+| Last pose held (as before) | 4.71 cm | 5.70 | 7.46 | 69 mm |
+| Movement, correction at once | 4.74 cm | 5.18 | 7.26 | 70 mm |
+| Movement, correction within 4 ms | 4.78 cm | 5.38 | 7.22 | 11 mm |
+| **Within 8 ms** (built: 6) | 4.85 cm | 5.62 | 7.47 | 6 mm |
+| Within 30 ms | 5.24 cm | 7.10 | 9.22 | 2 mm |
+
+These errors are larger than the 3.7 cm of the filter itself because they include the delay. Letting the speed fade (30 or 60 ms) did not help.
+Live with four cameras, a second program got 999-1000 poses per second for 7-8 % of one core. Nobody has compared the in-between poses with anything but the recording.
+
+### Cameras that do not see the person no longer search in every step
+
+Measured in the EXE: one Kinect saw the person at the desk, three cameras did not, and each of the three searched its whole picture in every step: 57 ms per step, 16 poses per second.
+Now a lost camera looks where the body model says the person is. If that is outside its picture, it looks around every 2 s on another thread, and every 0.1 s if no camera is sure. If nobody
+is tracked, one camera is searched per step, those with depth three times as often, each picture once, at most 40 per second.
+Live afterwards, with somebody at the same desk: 53 steps per second instead of 16. Replayed on the laptop, such a step takes 9.6 ms (median; 12.0 on average).
+
+| 4090, ms per step (median) | Before | Background search every 0.25 s (suggested in the Amethyst work) | Now |
+|---|---|---|---|
+| Recording of the desk, 3 of 4 cameras without the person | 34-37 | 6 | 5 |
+| Dance, cameras blocked in turn | 15 | 8 | 6 |
+| Dance, two cameras blocked, on and off | 26 | 7 | 6 |
+| Dance, two cameras blocked for 23 s | 27 | 7 | 9 |
+
+Mean error of the dance with blocked cameras, old / background / now (two or three runs): on and off 5.03-5.07 / 4.94 / 5.08-5.14 cm, one camera 4.03-4.13 / 4.34 / 3.93-4.18, 23 s 5.80 / 5.97 /
+5.57-5.74, all cameras seeing 3.73 / - / 3.73-3.78. Runs of one version differ by up to 0.25 cm, so these are ties. A blocked camera has the person back after 65 ms (median) as before, with the
+background search after 140-250 ms.
+
+Dropped: not searching while nothing moves in the picture. It overlooked somebody who sat still at the desk for 10 s.
+Somebody far away whom the detector recognizes only now and then can take longer to be found in a replay with 16 steps per second (1-3 s instead of 0.15 s). Live there are more steps, and a Kinect is
+searched about as often as before.
+
+### Who sits still at a desk was taken for a chair
+
+Live, somebody at the desk was not tracked for 10 s although the detector saw the person in every picture. The rule against empty chairs (`_is_furniture`) refuses to start a body that is
+recognized vaguely and lies on surfaces that have not moved for 4 s. It judged by the mean over all joints, and who sits at a desk hides the legs. Now the best six joints decide, averaged
+over several pictures:
+
+| Best six joints, chance to be right | Median | Single pictures |
+|---|---|---|
+| Empty gaming chair, rule switched off | 0.23 | 1 % above 0.60, at most 0.70 |
+| Person at the desk, four recordings | 0.6-0.75 | 10 % below 0.58-0.70 |
+
+Limit 0.45 on the average. A limit of 0.65 on single pictures failed live, when the person had the arms stretched forward (0.58-0.64).
+Replay with the person sitting still for 5 s before the color pictures begin: never found before (two recordings), within 0.1-0.4 s now (the limit on single pictures 0.07 s, the average 0.35 s). Live in the EXE: tracked 100 % of the time at the desk.
+The same rule also watches a body that is already tracked, and there it still judged by all joints: live, the skeleton at the desk came and went every one or two seconds (tracked 49 % of 9 s). Both places
+use the best six joints now (limit 0.35, averaged over a second). Replay of those 9 s: tracked without a break once found. A chair that is let in on purpose is dropped after 1.0 s.
+Still open: bent forward and turned away from the only Kinect, in dark clothes in front of a dark closet, somebody at the desk is hardly recognized at all (detector above its limit in 4 % of the pictures).
+Empty room, 1920 steps: a phantom 0 % of the time in the light (11 % before), 34 % in the dark (39 % before; still open).
+
+### Less processor time
+
+- While the GPU computes, 4 ms per step for the pose and 8 ms for a search, the thread kept asking whether it was done. Now it sleeps until shortly before the expected end (`gpu_nap.py`): 14.0 -> 9.8 ms
+  of processor time per step, 56 -> 38 % of a core at 31 steps per second, 28 -> 13 % while searching; the steps take as long as before. The first version learned the duration also from late awakenings: on a
+  simulated busy computer it ended up sleeping 726 ms for 8 ms of work. Now only steps without sleep count, one in sixteen, and no sleep is longer than 12 ms.
+- Studio's window: OpenCV's helper threads took 1.2 cores for small jobs. With one thread the window takes 2.1-2.2 cores instead of 2.9, drawing 33-36 ms as before.
+
+### Fixed
+
+- After a look at the point cloud, the left heel was moved along with the right ankle, and the right small toe and heel with the wrists.
+
+### The built EXE
+
+Built from 0f2f5bd, run with its own home folder and its own SDK copy: both Kinects, both PS3 Eyes, avatar. 47 poses per second, 16 ms per step, as from source. It closes without leaving processes
+or files behind. What it showed:
+
+- **First start:** the installer did not compile the code for several cameras. With a fresh SDK the tracker was ready after 5 min 47 s, the first step took another 32 s, and when the first person came
+  into view it stalled for another minute and a half. Now `precompile` tracks a drawn figure with two cameras and loads the networks. The installer's step takes 354 s from nothing (laptop, other
+  programs running), and the first start after it 31 s, with nothing left to compile.
+- **Older SDK:** the message that it has to be updated came after 289 s. Now it comes at once.
+- **Final state**, somebody sitting at the desk, seen by one Kinect: 58 steps per second over 20 s, 12.1 ms per step (median; 95 %: 25 ms), tracked all the time, 1000 poses per second from the stream, and 1.5-1.7 cores for the window
+  instead of 3-4.
+- The EXE has no Chrono GPU runtime, so depth smoothing and splats are off in its window, as in v4.2.0. The tracker is not affected.
+
+### Still open
+
+- One step takes 10-15 ms on the laptop, so there are about 50 measured poses per second; everything between them is predicted. About 6 ms of a step are the body model and what surrounds it.
+- The stream once moved a joint 23 cm within a millisecond, a few seconds after the start. In the 20 s recorded after that, no joint moved more than 5 cm between two steps. Probably the body finding
+  its place at the beginning; not proven.
+- Phantoms in the dark. A second dance. The user's own impression of the in-between poses.
+- Amethyst does not use the stream yet; it has its own prediction.
+
+Tests with the final code on the laptop: 496 pass, three fail, all known (`test_kinect_1414_range_mode` x2, `test_rig_v11_32ch`). On the 4090, right before the last change to `gpu_nap.py`: 451 pass, six fail: the
+five known ones and `test_gpu_autotune_dml_static_free_dim_overrides`. That one also fails there with an older copy of the code that passed before; other programs were using nearly all of that GPU's
+memory, and the cause is not known. New: `tests/test_pose_stream.py`, `tests/test_lost_camera_search.py`, `tests/test_gpu_nap.py`.
+
 ## 2027-01-01, night, last: less delay, no lost pictures
 
 How it was measured: the real Studio with both Kinects, both PS3 Eyes, USB and decoding, but with the contents of the pictures replaced by the recorded dance. 12 s per run, laptop

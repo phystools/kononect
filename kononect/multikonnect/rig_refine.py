@@ -19,7 +19,7 @@ same ones.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import threading
 import time
@@ -156,26 +156,49 @@ class RefineReport:
 
 
 class FloorTracker:
-    """The floor plane in world coordinates, from all depth cameras together."""
+    """The floor plane in world coordinates, from all depth cameras together.
 
-    def __init__(self, every: int = 30, keep: int = 11) -> None:
+    Neither floors nor cameras move by themselves. As long as new looks agree with the earlier ones, the next one comes twice as late.
+    With `background`, a look takes place on a thread of its own, and poses do not wait for it.
+    """
+
+    SLOWEST = 64                         # times `every`: about half a minute
+
+    def __init__(self, every: int = 30, keep: int = 11, background: bool = False, on_fit: Callable[[str, tuple], None] | None = None) -> None:
         self.every, self.keep = int(every), int(keep)
+        self.background, self.on_fit = bool(background), on_fit
         self._fits: dict[str, list[tuple[np.ndarray, np.ndarray, int]]] = {}
-        self._tick = 0
+        self._tick = self._next = self._looks = 0
+        self._slow = 1
+        self._thread: threading.Thread | None = None
+        self._found: list[tuple[str, tuple | None]] = []
         self.plane: tuple[np.ndarray, float] | None = None       # (up, up @ point)
 
     def observe(self, observations: dict[str, CameraObservation]) -> tuple[np.ndarray, float] | None:
         cams = [o for o in observations.values() if o.depth_m is not None and o.depth_m.size > 0]
         t, self._tick = self._tick, self._tick + 1
-        # A few looks right away, then rarely; cameras take turns
-        gap = 3 if t < 12 * max(len(cams), 1) else self.every
-        if not cams or t % gap:
+        busy = self._thread is not None and self._thread.is_alive()
+        if cams and t >= self._next and not busy:
+            o = cams[self._looks % len(cams)]                     # cameras take turns
+            self._looks += 1
+            # A few looks right away, then rarely
+            self._next = t + (3 if self._looks < 4 * len(cams) else self.every * self._slow)
+            if self.background:
+                self._thread = threading.Thread(target=self._look, args=(replace(o, depth_m=o.depth_m.copy()),), name="Floor", daemon=True)
+                self._thread.start()
+            else:
+                self._look(o)
+        if not self._found:
             return self.plane
-        o = cams[(t // gap) % len(cams)]
-        fl = fit_floor(o)
-        if fl is not None:
-            self._fits.setdefault(o.cam_id, []).append(fl)
-            del self._fits[o.cam_id][: -self.keep]
+        found, self._found = self._found, []
+        for cid, fl in found:
+            if fl is None:
+                continue
+            self._slow = min(2 * self._slow, self.SLOWEST) if self._agrees(self._fits.get(cid, []), fl) else 1
+            self._fits.setdefault(cid, []).append(fl)
+            del self._fits[cid][: -self.keep]
+            if self.on_fit is not None:
+                self.on_fit(cid, fl)
         planes = []
         for c in cams:
             f = self._fits.get(c.cam_id)
@@ -195,9 +218,33 @@ class FloorTracker:
             self.plane = (up, float(np.sum([a * (p[2] @ up) for a, p in zip(w, same)])))
         return self.plane
 
+    def look_again(self) -> None:
+        """Something about the cameras has changed: look often for a while."""
+        self._slow = 1
+        self._next = min(self._next, self._tick + self.every)
+
+    def _look(self, o: CameraObservation) -> None:
+        try:
+            fl = fit_floor(o)
+        except Exception:                                         # one picture without a floor is nothing special
+            fl = None
+        self._found = [*self._found, (o.cam_id, fl)]
+
+    @staticmethod
+    def _agrees(before: list[tuple[np.ndarray, np.ndarray, int]], fl: tuple[np.ndarray, np.ndarray, int]) -> bool:
+        if len(before) < 3:
+            return False
+        n = np.median([f[0] for f in before], axis=0)
+        n /= np.linalg.norm(n)
+        m = np.median([f[1] for f in before], axis=0)
+        return bool(fl[0] @ n > math.cos(math.radians(2.0)) and abs((fl[1] - m) @ n) < 0.03)
+
 
 class RigRefiner:
-    """Collects samples in `observe` and refines all non-reference cameras on a background thread."""
+    """Collects samples in `observe` and refines all non-reference cameras on a background thread.
+
+    Once the poses no longer change, it looks less often and solves ever more rarely, until something is forgotten.
+    """
 
     def __init__(
         self,
@@ -208,12 +255,15 @@ class RigRefiner:
         enabled: bool = True,
         solve_every_s: float = 20.0,
         min_conf: float = 0.62,
+        own_floor: bool = True,
     ) -> None:
+        """`own_floor`: measure the floor here; otherwise somebody else does and calls `add_floor`."""
         self.rig = rig
+        self.own_floor = bool(own_floor)
         self.ref_cam_id = ref_cam_id
         self.on_commit = on_commit
         self.enabled = bool(enabled)
-        self.solve_every_s = float(solve_every_s)
+        self.solve_every_s = self._pause_s = float(solve_every_s)
         self.min_conf = float(min_conf)
         self.every = 2                       # looks at every second call
         self.last_reports: dict[str, RefineReport] = {}
@@ -230,13 +280,23 @@ class RigRefiner:
             self._t0: float | None = None
             self._last_solve = -1e9
             self._tick = 0
+            self._pause_s = self.solve_every_s
 
-    def forget(self, cam_id: str) -> None:
-        """Drop everything learned about a camera, for example because it was bumped."""
+    def forget(self, cam_id: str) -> bool:
+        """Drop everything learned about a camera, for example because it was bumped. True if there was anything."""
         with self._lock:
-            for k in [k for k in self._pairs if cam_id in k]:
+            old = [k for k in self._pairs if cam_id in k]
+            for k in old:
                 del self._pairs[k]
-            self._floors.pop(cam_id, None)
+            had = self._floors.pop(cam_id, None) is not None or bool(old)
+            if had:
+                self._pause_s = self.solve_every_s
+            return had
+
+    def add_floor(self, cam_id: str, fit: tuple) -> None:
+        with self._lock:
+            self._floors.setdefault(cam_id, []).append(fit)
+            del self._floors[cam_id][:-15]
 
     # ------------------------------------------------------------ collecting
     def _lift(self, obs: CameraObservation, k: np.ndarray) -> np.ndarray:
@@ -262,7 +322,7 @@ class RigRefiner:
         if not self.enabled or self.ref_cam_id is None or len(observations) < 2:
             return
         self._tick += 1
-        if self._tick % self.every:
+        if self._tick % (self.every * (4 if self._pause_s > 2.0 * self.solve_every_s else 1)):
             return
         now = max(o.timestamp for o in observations.values())
         if self._t0 is None or now < self._t0:
@@ -271,12 +331,10 @@ class RigRefiner:
         for cid, o in observations.items():
             if o.depth_m is None or o.depth_m.size == 0:
                 continue
-            if self._tick % (30 * self.every) == self.every:
+            if self.own_floor and self._tick % (30 * self.every) == self.every:
                 fl = fit_floor(o)
                 if fl is not None:
-                    with self._lock:
-                        self._floors.setdefault(cid, []).append(fl)
-                        del self._floors[cid][:-15]
+                    self.add_floor(cid, fl)
             k = poses_2d.get(cid)
             if k is None or o.rgb_bgr is None:
                 continue
@@ -338,7 +396,7 @@ class RigRefiner:
                     for i in np.flatnonzero(ok):
                         row = np.array([ka[i, 0], ka[i, 1], 0.0, kb[i, 0], kb[i, 1], 0.0])
                         bank.add(half, i, row[:3] * (_CELL_M / 40.0), row, self._rng)     # one spot = 40 px
-            due = now - self._last_solve >= self.solve_every_s
+            due = now - self._last_solve >= self._pause_s
             if not due or (self._thread is not None and self._thread.is_alive()):
                 return
             self._last_solve = now
@@ -414,9 +472,12 @@ class RigRefiner:
         # The poses belong together: all of them, or none
         moved = [c for c in free if self.last_reports[c].moved_cm > 1.0 or self.last_reports[c].turned_deg > 0.3]
         if moved and all(self.last_reports[c].accepted for c in moved):
+            self._pause_s = self.solve_every_s
             for c in moved:
                 self.on_commit(c, final[c], self.last_reports[c])
         else:
+            # Nothing to improve, or nothing that is certain: more of the same will not change that soon
+            self._pause_s = min(2.0 * self._pause_s, 16.0 * self.solve_every_s)
             for c in free:
                 self.last_reports[c].accepted = False
 

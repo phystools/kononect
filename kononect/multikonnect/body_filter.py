@@ -9,7 +9,8 @@ with their joint covariance, and one iterated Kalman update per frame weighs eve
     a guess inside it. So each detection is either about right or junk. Its confidence tells how likely it is right
     (`_GOOD_A`, `_GOOD_B`, measured on a recording), and how well it fits the rest of the body settles the matter.
     Treating guesses as merely imprecise instead lets three cameras that do not see an ankle outvote the one that does.
-  - depth readings at the detected joints,
+  - depth readings at the detected joints. Networks also place joints that the person's own body covers; the reading then belongs to what is in
+    front. How likely that is follows from joint and confidence, and covered joints lie at a typical distance behind it (`_CLEAR_A`, `_COVER`),
   - bone lengths, the roughly rigid torso, the direction knees bend in, and the floor.
 
 Bones couple the joints, so what is seen of a limb also places the rest of it. A joint that nobody sees moves the way
@@ -98,7 +99,13 @@ _DRIFT_BODY = 0.3          # share of its variance that the whole body has in co
 _GOOD_A = np.array([-6.3] * 5 + [-6.6] * 6 + [-3.0] * 2 + [-3.1] * 4)
 _GOOD_B = np.array([9.5] * 5 + [9.7] * 6 + [6.0] * 2 + [6.2] * 4)
 _JUNK = 0.35               # m by which junk misses
-_CLEAR = .85                # chance that nothing is in front of a joint that a camera detects rightly
+# Chance that nothing is in front of a joint that a camera detects rightly, so that depth there is the depth of the joint: logit = _CLEAR_A + _CLEAR_B * conf.
+# Networks also place joints that are covered, with less confidence, and then the depth there is that of the arm or the chest in front.
+_CLEAR_A = np.array([-2.5] * 5 + [-5.2] * 2 + [-7.0] * 2 + [-4.0] * 2 + [-3.3] * 2 + [-2.6] * 2 + [-2.6] * 2)
+_CLEAR_B = np.array([5.5] * 5 + [8.2] * 2 + [9.9] * 2 + [6.6] * 2 + [7.0] * 2 + [5.0] * 2 + [5.0] * 2)
+# What covers a joint is mostly the person's own body, so covered joints lie at a typical distance behind it, in m, give or take
+_COVER = np.array([0.15] * 5 + [0.17] * 2 + [0.32] * 2 + [0.37] * 2 + [0.16] * 2 + [0.28] * 2 + [0.27] * 2)
+_COVER_SD = np.array([0.08] * 5 + [0.05] * 2 + [0.09] * 2 + [0.10] * 2 + [0.08] * 2 + [0.14] * 2 + [0.13] * 2)
 _ROOM = 1.5                 # m over which depth readings at wrong places spread
 _SIGMA_RISE = 1.0          # how much wider right ones scatter at confidence 0, relative to confidence 1
 
@@ -135,7 +142,7 @@ _IK_TAU_ARM = 0.40
 _IK_CALM = 0.95            # share of its own acceleration that a limb loses while it only follows inverse kinematics
 # A joint that turns out to have been somewhere else is shown gliding there. Real movements hardly ever surprise by this much.
 _GLIDE_FROM = 0.06         # m of correction in one update that is shown at once
-_GLIDE_TAU = 0.08          # s in which the rest follows
+GLIDE_TAU = 0.08           # s in which the rest follows
 _BALANCE = 0.55            # position of the center of mass between hips (0) and shoulders (1)
 _STANCE = 0.10             # m a planted foot may stand away from the point below its hip before it steps
 
@@ -208,13 +215,19 @@ def _linearize(x, off, R, t, xy, conf, dep, vw, sig, swap, ka, kb, klen, ksig,
                 e2 = (ex * ex + ey * ey) * z * z
                 v = s * s + var[j]                       # a joint that may be anywhere makes far detections plausible
                 lg = pg[c, k] * (1.0 + e2 / (nu * v)) ** (-0.5 * (nu + 2.0)) / v
+                bare = 1.0
                 v = junk * junk + var[j]
                 d = dep[c, k]
                 if d == d:
                     # Depth at the spot is a second opinion. About right: it shows the joint, or now and then something in front.
                     # Junk: anything within a room's range. A view blocked by furniture gives itself away like this.
                     sz2 = 0.045 * 0.045 + 1.4 * s * s + var[j]
-                    lg *= _CLEAR * 0.37 / math.sqrt(sz2) * (1.0 + (d - q[2]) ** 2 / (nu * sz2)) ** (-0.5 * (nu + 1.0)) * _ROOM + (1.0 - _CLEAR)
+                    clear = 1.0 / (1.0 + math.exp(-_CLEAR_A[k] - _CLEAR_B[k] * min(conf[c, k], 1.0)))
+                    bare = clear * 0.37 / math.sqrt(sz2) * (1.0 + (d - q[2]) ** 2 / (nu * sz2)) ** (-0.5 * (nu + 1.0))
+                    su2 = sz2 + _COVER_SD[k] ** 2
+                    under = (1.0 - clear) * 0.37 / math.sqrt(su2) * (1.0 + (d + _COVER[k] - q[2]) ** 2 / (nu * su2)) ** (-0.5 * (nu + 1.0))
+                    lg *= (bare + under) * _ROOM
+                    bare /= bare + under + 1e-12                 # chance that the depth is that of the joint and not of what covers it
                 # Against the joint's own uncertainty, too: who has just leapt off is not where the model expects it, and no outlier
                 good = lg / (lg + (1.0 - pg[c, k]) * math.exp(-0.5 * e2 / v) / v + 1e-12)
                 w = good * p * vw[c] * (nu + 2.0) / (nu + e2 / (s * s + var[j])) / (s * s * corr)
@@ -240,10 +253,16 @@ def _linearize(x, off, R, t, xy, conf, dep, vw, sig, swap, ka, kb, klen, ksig,
                     # A depth reading is only as well placed as the detection it was taken at
                     sd = math.sqrt(0.045 * 0.045 + 1.4 * s * s)
                     ez = d - q[2]
-                    wz = good * p * vw[c] * (nu + 1.0) / (nu + ez * ez / (sd * sd + var[j])) / (sd * sd * corr)
+                    wz = bare * good * p * vw[c] * (nu + 1.0) / (nu + ez * ez / (sd * sd + var[j])) / (sd * sd * corr)
                     mz, new = ez - offset[c, k, 2], _NEW_DEPTH**2 + 1.4 * new
-                    wm = move * (nu + 1.0) / (nu + mz * mz / (new + var[j])) / (new * _NEW_REPEATS)
+                    wm = bare * move * (nu + 1.0) / (nu + mz * mz / (new + var[j])) / (new * _NEW_REPEATS)
                     rz = wz * ez + wm * mz
+                    wz += wm
+                    # Or it is behind what was measured
+                    sd2 = sd * sd + _COVER_SD[k] ** 2
+                    ez += _COVER[k]
+                    wm = (1.0 - bare) * good * p * vw[c] * (nu + 1.0) / (nu + ez * ez / (sd2 + var[j])) / (sd2 * corr)
+                    rz += wm * ez
                     wz += wm
                     for a in range(3):
                         r3[a] = R[c, 2, a] * rz
@@ -597,7 +616,8 @@ def _weigh_effort(x, off, R, t, xy, conf, dep, vw, sig, pg, swap, var, offset, b
                 good, junk = pg[c, k] * math.exp(-0.5 * e2 / v) / v, (1.0 - pg[c, k]) * math.exp(-0.5 * e2 / u) / u
                 if ez == ez:                                      # towards the camera or away from it; only depth shows that
                     v = (_NEW_DOUBT * _NEW_DEPTH) ** 2 + 1.4 * new + may
-                    good *= _CLEAR * 0.4 * math.exp(-0.5 * ez * ez / v) / math.sqrt(v) * _ROOM + 1.0 - _CLEAR
+                    clear = 1.0 / (1.0 + math.exp(-_CLEAR_A[k] - _CLEAR_B[k] * min(conf[c, k], 1.0)))
+                    good *= clear * 0.4 * math.exp(-0.5 * ez * ez / v) / math.sqrt(v) * _ROOM + 1.0 - clear
                 ll[_PART[k], i] += _EFFORT_TRUST * vw[c] * pg[c, k] ** _EFFORT_SURE * math.log(good + junk + 1e-9)
     keep = math.exp(-dt / _EFFORT_TAU)
     for g in range(5):
@@ -855,8 +875,18 @@ class BodyFilter:
         """The joints now, for display: the estimate moved on by `lead`, without snapping to it when it corrects itself."""
         # Any filter trails a fast movement a little. Its speed is known, so this can be made up for; at rest, speed is only noise.
         s2 = (self.v * self.v).sum(axis=1, keepdims=True)
-        ahead = (self.lead + self.ahead_s + _TRAIL * s2 / (s2 + _BRISK**2)) * s2 / (s2 + _REAL**2)
-        return self.x + self._behind + ahead * self.v
+        return self.x + self.gliding + (self.lead + self.ahead_s + _TRAIL * s2 / (s2 + _BRISK**2)) * self.pace
+
+    @property
+    def pace(self) -> np.ndarray:
+        """Speed with which `shown` goes on, m/s: that of the joints, but none where it is only noise."""
+        s2 = (self.v * self.v).sum(axis=1, keepdims=True)
+        return s2 / (s2 + _REAL**2) * self.v
+
+    @property
+    def gliding(self) -> np.ndarray:
+        """Part of `shown` that is left of earlier corrections. It fades with `GLIDE_TAU`."""
+        return self._behind * math.exp(-max(self.ahead_s, 0.0) / GLIDE_TAU)
 
     # ------------------------------------------------------------
     def set_floor(self, up: np.ndarray, d: float) -> None:
@@ -960,7 +990,7 @@ class BodyFilter:
     def _advance(self, dt: float, effort: float = 1.0) -> None:
         dt = float(min(max(dt, 0.0), 0.5))
         if dt > 0.0:
-            self._behind *= math.exp(-dt / _GLIDE_TAU)
+            self._behind *= math.exp(-dt / GLIDE_TAU)
             self._own()
             self._allowed += dt * effort**2
             _predict(dt, self.x, self.v, self.Ppp, self.Pvp, self.Pvv, 1.0 - self.confidence(), self.up, self.floor_d or 0.0, self.floor_d is not None, self.links, effort)
@@ -1156,4 +1186,4 @@ class BodyFilter:
         return good / tot if tot > 0.0 else 1.0
 
 
-__all__ = ["BodyFilter", "BodyView", "detection_sigma", "likely_right"]
+__all__ = ["GLIDE_TAU", "BodyFilter", "BodyView", "detection_sigma", "likely_right"]

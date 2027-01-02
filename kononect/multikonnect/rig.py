@@ -41,6 +41,7 @@ except Exception:
     _clear_dml_align_depth_cache = None  # type: ignore[assignment]
 from ..depth_cloud_fit import DepthCloudFitReport, fit_skeleton_to_world_point_cloud
 from ..gpu_runtime import GpuProfile, detect_gpu_profile
+from ..pose_stream import JOINTS, Movement
 from ..skeleton_schema import normalize_tracking_detail
 from .biomechanics import BiomechanicalSanityChecker, PoseSanityReport, estimate_body_forward
 from .cloud_fusion import (
@@ -49,7 +50,7 @@ from .cloud_fusion import (
     sample_multiview_person_fg_cloud,
 )
 from .recalibrator import AutoRecalibrator, CameraHealthStatus
-from .body_filter import CALM, BodyFilter, BodyView, likely_right
+from .body_filter import CALM, GLIDE_TAU, BodyFilter, BodyView, likely_right
 from .body_surface import BodySurface, DepthView
 from .dark_view import TRUST, ColorWatch, draw, is_black
 from .depth_registration import IDENTITY, DepthRegistration
@@ -1373,16 +1374,21 @@ class MultikonnectTracker:
         self._view_sight: dict[str, tuple[np.ndarray, float]] = {}           # per camera: chance that it sees each joint, when
         self._seen_at = np.full(17, -1e9)
         self.use_person_masks: bool = False
+        self.search_every_s: float = 0.025                 # one camera at a time, while nobody is tracked
         self.detect_every_s: float = 2.0                   # per camera, while the person is tracked
         self._next_detection: dict[str, float] = {}
+        self._searched: dict[str, float] = {}              # when the whole picture of a camera was last searched
+        self._searched_picture: dict[str, float] = {}      # and when that picture was taken
+        self._last_search = -math.inf
+        self._likely_person = 0.0                          # whether what is found on surfaces that never move is a person, 0..1
         # Virtual views of the splat add 1-3 mm of accuracy to the body model but triple the time per frame
         self.splat_views_in_body_model: bool = False
-        self.floor = FloorTracker()
         self._misfit_since: float | None = None
         self._depth_warp_used: dict[str, tuple[float, ...]] = {}
         self.refiner = RigRefiner(
-            rig, self.recalibrator.ref_cam_id, self._commit_refined, enabled=auto_recalibrate and pose_fn is None
+            rig, self.recalibrator.ref_cam_id, self._commit_refined, enabled=auto_recalibrate and pose_fn is None, own_floor=False
         )
+        self.floor = FloorTracker(background=pose_fn is None, on_fit=self.refiner.add_floor)
 
         use_chrono = gpu in (
             "auto", "chrono_rocm", "chrono_cuda", "rocm", "hip", "amd", "igpu", "amd_igpu", "nvidia",
@@ -1759,6 +1765,36 @@ class MultikonnectTracker:
         pe = self.pose_engine
         return self._custom_pose_fn is None and pe is not None and getattr(pe, "_chrono_vit", None) is not None and not pe.gpu_faulted and len(self.rig.nodes) <= 8
 
+    def _whose_turn(self, selected: list[CameraObservation]) -> str | None:
+        """The one lost camera whose whole picture may be searched in this step: the one that has waited longest, where waiting counts three
+        times for a camera with depth. Only from its pictures can a body start alone."""
+        lost = [o for o in selected if (st := self._cam_pose_states.get(o.cam_id)) is None or st["_last_bbox"] is None or int(st["_misses"]) >= 3]
+        now = max((o.timestamp for o in selected), default=0.0)
+        waited = lambda o: (now - self._searched.get(o.cam_id, -1e9)) * (3.0 if o.modality == CameraModality.RGBD else 1.0)
+        return max(lost, key=waited).cam_id if lost else None
+
+    def _seen_by_another(self, cam_id: str, selected: list[CameraObservation]) -> bool:
+        """Is the body tracked, with another of these cameras on the person?"""
+        if not (self.body.active if self.use_body_model else self._active):
+            return False
+        states = (self._cam_pose_states.get(o.cam_id) for o in selected if o.cam_id != cam_id)
+        return any(s is not None and s["_last_bbox"] is not None and int(s["_misses"]) < 3 for s in states)
+
+    def _search_beside(self, obs: CameraObservation, rgb: np.ndarray, rgb_in: np.ndarray, half: bool) -> None:
+        """Look for the person in the whole picture on another thread. A later step takes the result."""
+        if not self.async_seg:
+            return
+        dep = obs.depth_m if (obs.modality == CameraModality.RGBD and obs.depth_m is not None and obs.depth_is_kinect_ir and obs.flip_depth_x) else None
+        pic = cv2.resize(rgb, (640, 480), interpolation=cv2.INTER_LINEAR) if half else rgb_in
+        self._dispatch_async_seg(obs.cam_id, pic, depth_m=dep, dcol=obs.dcol if dep is not None else 0)
+
+    def _worth_searching(self, cam_id: str, ts: float, now: float) -> bool:
+        """Not the same picture twice, and while nobody is tracked, no more often than somebody can walk in."""
+        if abs(ts - self._searched_picture.get(cam_id, -math.inf)) <= 0.003 or (not self._active and 0.0 <= now - self._last_search < self.search_every_s):
+            return False
+        self._searched_picture[cam_id], self._searched[cam_id], self._last_search = ts, now, now
+        return True
+
     def _view_values(self, observations: list[CameraObservation]) -> list[float]:
         """How much each camera's picture would tell about the joints, in nats: unsure joints that it has been seeing well."""
         var = self.body.sigma() ** 2 + 0.02**2
@@ -1798,6 +1834,7 @@ class MultikonnectTracker:
 
         assert pe is not None
         poses_2d = {}
+        turn, now = self._whose_turn(selected), max(o.timestamp for o in observations.values())
         batch_meta: list[tuple[CameraObservation, np.ndarray, np.ndarray, np.ndarray | None, Any, Any, Any, Any]] = []
         n_cams = max(len(self._cam_order), 1)
 
@@ -1897,7 +1934,22 @@ class MultikonnectTracker:
             need_sync_det = (st["_last_bbox"] is None) or (int(st["_misses"]) >= 3)
             if need_sync_det and cid in self._drawn and proj_box is not None and self.body.active:
                 st["_last_bbox"], st["_misses"], need_sync_det = proj_box, 0, False      # the body model knows better where to look
+            elif need_sync_det and ((seen := self._seen_by_another(cid, selected)) or (proj_box is not None and self.async_seg and self.body.active)):
+                # Something blocks the view, or the person is not in this picture. The body model and the other cameras tell which, so no
+                # step has to wait for a search of all of it, which takes longer than everything else. In case they are wrong, one runs on
+                # another thread. The camera stays lost until it recognizes joints again.
+                self._cam_last_kpts_640.pop(cid, None)
+                if (proj_box is None or not seen) and now - self._searched.get(cid, -math.inf) > (self.detect_every_s if seen else 0.1):
+                    self._searched[cid] = now
+                    self._search_beside(obs, rgb, rgb_in, half)
+                if proj_box is None:
+                    continue
+                st["_last_bbox"], need_sync_det = proj_box, False
+            if need_sync_det and cid != turn:
+                continue
             if need_sync_det:
+                if not self._worth_searching(cid, obs.timestamp, now):
+                    continue
                 kpts = self._infer_2d_for_obs(obs, cam_weight=cam_weight)
                 if kpts is not None:
                     poses_2d[cid] = kpts
@@ -1914,13 +1966,8 @@ class MultikonnectTracker:
                     self._next_detection[cid] = obs.timestamp + self.detect_every_s
             else:
                 refresh = (self._step_counter % self.detect_interval) == stagger_phase
-            if refresh and self.async_seg:
-                dep_seg = (
-                    obs.depth_m
-                    if (obs.modality == CameraModality.RGBD and obs.depth_m is not None and obs.depth_is_kinect_ir and obs.flip_depth_x)
-                    else None
-                )
-                self._dispatch_async_seg(cid, cv2.resize(rgb, (640, 480), interpolation=cv2.INTER_LINEAR) if half else rgb_in, depth_m=dep_seg, dcol=obs.dcol if dep_seg is not None else 0)
+            if refresh:
+                self._search_beside(obs, rgb, rgb_in, half)
 
             st["_frame_idx"] = int(st["_frame_idx"]) + 1
             st["_frames_since_seg"] = int(st["_frames_since_seg"]) + 1
@@ -2007,6 +2054,7 @@ class MultikonnectTracker:
                     if py > max_y:
                         max_y = py
             if n_good >= 4:
+                st["_misses"] = 0
                 gx1 = max(0.0, min(639.0, min_x - 36.0))
                 gy1 = max(0.0, min(479.0, min_y - 36.0))
                 gx2 = max(gx1 + 32.0, min(640.0, max_x + 36.0))
@@ -3172,8 +3220,8 @@ class MultikonnectTracker:
             return
         w = self.recalibrator.get_camera_weights()
         for cid in observations:
-            if w.get(cid, 1.0) < 0.45:
-                self.refiner.forget(cid)
+            if w.get(cid, 1.0) < 0.45 and self.refiner.forget(cid):
+                self.floor.look_again()
         self.refiner.observe({c: o for c, o in observations.items() if w.get(c, 1.0) >= 0.45}, poses_2d)
 
     def _commit_refined(self, cid: str, ext: CameraExtrinsics, rep: RefineReport) -> None:
@@ -3269,10 +3317,11 @@ class MultikonnectTracker:
         depth = [d for d in (DepthView.of(o, now) for o in observations.values()) if d is not None]
         for d in depth:
             self.room.observe(d, now)
-        sure = float(np.max([likely_right(v.conf) for v in views], axis=0)[5:17].mean()) if views else 0.0
+        right = np.max([likely_right(v.conf) for v in views], axis=0)[5:17] if views else np.zeros(12)
+        sure = float(np.sort(right)[-6:].mean())                  # the best half: who sits at a desk hides the other joints
         if b.active:
             self._recognized += (sure - self._recognized) * (1.0 - math.exp(-max(now - before, 0.0)))
-            if views and self._is_furniture(depth, b.x[5:17], self._recognized < 0.3, now):
+            if views and self._is_furniture(depth, b.x[5:17], self._recognized < 0.35, now):
                 self._release_body()
         if b.active and self._drawn:                                 # in the light, even weak detections are better than the surface
             self._follow_surface(views, observations, now)
@@ -3295,7 +3344,10 @@ class MultikonnectTracker:
             if b.active:                                          # judged by what was detected, not by the limbs assumed below it
                 hits = [(v.conf > 0.2) & np.isfinite(v.depth) for v in views]
                 on = np.concatenate([(np.column_stack([v.xyn[h] * v.depth[h, None], v.depth[h]]) - v.t) @ v.R for v, h in zip(views, hits)])
-                if self._is_furniture(depth, on, sure < 0.6, now, 0.2):      # a wrong no costs one picture here
+                # Judged over several pictures: `sure` is 0.5 to 0.75 for a person who sits still with the legs out of sight, and 0.2 for an
+                # empty chair, but for single pictures of it up to 0.7.
+                self._likely_person += 0.25 * (sure - self._likely_person)
+                if self._is_furniture(depth, on, self._likely_person < 0.45, now, 0.2):
                     b.active = False
         if b.active and views:
             b.update(views, now, since=now - before)
@@ -3324,14 +3376,15 @@ class MultikonnectTracker:
     def _is_furniture(self, depth: list[DepthView], points: np.ndarray, vague: bool, now: float, limit: float = 0.5) -> bool:
         """A vague body on surfaces that have not moved for seconds is a chair, not a person.
 
-        Measured: a moving person has up to 10 % of the joints on such surfaces, an empty gaming chair all of them. Recognition is
-        0.3 or more for a person even in the dark, and below 0.25 for the chair.
+        Measured: a moving person has up to 10 % of the joints on such surfaces, an empty gaming chair all of them, and so has a person who
+        sits still. What tells those two apart is how well the best half of the joints is recognized.
         """
         self._still_share = self.room.share(depth, points, now) if vague else 0.0
         return self._still_share > limit
 
     def _release_body(self) -> None:
         """The person is gone or was misjudged: let the detectors search the whole picture again."""
+        self._likely_person = 0.0
         self.body.active = False
         for w in self._color_watch.values():
             w.useless, w._bad_since = False, None                 # that was judged by someone who may not be there
@@ -3380,9 +3433,8 @@ class MultikonnectTracker:
         self._active = True
         if self._feet_at is not None:      # found in the point cloud beside the GPU, relative to where the ankles were expected
             if self._feet_3d is not None:
-                for slots, j in (((0, 1), 15), ((2, 3), 16), ((4,), 9), ((5,), 10)):
-                    for s in slots:
-                        self._feet_3d[s] += self._pos[j] - self._feet_at[j]
+                for j, foot in ((15, self._feet_3d[:3]), (16, self._feet_3d[3:])):
+                    foot += self._pos[j] - self._feet_at[j]
             self._feet_at = None
         elif self.use_cloud_fusion:        # only for the feet; the joints stay as solved
             keep = self._pos.copy()
@@ -3527,6 +3579,21 @@ class MultikonnectTracker:
             extra_c[h_slot] = c_l[wr_j]
 
         return extra_3d, extra_c
+
+    def movement(self, skel: Skeleton3DFrame) -> Movement:
+        """How the joints of `skel`, the result of the last step, go on from there (`pose_stream`)."""
+        b, joints, conf = self.body, np.zeros((JOINTS, 3)), np.zeros(JOINTS)
+        joints[:20], conf[:20] = skel.joints_3d[:20], skel.confidence[:20]
+        if skel.feet_3d is not None and skel.feet_conf is not None and skel.feet_3d.shape == (6, 3):
+            joints[20:], conf[20:] = skel.feet_3d, skel.feet_conf
+        if not (self.use_body_model and b.active and skel.active):
+            return Movement(skel.timestamp, joints, np.zeros((JOINTS, 3)), conf, active=bool(skel.active))
+
+        def all_of(a: np.ndarray) -> np.ndarray:                  # the other joints go along with those of the body model
+            neck, pelvis = 0.5 * (a[5] + a[6]), 0.5 * (a[11] + a[12])
+            return np.vstack([a, neck, pelvis, 0.5 * (neck + pelvis), a[[15, 15, 15, 16, 16, 16]]])
+
+        return Movement(skel.timestamp + b.ahead_s, joints, all_of(b.pace), conf, fading=all_of(b.gliding), fading_s=GLIDE_TAU)
 
     def predict(
         self,

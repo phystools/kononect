@@ -15,10 +15,34 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 LINE_S = 1524 / 84e6          # 84 MHz pixel clock; measured: 1001 lines -> 55.1 pictures/s, 1921 lines -> 34.85 ms
 _REACH_S = 4.0                # an error is worked off in about this time
 _MAX_TRIM = 24                # lines; keeps exposure and brightness nearly the same meanwhile
 _LEARN_S = 15.0               # the crystal is some 50 ppm off its nominal rate, 0.1 lines: learned in about this time
+
+
+def rhythm(times: np.ndarray, newest: int) -> tuple[float, float] | None:
+    """When the last of these pictures came by the clockwork behind them, and s per picture. `newest`: how many pictures back to look.
+
+    Lost pictures count, so after a pause there may be too few left to say anything: then None.
+    """
+    t = np.asarray(times, dtype=np.float64)
+    if len(t) < 2:
+        return None
+    gaps = np.diff(t)
+    usual = float(np.median(gaps))
+    if not usual > 1e-4:                                       # several with the same time stamp
+        return None
+    n = np.concatenate([[0.0], np.cumsum(np.maximum(1.0, np.rint(gaps / usual)))])
+    k = n > n[-1] - newest
+    if int(k.sum()) < 6:
+        return None
+    x, y = n[k] - n[-1], t[k] - t[-1]
+    dx = x - x.mean()
+    per = float(dx @ y / (dx @ dx))
+    return float(t[-1] + y.mean() - per * x.mean()), per
 
 
 class PicturePace:
@@ -73,4 +97,4 @@ class PicturePace:
         return int(n)
 
 
-__all__ = ["LINE_S", "PicturePace"]
+__all__ = ["LINE_S", "PicturePace", "rhythm"]

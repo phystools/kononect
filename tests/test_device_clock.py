@@ -140,7 +140,7 @@ def test_the_steady_time_reaches_the_consumers():
     cap.fw_multisync_version = 4
     cap._chip_clock = cap._led_ctrl = cap._pending_rgb = cap._pending_depth = None
     cap._decode_cond = threading.Condition()
-    cap._free_rgb_bufs, cap._free_dep_bufs = [], []
+    cap._free_rgb_bufs, cap._free_dep_bufs, cap._came_at = [], [], {}
     st = {"cur": bytearray(), "carry": bytearray(), "in_f": False, "last_seq": -1, "xfers": 0, "lost": 0, "ts_win": deque(maxlen=30), "magic_hi": 0x80}
     g, given, arrived, seq = np.random.default_rng(4), [], [], 0
     for i in range(900):

@@ -33,6 +33,8 @@ from typing import Any
 
 import numpy as np
 
+from kononect.gpu_nap import GpuNap
+
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 HSACO_CACHE_DIR = MODELS_DIR / "chrono_hsaco_cache"
 
@@ -5249,6 +5251,7 @@ class ChronoViTPoseHIP:
         self._graph_refs: list[Any] = []
         self._gexec = ctypes.c_void_p()
         self._async_pending: bool = False
+        self._nap = GpuNap()
 
         m = onnx.load(str(self.onnx_path))
         inits = {t.name: numpy_helper.to_array(t) for t in m.graph.initializer}
@@ -5790,8 +5793,10 @@ class ChronoViTPoseHIP:
                 return self.h_peaks_all[:n_total].copy()
             self._flush_stream(st)
             self._async_pending = True
+            launched, before = time.perf_counter(), 0.0
         try:
             meanwhile()                                            # without the lock: other networks may use the GPU as well
+            before = self._nap.sleep(n_total, launched)
         finally:
             with self.rt.lock:
                 self.rt.activate()
@@ -5800,6 +5805,8 @@ class ChronoViTPoseHIP:
                         self.rt.sync_nonstall(st, timeout_s=0.75)
                     finally:
                         self._async_pending = False
+                    if before:
+                        self._nap.woke_up(n_total, launched, before)
                 out = self.h_peaks_all[:n_total].copy()
         return out
 

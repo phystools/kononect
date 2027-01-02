@@ -31,7 +31,6 @@ from .types import (
     CameraModality,
     CameraObservation,
     RigCalibration,
-    RigCameraEntry,
 )
 
 # Reliable landmarks for online bump detection & self-calibration (head, shoulders, elbows, wrists, hips, knees)
@@ -485,6 +484,7 @@ class AutoRecalibrator:
                 if cid in nodes:
                     nodes[cid].extrinsics = new_ext
                     nodes[cid].intrinsics = best_intr
+                    nodes[cid].placed = True
                 if getattr(self.rig, "calibration", None) is not None and cid in self.rig.calibration.cameras:
                     self.rig.calibration.cameras[cid].extrinsics = new_ext
                     self.rig.calibration.cameras[cid].intrinsics = best_intr
@@ -581,18 +581,6 @@ class AutoRecalibrator:
         except Exception:
             pass
         try:
-            nodes = getattr(self.rig, "nodes", {})
-            entries = {
-                cid: RigCameraEntry(
-                    cam_id=cid,
-                    modality=node.modality,
-                    intrinsics=node.intrinsics,
-                    extrinsics=node.extrinsics,
-                    label=node.label,
-                )
-                for cid, node in nodes.items()
-            }
-            cal = RigCalibration(cameras=entries, reproj_rmse_px=inl_rmse, scale_source="auto_recalibrated_metric_depth")
-            cal.save(self.save_path)
+            RigCalibration.of(getattr(self.rig, "nodes", {}).values(), inl_rmse, "auto_recalibrated_metric_depth").save(self.save_path)
         except Exception:
             pass
