@@ -155,13 +155,15 @@ def test_realtime_sync_velocity_gated_lead_and_slerp() -> None:
     dx = float(out_move.joints_3d[9, 0] - sk_move.joints_3d[9, 0])
     assert 0.020 <= dx <= 0.048, f"Expected damped realtime sync lead in [20, 48] mm, got {dx*1000:.1f} mm"
 
-    # 3) Fast sprint (5.0 m/s): hard 48 mm lead cap prevents rubber-band overshoot on sudden stops!
+    # 3) Fast sprint (5.0 m/s): the lead itself stays capped (<= 42 mm) to bound overshoot on sudden stops. The 8 ms of
+    #    motion since the snapshot is not lead and is never cut: clamping the sum froze fast joints between poses.
     sk_fast = _make_skel(t0, (0.0, 0.5, 2.0), (5.0, 0.0, 0.0), state="VISIBLE")
     buf_f = LockFreeSkeletonBuffer(sk_fast, realtime_sync=True)
     buf_f.publish(sk_fast, lead_s=0.036)
     out_fast, _ = buf_f.rollout_at(t0 + 0.008)
     dx_fast = float(out_fast.joints_3d[9, 0] - sk_fast.joints_3d[9, 0])
-    assert dx_fast <= 0.0485, f"Lead exceeded 48 mm safety cap: {dx_fast*1000:.1f} mm"
+    lead_fast = dx_fast - 5.0 * 0.008
+    assert 0.0 <= lead_fast <= 0.042, f"Lead exceeded 42 mm cap: {lead_fast*1000:.1f} mm"
 
     # 4) Occluded joint: receives zero extra lead (only base dt rollout -> zero occluded overshoot!)
     sk_occ = _make_skel(t0, (0.0, 0.5, 2.0), (1.0, 0.0, 0.0), state="OCCLUDED")

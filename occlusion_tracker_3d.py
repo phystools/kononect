@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -999,6 +999,16 @@ _MAX_PELV_REACH = np.array(
 
 JointState = Literal["VISIBLE", "RAY_SOLVED", "OCCLUDED"]
 
+# Left <-> right partner of every joint index, per array layout (joints_3d, extra_3d, feet_3d, ultra_3d).
+_LR_JOINTS20 = np.array([0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 17, 18, 19], dtype=np.intp)
+_LR_EXTRA6 = np.array([2, 3, 0, 1, 5, 4], dtype=np.intp)
+_LR_FEET6 = np.array([3, 4, 5, 0, 1, 2], dtype=np.intp)
+_LR_ULTRA8 = np.array([3, 4, 5, 0, 1, 2, 6, 7], dtype=np.intp)
+_LR_QUAT34 = np.concatenate([_LR_JOINTS20, 20 + _LR_FEET6, 26 + _LR_ULTRA8])
+_MIRROR_X3 = np.array([-1.0, 1.0, 1.0], dtype=np.float32)
+# Reflecting a rotation across the YZ plane (M R M, M = diag(-1, 1, 1)) keeps qx and qw and negates qy and qz.
+_MIRROR_QUAT = np.array([1.0, -1.0, -1.0, 1.0], dtype=np.float32)
+
 
 @dataclass
 class Skeleton3DFrame:
@@ -1028,6 +1038,55 @@ class Skeleton3DFrame:
     ultra_2d: np.ndarray | None = None     # (8, 2)
     ultra_conf: np.ndarray | None = None   # (8,)
     joints_quat: np.ndarray | None = None  # (J, 4) right-handed 6-DoF unit quaternions (qx, qy, qz, qw) for ALL joints!
+    # True when the tracked picture was left-right mirrored (raw Kinect RGB is). X is then negated and the
+    # left/right names are swapped relative to the real room; `unmirrored()` restores both.
+    source_mirrored: bool = False
+
+    def unmirrored(self) -> "Skeleton3DFrame":
+        """Return this pose as it is in the real room: X = sensor right, Y up, Z away, left is the person's left.
+
+        A mirrored picture shows a mirror-image person, so its skeleton differs from the real one by a reflection
+        that no rotation can undo. Negating X and swapping each left/right pair undoes it exactly. Every output that
+        leaves the tracker (Amethyst, OSC, UDP) goes through here; un-mirrored frames are returned as they are.
+        """
+        if not self.source_mirrored:
+            return self
+
+        def pts(a: np.ndarray | None, lr: np.ndarray) -> np.ndarray | None:
+            return None if a is None else a[lr] * _MIRROR_X3
+
+        def px(a: np.ndarray | None, lr: np.ndarray) -> np.ndarray | None:
+            if a is None:
+                return None
+            out = a[lr]
+            out[:, 0] = 2.0 * CX_RGB - out[:, 0]  # stays the projection of the un-mirrored 3D point
+            return out
+
+        def per_joint(a: np.ndarray | None, lr: np.ndarray) -> np.ndarray | None:
+            return None if a is None else a[lr]
+
+        quat = self.joints_quat
+        return replace(
+            self,
+            joints_3d=pts(self.joints_3d, _LR_JOINTS20),
+            joints_vel=pts(self.joints_vel, _LR_JOINTS20),
+            joints_2d=px(self.joints_2d, _LR_JOINTS20),
+            confidence=self.confidence[_LR_JOINTS20],
+            states=[self.states[j] for j in _LR_JOINTS20],
+            occluded_time=self.occluded_time[_LR_JOINTS20],
+            uncertainty_m=self.uncertainty_m[_LR_JOINTS20],
+            extra_3d=pts(self.extra_3d, _LR_EXTRA6),
+            extra_2d=px(self.extra_2d, _LR_EXTRA6),
+            extra_conf=per_joint(self.extra_conf, _LR_EXTRA6),
+            feet_3d=pts(self.feet_3d, _LR_FEET6),
+            feet_2d=px(self.feet_2d, _LR_FEET6),
+            feet_conf=per_joint(self.feet_conf, _LR_FEET6),
+            ultra_3d=pts(self.ultra_3d, _LR_ULTRA8),
+            ultra_2d=px(self.ultra_2d, _LR_ULTRA8),
+            ultra_conf=per_joint(self.ultra_conf, _LR_ULTRA8),
+            joints_quat=None if quat is None else quat[_LR_QUAT34[: quat.shape[0]]] * _MIRROR_QUAT,
+            source_mirrored=False,
+        )
 
     def to_detail_joints_3d(self, detail: str | None = None) -> np.ndarray:
         """Assemble `(20, 3)`, `(26, 3)`, or `(34, 3)` joint tensor matching `WB34_JOINT_NAMES`."""
@@ -7196,6 +7255,8 @@ class OcclusionAwareTracker3D:
         self.gpu_backend = gpu_backend
         self.smart_st_gate = smart_st_gate
         self.flip_depth_x: bool = bool(flip_depth_x)
+        # Mirrored depth is only ever paired with a mirrored picture; BodyTracker overrides this per frame source.
+        self.source_mirrored: bool = self.flip_depth_x
         self.st_model: str = str(st_model)
         self.tracking_detail: str = normalize_tracking_detail(tracking_detail)
         self.zero_lag_stabilizer: bool = bool(zero_lag_stabilizer)
@@ -10597,6 +10658,7 @@ class OcclusionAwareTracker3D:
             ultra_2d=ultra_2d,
             ultra_conf=ultra_conf,
             joints_quat=joints_quat,
+            source_mirrored=self.source_mirrored,
         )
 
     def get_predicted_coco17_2d(self) -> np.ndarray | None:

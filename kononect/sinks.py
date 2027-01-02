@@ -26,6 +26,7 @@ class UDPSkeletonSink:
     def publish(self, skel: Skeleton3DFrame, hz: float = 120.0) -> None:
         if not skel.active:
             return
+        skel = skel.unmirrored()
         payload = {
             "ts": round(float(skel.timestamp), 5),
             "hz": round(float(hz), 1),
@@ -80,9 +81,12 @@ class OSCSkeletonSink:
     def publish(self, skel: Skeleton3DFrame) -> None:
         if not skel.active:
             return
+        skel = skel.unmirrored()
         for trk_id, j_idx in self.DEFAULT_MAP:
             p = skel.joints_3d[j_idx]
-            pkt = _encode_osc_fff(f"/tracking/trackers/{trk_id}/position", float(p[0]), float(p[1]), float(-p[2]))
+            # Unity axes (+X right, +Y up, +Z forward) are left-handed like the tracker's (sensor right, up, away).
+            # Negating X and Z together is a half turn about Y: someone facing the Kinect faces Unity +Z, un-mirrored.
+            pkt = _encode_osc_fff(f"/tracking/trackers/{trk_id}/position", float(-p[0]), float(p[1]), float(-p[2]))
             try:
                 self._sock.sendto(pkt, self.addr)
             except OSError:
