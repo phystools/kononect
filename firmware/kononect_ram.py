@@ -20,7 +20,7 @@ import usb.util  # noqa: E402
 
 import kononect_flasher as fl  # noqa: E402
 import kononect_v5 as v5  # noqa: E402
-from probe_ps1080 import PS1080Client  # noqa: E402
+from probe_ps1080 import PS1080Client, claim_camera  # noqa: E402
 
 CODE_BUS = 0x20020000
 CB = v5.CB
@@ -38,7 +38,7 @@ class Unit:
             self.dev.get_active_configuration()
         except Exception:
             self.dev.set_configuration()
-        usb.util.claim_interface(self.dev, 0)
+        claim_camera(self.dev)
         self.c = PS1080Client(self.dev)
 
     def cmd(self, op: int, payload: bytes = b"") -> bytes:

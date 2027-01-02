@@ -11,6 +11,28 @@ Written for later review by people and by other agents. Newest section first. Ad
 - *Simulation*: `scripts/bench_multikonnect_occlusion.py`, exact truth, rendered mannequin, real detector.
 - *Jump*: a joint that moves more than 15 cm between two frames.
 
+## 2027-01-02: Kinect "already in use" on Linux
+
+**Report:** on Linux the Kinect showed up twice, as a Kinect and as a webcam. The webcam worked, the Kinect failed. After an update the
+webcam was gone, the error was not.
+
+**Cause:** Linux binds a webcam driver of its own (`gspca_kinect`, for the PS3 Eye `gspca_ov534`) as soon as the camera is plugged in, and
+Kononect never asked for the camera back. `libusb_claim_interface` then fails with BUSY. Since v4.2.0 webcams that Linux calls built in
+are hidden, which probably hid the second entry without touching the cause.
+
+**Checked:** virtual Kinect and PS3 Eye (usbip) in Ubuntu 24.04, held by another kernel driver (`usbserial`; that kernel has no
+`gspca_kinect`). A plain claim: "Device or resource busy". A claim that makes the driver let go: works, for both.
+
+**Changed**
+
+- `bench_stream.claim_interface` lets libusb detach the kernel driver, and give the camera back when Kononect closes it. Linux only. Used
+  for Kinect and PS3 Eye; the firmware tools do the same through `claim_camera`.
+- Kinect and PS3 Eye are no longer offered as webcams on Linux, going by their USB numbers. Before, looking for webcams opened them.
+- A PS3 Eye that libusb may not open falls back to its own `/dev/videoN`. Before, it took the N-th webcam of the system, whatever that was.
+- The permission rule for Linux covers all parts of the Kinect and the PS3 Eye; `install.sh` shows it if it is missing.
+
+**Not tested:** a real Kinect on Linux.
+
 ## 2027-01-02, night: covered joints, small freezes, and a camera too many (for v4.3)
 
 ### Joints covered by the person's own body

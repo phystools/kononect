@@ -29,6 +29,7 @@ from bench_stream import (
     LibusbTransfer,
     Timeval,
     _setup_libusb_core_sigs,
+    claim_interface,
     detect_kinect_aux_without_camera,
     list_kinect_devices,
 )
@@ -470,7 +471,7 @@ class _OV534LibusbDriver:
             self.lib.libusb_exit(self.ctx)
             self.ctx = None
             raise RuntimeError(f"PS3 Eye (1415:2000) not accessible via libusb/WinUSB (index={device_index})")
-        rc = self.lib.libusb_claim_interface(self.handle, 0)
+        rc = claim_interface(self.lib, self.handle)
         if rc != 0:
             self.lib.libusb_close(self.handle)
             self.handle = None
@@ -699,6 +700,7 @@ class PS3EyeNode(CameraNode):
 
     def start(self) -> None:
         self._stop_evt.clear()
+        index = self.device_index
         has_native_ps3 = bool(self.bus is not None or self.address is not None or list_ps3_eye_devices())
         if self.backend in ("auto", "libusb"):
             try:
@@ -729,13 +731,19 @@ class PS3EyeNode(CameraNode):
                         "Close other apps using the PS3 Eye or verify WinUSB driver in Zadig."
                     ) from exc
 
+                if platform.system() == "Linux" and has_native_ps3:
+                    video = self._linux_video_index()              # `device_index` counts PS3 Eyes, not the webcams of the system
+                    if video is None:
+                        raise RuntimeError(f"PS3 Eye #{self.device_index} could not be opened: {exc}") from exc
+                    index = video
+
         # Fallback / explicit OpenCV DirectShow / V4L2 / UVC path (Linux gspca_ov534 or CL-Eye when no WinUSB device)
         api = cv2.CAP_DSHOW if (platform.system() == "Windows" and self.backend in ("auto", "dshow", "uvc")) else (
             cv2.CAP_V4L2 if platform.system() == "Linux" else cv2.CAP_ANY
         )
-        cap = cv2.VideoCapture(self.device_index, api)
+        cap = cv2.VideoCapture(index, api)
         if not cap.isOpened():
-            cap = cv2.VideoCapture(self.device_index)
+            cap = cv2.VideoCapture(index)
         if not cap.isOpened():
             raise RuntimeError(f"Could not open PS3 Eye / camera index {self.device_index} via OpenCV ({self.backend})")
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
@@ -749,6 +757,20 @@ class PS3EyeNode(CameraNode):
         self.active_backend = "opencv-uvc"
         self._thread = threading.Thread(target=self._opencv_loop, name=f"PS3EyeCV-{self.cam_id}", daemon=True)
         self._thread.start()
+
+    def _linux_video_index(self) -> int | None:
+        """Number N of the `/dev/videoN` that belongs to this PS3 Eye."""
+        bus, address = self.bus, self.address
+        if bus is None or address is None:
+            eyes = list_ps3_eye_devices()
+            if not 0 <= self.device_index < len(eyes):
+                return None
+            bus, address = int(eyes[self.device_index]["bus"]), int(eyes[self.device_index]["address"])
+        for node in sorted(_V4L_ROOT.glob("video*")):
+            usb = _linux_usb_of(int(node.name[5:]))
+            if usb is not None and usb[2:] == (bus, address):
+                return int(node.name[5:])
+        return None
 
     def _publish_frame(self, bgr: np.ndarray, now: float) -> None:
         began, self._frame_began = self._frame_began, None
@@ -1327,9 +1349,23 @@ def classify_uvc_camera(
     }
 
 
+_V4L_ROOT = Path("/sys/class/video4linux")
+
+
+def _linux_usb_of(idx: int) -> tuple[int, int, int, int] | None:
+    """Vendor, product, bus and address of the USB device behind `/dev/video{idx}`."""
+    usb = (_V4L_ROOT / f"video{idx}" / "device").resolve().parent
+    try:
+        vid, pid = (int((usb / f).read_text(), 16) for f in ("idVendor", "idProduct"))
+        bus, address = (int((usb / f).read_text()) for f in ("busnum", "devnum"))
+    except (OSError, ValueError):
+        return None
+    return vid, pid, bus, address
+
+
 def _linux_v4l2_is_builtin(idx: int) -> tuple[bool, str]:
     """Inspect Linux `/sys/class/video4linux/video{idx}` to detect built-in laptop cameras."""
-    sys_node = Path(f"/sys/class/video4linux/video{idx}")
+    sys_node = _V4L_ROOT / f"video{idx}"
     name = ""
     try:
         if (sys_node / "name").is_file():
@@ -1454,6 +1490,12 @@ def list_uvc_cameras(
         for idx in range(max(0, limit)):
             cam_name = f"USB Webcam #{idx}"
             if sys_name == "Linux":
+                usb = _linux_usb_of(idx)
+                if usb is not None and usb[:2] in ((0x045E, 0x02AE), (0x045E, 0x02BF), (PS3_EYE_VID, PS3_EYE_PID)):
+                    # Linux also offers them as webcams. Opening one here would take it from Kononect's own driver.
+                    if _filtered_out is not None:
+                        _filtered_out.append({"device_index": idx, "name": cam_name, "reason": "duplicate_native_driver"})
+                    continue
                 is_bi, l_name = _linux_v4l2_is_builtin(idx)
                 if l_name:
                     cam_name = l_name

@@ -14,7 +14,7 @@ from pathlib import Path
 import libusb_package
 import usb.util
 
-from probe_ps1080 import NACK_NAMES, PS1080Client, VID_MICROSOFT
+from probe_ps1080 import NACK_NAMES, PS1080Client, VID_MICROSOFT, claim_camera
 
 PROTECTED_TYPES = {0, 1, 2, 3, 4, 5}
 CAMERA_PIDS = (0x02AE, 0x02BF)
@@ -42,7 +42,7 @@ def open_client(device_index: int = 0) -> tuple[object, PS1080Client]:
         dev.set_configuration()
     except Exception:
         pass
-    usb.util.claim_interface(dev, 0)
+    claim_camera(dev)
     return dev, PS1080Client(dev)
 
 
