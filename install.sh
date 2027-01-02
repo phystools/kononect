@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kononect v4.3.0 Cross-Platform Auto-Installer (Linux & macOS)
+# Kononect v4.3.1 Cross-Platform Auto-Installer (Linux & macOS)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,7 +38,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "========================================================================"
-echo "  KONONECT v4.3.0 — One-Click Auto-Installer (Linux / macOS)"
+echo "  KONONECT v4.3.1 — One-Click Auto-Installer (Linux / macOS)"
 echo "  https://github.com/phystools/kononect"
 echo "========================================================================"
 
@@ -80,6 +80,11 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   if ! ldconfig -p 2>/dev/null | grep -q "libusb-1.0"; then
     echo "[*] Hint: If accessing a physical Kinect over USB on Linux, install libusb (e.g. sudo apt install libusb-1.0-0)."
   fi
+  if [[ ! -e /etc/udev/rules.d/51-kononect.rules && ! -e /etc/udev/rules.d/51-kinect.rules ]]; then
+    echo "[*] Linux lets only root open the cameras. To use them as yourself, run these two lines and replug the cameras:"
+    echo "      printf '%s\\n' 'SUBSYSTEM==\"usb\", ATTR{idVendor}==\"045e\", ATTR{idProduct}==\"02ae|02bf|02b0|02ad|02bb|02be|02c2\", MODE=\"0666\"' 'SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1415\", ATTR{idProduct}==\"2000\", MODE=\"0666\"' | sudo tee /etc/udev/rules.d/51-kononect.rules"
+    echo "      sudo udevadm control --reload-rules && sudo udevadm trigger"
+  fi
 fi
 
 echo "[*] Precompiling native JIT binaries & GPU kernels so live tracking launches with zero compile stalls..."
@@ -87,7 +92,7 @@ echo "[*] Precompiling native JIT binaries & GPU kernels so live tracking launch
 
 echo ""
 echo "========================================================================"
-echo "  KONONECT v4.3.0 INSTALLATION COMPLETE!"
+echo "  KONONECT v4.3.1 INSTALLATION COMPLETE!"
 echo "  Activate: source .venv/bin/activate"
 echo "  Studio  : kononect-studio"
 echo "  Tracker : kononect-track --hw-profile extreme"

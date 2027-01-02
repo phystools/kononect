@@ -105,6 +105,13 @@ PARAM_NAMES = {
 }
 
 
+def claim_camera(dev: Any) -> None:
+    """Claim the camera, also while the webcam driver of Linux (`gspca_kinect`) holds it."""
+    if sys.platform.startswith("linux") and dev.is_kernel_driver_active(0):
+        dev.detach_kernel_driver(0)
+    usb.util.claim_interface(dev, 0)
+
+
 class PS1080Client:
     def __init__(self, dev: usb.core.Device) -> None:
         self.dev = dev
@@ -315,7 +322,7 @@ def main() -> int:
         print(f"[!] set_configuration note: {exc}")
 
     try:
-        usb.util.claim_interface(dev, 0)
+        claim_camera(dev)
     except Exception as exc:
         print(f"[!] claim_interface(0) note: {exc}")
 

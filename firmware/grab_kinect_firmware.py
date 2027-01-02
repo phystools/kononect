@@ -40,7 +40,7 @@ except ImportError as exc:
     print(f"[!] Missing USB dependency ({exc}). Run `install.ps1` or `pip install pyusb libusb-package` first.")
     raise SystemExit(1)
 
-from probe_ps1080 import NACK_NAMES, PS1080Client, describe_usb, parse_version, try_cmd
+from probe_ps1080 import NACK_NAMES, PS1080Client, claim_camera, describe_usb, parse_version, try_cmd
 
 SUPPORTED_VIDS_PIDS: list[tuple[int, int, str]] = [
     (0x045E, 0x02AE, "Xbox 360 Kinect Camera (1414 / 1473)"),
@@ -399,7 +399,7 @@ def main() -> int:
     except Exception:
         pass
     try:
-        usb.util.claim_interface(dev, 0)
+        claim_camera(dev)
     except Exception as exc:
         print(f"[!] Could not claim USB interface 0 ({exc}). Close Amethyst / Kinect tracker / SDK apps first!")
         return 1

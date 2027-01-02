@@ -67,7 +67,9 @@ When one camera mistakes a left wrist for a right wrist under severe occlusion (
    You should see both your Kinect(s) and PS3 Eye(s) listed with deterministic `(bus, address, device_index)` IDs!
 
 ### Option B — OpenCV DirectShow / CL-Eye / Linux `gspca_ov534` (`backend="uvc"`)
-If you already have the **CL-Eye Driver** (Windows) or standard kernel **`gspca_ov534`** (Linux), `PS3EyeNode(..., backend="auto")` automatically falls back to OpenCV DirectShow/V4L2 if WinUSB isn't bound!
+If you already have the **CL-Eye Driver** (Windows) or may not open USB devices on Linux, `PS3EyeNode(..., backend="auto")` automatically falls back to OpenCV DirectShow/V4L2 (`gspca_ov534`).
+
+**Linux:** Kononect takes the Kinect and the PS3 Eye from the webcam drivers of the system by itself. You only need permission to open them: run the two lines that `./install.sh` prints, then replug the cameras.
 
 ---
 

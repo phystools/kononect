@@ -135,6 +135,14 @@ def _is_linux() -> bool:
     return platform.system() == "Linux"
 
 
+# Linux lets only root open a USB device unless a rule says otherwise. Kinect (camera, motor, microphones) and PS3 Eye:
+LINUX_UDEV_RULES = (
+    'SUBSYSTEM=="usb", ATTR{idVendor}=="045e", ATTR{idProduct}=="02ae|02bf|02b0|02ad|02bb|02be|02c2", MODE="0666"',
+    'SUBSYSTEM=="usb", ATTR{idVendor}=="1415", ATTR{idProduct}=="2000", MODE="0666"',
+)
+LINUX_UDEV_COMMAND = "printf '%s\\n' " + " ".join(f"'{rule}'" for rule in LINUX_UDEV_RULES) + " | sudo tee /etc/udev/rules.d/51-kononect.rules"
+
+
 def _zadig_winusb_steps() -> tuple[str, ...]:
     return (
         "Download & open Zadig (https://zadig.akeo.ie/).",
@@ -191,8 +199,7 @@ def diagnose_kinect_open_failure(
         if rc == -3:  # LIBUSB_ERROR_ACCESS
             if _is_linux():
                 fixes: tuple[str, ...] = (
-                    "Add a udev rule so non-root users can open the Kinect: "
-                    "echo 'SUBSYSTEM==\"usb\", ATTR{idVendor}==\"045e\", ATTR{idProduct}==\"02ae\", MODE=\"0666\"' | sudo tee /etc/udev/rules.d/51-kinect.rules",
+                    f"Allow everybody on this computer to open the cameras: {LINUX_UDEV_COMMAND}",
                     "Reload udev (`sudo udevadm control --reload-rules && sudo udevadm trigger`) and replug the Kinect.",
                 )
             else:

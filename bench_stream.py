@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import struct
+import sys
 import time
 from ctypes import POINTER, Structure, c_int, c_ubyte, c_uint, c_uint8, c_uint16, c_uint32, c_void_p
 from pathlib import Path
@@ -116,6 +117,18 @@ def _setup_libusb_core_sigs(L: ctypes.CDLL) -> None:
     L.libusb_cancel_transfer.restype = c_int
     L.libusb_handle_events_timeout_completed.argtypes = [c_void_p, POINTER(Timeval), POINTER(c_int)]
     L.libusb_handle_events_timeout_completed.restype = c_int
+
+
+def claim_interface(lib: ctypes.CDLL, handle: c_void_p, number: int = 0) -> int:
+    """`libusb_claim_interface`, also while a webcam driver of Linux holds the camera; libusb gives it back to that driver on release.
+
+    Linux binds `gspca_kinect` to a Kinect and `gspca_ov534` to a PS3 Eye as soon as they are plugged in. A plain claim then fails as busy.
+    """
+    if sys.platform.startswith("linux") and hasattr(lib, "libusb_set_auto_detach_kernel_driver"):
+        lib.libusb_set_auto_detach_kernel_driver.argtypes = [c_void_p, c_int]
+        lib.libusb_set_auto_detach_kernel_driver.restype = c_int
+        lib.libusb_set_auto_detach_kernel_driver(handle, 1)
+    return int(lib.libusb_claim_interface(handle, number))
 
 
 def parse_usb_config_ep_transport(raw_desc: bytes) -> dict[int, tuple[str, int]]:
@@ -298,7 +311,7 @@ class KinectIsoBench:
                 serial=serial,
             )
         self.lib.libusb_set_configuration(self.handle, 1)
-        rc = self.lib.libusb_claim_interface(self.handle, 0)
+        rc = claim_interface(self.lib, self.handle)
         if rc != 0:
             self.lib.libusb_close(self.handle)
             self.handle = None
