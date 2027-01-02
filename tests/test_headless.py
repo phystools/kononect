@@ -118,6 +118,17 @@ def test_a_hanging_camera_is_reported(tracker) -> None:
     _until(lambda: tracker.state == "tracking")
 
 
+def test_compiling_at_first_use_is_no_camera_fault(tracker) -> None:
+    scope: dict = {"time": time}
+    exec(compile("def build(): time.sleep(6.5)", "site-packages/numba/core/compiler.py", "exec"), scope)
+    tracker.step = lambda: (scope["build"](), _skel())[1]
+    tracker.open()
+    _until(lambda: "first use" in tracker.message, 9.0)
+    assert tracker.state == "starting"
+    tracker.step = lambda: (time.sleep(0.005), _skel())[1]
+    _until(lambda: tracker.state == "tracking", 9.0)
+
+
 def test_settings_survive_and_refuse_nonsense(tmp_path: Path) -> None:
     s = hl.Settings()
     assert s.set("quality", "mocap") and s.set("cameras_off", ["ps3eye1"]) and s.set("laser", False)

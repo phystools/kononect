@@ -251,14 +251,17 @@ class HeadlessTracker:
                 self.pose_hz = self.step_ms = self.delay_ms = 0.0
 
     def _watch(self) -> None:
-        """Say so when the tracking hangs (a camera driver that does not answer), and note where."""
+        """Say so when a step takes long, and why: compiling at first use, or a camera driver that does not answer."""
         told = False
         while not self._quit.wait(1.0):
             hangs = self._beat > 0.0 and time.perf_counter() - self._beat > 4.0
             if hangs and not told:
-                frame = sys._current_frames().get(self._thread.ident or 0)
-                self.log("Hangs at:\n" + "".join(traceback.format_stack(frame)[-8:]))
-                self._set("error", "A camera does not answer. Is another program using it?")
+                where = traceback.format_stack(sys._current_frames().get(self._thread.ident or 0))
+                if any("numba" in line for line in where):
+                    self._set("starting", "Preparing for first use. This takes up to a few minutes after an update")
+                else:
+                    self.log("Hangs at:\n" + "".join(where[-8:]))
+                    self._set("error", "A camera does not answer. Is another program using it?")
             told = hangs
 
     def _set(self, state: str, message: str) -> None:
